@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/android/android_app.dart'
     show androidBrokerApi;
+import 'package:multitap_client/android/android_application.dart';
 import 'package:multitap_client/android/android_cursor.dart';
 import 'package:multitap_client/android/android_game_mouse.dart';
 import 'package:multitap_client/android/android_remote.dart';
@@ -612,6 +613,30 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     await _settle(tester);
     expect(h.capture.engages, 2, reason: 'a finger never hands it over');
+    await _close(tester);
+  });
+
+  testWidgets('With 마우스 잠금 on a touchpad press is a click, a mouse press '
+      'hands it over', (tester) async {
+    addTearDown(() => AndroidApplication.touchpad = false);
+    final h = await _open(tester);
+    await _turnOn(tester, h);
+    await _back(tester);
+    expect(h.capture.engages, 1);
+    List<bool> buttons() => [
+      for (final e in h.inputs)
+        if (e['event'] == 'button') e['down'] as bool,
+    ];
+    expect(buttons(), isEmpty);
+    // Its events are a mouse's: only MainActivity's notice tells them apart.
+    AndroidApplication.touchpad = true;
+    await _mouseClick(tester);
+    expect(h.capture.engages, 1, reason: 'a locked touchpad moves nothing');
+    expect(buttons(), [true, false]);
+    AndroidApplication.touchpad = false;
+    await _mouseClick(tester);
+    expect(h.capture.engages, 2);
+    expect(buttons(), [true, false]);
     await _close(tester);
   });
 

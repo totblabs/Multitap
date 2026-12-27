@@ -115,6 +115,36 @@ test('a resumed socket is given a grant of its own: the last one may have been l
   assert.equal(f.relay.udp.grants.has(c.id),true);assert.equal(back.readyState,WebSocket.OPEN);
 });
 
+test('udp-again-v1: both outputs are granted anew while no key has passed, after twice as long each time; the key of one ends it',async t=>{
+  const f=await fixture(t),c=await f.connect();await f.ready(c);
+  const key=generation=>({type:'udp.tracks.key',protocol:'udp-media-v1',sessionId:c.id,track:'1',topologyEpoch:1,epoch:1,generation,publicKey:randomBytes(32).toString('base64')});
+  // The waits are as long as in use; the test says when one is over.
+  const granted=async(first,waits)=>{for(const [n,waitMs] of waits.entries()){
+    if(n)c.state.udpAgain.at=0;
+    await until(()=>[c.client,c.source].every(ws=>grants(ws).length===first+n));
+    const left=c.state.udpAgain?.at-Date.now();assert.ok(left>waitMs-5000&&left<=waitMs,`the grant after ${first+n} in ${left} ms, not ${waitMs}`);
+    await delay(50);assert.equal(grants(c.client).length+grants(c.source).length,2*(first+n),'none before its time');
+  }};
+  await granted(1,[30000,60000]);
+  c.client.json(key(1)); // of a pair the relay has forgotten: it comes to nobody
+  c.client.json({type:'input.reset'});await until(()=>c.source.messages.some(v=>v.type==='input.reset'));
+  assert.equal(c.source.messages.some(v=>v.type==='udp.tracks.key'),false);
+  c.state.udpAgain.at=0;await granted(3,[120000,240000]);
+  for(const ws of [c.client,c.source]){assert.deepEqual(grants(ws).map(v=>[v.generation,v.topologyEpoch]),[[1,1],[2,1],[3,1],[4,1]]);assert.equal(new Set(grants(ws).flatMap(v=>v.tracks.map(row=>row.grant.id))).size,8);}
+  // One output's key went out, and that was the last grant, however long the arrangement lasts.
+  c.client.json(key(4));await until(()=>c.source.messages.some(v=>v.type==='udp.tracks.key'));
+  c.state.udpAgain.at=0;await delay(100);assert.equal(grants(c.client).length,4);assert.equal(grants(c.source).length,4);
+  // Another arrangement has legs of its own, which begin anew.
+  c.client.json(resize());await until(()=>c.source.messages.some(v=>v.type==='stream.tracks.resize'));
+  const metadata=info(c.id,c.source.messages.find(v=>v.type==='stream.tracks.resize'));c.source.json(metadata);
+  await until(()=>c.client.messages.filter(v=>v.type==='stream.tracks.info').length===2);
+  for(const row of metadata.tracks)c.source.send(packet({track:row.id,topology:metadata.topologyEpoch,epoch:row.epoch}));
+  await until(()=>c.client.frames.length===4);c.client.json(acknowledgement(metadata));
+  await granted(5,[30000,60000]);
+  assert.deepEqual(grants(c.client).slice(4).map(v=>[v.generation,v.topologyEpoch]),[[5,metadata.topologyEpoch],[6,metadata.topologyEpoch]]);
+  assert.equal(c.client.readyState,WebSocket.OPEN);assert.equal(c.source.readyState,WebSocket.OPEN);
+});
+
 test('trusted constructor-only dormant direct resize retires legs, retains key releases, and rekeys epochs',async t=>{
   const f=await fixture(t,{allowPeerDirect:true}),c=await f.connect();await f.ready(c);await until(()=>grants(c.client).length===1);
   c.client.json(resize());await until(()=>c.state.trackState.pending);assert.equal(c.state.udpGranted,false);assert.equal(f.relay.udp.grants.has(c.id),false);

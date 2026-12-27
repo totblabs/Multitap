@@ -102,6 +102,11 @@ stays for the ordinary recovery at the next administrator sign-in.
 - Record: hostAction 215, stage 1 parked or refused (`cause` 1 nobody signed in
   at the console, 2 locked, 3 a standard user's session; `error` 1 the SDK
   owner refused, 2 cancelled), stage 2 ended.
+- The same park serves a stream's layout that stayed behind at a locked or
+  signed-out PC ("Locked or signed out" in
+  [display-manager-v2.md](display-manager-v2.md); stages 3 and 4). A console
+  opened then finds the outputs gone, and its end leaves them away until
+  somebody unlocks or signs in.
 
 ## Holding the layout
 

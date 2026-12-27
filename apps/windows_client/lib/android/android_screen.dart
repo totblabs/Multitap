@@ -46,11 +46,11 @@ enum AndroidDeviceClass {
 }
 
 /// This display's physical pixel density (Android's DisplayMetrics xdpi and
-/// ydpi) and its full size in pixels, read through `multitap/android/display`
-/// (AndroidDisplay.kt). Android's device pixel ratio is a density bucket
-/// (2, 2.625, 3 …), not a measurement: a 2560×1600 11-inch tablet and a
-/// 10-inch 1920×1200 one can both report 2, although one shows 274 and the
-/// other 224 pixels per inch.
+/// ydpi), its full size in pixels and the size of a mouse wheel's notch, read
+/// through `multitap/android/display` (AndroidDisplay.kt). Android's device
+/// pixel ratio is a density bucket (2, 2.625, 3 …), not a measurement: a
+/// 2560×1600 11-inch tablet and a 10-inch 1920×1200 one can both report 2,
+/// although one shows 274 and the other 224 pixels per inch.
 @immutable
 class AndroidScreenDensity {
   const AndroidScreenDensity({
@@ -58,11 +58,19 @@ class AndroidScreenDensity {
     required this.ydpi,
     required this.width,
     required this.height,
+    this.wheel = androidWheel,
   });
   final double xdpi, ydpi;
 
   /// The whole display in pixels (not just this window).
   final double width, height;
+
+  /// The logical pixels Flutter reports for one notch of a mouse wheel,
+  /// sideways and up or down: [androidWheel] in this display's whole pixels.
+  final Offset wheel;
+
+  /// What Android scrolls for one notch (config_verticalScrollFactor, 64 dp).
+  static const androidWheel = Offset(64, 64);
 
   static const channel = MethodChannel('multitap/android/display');
 
@@ -85,7 +93,13 @@ class AndroidScreenDensity {
 
     final xdpi = number('xdpi'), ydpi = number('ydpi');
     final width = number('width'), height = number('height');
-    if (xdpi == null || ydpi == null || width == null || height == null) {
+    final wheelX = number('wheelX'), wheelY = number('wheelY');
+    if (xdpi == null ||
+        ydpi == null ||
+        width == null ||
+        height == null ||
+        wheelX == null ||
+        wheelY == null) {
       return null;
     }
     return AndroidScreenDensity(
@@ -93,6 +107,7 @@ class AndroidScreenDensity {
       ydpi: ydpi,
       width: width,
       height: height,
+      wheel: Offset(wheelX, wheelY),
     );
   }
 
@@ -110,10 +125,11 @@ class AndroidScreenDensity {
       other.xdpi == xdpi &&
       other.ydpi == ydpi &&
       other.width == width &&
-      other.height == height;
+      other.height == height &&
+      other.wheel == wheel;
 
   @override
-  int get hashCode => Object.hash(xdpi, ydpi, width, height);
+  int get hashCode => Object.hash(xdpi, ydpi, width, height, wheel);
 }
 
 /// See [AndroidScreenDensity.ppi]; [density] null: the bucket.

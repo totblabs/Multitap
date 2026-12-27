@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <intrin.h>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -603,6 +604,208 @@ void stallParts() {
   require(record.size() == 18 && record[1] == 2 && record[15] == multitap::PartClock::handover && record[16] >= 300, "A gap spent telling Flutter of a picture is not named so");
   std::cout << "{\"case\":\"stallParts\",\"waitedMs\":" << record[16] << ",\"cpuMs\":" << record[17] << "}" << std::endl;
 }
+// The first graphics card of this PC, as the app gets it from Flutter.
+ComPtr<IDXGIAdapter> card() {
+  ComPtr<IDXGIFactory1> factory; check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "DXGI factory");
+  ComPtr<IDXGIAdapter1> candidate;
+  for (UINT i = 0; factory->EnumAdapters1(i, &candidate) != DXGI_ERROR_NOT_FOUND; ++i, candidate.Reset()) {
+    DXGI_ADAPTER_DESC1 desc{}; candidate->GetDesc1(&desc);
+    if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.VendorId != 0x1414) return candidate;
+  }
+  needCard(false); return {};
+}
+// The three ways one monitor's pictures are made: the processor alone, the card (its decoder and its conversion),
+// and the card's part on Windows' software renderer, which every machine has.
+multitap::RemoteEngine::Options pathOptions(const std::string& path) {
+  multitap::RemoteEngine::Options options;
+  if (path == "card") { options.hardware_decode = options.gpu_present = true; options.render_adapter = card(); }
+  if (path == "warp") options.gpu_present = options.allow_software_render = options.warp_render = true;
+  return options;
+}
+// To the engine itself; a full queue is waited for, as by push.
+void offer(multitap::RemoteEngine& engine, const std::vector<uint8_t>& packet) {
+  const auto end = Clock::now() + std::chrono::seconds(30);
+  for (;;) {
+    const auto pushed = engine.Offer(packet);
+    if (pushed == multitap::MediaPushResult::accepted) return;
+    require(pushed == multitap::MediaPushResult::full && Clock::now() < end, "Packet rejected");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+// One packet with `count` tiles from `first` on, all of one grey.
+std::vector<uint8_t> greyTiles(uint32_t width, uint32_t height, uint32_t sequence, uint64_t pts, uint32_t first, uint32_t count, uint8_t shade) {
+  constexpr size_t side = multitap::lossless::tileSize;
+  const std::vector<uint8_t> grey(side * side * 4, shade);
+  multitap::lossless::PayloadBuilder builder(width, height, sequence, multitap::lossless::noDrop, {});
+  for (uint32_t index = first; index < first + count; ++index) builder.add(uint16_t(index), grey.data(), side * 4);
+  const auto payload = builder.finish();
+  return envelope(payload.data(), payload.size(), pts, false);
+}
+// stream-size-v1: the busy share the Host hears is the decoding thread's. Here pictures come without a pause, each
+// under a screen full of lossless tiles, so the thread has no time left, whether it decodes, draws the tiles over the
+// picture or waits for the graphics card. The app takes decodeBusyMs where an engine reports it and decodeTotalMs
+// where not (remote_session.dart); the latter leaves out what the tiles cost, and since 1.1.98 that is also the wait
+// for the card: the Host heard of an idle decoder and kept a frame rate the PC could not follow.
+// The share of one such run, of 1.
+double busyRun(const std::string& path, uint32_t width, uint32_t height) {
+  const auto options = pathOptions(path);
+  const auto units = encode(width, height, 120);
+  Registrar registrar; multitap::RemoteEngine engine(&registrar, options);
+  require(engine.Start(width, height, false) >= 0, "Start");
+  const auto video = [&](size_t i) { offer(engine, envelope(units[i].bytes.data(), units[i].bytes.size(), units[i].pts, i == 0)); };
+  const uint32_t tiles = multitap::lossless::tileColumns(width) * multitap::lossless::tileRows(height);
+  video(0); offer(engine, greyTiles(width, height, 1, units[1].pts - 1, 0, tiles, 200)); video(1);
+  require(until([&] { return integer(engine.Stats(), "decodeCalls") >= 2; }), "First pictures");
+  const auto before = engine.Stats(); const auto began = Clock::now();
+  for (size_t i = 2; i < units.size(); ++i) video(i);
+  require(until([&] { return integer(engine.Stats(), "decodeCalls") >= int64_t(units.size()); }), "Pictures did not all arrive");
+  const double wall = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+  const auto after = engine.Stats();
+  const auto spent = [&](const char* key) { return number(after, key) - number(before, key); };
+  const bool told = after.find(V("decodeBusyMs")) != after.end();
+  const double busy = told ? spent("decodeBusyMs") : spent("decodeTotalMs"), decode = spent("decodeTotalMs"), pictures = double(units.size() - 2);
+  char text[400];
+  std::snprintf(text, sizeof(text), "{\"case\":\"busyShare\",\"path\":\"%s\",\"size\":\"%ux%u\",\"pictures\":%.0f,\"wallMs\":%.0f,\"decodeMs\":%.2f,\"composeMs\":%.2f,\"busyPct\":%.0f,\"decodeOnlyPct\":%.0f}",
+                path.c_str(), width, height, pictures, wall, decode / pictures, spent("losslessComposeMs") / pictures, busy * 100 / wall, decode * 100 / wall);
+  std::cout << text << std::endl;
+  require(integer(after, "losslessPresentTiles") == int64_t(tiles), "The tiles are not over the pictures");
+  require(integer(after, "texturePath") == (path == "cpu" ? 0 : 1), "The engine did not take the path of this case");
+  require(busy <= wall * 1.02, "The decoding thread was busy for longer than the time that passed");
+  return busy / wall;
+}
+void busyShare(const std::string& path, uint32_t width, uint32_t height) {
+  // A PC that is busy with something else only lowers a share (the thread that brings the pictures comes late), so the
+  // highest of three is the engine's own.
+  double share = 0; for (int round = 0; round < 3 && share < 0.9; ++round) share = std::max(share, busyRun(path, width, height));
+  // From 90 % on the Host lowers the rate (apps/windows_host/src/stream_size.hpp).
+  require(share >= 0.9, "A decoding thread without a pause is not reported as busy");
+}
+// Every pixel of a tile of the newest picture has the packet's grey.
+bool shows(const multitap::RemoteEngine& engine, uint32_t width, uint32_t height, uint32_t index, uint8_t shade) {
+  const auto latest = engine.Latest();
+  if (!latest || latest->width != width || latest->height != height || latest->rgba.size() != size_t(width) * height * 4) return false;
+  const auto r = multitap::lossless::tileRect(index, width, height);
+  for (uint32_t y = r.y; y < r.y + r.height; ++y) for (uint32_t x = r.x; x < r.x + r.width; ++x) {
+    const uint8_t* p = &latest->rgba[(size_t(y) * width + x) * 4];
+    if (p[0] != shade || p[1] != shade || p[2] != shade) return false;
+  }
+  return true;
+}
+// Processor time of this process so far, in ms. By its cycles: GetProcessTimes counts whole clock ticks (15.6 ms),
+// and work that comes sixty times a second falls into or beside them by chance.
+double processorMs() {
+  static const double perMs = [] {
+    const auto began = Clock::now(); const uint64_t from = __rdtsc();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return double(__rdtsc() - from) / std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+  }();
+  ULONG64 cycles = 0; require(QueryProcessCycleTime(GetCurrentProcess(), &cycles), "Process cycles");
+  return double(cycles) / perMs;
+}
+double sinceMs(Clock::time_point then) { return std::chrono::duration<double, std::milli>(Clock::now() - then).count(); }
+// New tiles and the picture they belong to. The Host sends a tick's tiles right before its video, so the video is not
+// queued yet when they arrive: shown at once, they cost a publication of the whole picture which the tick's own replaced
+// some milliseconds later. They wait for it now (Options::tile_hold_ms, one picture time) and appear alone without one.
+void tileHold(const std::string& path) {
+  const uint32_t width = 640, height = 360;
+  const auto units = encode(width, height, 2);
+  auto options = pathOptions(path);
+  options.fps = 4; const double hold = 250;  // one picture time, far longer than this loop's own steps
+  Registrar registrar; multitap::RemoteEngine engine(&registrar, options);
+  require(engine.Start(width, height, false) >= 0, "Start");
+  const auto count = [&](const char* key) { return integer(engine.Stats(), key); };
+  const auto video = [&](size_t i) { offer(engine, envelope(units[i].bytes.data(), units[i].bytes.size(), units[i].pts, i == 0)); require(until([&] { return count("decodeCalls") > int64_t(i); }), "Picture not decoded"); };
+  uint32_t sequence = 0;
+  const auto tile = [&](uint32_t index) { offer(engine, greyTiles(width, height, ++sequence, units[1].pts - 1, index, 1, uint8_t(100 + index))); require(until([&] { return count("losslessPackets") >= int64_t(sequence); }), "Tile packet not taken"); };
+  const auto exact = [&](uint32_t index) { return shows(engine, width, height, index, uint8_t(100 + index)); };
+  // 1) Tiles, then their video: one publication shows both.
+  video(0); auto sent = Clock::now(); tile(21);
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  const auto waiting = engine.Stats(); bool inTime = sinceMs(sent) < hold;
+  require(!inTime || (integer(waiting, "decodedFrames") == 1 && integer(waiting, "losslessRepublishes") == 0), "New tiles were shown before the picture they belong to");
+  video(1); inTime = inTime && sinceMs(sent) < hold;
+  std::this_thread::sleep_for(std::chrono::milliseconds(int(hold * 1.6)));
+  const auto together = engine.Stats();
+  require(exact(21), "The picture does not show the tiles that waited for it");
+  if (inTime) require(integer(together, "decodedFrames") == 2 && integer(together, "losslessRepublishes") == 0 && integer(together, "losslessDeferred") == 1, "Tiles and their picture took more than one publication");
+  else ++notMeasured;
+  // 2) No picture comes: alone, once the time is up and not before.
+  int64_t alone = integer(together, "losslessRepublishes"); sent = Clock::now(); tile(22);
+  require(until([&] { return count("losslessRepublishes") > alone; }), "Tiles without a picture never appeared");
+  const double waited = sinceMs(sent);
+  require(waited >= hold - 1, "Tiles without a picture did not wait for one");
+  require(exact(21) && exact(22), "Tiles shown alone are not exact");
+  // 3) More tiles all the time do not put off the first ones.
+  alone = count("losslessRepublishes");
+  for (uint32_t index = 23; index < 35; ++index) { tile(index); std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+  require(count("losslessRepublishes") > alone, "Tiles that keep coming were never shown");
+  require(until([&] { return exact(34); }), "The last of many tiles did not appear");
+  // 4) A hidden window: nothing is drawn and nothing polled for; the tiles are there when it is shown.
+  engine.SetHidden(true); alone = count("losslessRepublishes"); tile(40);
+  const double used = processorMs(); std::this_thread::sleep_for(std::chrono::milliseconds(int(hold * 2)));
+  require(count("losslessRepublishes") == alone && processorMs() - used < hold, "Tiles of a hidden window were drawn, or kept the decoding thread awake");
+  engine.SetHidden(false);
+  require(until([&] { return exact(40); }), "The tiles of a hidden window did not appear when it was shown");
+  // 5) Without a hold (tests compare with it): at once, as before.
+  options.tile_hold_ms = 0; multitap::RemoteEngine before(&registrar, options);
+  require(before.Start(width, height, false) >= 0, "Start");
+  offer(before, envelope(units[0].bytes.data(), units[0].bytes.size(), units[0].pts, true)); require(until([&] { return integer(before.Stats(), "decodedFrames") >= 1; }), "First picture");
+  sent = Clock::now(); offer(before, greyTiles(width, height, 1, units[1].pts - 1, 21, 1, 121));
+  require(until([&] { return integer(before.Stats(), "losslessRepublishes") == 1; }), "Tiles were not shown without a hold");
+  const double atOnce = sinceMs(sent); if (atOnce < hold) require(integer(before.Stats(), "losslessDeferred") == 0, "Tiles without a hold were counted as waiting"); else ++notMeasured;
+  std::cout << "{\"case\":\"tileHold\",\"path\":\"" << path << "\",\"holdMs\":" << hold << ",\"publicationsWithPicture\":" << integer(together, "decodedFrames") - 1 << ",\"aloneAfterMs\":" << waited << ",\"withoutHoldMs\":" << atOnce << "}" << std::endl;
+}
+// Waits for a point in time to a fraction of a millisecond, without using the processor.
+struct Sleeper {
+  HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  Sleeper() { require(timer != nullptr, "High-resolution timer"); }
+  ~Sleeper() { CloseHandle(timer); }
+  Sleeper(const Sleeper&) = delete; Sleeper& operator=(const Sleeper&) = delete;
+  void until(Clock::time_point at) {
+    LARGE_INTEGER due; due.QuadPart = -std::chrono::duration_cast<std::chrono::nanoseconds>(at - Clock::now()).count() / 100;
+    if (due.QuadPart < 0 && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+  }
+};
+// What a pane that changes sixty times a second costs this PC: every tick a packet of new tiles and, 4 ms later, the
+// tick's video. `hold` is Options::tile_hold_ms (0: the tiles at once, as before).
+struct Ticks { double publications = 0, republished = 0, worker_ms = 0, processor_ms = 0, delay_ms = 0; size_t late = 0; };
+Ticks ticks(const std::string& path, const std::vector<Unit>& units, uint32_t width, uint32_t height, int hold) {
+  auto options = pathOptions(path); options.tile_hold_ms = hold;
+  Registrar registrar; multitap::RemoteEngine engine(&registrar, options); Sleeper sleeper;
+  require(engine.Start(width, height, false) >= 0, "Start");
+  const auto video = [&](size_t i) { offer(engine, envelope(units[i].bytes.data(), units[i].bytes.size(), units[i].pts, i == 0)); };
+  const auto tiles = [&](size_t i) { offer(engine, greyTiles(width, height, uint32_t(i), units[i].pts - 1, 300, 12, uint8_t(60 + i))); };
+  video(0); tiles(1); video(1); require(until([&] { return integer(engine.Stats(), "decodeCalls") >= 2; }), "First pictures");
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const auto before = engine.Stats(); const double used = processorMs(); const auto began = Clock::now(); Ticks result;
+  for (size_t i = 2; i < units.size(); ++i) {
+    const auto at = began + std::chrono::microseconds(16667 * int64_t(i - 2));
+    sleeper.until(at); const auto sent = Clock::now(); tiles(i);
+    sleeper.until(sent + std::chrono::milliseconds(4)); video(i); if (sinceMs(sent) > 12) ++result.late;
+  }
+  require(until([&] { return integer(engine.Stats(), "decodeCalls") >= int64_t(units.size()); }), "Pictures did not all arrive");
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  result.processor_ms = processorMs() - used;
+  const auto after = engine.Stats(); const double pictures = double(units.size() - 2);
+  const auto spent = [&](const char* key) { return number(after, key) - number(before, key); };
+  result.publications = spent("decodedFrames"); result.republished = spent("republishedFrames"); result.processor_ms /= pictures;
+  result.worker_ms = (spent("decodeBusyMs") + spent("losslessPacketMs")) / pictures; result.delay_ms = spent("publishDelayTotalMs") / spent("publishDelayFrames");
+  require(shows(engine, width, height, 305, uint8_t(60 + units.size() - 1)), "The last tick's tiles are not in the newest picture");
+  return result;
+}
+void changingPane(const std::string& path) {
+  const uint32_t width = 1920, height = 1080;
+  const auto units = encode(width, height, 122);
+  for (int round = 0; round < 2; ++round) {
+    const Ticks old = ticks(path, units, width, height, 0), now = ticks(path, units, width, height, -1);
+    char text[640];
+    std::snprintf(text, sizeof(text), "{\"case\":\"changingPane\",\"path\":\"%s\",\"ticks\":%zu,\"atOnce\":{\"publications\":%.0f,\"republished\":%.0f,\"workerMs\":%.2f,\"processorMs\":%.2f,\"delayMs\":%.2f,\"late\":%zu},\"held\":{\"publications\":%.0f,\"republished\":%.0f,\"workerMs\":%.2f,\"processorMs\":%.2f,\"delayMs\":%.2f,\"late\":%zu}}",
+                  path.c_str(), units.size() - 2, old.publications, old.republished, old.worker_ms, old.processor_ms, old.delay_ms, old.late, now.publications, now.republished, now.worker_ms, now.processor_ms, now.delay_ms, now.late);
+    std::cout << text << std::endl;
+    // A tick whose video this loop itself brought late may show its tiles alone.
+    require(now.republished <= double(now.late), "A tick's tiles were shown before their picture");
+  }
+}
 struct Result { std::string json; };
 // `tiles`: tile indices sent as one packet (pts one before the next picture).
 std::string run(uint32_t width, uint32_t height, bool hardware) {
@@ -733,6 +936,14 @@ int main(int argc, char** argv) {
       try { pipeline(size.first, size.second); pacing(size.first, size.second); }
       catch (const NoCard& error) { withoutCard ? ++notMeasured : ++failures; std::cout << "{\"size\":\"" << size.first << "x" << size.second << "\",\"case\":\"pipeline\",\"left out\":\"" << error.what() << "\"}" << std::endl; }
       catch (const std::exception& error) { ++failures; std::cout << "{\"size\":\"" << size.first << "x" << size.second << "\",\"case\":\"pipeline\",\"failed\":\"" << error.what() << "\"}" << std::endl; }
+    }
+    for (const char* path : {"cpu", "warp", "card"}) {
+      try { busyShare(path, 1920, 1080); }
+      catch (const NoCard& error) { withoutCard ? ++notMeasured : ++failures; std::cout << "{\"case\":\"busyShare\",\"path\":\"" << path << "\",\"left out\":\"" << error.what() << "\"}" << std::endl; }
+      catch (const std::exception& error) { ++failures; std::cout << "{\"case\":\"busyShare\",\"path\":\"" << path << "\",\"failed\":\"" << error.what() << "\"}" << std::endl; }
+      try { tileHold(path); changingPane(path); }
+      catch (const NoCard& error) { withoutCard ? ++notMeasured : ++failures; std::cout << "{\"case\":\"tileHold\",\"path\":\"" << path << "\",\"left out\":\"" << error.what() << "\"}" << std::endl; }
+      catch (const std::exception& error) { ++failures; std::cout << "{\"case\":\"tileHold\",\"path\":\"" << path << "\",\"failed\":\"" << error.what() << "\"}" << std::endl; }
     }
     try { stallParts(); }
     catch (const std::exception& error) { ++failures; std::cout << "{\"case\":\"stallParts\",\"failed\":\"" << error.what() << "\"}" << std::endl; }

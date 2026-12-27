@@ -36,8 +36,9 @@
 #include "display_v2_rpc.hpp"
 
 namespace host {
-// The largest canonical state (64 paths, 256 modes) is about 42 KiB; a pipe
-// packet is at most 64 KiB on both sides.
+// The largest canonical original (64 paths, 256 modes, 64 displays listed as
+// off) is about 44 KiB; a pipe packet is at most 64 KiB on both sides. A restore
+// that cannot save its notes of what came because of this limit goes on without.
 inline constexpr size_t displayV2StatePipeLimit=49152;
 inline constexpr const char* displayV2StateForeignLabel="restricted";
 enum class DisplayV2StateOp {load,save,remove,discard};

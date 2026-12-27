@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show min;
 
 import 'package:flutter/foundation.dart';
 
@@ -93,11 +94,71 @@ class UsbDescriptors {
 
   static const maxBytes = 4096;
 
-  /// A device descriptor [parse] refuses only for its SuperSpeed control
-  /// endpoint (bMaxPacketSize0 = 9: a USB 3 device in a USB 3 port). The
-  /// same device in a USB 2.0 port reports 64 and can be offered.
+  /// The device descriptor of a device at SuperSpeed (bMaxPacketSize0 = 9: a
+  /// USB 3 device in a USB 3 port), which [parse] refuses. The same device in a
+  /// USB 2.0 port reports 64.
   static bool superSpeed(Uint8List bytes) =>
       bytes.length >= 18 && bytes[0] == 18 && bytes[1] == 1 && bytes[7] == 9;
+
+  /// What the device of [bytes] says of itself at high speed, when it runs at
+  /// SuperSpeed: usb-v1, the broker and the Host's controller know no faster
+  /// one. The PC goes on talking to the device at its own speed, as whole
+  /// requests cross and not packets.
+  ///
+  /// Any other set is returned as it is. So is one that has no such form, which
+  /// [parse] then refuses: a broken one, and a drive whose only setting is UAS,
+  /// because its commands run on streams and high speed has none.
+  static Uint8List atHighSpeed(Uint8List bytes) {
+    if (!superSpeed(bytes)) return bytes;
+    final out = [...bytes.sublist(0, 18)]
+      ..setAll(2, const [0x00, 0x02]) // USB 2.00
+      ..[7] = 64;
+    for (var at = 18; at < bytes.length;) {
+      if (at + 9 > bytes.length || bytes[at] != 9 || bytes[at + 1] != 2) {
+        return bytes;
+      }
+      final start = out.length;
+      final end = at + (bytes[at + 2] | bytes[at + 3] << 8);
+      if (end < at + 9 || end > bytes.length) return bytes;
+      out.addAll(bytes.sublist(at, at + 9));
+      // From units of 8 mA to units of 2 mA; a USB 2.0 port gives 500 mA.
+      out[start + 8] = min(bytes[at + 8] * 4, 250);
+      at += 9;
+      var uas = false;
+      while (at < end) {
+        if (at + 2 > end) return bytes;
+        final length = bytes[at], type = bytes[at + 1];
+        if (length < 2 || at + length > end) return bytes;
+        final item = bytes.sublist(at, at + length);
+        at += length;
+        if (type == 4 && length == 9) {
+          uas = item[5] == 8 && item[6] == 6 && item[7] == 0x62;
+          // The setting a drive starts in, which nothing else can stand for.
+          if (uas && item[3] == 0) return bytes;
+        }
+        // SuperSpeed's companions of an endpoint; and of a UAS setting itself,
+        // its endpoints and what each is for (24h, which other classes use too).
+        if (type == 0x30 ||
+            type == 0x31 ||
+            uas && (type == 4 || type == 5 || type == 0x24)) {
+          continue;
+        }
+        // An interrupt endpoint's size (at most 1,024) and interval hold at
+        // both speeds; only high speed has no "notification" bits beside its
+        // type. An isochronous one is refused either way.
+        if (type == 5 && length >= 7 && item[3] & 3 != 1) {
+          item[3] &= 3;
+          if (item[3] == 2) item.setAll(4, const [0x00, 0x02]); // 512
+        }
+        out.addAll(item);
+      }
+      final total = out.length - start;
+      out[start + 2] = total & 0xff;
+      out[start + 3] = total >> 8;
+    }
+    final made = Uint8List.fromList(out);
+    return parse(made) == null ? bytes : made;
+  }
 
   static UsbDescriptors? parse(Uint8List bytes) {
     if (bytes.length < 18 + 9 ||
@@ -123,6 +184,9 @@ class UsbDescriptors {
       if (bytes[at + 4] < 1 || value < 1) return null;
       final interfaces = <_InterfaceBuilder>[];
       for (var cursor = at + 9; cursor < at + total;) {
+        // A lone byte at the end is a broken set like any other: read past it,
+        // one odd device would take the whole list with it.
+        if (cursor + 2 > at + total) return null;
         final length = bytes[cursor];
         final type = bytes[cursor + 1];
         if (length < 2 || cursor + length > at + total) return null;
@@ -165,6 +229,16 @@ class UsbDescriptors {
       bytes[4],
       configurations,
     );
+  }
+
+  /// A keyboard with a smart card interface beside it: a security key whose
+  /// keyboard function (OTP) is on, as many are delivered, or a keyboard with a
+  /// card slot. Nothing here tells the two apart.
+  bool get keyboardWithCard {
+    bool any(bool Function(UsbInterface) test) =>
+        configurations.any((c) => c.interfaces.any(test));
+    return any((i) => i.cls == 3 && i.subclass == 1 && i.protocol == 1) &&
+        any((i) => i.cls == 0x0b);
   }
 
   /// Is [address] (bit 7 = IN) a bulk or interrupt endpoint of this device,
@@ -874,10 +948,14 @@ class UsbSession extends ChangeNotifier {
   /// list left out; the panel says so in one line.
   int hiddenNeeded = 0;
 
+  /// Those of them that may be security keys ([UsbDescriptors.keyboardWithCard]),
+  /// by name and not in [hiddenNeeded]: the panel says why and what to do.
+  List<String> keyboardKeys = const [];
+
   /// Devices this PC has whose descriptors could not be read in the last
   /// listing (shown as one line in the panel: plug it in again), and the
-  /// ones refused for running at SuperSpeed (its own line: use a USB 2.0
-  /// port). Neither is ever offered.
+  /// ones at SuperSpeed that have no high speed form (its own line: use a USB
+  /// 2.0 port, [UsbDescriptors.atHighSpeed]). Neither is ever offered.
   int unreadable = 0, superSpeed = 0;
   String _lastListing = '';
   final _pending = <UsbEntry, int>{};
@@ -1031,6 +1109,7 @@ class UsbSession extends ChangeNotifier {
           : const <UsbLocalDevice>[];
       if (_closed) return;
       final next = <UsbEntry>[];
+      final keys = <String>[];
       var hidden = 0, denied = 0, broken = 0, fast = 0;
       for (final device in found) {
         final descriptors = device.unreadable
@@ -1054,6 +1133,7 @@ class UsbSession extends ChangeNotifier {
             descriptors.hasHub ||
             decision.reason == 'usb_hid_boot_denied') {
           hidden++;
+          if (descriptors.keyboardWithCard) keys.add(device.name);
           continue;
         }
         if (!decision.allowed) {
@@ -1100,7 +1180,8 @@ class UsbSession extends ChangeNotifier {
         }
       }
       entries = next;
-      hiddenNeeded = hidden;
+      hiddenNeeded = hidden - keys.length;
+      keyboardKeys = keys;
       unreadable = broken;
       superSpeed = fast;
       // A USB stick in Explorer and not in the panel must leave a trace: one

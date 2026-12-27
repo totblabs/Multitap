@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
@@ -15,7 +15,7 @@ import { Vault } from '../src/vault.mjs';
 import { writeBackup } from '../src/backup-format.mjs';
 import { snapshotDatabase, sanitizeSnapshot, backupExcludedSettings } from '../src/backup-database.mjs';
 import { BackupService, dockerRestoreCommand } from '../src/backup.mjs';
-import { inspectBackup, applyStaged, inspectVolume, main, VERSION, restoreCliActor } from '../src/restore-cli.mjs';
+import { inspectBackup, applyStaged, checkConsoleStaged, applyConsoleStaged, inspectVolume, main, VERSION, restoreCliActor } from '../src/restore-cli.mjs';
 import { seedServer, temporaryDirectory, travellingRows, tableCount, fixtureProxmox } from './backup-fixture.mjs';
 
 const origin = 'https://vdi-a.fixture.example', fast = { name: 'scrypt', N: 32768, r: 8, p: 1 };
@@ -128,6 +128,55 @@ test('apply refuses staged files that changed after the check, and leaves the da
   writeFileSync(join(f.work, 'staged.json'), '{"schema":1}');
   await assert.rejects(applyStaged({ work: f.work, data: f.data }), code('restore_staging_invalid'));
   assert.deepEqual(before(f.data), untouched);
+});
+
+// What the server leaves for a restore asked for in its console (backup.mjs): the two files, marker included, in its own
+// folder on the data volume, and what the request (docker-restore.mjs) says they are.
+async function consoleStaged(t) {
+  const f = await fixture(t), operationId = randomUUID(), staging = join(f.data, 'backup-work', 'restore', operationId);
+  await inspectBackup({ input: f.input, work: f.work, passphrase });
+  mkdirSync(staging, { recursive: true });
+  for (const name of ['broker.sqlite', 'vault.key']) copyFileSync(join(f.work, 'staged', name), join(staging, name));
+  const staged = { database: readFileSync(join(staging, 'broker.sqlite')), vault: readFileSync(join(staging, 'vault.key')) };
+  const order = change => ({ data: f.data, operationId, database: { sha256: sha(staged.database), size: staged.database.length }, vault: { sha256: sha(staged.vault) }, schemaVersion: 19, ...change });
+  return { ...f, operationId, staging, staged, order };
+}
+
+test('a restore asked for in the console: the staged files are held to the request, beside the server and again before they go in', async t => {
+  const f = await consoleStaged(t), untouched = before(f.data);
+  assert.deepEqual(await checkConsoleStaged(f.order()), { operationId: f.operationId });
+  assert.deepEqual(before(f.data), untouched, 'the check changes nothing of the running server');
+  const other = 'f'.repeat(64), refusals = [
+    ['another database', { database: { sha256: other, size: f.staged.database.length } }, 'restore_staging_changed'], ['another size', { database: { sha256: sha(f.staged.database), size: f.staged.database.length + 1 } }, 'restore_staging_changed'],
+    ['another vault key', { vault: { sha256: other } }, 'restore_staging_changed'], ['another operation', { operationId: randomUUID() }, 'restore_staging_invalid'], ['a path as operation', { operationId: '../../elsewhere' }, 'restore_staging_invalid'],
+    ['a newer schema', { schemaVersion: 20 }, 'restore_staged_database_invalid'], ['no hash', { vault: { sha256: '' } }, 'restore_staging_invalid']];
+  for (const run of [checkConsoleStaged, applyConsoleStaged]) for (const [why, change, reason] of refusals) await assert.rejects(run(f.order(change)), error => (error.code ?? error.message) === reason, why);
+  // Changed after the check, by whatever can write as this account: the second look finds it.
+  writeFileSync(join(f.staging, 'vault.key'), Buffer.alloc(32, 9)); await assert.rejects(applyConsoleStaged(f.order()), code('restore_staging_changed'));
+  writeFileSync(join(f.staging, 'vault.key'), f.staged.vault);
+  assert.deepEqual(before(f.data), untouched);
+  assert.deepEqual(await applyConsoleStaged(f.order()), { operationId: f.operationId });
+  // In place: the two files, without the write-ahead files of the server before. The rest of the volume is as it was.
+  assert.deepEqual(before(f.data), { 'broker.sqlite': sha(f.staged.database), 'vault.key': sha(f.staged.vault), 'broker.sqlite-wal': null, 'broker.sqlite-shm': null });
+  assert.equal(readFileSync(join(f.data, 'downloads', 'MultitapClient.exe'), 'utf8'), 'client'); assert.equal(readFileSync(join(f.data, 'server-access.identity'), 'utf8'), 'f'.repeat(64));
+  // Run once more, as after a cut: the same files, the same end.
+  assert.deepEqual(await applyConsoleStaged(f.order()), { operationId: f.operationId }); assert.equal(before(f.data)['broker.sqlite'], sha(f.staged.database));
+});
+
+test('the command line of a restore asked for in the console names everything, and answers in fixed lines', async t => {
+  const f = await consoleStaged(t), untouched = before(f.data);
+  const flags = { '--data': f.data, '--operation': f.operationId, '--database-sha256': sha(f.staged.database), '--database-size': String(f.staged.database.length), '--vault-sha256': sha(f.staged.vault), '--schema': '19' };
+  const run = async (command, change = {}) => {
+    let text = ''; const argv = [command, ...Object.entries({ ...flags, ...change }).filter(([, value]) => value !== null).flat()];
+    const status = await main(argv, { stdin: Readable.from([]), stdout: { write: value => { text += value; } }, env: {} }); return { status, text };
+  };
+  for (const name of Object.keys(flags)) { const result = await run('console-apply', { [name]: null }); assert.equal(result.status, 64, name); assert.match(result.text, /^usage: /); }
+  assert.deepEqual(await run('console-check'), { status: 0, text: `ok=1\nkind=checked\noperationId=${f.operationId}\n` });
+  assert.deepEqual(await run('console-apply', { '--database-size': '4096' }), { status: 2, text: 'ok=0\ncode=restore_staging_changed\n' });
+  assert.deepEqual(await run('console-check', { '--database-size': 'many' }), { status: 2, text: 'ok=0\ncode=restore_staging_invalid\n' });
+  assert.deepEqual(before(f.data), untouched);
+  assert.deepEqual(await run('console-apply'), { status: 0, text: `ok=1\nkind=applied\noperationId=${f.operationId}\n` });
+  assert.equal(before(f.data)['vault.key'], sha(f.staged.vault));
 });
 
 test('a multitap backup volume copy: checked on a scratch copy, refused when its schema is newer or a file is missing', async t => {

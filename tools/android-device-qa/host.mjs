@@ -39,7 +39,7 @@ function clipOf(width, height) {
   })));
   return clips.get(key);
 }
-const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, desktop: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null, restarts: [], drops: [] };
+const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, desktop: 0, inputs: {}, taps: [], wheel: { x: 0, y: 0 }, text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null, restarts: [], drops: [], sounds: 0 };
 
 const store = new Store(':memory:'), machineUuid = randomUUID();
 const secondUuid = randomUUID();
@@ -120,10 +120,23 @@ async function show(wanted, limits) {
   state.source = [w, h]; state.encoded = [width, height]; capabilities.monitors[0] = { id: '0', width: w, height: h, primary: true, modes: [{ width: w, height: h, refreshRate: 60 }] };
   state.resizes = [...state.resizes.slice(-19), { w, h, width, height, ms: Math.round(performance.now() - from) }];
   send({ type: 'stream.info', sessionId, ...(resizeId ? { requestId, resizeId, epoch } : {}), codec: 'h264', width, height, sourceWidth: w, sourceHeight: h, fpsTarget: wanted.fps ?? FPS,
-    audio: { sampleRate: 48000, channels: 2, format: 's16le', available: false } });
+    audio: { sampleRate: 48000, channels: 2, format: 's16le', available: true } });
   timer = setInterval(picture, 10);
 }
-function stop() { turn++; clearInterval(timer); timer = null; clipboard?.close(); clipboard = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
+// The desktop's sound: a tone, or (level 0) the silent packets of a program that holds its sound device open and plays nothing.
+let sounding = null;
+function sound(ms, level) {
+  clearInterval(sounding); const from = Math.ceil(performance.now() / 10), last = from + ms / 10; let n = from;
+  sounding = setInterval(() => {
+    for (const due = performance.now() / 10; n <= due && n < last; n++) {
+      const b = Buffer.alloc(12 + 480 * 4); b[0] = 2; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(n) * 10_000n, 4);
+      for (let i = 0; i < 480; i++) { const v = Math.round(level * Math.sin((n * 480 + i) * 2 * Math.PI * 440 / 48000)); b.writeInt16LE(v, 12 + i * 4); b.writeInt16LE(v, 14 + i * 4); }
+      if (state.path === 'udp') udp.media(b); else if (desk.host.readyState === 1) desk.host.send(b); state.sounds++;
+    }
+    if (n >= last) clearInterval(sounding);
+  }, 10);
+}
+function stop() { turn++; clearInterval(timer); clearInterval(sounding); timer = null; clipboard?.close(); clipboard = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
 function received(from, d, binary) {
   if (binary) return;
   const m = JSON.parse(d.toString());
@@ -132,7 +145,8 @@ function received(from, d, binary) {
   if (from !== desk && m.type !== 'session.start') { if (m.type === 'session.stop') state.stops++; say('HOST', desks.indexOf(from), 'GOT', m.type, 'after its stream'); return; }
   if (m.type === 'input') {
     const e = m.event ?? 'none'; state.inputs[e] = (state.inputs[e] ?? 0) + 1; state.lastInputAt = Date.now();
-    if (e === 'button' || e === 'move') state.taps = [...state.taps.slice(-19), { ...m, type: undefined }];
+    if (e === 'button' || e === 'move') state.taps = [...state.taps.slice(-19), { ...m, type: undefined, at: Date.now() }];
+    if (e === 'wheel') state.wheel[m.horizontal ? 'x' : 'y'] += m.delta;
     if (e === 'text' || e === 'key') state.text = [...state.text.slice(-19), { ...m, type: undefined }];
     return;
   }
@@ -183,6 +197,7 @@ const acts = {
   refuse() { refuse = true; }, accept() { refuse = false; },
   udpoff() { udpOff = true; wantKey = true; }, udpon() { udpOff = false; wantKey = true; },
   hold() { held = true; }, move() { held = false; },
+  tone() { sound(500, 8000); }, longtone() { sound(7000, 8000); }, silentsound() { sound(10_000, 0); },
   second() { if (!desks[1].on) { desks[1].on = true; dial(desks[1]); } }, secondaway() { desks[1].on = false; desks[1].host?.close(); },
   async restart(away = 3000) {
     const row = { streams: 0, taken: 0 }; state.restarts.push(row); for (const one of desks) one.restarting = true; let kept = null;

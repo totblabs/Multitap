@@ -49,7 +49,14 @@ class PowerFailure {
     };
     if (headline == null) return null;
     if (code != 'power_task_failed') {
-      return PowerFailure._(headline, BrokerException(code).message);
+      return PowerFailure._(
+        headline,
+        [
+          BrokerException(code).message,
+          // The last resort: more than a notice on a phone has room for.
+          if (code == 'windows_still_on') l10n.localPcHoldPowerButton,
+        ].join('\n'),
+      );
     }
     // Proxmox names the lock or the missing disk an administrator looks for.
     // The server's own word for a request it did not get through says nothing.

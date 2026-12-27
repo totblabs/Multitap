@@ -88,6 +88,11 @@ class UdpProbeTest {
         rebind.found()
         assertTrue("A place that was found is asked with the next pass", rebind.due(1000 + UdpProbe.BIND_INTERVAL_US + 1))
         assertFalse(rebind.unresolved(1000 + UdpRebind.LOOKUP_US - 1)); assertTrue(rebind.unresolved(1000 + UdpRebind.LOOKUP_US))
+        // The leg sleeps until nextUs(): the next proof, or the end of the wait for a name when that comes first.
+        assertEquals(1000 + 2 * UdpProbe.BIND_INTERVAL_US + 1, rebind.nextUs(1000 + UdpProbe.BIND_INTERVAL_US + 1))
+        assertTrue(rebind.due(1000 + 2 * UdpProbe.BIND_INTERVAL_US + 1))
+        assertEquals(1000 + UdpRebind.LOOKUP_US, rebind.nextUs(1000 + 2 * UdpProbe.BIND_INTERVAL_US + 1))
+        assertEquals(1000 + 3 * UdpProbe.BIND_INTERVAL_US + 1, rebind.nextUs(1000 + UdpRebind.LOOKUP_US))
         assertFalse(rebind.over(1000 + UdpRebind.BUDGET_US - 1)); assertTrue(rebind.over(1000 + UdpRebind.BUDGET_US))
         assertTrue(rebind.answers(ackBytes, ackBytes.size))
         assertFalse(rebind.answers(ackBytes, ackBytes.size - 1)); assertFalse(rebind.answers(bindBytes, bindBytes.size))

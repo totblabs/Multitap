@@ -202,6 +202,55 @@ async function asked() {
   const { value: no } = await until('the Cancel button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Cancel$/.test(n.label)).at(-1)); tap(no.x, no.y); await see(/^Stream$/); return ms;
 }
 
+// A pointing device the way the kernel reports a real one, for as long as Android's own `uinput` command runs (from Android 12 on). What
+// its reports mean is Android's to say, as with one that is really there; Android's `input` command says it by itself, and otherwise.
+const canPlug = () => Number(device.api) >= 31;
+async function plug(name, keys, { rel = [], abs = {}, props = [] }) {
+  const on = spawn('adb', ['shell', 'uinput', '-'], { stdio: ['pipe', 'ignore', 'ignore'] }), put = o => on.stdin.write(JSON.stringify({ id: 1, ...o }) + '\n');
+  on.stdin.on('error', () => { /* an adb that has ended: the step misses what the device should have done */ });
+  const axes = Object.entries(abs).map(([code, [maximum, resolution = 0]]) => ({ code: Number(code), info: { value: 0, minimum: 0, maximum, fuzz: 0, flat: 0, resolution } }));
+  const bits = [[100, [1, ...(rel.length ? [2] : []), ...(axes.length ? [3] : [])]], [101, keys], [102, rel], [103, axes.map(a => a.code)], [110, props]];
+  put({ command: 'register', name, vid: 0x18d1, pid: 0xabcd, bus: 'usb', configuration: bits.filter(([, data]) => data.length).map(([type, data]) => ({ type, data })), abs_info: axes });
+  // What is sent before Android has taken the device in is lost.
+  await until(name + ' at Android', 20_000, () => sh('dumpsys', 'input').includes(name)); await sleep(1000);
+  return {
+    // Reports (type, code, value, and again) 10 ms apart by the phone's own clock; a number between them waits that much longer.
+    async send(...steps) {
+      let ms = 0; if (Number(device.api) >= 35) put({ command: 'updateTimeBase' });  // from Android 15 on it counts the waits from there
+      for (const step of steps) { const report = Array.isArray(step), wait = report ? 10 : step; if (report) put({ command: 'inject', events: [...step, 0, 0, 0] }); put({ command: 'delay', duration: wait }); ms += wait; }
+      await sleep(ms);
+    },
+    async unplug() { on.stdin.end(); await until(name + ' unplugged', 10_000, () => on.exitCode !== null || on.signalCode !== null); },
+  };
+}
+// Fingers on a touchpad of 97 x 53 mm that can be pressed (Android's own tests have this one), 15 mm beside each other: how far they are
+// from its middle, in mm. A tap is short: it goes in one send, or this machine would decide how long it was.
+const PAD = [[272, 325, 328, 330, 333, 334, 335], { props: [0, 2], abs: { 47: [9], 48: [15], 49: [15], 52: [1], 53: [1936, 20], 54: [1057, 20], 55: [2], 57: [65535], 58: [255] } }];
+let contacts = 0;
+const fingers = (n, [x, y], first = () => []) => Array.from({ length: n }, (_, f) => [3, 47, f, ...first(), 3, 53, 750 + 300 * f + Math.round(20 * x), 3, 54, 525 + Math.round(20 * y)]).flat();
+const down = (n, at = [0, 0]) => [...fingers(n, at, () => [3, 57, ++contacts, 3, 48, 6, 3, 49, 6, 3, 58, 60]), 1, 330, 1, 1, n > 1 ? 333 : 325, 1];
+const slide = (n, from, to, ms) => Array.from({ length: ms / 10 }, (_, i) => fingers(n, from.map((v, a) => v + (to[a] - v) * (i + 1) * 10 / ms)));
+const up = n => [...Array.from({ length: n }, (_, f) => [3, 47, f, 3, 57, -1]).flat(), 1, 330, 0, 1, n > 1 ? 333 : 325, 0];
+// A finger that rests is never quite still: how hard it presses changes a little. Android 14 needs that: it takes the pressed pad for a
+// click only with the next report that comes 50 ms after it or later (its log: "No timer provider has been set").
+const tremble = (n, at, ms) => Array.from({ length: ms / 10 }, (_, i) => fingers(n, at, () => [3, 58, 60 + (i + 1) % 2]));
+// The last events Android itself gave out: whether one that never reached the desktop was the phone's or the app's.
+const given = () => (sh('dumpsys', 'input').split('RecentQueue:')[1] ?? '').split('\n').slice(1, 11).map(l => l.match(/source=([\w|]+).*?action=([\w()]+).*?buttonState=(0x\w+)/)?.slice(1).join(' ')).filter(Boolean).join(', ');
+// What the desktop hears while something is done with a pointer: the last of so many events of one kind.
+async function hears(event, count, act) {
+  const before = (await state()).inputs[event] ?? 0; await act();
+  try { await until(`${count} ${event} at the Host`, 5000, async () => ((await state()).inputs[event] ?? 0) >= before + count); }
+  catch (error) { throw Error(`${error.message}; heard ${((await state()).inputs[event] ?? 0) - before}; Android gave out: ${given()}`); }
+  return (await state()).taps.filter(t => t.event === event).slice(-count);
+}
+const near = (a, b) => Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01;
+// One click of this button, down and up again where the pointer is.
+async function click(button, act) {
+  const [first, last] = await hears('button', 2, act), pointer = (await state()).taps.filter(t => t.event === 'move').at(-1), said = JSON.stringify({ pointer, first, last });
+  if (first.button !== button || last.button !== button || !first.down || last.down) throw Error(`not one ${button} click: ${said}`); if (!pointer || !near(first, pointer) || !near(last, pointer)) throw Error('not where the pointer is: ' + said);
+  return [first.x, first.y].map(v => +v.toFixed(3));
+}
+
 async function fromTheIcon() {
   const { item, ...held } = await hold('Probe desktop'), seen = { held };
   writeFileSync(join(out, 'shortcut-menu.png'), adb('exec-out', 'screencap', '-p')); tap(item.x, item.y); seen.menuMs = await asked();
@@ -255,6 +304,76 @@ const steps = {
   async touch() {
     const p = picture(), before = await state(); if (!p) throw Error('no picture'); tap(p.x + p.width * 3 / 4, p.y + p.height / 4);
     const { ms } = await until('a click at the Host', 5000, async () => ((await state()).inputs.button ?? 0) > (before.inputs.button ?? 0)); return { ms, taps: (await state()).taps.slice(-3) };
+  },
+  // A keyboard cover's or Bluetooth touchpad: the pointer follows one finger, a tap and a press click where it is, the pressed pad drags,
+  // two fingers turn the wheel and press nothing. A finger on the glass is one again afterwards.
+  async touchpad() {
+    if (!since('1.1.69')) return 'from 1.1.69'; if (!canPlug()) return 'Android has no such command before 12';
+    const p = picture(), seen = {}; if (!p) throw Error('no picture');
+    // Android 14 takes a tap on the touchpad for a click only once this is turned on in its settings.
+    if (Number(device.api) >= 34) sh('settings', 'put', 'system', 'touchpad_tap_to_click', '1');
+    const pad = await plug('Multitap touchpad', ...PAD);
+    try {
+      seen.at = (await hears('move', 1, () => pad.send(down(1, [0, -4]), 60, ...slide(1, [0, -4], [0, 4], 200), 100, up(1), 500))).map(m => [m.x, m.y]);
+      seen.tap = await click('left', () => pad.send(down(1), 60, up(1), 500));
+      if (Number(device.api) >= 34) seen.twoFingerTap = await click('right', () => pad.send(down(2), 60, up(2), 500));  // Android 12 and 13 have none
+      // The page goes with the fingers: up is a wheel turned towards the person. They rest before they lift, so nothing glides on.
+      for (const [way, y] of [['up', -9], ['down', 9]]) {
+        const before = await state(); await pad.send(down(2, [0, -y]), 120, ...slide(2, [0, -y], [0, y], 300), 150, up(2), 600);
+        const after = await state(), turned = after.wheel.y - before.wheel.y; seen[way] = +(turned / 120).toFixed(2);
+        if (Math.sign(turned) !== Math.sign(y) || after.inputs.button !== before.inputs.button) throw Error(`two fingers ${way}: ${JSON.stringify({ turned, buttons: after.inputs.button - before.inputs.button })}`);
+      }
+      const [held] = await hears('button', 1, () => pad.send(down(1, [0, 5]), 150, [1, 272, 1], ...tremble(1, [0, 5], 200))), [left] = await hears('button', 1, () => pad.send(...slide(1, [0, 5], [0, -5], 300), 100, [1, 272, 0], 200, up(1), 300));
+      if (held.button !== 'left' || !held.down || left.button !== 'left' || left.down || near(held, left)) throw Error('not a drag: ' + JSON.stringify([held, left])); seen.drag = [held, left].map(b => [b.x, b.y]);
+      seen.finger = await click('left', () => tap(Math.round(p.x + p.width * 3 / 4), Math.round(p.y + p.height / 4)));
+    } finally { await pad.unplug(); }
+    return seen;
+  },
+  // A real mouse: both buttons where the pointer is, and one notch of the wheel is one (120), as on a PC.
+  async mouse() {
+    if (!canPlug()) return 'Android has no such command before 12';
+    const mouse = await plug('Multitap mouse', [272, 273, 274], { rel: [0, 1, 6, 8] }), seen = {};
+    try {
+      seen.at = (await hears('move', 1, () => mouse.send(...Array(10).fill([2, 1, 4]), 300))).map(m => [m.x, m.y]);
+      for (const [button, key] of [['left', 272], ['right', 273]]) seen[button] = await click(button, () => mouse.send([1, key, 1], 80, [1, key, 0], 300));
+      const before = (await state()).wheel.y; await mouse.send(...Array(3).fill([[2, 8, -1], 400]).flat(), 500); seen.threeNotches = +(((await state()).wheel.y - before) / 120).toFixed(2);
+      if (since('1.1.69') && seen.threeNotches !== -3) throw Error('three notches towards the person came as ' + seen.threeNotches);
+    } finally { await mouse.unplug(); }
+    return seen;
+  },
+  // Two taps of a pen, the second a little beside the first: Windows takes them for a double click only at one place. Then the pen
+  // leaves, and a finger is one again.
+  async pen() {
+    if (!since('1.1.69')) return 'from 1.1.69'; if (!canPlug()) return 'Android has no such command before 12';
+    const p = picture(); if (!p) throw Error('no picture'); const [w, h] = p.screen, at = (x, y) => [3, 0, Math.round(p.x + p.width / 2) + x, 3, 1, Math.round(p.y + p.height / 3) + y];
+    const pen = await plug('Multitap pen', [320, 330, 331], { props: [1], abs: { 0: [w - 1], 1: [h - 1], 24: [4095] } }), tip = [[1, 330, 1, 3, 24, 2000], 40, [1, 330, 0, 3, 24, 0]];
+    try {
+      const taps = await hears('button', 4, () => pen.send([1, 320, 1, ...at(0, 0)], 60, ...tip, 50, at(9, 6), 30, ...tip, 60, [1, 320, 0], 300)), [one] = taps, apartMs = taps[2].at - one.at;
+      // Within half a second they are one double tap; a machine that was slower than that says nothing about the app.
+      if (apartMs > 500) throw Error(`the two taps came ${apartMs} ms apart: too slow to tell`);
+      if (taps.some((t, i) => t.button !== 'left' || t.down !== (i % 2 === 0) || t.x !== one.x || t.y !== one.y)) throw Error('not two taps at one place: ' + JSON.stringify(taps));
+      return { apartMs, at: [one.x, one.y], finger: await click('left', () => tap(Math.round(p.x + p.width * 3 / 4), Math.round(p.y + p.height / 4))) };
+    } finally { await pen.unplug(); }
+  },
+  // The desktop's sound beside the phone's own: a short one only lowers the phone's music, one that goes on pauses it, and Android has
+  // both back once the desktop is quiet. The silent packets of a program that only holds its sound device open ask for nothing. With
+  // nothing to play the thread for it rests (it woke 200 times a second).
+  async sound() {
+    if (!since('1.1.69')) return 'from 1.1.69';
+    const holds = () => (sh('dumpsys', 'audio').split('Audio Focus stack entries')[1] ?? '').split(/\r?\n\r?\n/)[0].split('\n').filter(l => l.includes(`pack: ${app} `)).map(l => l.match(/gain: (\w+)/)?.[1]).at(-1) ?? 'nothing';
+    const seen = {}, turns = async (want, ms) => { try { return (await until(want, ms, () => holds() === want)).ms; } catch { throw Error(`the app holds ${holds()}, not ${want}, after ${ms} ms: ${JSON.stringify(seen)}`); } };
+    await turns('nothing', 8000); await act('silentsound'); await sleep(2500); seen.silentPackets = holds(); if (seen.silentPackets !== 'nothing') throw Error('silence asked for ' + seen.silentPackets);
+    await act('tone'); seen.shortMs = await turns('GAIN_TRANSIENT_MAY_DUCK', 3000); seen.shortOverMs = await turns('nothing', 7000);
+    await act('longtone'); seen.longMs = await turns('GAIN_TRANSIENT_MAY_DUCK', 3000); seen.longerMs = await turns('GAIN_TRANSIENT', 6000); seen.longOverMs = await turns('nothing', 16_000);
+    // How often each thread of the app has gone to sleep and woken so far.
+    const woken = () => Object.fromEntries(sh(`for t in /proc/${running()}/task/*; do echo "$(cat $t/comm)|$(grep ^voluntary $t/status | tr -dc 0-9)"; done`).split('\n').map(l => l.trim().split('|')).filter(v => v[1]).map(([name, n]) => [name, Number(n)]));
+    await act('hold');
+    try {
+      await sleep(3000); const before = woken(), at = Date.now(); await sleep(10_000); const after = woken(), seconds = (Date.now() - at) / 1000;
+      seen.wakes = Object.fromEntries(['Multitap audio', 'Multitap UDP'].map(name => [name, Math.round((after[name] - before[name]) / seconds)]));
+    } finally { await act('move'); }
+    if (!(seen.wakes['Multitap audio'] <= 10)) throw Error('the sound thread does not rest: ' + JSON.stringify(seen));
+    return { ...seen, sounds: (await state()).sounds, ...await moving('still open', 15_000) };
   },
   // While a desktop is open. It stands still for this: a screen that never rests cannot be read.
   async share() {
@@ -378,6 +497,14 @@ const steps = {
       const { ms } = await until('video on UDP over the next network', 20_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }), over = network();
       const p = await moving('on UDP', 8000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return { ms, over, ...p };
     } finally { sh('svc', 'wifi', 'enable'); await until('Wi-Fi again', 60_000, () => network() === 'WIFI').catch(() => null); }
+  },
+  // The same beginning, and a little later UDP goes through on the same network: the server's next grant, 30 s after the first, finds it.
+  async udpAgain() {
+    if (!since('1.1.68')) return 'from 1.1.68';
+    sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running()); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000);
+    path('loss', '100%'); try { await connect(); await sleep(6000); if ((await state()).path === 'udp') throw Error('UDP went through'); } finally { path('delay', '0ms'); }
+    const { starts } = await state(), { ms } = await until('video on UDP after the next grant', 45_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; });
+    const p = await moving('on UDP', 8000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return { ms, ...p };
   },
   // The icon on the home screen starts the app: the question comes once somebody has signed in.
   async shortcutCold() {

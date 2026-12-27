@@ -235,7 +235,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // Approved physical PCs: 종료/다시 시작 through their Host, 켜기 by Wake-on-LAN.
   const pcPower = new PcPower(relay, { onChange: () => desktopEvents?.notify(), wakeBlocked: () => dockerWakeBlock(deploymentKind, serverAddress), ...pcPowerOptions });
   relay.pcPower = pcPower; power.pc = pcPower;
-  relay.powerBusy = id => !!power.active(id) || pcPower.busy(id);
+  relay.powerBusy = id => !!power.active(id) || pcPower.asking(id);
   // A sound-card state change reaches clients as an ordinary list change.
   const vmAudio = new VmAudioControl({ store, vault, proxmox, relay, onChange: () => desktopEvents?.notify() });
   relay.vmConfigOperations = vmAudio.operations;
@@ -263,7 +263,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   const lateStarts = setInterval(() => void power.startLate(), power.lateEveryMs); lateStarts.unref();
   // 홈 자원 (admin-resources.mjs): the server, its process, container or service, its data directory and the running desktops, for administrators only.
   const adminResources = new AdminResources({ store, power, relay, server: new ServerResources({ dataDir, deploymentKind, ...resourceOptions }) });
-  relay.onHostEvent = (id, kind, detail) => { pcPower.hostEvent(id, kind); vmStates.hostEvent(id, kind, detail); };
+  relay.onHostEvent = (id, kind, detail) => { pcPower.hostEvent(id, kind, detail); vmStates.hostEvent(id, kind, detail); };
   {
     const submit = power.submit.bind(power);
     power.submit = async (authorize, actor, action, options) => {
@@ -428,6 +428,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     record: (event, actor, detail) => store.audit(event, actor, detail),
     // The saved switch for media over UDP, taken over without a restart: sessions that connect from now on get keys or not.
     udpMedia: on => { if (relay.udp) relay.udp.media = on === true; } });
+  // A Docker server's restore waits for the same quiet and ends the same connections in this process (docker-restore.mjs).
+  restoreClient?.attach?.({ activity: accessActivity, endConnections: endAccessConnections });
   const checks = responseChecks({ relay, desktopEvents, logger });
   const requestListener = async (req, res) => {
     const requestId = randomUUID();

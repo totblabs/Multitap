@@ -46,6 +46,9 @@ struct PrintEndOrderTestAccess {
   static bool held(PrintRedirection& printer) { std::lock_guard lock(printer.mutex_); return printer.held_; }
   static bool attach(PrintRedirection& printer) { return printer.attach(); }
   static size_t carried(PrintRedirection& printer) { return printer.carried_; }
+  // The bridge's side: what its thread does next, and an end the channel reports.
+  static void next(SessionPrinter& bridge, std::function<void(PrintRedirection&)> step) { bridge.begin(std::move(step)); }
+  static void end(PrintRedirection& printer, bool transient) { const auto hook = [&] { std::lock_guard lock(printer.mutex_); return printer.ended_; }(); if (hook) hook(transient); }
 };
 }  // namespace host
 
@@ -107,6 +110,7 @@ struct FakeSpooler {
   bool running = true, driver = true, monitor = true; DWORD addPrinterError = 0, addPortError = 0, deletePrinterError = 0, quarantineError = 0;
   int deletes = 0, quarantines = 0, waits = 0;
   std::vector<PrintPrinterEntry> printers; std::vector<std::wstring> ports; std::vector<std::wstring> log; std::wstring sddl;
+  std::function<void()> removal;  // what the removal of a printer waits for first
   PrintSpoolerAccess access() {
     PrintSpoolerAccess value;
     value.spoolerRunning = [this] { return running; }; value.driverAvailable = [this] { return driver; }; value.monitorAvailable = [this] { return monitor; };
@@ -114,7 +118,7 @@ struct FakeSpooler {
     value.addPort = [this](const std::wstring& port, uint16_t tcp) { log.push_back(L"addPort:" + port + L":" + std::to_wstring(tcp)); if (addPortError) return addPortError; ports.push_back(port); return DWORD(0); };
     value.deletePort = [this](const std::wstring& port) { log.push_back(L"deletePort:" + port); std::erase_if(ports, [&](const auto& item) { return samePrintText(item, port); }); return DWORD(0); };
     value.addPrinter = [this](const std::wstring& name, const std::wstring& port, const std::wstring& security) { log.push_back(L"addPrinter:" + name + L":" + port); if (addPrinterError) return addPrinterError; sddl = security; printers.push_back({name, port, printDriverName}); return DWORD(0); };
-    value.deletePrinter = [this](const std::wstring& name) { ++deletes; log.push_back(L"deletePrinter:" + name); if (deletePrinterError) return deletePrinterError; std::erase_if(printers, [&](const auto& item) { return samePrintText(item.name, name); }); return DWORD(0); };
+    value.deletePrinter = [this](const std::wstring& name) { if (removal) removal(); ++deletes; log.push_back(L"deletePrinter:" + name); if (deletePrinterError) return deletePrinterError; std::erase_if(printers, [&](const auto& item) { return samePrintText(item.name, name); }); return DWORD(0); };
     value.quarantinePrinter = [this](const std::wstring& name) { ++quarantines; log.push_back(L"quarantine:" + name); if (quarantineError) return quarantineError; for (auto& printer : printers) if (samePrintText(printer.name, name)) printer.port = L"nul:"; return DWORD(0); };
     value.retryWait = [this] { ++waits; };
     value.printingTitle = [](const std::wstring&) { return std::wstring(L"Document"); };
@@ -549,14 +553,18 @@ void holdCore() {
 }
 // The controller over a lost channel: the printer stays, what is printed meanwhile waits, and every end still ends.
 struct HeldPrinter {
-  FakeSpooler spooler; std::mutex mutex; std::vector<Json> sent; std::vector<bool> ends; int claims = 0, releases = 0; bool asked = false; std::pair<uint32_t, uint32_t> released{0, 0}; PrintRedirection printer;
-  explicit HeldPrinter(std::chrono::milliseconds hold = printHold) {
+  FakeSpooler spooler; std::mutex mutex; std::vector<Json> sent; std::vector<bool> ends; int claims = 0, releases = 0; bool asked = false, owned = false; std::pair<uint32_t, uint32_t> released{0, 0};
+  std::shared_ptr<PrintRedirection> made = std::make_shared<PrintRedirection>(); PrintRedirection& printer = *made; std::unique_ptr<SessionPrinter> bridge;
+  // `bridgeWait`: the printer begins and ends through the service bridge's side, whose ends wait so long at most.
+  explicit HeldPrinter(std::chrono::milliseconds hold = printHold, std::chrono::milliseconds bridgeWait = {}) {
     PrintRedirection::Options options; options.spooler = spooler.access(); options.userSid = [](DWORD) { return std::optional<std::wstring>(userSid); };
     options.storage = std::filesystem::temp_directory_path() / (L"multitap-print-hold-" + std::to_wstring(GetCurrentProcessId())); options.secureStorage = false; options.hold = hold;
-    options.defaultPrinter = [this](DWORD, const char* op, const service_workers::DriveCleanupPermit*) { std::lock_guard lock(mutex); if (!std::strcmp(op, "prepare")) asked = !spooler.hasPrinter(printQueueName); if (!std::strcmp(op, "claim")) ++claims; printDefaultDetail() = {}; if (!std::strcmp(op, "release")) { ++releases; printDefaultDetail().reason = released.second; return released.first; } return uint32_t(0); };
+    options.defaultPrinter = [this](DWORD, const char* op, const service_workers::DriveCleanupPermit* owner) { std::lock_guard lock(mutex); if (!std::strcmp(op, "prepare")) asked = !spooler.hasPrinter(printQueueName); if (!std::strcmp(op, "claim")) ++claims; printDefaultDetail() = {}; if (!std::strcmp(op, "release")) { ++releases; owned = owner != nullptr; printDefaultDetail().reason = released.second; return released.first; } return uint32_t(0); };
     options.send = [this](const std::string& text) { std::lock_guard lock(mutex); sent.push_back(JsonParser::parse(text)); return true; };
-    printer.onEnded([this](bool transient) { std::lock_guard lock(mutex); ends.push_back(transient); });
-    PrintEndOrderTestAccess::begin(printer, session, std::move(options)); say(ready(session, 1024, 2, 1 << 20)); require(saw("print.queue"), "The printer was not made");
+    const auto ending = [this](bool transient) { std::lock_guard lock(mutex); ends.push_back(transient); };
+    if (bridgeWait.count()) { bridge = std::make_unique<SessionPrinter>(made, bridgeWait); bridge->onEnded(ending); PrintEndOrderTestAccess::next(*bridge, [options](PrintRedirection& value) { PrintEndOrderTestAccess::begin(value, session, options); }); require(eventually([this] { return printer.active(); }), "The bridge's printer did not begin"); }
+    else { printer.onEnded(ending); PrintEndOrderTestAccess::begin(printer, session, std::move(options)); }
+    say(ready(session, 1024, 2, 1 << 20)); require(saw("print.queue"), "The printer was not made");
   }
   void say(const std::string& frame) { PrintEndOrderTestAccess::receive(printer, frame); }
   void print(const std::string& id, size_t size) { PrintEndOrderTestAccess::print(printer, memoryJob(id, std::vector<uint8_t>(size, 5))); }
@@ -653,12 +661,82 @@ void holdController() {
   }
 }
 
+// A Print Spooler that hangs: a call to it returns when it goes on, or when its process has ended. No call is held longer than `longest`,
+// so a caller that waits with it fails its own check instead of holding this whole program.
+struct HungSpooler {
+  static constexpr DWORD longest = 12000;
+  WinHandle goesOn{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, ended{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+  std::atomic<bool> hangs{false}; std::atomic<int> asked{0}, held{0};
+  bool running() const { return WaitForSingleObject(ended.value, 0) != WAIT_OBJECT_0; }
+  bool call() { ++asked; if (hangs) { ++held; const HANDLE either[]{goesOn.value, ended.value}; WaitForMultipleObjects(2, either, FALSE, longest); --held; } return running(); }
+  PrintCheckAccess access() {
+    PrintCheckAccess value; value.spooler = [] { return DWORD(1234); }; value.driver = [this] { return call(); }; value.monitor = [this] { return running(); };
+    value.watch = [this](DWORD) { HANDLE copy = nullptr; DuplicateHandle(GetCurrentProcess(), ended.value, GetCurrentProcess(), &copy, SYNCHRONIZE, FALSE, 0); return copy; }; return value;
+  }
+};
+// The capability report beside such a spooler. It is built on the only thread that sends on the Host's channel: held there, no report went out
+// any more, and the Broker refused every connection to the desktop.
+void hungReport() {
+  HungSpooler spooler; const auto access = spooler.access(); PrintAvailability availability; uint64_t now = 1000000, took = 0;
+  const auto report = [&](uint64_t later) { now += later; const auto at = GetTickCount64(); const char* reason = availability.reason(now, access, false); took = GetTickCount64() - at; return std::string(reason ? reason : "unknown"); };
+  require(report(0).empty(), "An ordinary spooler's answer was not in the report that asked it");
+  spooler.hangs = true;
+  require(report(PrintAvailability::offeredMaxAgeMs).empty() && took < 5000, "A spooler that hangs held the report back");
+  for (int i = 0; i < 3; ++i) require(report(PrintAvailability::offeredMaxAgeMs).empty() && took < 500, "The next report waited for the same question");
+  require(spooler.asked == 2, "A spooler that hangs was asked again before it answered");
+  // Its process is ended: what the question brings back then is about nothing that runs. The one that runs next is asked with the next report.
+  spooler.hangs = false; SetEvent(spooler.ended.value); require(HeldPrinter::eventually([&] { return spooler.held == 0; }), "The question outlived its spooler"); Sleep(100);
+  ResetEvent(spooler.ended.value); require(report(10000).empty() && spooler.asked == 3, "A spooler that was started again was not asked, or an ended one's answer was told");
+  // A Host that starts beside it knows nothing yet, and says nothing; the answer is told when it is there.
+  HungSpooler other; other.hangs = true; const auto fresh = other.access(); PrintAvailability first;
+  require(!first.reason(now, fresh, false) && printCapabilityFields(nullptr).empty(), "Something was said about a spooler that never answered");
+  other.hangs = false; SetEvent(other.goesOn.value); require(HeldPrinter::eventually([&] { const char* reason = first.reason(now, fresh, false); return reason && !*reason; }) && other.asked == 1, "The late answer was not told");
+}
+uint64_t timed(const std::function<void()>& body) { const auto at = GetTickCount64(); body(); return GetTickCount64() - at; }
+// The end of a stream whose printer such a spooler holds: whoever ends it goes on, and the next stream's printer comes after this one.
+void hungEnd() {
+  const std::chrono::milliseconds wait(700);
+  { HeldPrinter p(printHold, wait); p.bridge->stop(); require(!p.spooler.hasPrinter(printQueueName) && p.spooler.ports.empty() && !printQueueTurn().live, "An ordinary end returned before the printer was gone"); }
+  HungSpooler hung; HeldPrinter p(printHold, wait); p.spooler.removal = [&] { hung.call(); }; hung.hangs = true;
+  require(timed([&] { p.bridge->stop(); }) < 3000 && hung.held == 1, "The end of the stream waited for a spooler that hangs");
+  require(timed([&] { p.bridge->stop(); }) < 300, "The end waited once more");
+  std::atomic<int> begun{0}; std::atomic<bool> after{false}; const auto next = [&](PrintRedirection&) { after = !p.spooler.hasPrinter(printQueueName) && p.spooler.ports.empty(); ++begun; };
+  require(timed([&] { PrintEndOrderTestAccess::next(*p.bridge, next); p.bridge->stop(); }) < 300 && !begun, "A stream that came and went waited for the earlier printer");
+  require(timed([&] { PrintEndOrderTestAccess::next(*p.bridge, next); }) < 300, "The next stream waited for the earlier printer"); Sleep(100); require(!begun, "Two printers at a time");
+  SetEvent(hung.goesOn.value); require(HeldPrinter::eventually([&] { return begun == 1; }) && after, "The next printer did not come, or came before the earlier one was gone");
+}
+// The service ends beside it: neither the bridge nor the service waits, and the bridge that goes hears nothing more.
+void hungClose() {
+  const std::chrono::milliseconds wait(700); service_workers::ServiceLifetime service; const auto owners = [] { return service_workers::current()->poll().outstandingCleanupOwners; };
+  { HeldPrinter p(printHold, wait); require(owners() == 1, "The printer took no leave to give the default back at the service's end"); service.closeAdmission(); p.bridge->close(); require(p.owned && !owners() && !p.spooler.hasPrinter(printQueueName), "The service's end did not take its printer along"); }
+}
+void hungCloseHeld() {
+  const std::chrono::milliseconds wait(700); service_workers::ServiceLifetime service; HungSpooler hung; HeldPrinter p(printHold, wait); p.spooler.removal = [&] { hung.call(); }; hung.hangs = true;
+  service.closeAdmission(); require(timed([&] { p.bridge->close(); }) < 3000 && hung.held == 1, "The bridge waited for a spooler that hangs");
+  require(timed([&] { service.drain([](const service_workers::DrainFacts&) {}); }) < 1000 && hung.held == 1, "The service's end waited for a spooler that hangs");
+  PrintEndOrderTestAccess::end(p.printer, true); { std::lock_guard lock(p.mutex); require(p.ends.empty(), "A bridge that is gone was called"); }
+  const std::weak_ptr<PrintRedirection> left = p.made; p.bridge.reset(); SetEvent(hung.goesOn.value);
+  require(HeldPrinter::eventually([&] { return left.use_count() == 1; }) && !p.spooler.hasPrinter(printQueueName) && p.spooler.ports.empty(), "The printer did not go when the spooler went on");
+}
+// The look at what earlier sessions left, held by such a spooler while the service ends.
+void hungSweep() {
+  HungSpooler hung; hung.hangs = true; FakeSpooler spooler; WinHandle stop(CreateEventW(nullptr, TRUE, FALSE, nullptr)); auto alive = std::make_shared<int>(1); const std::weak_ptr<int> left = alive; printLeftoversDue() = true;
+  auto sweep = std::make_unique<PrintLeftoverSweep>();
+  sweep->start(stop.value, [&, alive](const std::function<bool(DWORD)>& wait) {
+    PrintLeftoverAccess access; access.spooler = spooler.access(); access.spooler.printers = [&, alive] { hung.call(); return std::vector<PrintPrinterEntry>{}; };
+    access.user = [] { return std::optional<PrintUser>{}; }; access.recover = [](DWORD) { return 0u; }; access.documents = [] { return 0u; }; access.wait = wait; return access; });
+  alive.reset(); require(HeldPrinter::eventually([&] { return hung.held == 1; }), "The look did not begin"); SetEvent(stop.value);
+  require(timed([&] { sweep.reset(); }) < uint64_t(SessionPrinter::endWait.count()) + 3000 && hung.held == 1, "The service's end waited for the look at earlier printers");
+  SetEvent(hung.goesOn.value); require(HeldPrinter::eventually([&] { return left.expired(); }), "The look that was left behind did not end");
+}
+
 int main(int argc, char** argv) {
   const bool endOnly = argc == 2 && std::strcmp(argv[1], "--end-order-only") == 0;
   if (argc != 1 && !endOnly) return 2;
   WSADATA data{}; if (!endOnly && WSAStartup(MAKEWORD(2, 2), &data)) return 2;
   const struct { const char* name; void (*run)(); } cases[] = {{"grant", grant}, {"titles", titles}, {"security", security}, {"lifecycle", lifecycle}, {"session-core", sessionCore}, {"session-unsent", sessionUnsent},
                                                                 {"session-limits", sessionLimits}, {"storage", storage}, {"listener", listener}, {"hold-core", holdCore}, {"hold-controller", holdController}, {"leftovers", leftovers}, {"probes", probes},
+                                                                {"hung-report", hungReport}, {"hung-end", hungEnd}, {"hung-close", hungClose}, {"hung-close-held", hungCloseHeld}, {"hung-sweep", hungSweep},
                                                                 {"end-revoked", endRevoked}, {"end-sticky", endSticky}, {"end-transient", endTransient}, {"end-local", endLocal}};
   unsigned passed = 0, failed = 0;
   for (const auto& value : cases) {

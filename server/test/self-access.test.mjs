@@ -24,6 +24,8 @@ import { selfAccessStorage } from '../src/config.mjs';
 import { localAccessRequest, containerHealthy as commandHealthy } from '../update/server-access-health.mjs';
 import { serverAccessTransport } from '../update/server-access-policy.mjs';
 import { AccessRuntime } from '../src/access-runtime.mjs';
+import { BackupService, restoreLastSetting } from '../src/backup.mjs';
+import { restorePendingSetting } from '../src/backup-database.mjs';
 import { resolveRequestAccess } from '../src/request-origin.mjs';
 import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
@@ -1203,4 +1205,55 @@ test('the proof from outside is not offered for a real fault, nor when a real fa
   const base = reached.access.status().revision, passed = await reached.access.test({ config: withHttps, baseRevision: base }, reached.context);
   await assert.rejects(reached.access.saveOutside({ config: withHttps, testId: passed.testId, baseRevision: base, confirm: true, outside: true }, reached.context), refused(409, 'server_access_test_required'));
   await assert.rejects(reached.access.saveOutside({ config: withHttps, testId: passed.testId, baseRevision: base, confirm: true }, reached.context), refused(400, 'server_access_confirmation_required'));
+});
+
+// ---- a restore that brings the backup's addresses along (backup.mjs startup) ----
+// The first start on a restored database whose restore was asked to do so: what is recorded of it.
+async function afterRestore(directory, run, access) {
+  const store = new Store(join(directory, 'broker.sqlite')), runtime = new AccessRuntime({ client: run.access, config: run.config.accessConfig, revision: run.config.accessRevision });
+  store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run(restorePendingSetting, JSON.stringify({ operationId: randomUUID(), restoredAt: '2026-12-27T01:00:00.000Z',
+    backup: { createdAt: '2026-11-10T07:30:00.000Z', serverVersion: VERSION, origin: access.primaryOrigin }, actor: 'owner', access }));
+  const service = new BackupService({ store, vault: null, version: VERSION, origin: run.config.accessConfig?.primaryOrigin ?? null, accessConfig: run.config.accessConfig, deploymentKind: 'docker', restoreClient: { status: async () => ({ state: 'succeeded', busy: false }) }, accessRuntime: runtime, afterRestoreDelayMs: 0 });
+  try {
+    assert.ok(service.startup());
+    for (let i = 0; i < 400 && !service.followed; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    await service.followed; await run.access.task;
+    const { at, operationId, ...told } = service.setting(restoreLastSetting).access; return told;
+  } finally { service.close(); runtime.close(); store.close(); }
+}
+const backupPolicy = value => { const { followPublicIp: _none, ...http } = value.http; return { ...value, http }; };
+
+test('a restore that brings the backup\'s addresses changes the addresses: what the backup does not hold, following the public IP and media over UDP, stays as it is here', async t => {
+  const directory = await volume(t), env = { MULTITAP_UDP_PORT: '18481' }, first = start(directory, { env });
+  await first.access.initialize(); await first.change({ ...policy({ follow: true }), udpMedia: true });
+  const second = start(directory, { env }); await second.access.initialize(); await second.access.resume();
+  const switches = run => [run.config.selfAccess.publicIp.follow, run.config.selfAccess.udpMedia]; assert.deepEqual(switches(second), [true, true]);
+  // The same addresses, from a server that listened elsewhere: nothing to change here, and that is what it says.
+  assert.deepEqual(await afterRestore(directory, second, backupPolicy(policy({ listenPort: 443 }))), { state: 'same' }); assert.equal(second.exits, 0);
+  assert.deepEqual(await afterRestore(directory, second, backupPolicy(policy({ http: [lan, extra], https: [secure] }))), { state: 'requested' }); assert.equal(second.exits, 1);
+  const third = start(directory, { env }); await third.access.initialize(); await third.access.resume();
+  assert.equal(third.access.status().state, 'succeeded'); assert.deepEqual([...third.config.allowedOrigins].sort(), [secure, extra, lan].sort());
+  assert.deepEqual(switches(third), [true, true]);
+  // Without HTTP there is nothing to follow with; media over UDP does not depend on it.
+  assert.deepEqual(await afterRestore(directory, third, backupPolicy(policy({ http: [], https: [secure] }))), { state: 'requested' });
+  assert.deepEqual(switches(start(directory, { env })), [false, true]);
+});
+
+test('a new server, restored in its first setup, has no address yet: it takes the backup\'s, and stays a new one where they do not lead to it', async t => {
+  const fresh = { NODE_ENV: 'production', MULTITAP_HTTP_ORIGIN: '', MULTITAP_ALLOW_INSECURE_HTTP: '0' }, brought = backupPolicy(policy({ http: [lan], https: [secure] }));
+  const directory = await volume(t), run = start(directory, { env: fresh }); await run.access.initialize(); assert.equal(run.config.accessConfig, null);
+  assert.deepEqual(await afterRestore(directory, run, brought), { state: 'requested' }); assert.equal(run.exits, 1);
+  const next = start(directory, { env: fresh }); await next.access.initialize(); await next.access.resume();
+  assert.equal(next.access.status().state, 'succeeded'); assert.deepEqual([...next.config.allowedOrigins].sort(), [lan, secure].sort());
+  const other = await volume(t), moved = start(other, { env: fresh, reach: origin => origin === secure ? { error: 'no_answer' } : true }); await moved.access.initialize();
+  assert.deepEqual(await afterRestore(other, moved, brought), { state: 'failed', errorCode: 'server_access_address_no_answer' });
+  assert.equal(moved.exits, 0); assert.equal(start(other, { env: fresh }).config.accessConfig, null);
+});
+
+test('addresses of a backup that do not lead to this server are not taken, and the reason is the address\'s', async t => {
+  for (const [answer, code] of [[{ answer: { protocol: 'something else' } }, 'server_access_address_other_server'], [{ error: 'closed' }, 'server_access_address_closed']]) {
+    const directory = await volume(t), run = start(directory, { reach: origin => origin === secure ? answer : true }); await run.access.initialize();
+    assert.deepEqual(await afterRestore(directory, run, backupPolicy(policy({ http: [lan], https: [secure] }))), { state: 'failed', errorCode: code });
+    assert.equal(run.exits, 0); assert.deepEqual(start(directory).config.allowedOrigins, [lan]);
+  }
 });

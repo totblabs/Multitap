@@ -352,6 +352,12 @@ class _RemoteViewState extends State<RemoteView>
   /// clicked: Alt+Tab is still Windows' own there.
   bool _comesBack = false, _returnUnused = false;
 
+  /// desktop-switch-v1: the user came here by name and the picture does not
+  /// have the keyboard yet. This is told before the state of the app, and a
+  /// minimized window's state comes back through [AppLifecycleState.inactive]:
+  /// what that gives back is not what was asked for.
+  bool _ledHere = false;
+
   /// The picture lost the focus with its window, not to something in it.
   /// Windows says so in this order: the capture's end, the view's focus (it
   /// goes to the root), and only then the state of the app.
@@ -1424,7 +1430,7 @@ class _RemoteViewState extends State<RemoteView>
                 .where((share) => share.state == DriveShareState.mapped)
                 .length ??
             0,
-        printsWaiting: printer?.pending.length ?? 0,
+        printsWaiting: printer?.unprinted ?? 0,
       );
     } finally {
       _confirmingClose = false;
@@ -2483,6 +2489,7 @@ class _RemoteViewState extends State<RemoteView>
         fps: saver.fps,
         bitrate: saver.bitrate,
         bitrateMode: saver.bitrateMode,
+        bitrateCap: saver.bitrateCap,
         monitor: current.monitor,
       ),
     );
@@ -2971,7 +2978,8 @@ class _RemoteViewState extends State<RemoteView>
       if (identical(context?.token, releaseContext.token)) {
         _releaseInputContext = null;
         // Back in front while the release was still under way: asked again.
-        if ((context?.preserveInitial == true || _comesBack) && mounted) {
+        if ((context?.preserveInitial == true || _comesBack || _ledHere) &&
+            mounted) {
           _queueInitialKeyboard(session);
         }
       }
@@ -2999,6 +3007,7 @@ class _RemoteViewState extends State<RemoteView>
               _initialKeyboardRetry != null ||
               _session?.captured == true ||
               _session?.leftCaptured == true);
+      if (!left) _ledHere = false;
       _captureIntentRevision++;
       _initialKeyboardFor = _session;
       _viewportInputContext = null;
@@ -4245,6 +4254,8 @@ class _RemoteViewState extends State<RemoteView>
           }
         });
         if (_session?.closed == true) _changed();
+        // (A window that shows nothing is not built.)
+        _tellOver();
       }
     }
   }
@@ -4457,7 +4468,20 @@ class _RemoteViewState extends State<RemoteView>
     _watchHostLoss();
   }
 
+  /// What the runner was told last ([_tellOver]).
+  bool _overTold = false;
+
+  /// Whether connecting to this desktop in the launcher only brings this
+  /// window forward: not once its connection is over ([_connectAsked]).
+  void _tellOver() {
+    final over = _error != null || _session?.closed == true;
+    if (over == _overTold || widget.windowActions == null) return;
+    _overTold = over;
+    unawaited(_presentation.over(over));
+  }
+
   void _changed() {
+    _tellOver();
     _syncPointerScope();
     _syncRelativeMouse();
     _watchClipboard();
@@ -4605,6 +4629,7 @@ class _RemoteViewState extends State<RemoteView>
   /// so its picture takes the keyboard as it does in a newly opened window.
   void _switchedTo() {
     _comesBack = false;
+    _ledHere = _session?.captured != true;
     _claimKeyboard();
   }
 
@@ -4634,8 +4659,9 @@ class _RemoteViewState extends State<RemoteView>
     _initialKeyboardRetry?.cancel();
     _initialKeyboardFor = null;
     _initialKeyboardQueued = null;
-    // The bar may have had the focus when this window was left.
-    if (_pointerFree && !_focus.hasFocus) _focus.requestFocus();
+    // The bar may have had the focus when this window was left, or the
+    // picture still has it with its end already on the way.
+    if (_pointerFree) _focus.requestFocus();
     // The focus moves in a microtask of its own. What does not allow it yet
     // (the window is only just active, its size settles) is over soon: the
     // next change of the session, or of the window's state, asks again.
@@ -4820,7 +4846,7 @@ class _RemoteViewState extends State<RemoteView>
     _gamepads?.setActive(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
       // With 마우스 잠금 the click stays: it hands over the mouse as well.
-      if (_comesBack && !_gameMouse) {
+      if (_ledHere || (_comesBack && !_gameMouse)) {
         _claimKeyboard();
       } else if (_session case final session?) {
         _queueInitialKeyboard(session);
@@ -4884,10 +4910,10 @@ class _RemoteViewState extends State<RemoteView>
       return;
     }
     _focus.requestFocus();
-    final again = _comesBack && !_gameMouse && !pressed;
+    final again = _comesBack && !_ledHere && !_gameMouse && !pressed;
     await session.capture(true, again: again);
     if (!session.captured || !identical(session, _session)) return;
-    _comesBack = false;
+    _comesBack = _ledHere = false;
     _returnUnused = again;
   }
 
@@ -5529,6 +5555,7 @@ class _RemoteViewState extends State<RemoteView>
 
   @override
   Widget build(BuildContext context) {
+    _tellOver();
     final session = _session;
     final rawFailure = _error ?? session?.error;
     // A 로컬 PC has no Console: the signed-out text names the machine itself.

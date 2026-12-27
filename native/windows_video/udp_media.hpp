@@ -386,6 +386,14 @@ class Receiver {
   // What was delivered may never reach the decoder, so only a key frame ends this wait.
   void queueFull(uint64_t nowUs) { if (!awaitKey_) { awaitKey_ = true; asked_ = 0; keyAt_ = std::max(fullAt_, nowUs); } lossWait_ = false; }
 
+  // When tick has something to do next if no datagram comes. 0: it is to be called again soon, because a fragment is
+  // missing or a key frame is waited for, and those go by times of their own.
+  uint64_t dueUs() const {
+    if (!gaps_.empty() || awaitKey_) return 0;
+    const uint64_t due = std::min(feedbackAt_, abilitiesAt_);
+    return made_.empty() ? due : std::min(due, made_.front().at + repairedAfterUs);
+  }
+
   bool awaitingKey() const { return awaitKey_; }
   // The wait a recovery frame may end (a LOSS goes with each KEYFRAME).
   bool awaitingRecovery() const { return awaitKey_ && lossWait_; }
@@ -654,6 +662,7 @@ class Receiver {
 // Host side. It never handles a sealed datagram: `next` yields plaintext, and the
 // sealer gives each one a new sequence, a retransmission included. Call `next`
 // until it returns false, every millisecond or so; a return of false is the pacer.
+// With nothing to send, `restsUntil` says how long that can wait.
 //
 // The relay checks no return route, so a ticket holder can spoof its source and
 // aim this stream at someone else; holding the keys does not help, because the
@@ -858,6 +867,9 @@ class Sender {
   size_t waitingRepairs() const { return repairs_.size(); }
   // Something is held here: the caller comes back a wireClumpUs later, not at its idle pace.
   bool waiting() const { return !queue_.empty() || !repairs_.empty() || !audio_.empty(); }
+  // When something is due here by itself, with nothing held and no TAIL to follow the last message: the proof's TAIL, or
+  // the silence (`silent`). 0: the caller keeps its pace.
+  uint64_t restsUntil() const { return waiting() || tailAt_ ? 0 : std::min(proofAt_, alive_ + feedbackSilenceUs); }
 
  private:
   // parity, paritySent: parity datagrams this message is followed by, and how many have gone.
@@ -1033,7 +1045,7 @@ class Sender {
   Stats stats_;
 };
 
-// "Probe again no sooner than 30 s later, doubling to 5 minutes."
+// "Probe again no sooner than 30 s later, doubling to 5 minutes." The caller resets it once the path has worked for a while.
 class ProbeBackoff {
  public:
   void failed(uint64_t nowUs) { before_ = delay_; notBefore_ = nowUs + delay_; delay_ = std::min(delay_ * 2, probeBackoffMaximumUs); }

@@ -121,6 +121,9 @@ class Files {
   void Create(const std::string& share, const std::wstring& path, bool dir, bool truncate);
   void Rename(const std::string& share, const std::wstring& path, const std::wstring& to, bool replace);
   void Delete(const std::string& share, const std::wstring& path);
+  // What Delete would answer now, with nothing deleted: a file a program here has open or runs (drive_busy,
+  // drive_denied), a folder with something in it (drive_not_empty), no right to it (drive_denied).
+  void Deletable(const std::string& share, const std::wstring& path);
   void Touch(const std::string& share, const std::wstring& path, int64_t modified);
 
  private:
@@ -145,6 +148,7 @@ class Files {
   // The root as refreshed just now (a copy); stores the result back.
   Root Refreshed(const std::string& share);
   Root RootOf(const std::string& share);
+  void Remove(const std::string& share, const std::wstring& path, bool only_ask);
   void RequireCurrent(const std::string& share, const Root& root) const;
   std::atomic<bool> retired_{false};
   mutable std::mutex mutex_;

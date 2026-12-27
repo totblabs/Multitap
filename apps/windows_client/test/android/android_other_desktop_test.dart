@@ -17,6 +17,7 @@ import 'package:multitap_client/android/android_store.dart';
 import 'package:multitap_client/android/android_toolbar.dart';
 import 'package:multitap_client/android/android_tv.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/data/print_session.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/models/stream_options.dart';
 import 'package:multitap_client/ui/app_theme.dart';
@@ -29,9 +30,22 @@ const _pen = MethodChannel('multitap/pen-input');
 TestDefaultBinaryMessenger get _messenger =>
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
+/// The VM's printer sends a document, which is not whole yet.
+class _Printer extends PrintSession {
+  _Printer()
+    : super(
+        url: Uri.parse('wss://fixture.invalid/api/v1/sessions/other/print'),
+        token: 'not-persisted',
+        sessionId: 'other',
+      );
+  @override
+  bool get receiving => true;
+}
+
 class _Phone {
   _Phone(this.t);
   final WidgetTester t;
+  late RemoteSession session;
   final listed = ValueNotifier(0);
   int reads = 0, left = 0, gone = 0;
   final chosen = <String>[];
@@ -94,7 +108,7 @@ class _Phone {
           options: options,
         );
       },
-      sessionFactory: (connection, media, _) => RemoteSession(
+      sessionFactory: (connection, media, _) => session = RemoteSession(
         connection: connection,
         token: 'not-persisted',
         media: media,
@@ -285,6 +299,27 @@ void main() {
     await p.press(_row);
     await p.press(find.byKey(const Key('other-desktop-b')));
     expect(_question, findsOneWidget);
+  });
+
+  phone('a document on its way from the printer goes with the connection, and both questions say so', (
+    p,
+  ) async {
+    await p.open();
+    final gone = find.textContaining('저장하지 않은 문서 1개는 사라져요');
+    await p.question();
+    expect(gone, findsNothing);
+    await p.no();
+    p.session.printer = _Printer();
+    await p.question();
+    expect(gone, findsOneWidget);
+    await p.no();
+    await p.menu();
+    await p.press(find.byKey(const Key('session-disconnect')));
+    expect(find.text('연결을 끊을까요?'), findsOneWidget);
+    expect(gone, findsOneWidget);
+    await p.press(find.text('취소'));
+    expect(p.gone, 0);
+    expect(find.byType(AndroidRemoteView), findsOneWidget);
   });
 
   phone('the open list follows what the server says', (p) async {

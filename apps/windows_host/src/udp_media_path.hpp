@@ -32,17 +32,24 @@ enum UdpPathReason:uint32_t{udpPathProven=1,udpPathNewStream=2,udpPathSilent=3,u
   // With stage 3: the client's network was away and is heard again on UDP (udp_path_pause.hpp). `cause` is how long
   // no report came, in milliseconds. Written for pauses of udpPauseRecordUs and more: the ones a verdict was near.
   udpPathPaused=9,
-  // With stage 3, host-held-v1 (held_record.hpp): this leg's own thread, whose pump runs every millisecond or so while
+  // With stage 3, host-held-v1 (held_record.hpp): this leg's own thread, whose pump runs every few milliseconds while
   // media is on UDP, did not pump for udpLegLateUs or more. `cause`: that gap in ms in its low 16 bits (65535 at
   // most), and above them how much of it the thread did not spend waiting for its timer, its socket or a wake, in
   // ms (all of the gap: the leg was held inside its own work, on a lock, a hook or a journal row; none of it: its
-  // thread asked for a millisecond and was not woken). One row every 10 s at most.
+  // thread asked for a few milliseconds and was not woken). One row every 10 s at most.
   udpPathLegLate=10,
   // return-late-v1 (udp_return_late.hpp): what the Host sent on UDP arrived, only the client's reports came late. With
   // stage 3: media stayed on UDP through a silence that would have sent it to WebSocket before, `cause` its length in
   // milliseconds. With stage 1: media left for such a silence and came back at once, `cause` the milliseconds it was away.
   udpPathReturnLate=11};
 inline constexpr uint64_t udpPauseRecordUs=700000,udpLegLateUs=500000,udpReadLateUs=3000;
+// UDP that carried the stream this long works: what was before no longer makes the wait after the next failure longer (apply, below).
+inline constexpr uint64_t udpForgetUs=600000000;
+// With nothing to send and nothing due, the leg's thread sleeps this long at most, where it otherwise runs every millisecond (rest,
+// below); what arrives or is handed over wakes it at once. Not longer: that a busy PC read a report late shows in how late this thread
+// is (unreadUs), and what a sleep hides of it has to stay, with udpReadLateUs, under what the rate controller takes for a queue
+// (BitrateController::probeExcessUs, 10 ms).
+inline constexpr uint64_t udpRestUs=5000;
 inline uint32_t udpLegLateCause(uint64_t gapUs,uint64_t workedUs){
   const auto ms=[](uint64_t us){return uint32_t(std::min<uint64_t>(us/1000,65535));};
   return ms(gapUs)|ms(workedUs)<<16;
@@ -127,6 +134,8 @@ class UdpMediaPath {
     if(tiles&&!taken)wssTiles_=tiles;
     return taken;
   }
+  // Pipe reader: a change of the path waits for the leg's thread, which may be resting.
+  bool changed(){std::lock_guard lock(mutex_);return !changes_.empty();}
  private:
   bool route(bool text,std::vector<uint8_t>& bytes,bool recovery){
     if(text){observe(bytes);return false;}
@@ -206,7 +215,7 @@ class UdpMediaPath {
       if(hooks_.recover){if(tiles&&hooks_.tilesLost)hooks_.tilesLost(tiles);hooks_.recover(control.lastGood);}else if(hooks_.keyFrame)hooks_.keyFrame();
     }
   }
-  // Leg thread, every millisecond or so while it has a sender.
+  // Leg thread, at the pace of paceUs while it has a sender, and whenever something woke it.
   template<class Send> void pump(uint64_t nowUs,Send&& send){
     std::deque<Item> items;std::vector<Change> changes;std::unique_ptr<udpcore::SessionKeys> keys;int target=0;
     {std::lock_guard lock(mutex_);keys=std::move(keys_);target=target_;items.swap(inbox_);inboxBytes_=0;changes.swap(changes_);for(const auto& candidate:candidates_)direct_.candidate(candidate);candidates_.clear();}
@@ -221,7 +230,7 @@ class UdpMediaPath {
       const uint64_t gap=nowUs-pumpedAt_;
       lateAt_=nowUs;if(record_)record_(udpPathHeld,udpPathLegLate,udpLegLateCause(gap,gap>waitedUs_?gap-waitedUs_:0));
     }
-    pumpedAt_=nowUs;waitedUs_=0;
+    pumpedAt_=nowUs;waitedUs_=restUs_=0;
     for(const auto& change:changes)apply(change,nowUs);
     for(auto& item:items)feed(item,nowUs);
     decide(nowUs);
@@ -237,14 +246,15 @@ class UdpMediaPath {
       if(record_)record_(udpPathRefused,uint32_t(std::min<uint64_t>(count-refusedRecorded_,UINT32_MAX)),sendError_);
       refusedRecorded_=count;refusedAt_=nowUs;
     }
+    restUs_=rest(nowUs);
   }
   // Leg thread, before a pump: how long the thread waited (for its timer, its socket or a wake) since the pump before.
   // What is left of the time between the two pumps went into the leg's own work.
   void waited(uint64_t us){waitedUs_=us;}
   // Leg thread: its sender's timer, in microseconds; 0 with nothing to send. 200 ms
   // TAILs and what is left in the queue need no pacing precision off UDP. On UDP, what the
-  // sender holds leaves a clump at a time (udp_media.hpp, wireClumpUs).
-  uint32_t paceUs()const{return !sender_||over_?0:!onUdp_?5000:sender_->waiting()?uint32_t(udpcore::wireClumpUs):1000;}
+  // sender holds leaves a clump at a time (udp_media.hpp, wireClumpUs), and a still stream rests (udpRestUs).
+  uint32_t paceUs()const{return !sender_||over_?0:!onUdp_?5000:sender_->waiting()?uint32_t(udpcore::wireClumpUs):restUs_?uint32_t(restUs_):1000;}
   // Leg thread, on its way out for any reason. A closed leg has already detached, so
   // media still on UDP here means this leg failed under a working session.
   void ended()noexcept{
@@ -289,16 +299,26 @@ class UdpMediaPath {
   }
   // Under hookMutex_.
   void pace(){if(hooks_.pace)sender_->setPace(hooks_.pace());}
+  // After a pump: how long the thread may sleep when nothing wakes it, 0 at its ordinary pace. Never past what is due: the sender's
+  // own, or the report whose absence begins a pause of the client's network (udp_path_pause.hpp).
+  uint64_t rest(uint64_t nowUs)const{
+    const uint64_t until=onUdp_?std::min(sender_->restsUntil(),sender_->heardUs()+UdpPathPause::quietUs):0;
+    return until>nowUs+1000?std::min(until-nowUs,udpRestUs):0;
+  }
   // What is read now may have waited in the socket since the thread last ran: it pumps every millisecond or so while
-  // media is on UDP, and a PC short of processor time runs it 20 to 100 ms late. Up to udpReadLateUs is its own pace.
-  uint32_t unreadUs(uint64_t nowUs)const{const uint64_t late=pumpedAt_&&nowUs>pumpedAt_?nowUs-pumpedAt_:0;return late<=udpReadLateUs?0:uint32_t(std::min<uint64_t>(late,UINT32_MAX));}
+  // media is on UDP, and a PC short of processor time runs it 20 to 100 ms late. Up to udpReadLateUs is its own pace, and
+  // so is the rest it was given: a report that comes meanwhile wakes it.
+  uint32_t unreadUs(uint64_t nowUs)const{const uint64_t late=pumpedAt_&&nowUs>pumpedAt_?nowUs-pumpedAt_:0;return late<=udpReadLateUs+restUs_?0:uint32_t(std::min<uint64_t>(late,UINT32_MAX));}
   uint16_t epoch(){std::lock_guard lock(mutex_);return epoch_;}
   void askKeyFrame(){std::lock_guard lock(hookMutex_);if(hooks_.keyFrame)hooks_.keyFrame();}
   void apply(const Change& change,uint64_t nowUs){
     const bool back=change.onUdp&&returning_;
     onUdp_=change.onUdp;silentRetries_=0;holding_=patient_=returning_=false;pause_.reset();
-    if(change.onUdp){switchedAt_=nowUs;sender_->begins(nowUs);}
-    else if(change.reason!=udpPathNewStream){++fallbacks_;backoff_.failed(nowUs);leftAt_=nowUs;if(change.reason==udpPathSilent&&change.cause==1)late_.left(nowUs);}
+    if(change.onUdp){switchedAt_=nowUs;if(!carriedSince_)carriedSince_=nowUs;sender_->begins(nowUs);}
+    else if(change.reason!=udpPathNewStream){
+      if(carriedSince_&&nowUs-carriedSince_>=udpForgetUs)backoff_.reset();
+      carriedSince_=0;++fallbacks_;backoff_.failed(nowUs);leftAt_=nowUs;if(change.reason==udpPathSilent&&change.cause==1)late_.left(nowUs);
+    }
     if(change.needsKey)askKeyFrame();
     {std::lock_guard lock(hookMutex_);if(hooks_.path)if(const int target=hooks_.path(change.onUdp);target>0)sender_->setTarget(target,nowUs);pace();}
     if(record_)record_(change.onUdp?udpPathOnUdp:udpPathOnWss,back?udpPathReturnLate:change.reason,back?uint32_t(std::min<uint64_t>((nowUs-leftAt_)/1000,UINT32_MAX)):change.cause);
@@ -394,12 +414,14 @@ class UdpMediaPath {
   std::unique_ptr<udpcore::Sender> sender_;std::unique_ptr<udpcore::Sealer> sealer_;std::unique_ptr<udpcore::Opener> opener_;
   udpcore::ProbeBackoff backoff_;std::array<uint8_t,udpcore::maxDatagram> datagram_{};
   bool onUdp_=false,over_=false,holding_=false;uint64_t switchedAt_=0,feedbackAt_=0,keyFrameAt_=0,lossAt_=0;uint32_t received_=0,lost_=0;
+  uint64_t carriedSince_=0;  // when media came to UDP after the last failure, 0 while it has not: a new stream's moment on WebSocket and a pause are none
   static constexpr uint64_t tileQuietUs=250000,tileQuietMostUs=4000000;uint64_t tilesAt_=0,readyAt_=0;uint32_t tilesSeen_=0;
   static constexpr uint64_t tileHoldAgainUs=1000000;uint64_t heldAt_=0;static_assert(tileHoldAgainUs<tileHoldUs);
   static constexpr int udpSilentRetries=2;int silentRetries_=0;UdpPathPause pause_;
   UdpReturnLate late_;bool patient_=false,returning_=false;uint64_t leftAt_=0;  // return-late-v1
   static constexpr uint64_t refusedRecordUs=10000000;uint64_t refusedRecorded_=0,refusedAt_=0;uint32_t sendError_=0;
   uint64_t pumpedAt_=0,waitedUs_=0,lateAt_=0;  // host-held-v1 (udpPathLegLate)
+  uint64_t restUs_=0;  // the sleep the last pump allowed (rest)
   uint64_t wireAt_=0,datagramsAt_=0;double meanDatagram_=1200;  // the sender's counters at the last FEEDBACK
 };
 }

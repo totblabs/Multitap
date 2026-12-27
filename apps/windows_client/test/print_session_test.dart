@@ -554,6 +554,49 @@ void main() {
       await _until(() => storage.listSync().isEmpty);
     });
 
+    test('what closing would delete: the documents that wait and the one on its way, also while that one has to come again', () async {
+      Future<void> begin(String id) async {
+        relay.send({
+          'type': 'print.job',
+          'jobId': id,
+          'format': 'pdf',
+          'size': 5000,
+          'title': '',
+        });
+        relay.send({
+          'type': 'print.chunk',
+          'jobId': id,
+          'offset': 0,
+          'data': base64.encode(_bytes(1024, 4)),
+        });
+        await relay.next((v) => v['type'] == 'print.ack');
+      }
+
+      await open();
+      expect(session.unprinted, 0);
+      await begin('first');
+      expect((session.waiting, session.unprinted), (0, 1));
+      relay.send({'type': 'print.cancel', 'jobId': 'first'});
+      await _until(() => !session.receiving);
+      expect(session.unprinted, 0);
+      await transfer('second', _bytes(100, 2));
+      expect((session.waiting, session.unprinted), (1, 1));
+      await begin('third');
+      expect((session.waiting, session.unprinted), (1, 2));
+      // The printer's channel is lost: the third comes again, first of all.
+      await lose();
+      expect(session.receiving, isFalse);
+      expect((session.waiting, session.unprinted), (1, 2));
+      await next(queue: false);
+      expect((session.waiting, session.unprinted), (1, 2));
+      // It does not: said once, and nothing is left of it.
+      relay.send({'type': 'print.queue', 'state': 'ready'});
+      await _until(() => session.skipped != null);
+      expect(session.unprinted, 1);
+      await session.finish(session.pending.single, PrintOutcome.printed);
+      expect(session.unprinted, 0);
+    });
+
     for (final phase in ['open', 'write', 'close']) {
       test('ending the session during PDF $phase joins the receiver', () async {
         final io = _PrintIo(phase);
@@ -584,6 +627,7 @@ void main() {
             'sha256': sha256.convert(data).toString(),
           });
           await io.blocked.future.timeout(const Duration(seconds: 4));
+          expect(session.unprinted, 1);
           final stopped = session.close().then((_) {
             returned = true;
           });

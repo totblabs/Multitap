@@ -26,6 +26,7 @@ class Mem final : public Backend {
   struct Node { std::string name; bool dir = false; uint64_t size = 0; std::map<uint64_t, std::array<uint8_t, 4096>> pages; int64_t modified = 1761300000000, created = 1761200000000; };
   std::mutex mutex; std::map<std::string, Node> nodes;  // lower-case path -> node ("" is the root)
   std::vector<Call> calls; std::map<std::string, std::string> fail;  // op name -> error code
+  std::set<std::string> held; bool answersDeletable = true;  // lower-case paths a program on the PC has open; false: an older app
   uint32_t page = 3; std::chrono::milliseconds delay{0}; std::atomic<int> inflight{0}, peak{0}, together{0}; std::atomic<bool> hold{false};
   std::atomic<size_t> reads{0}, readBytes{0}, flushes{0}; bool space = true; std::mutex threadsMutex_; std::vector<std::thread> threads_;
   Mem() { nodes[""] = Node{"", true}; }
@@ -95,10 +96,12 @@ class Mem final : public Backend {
         std::map<std::string, Node> moved; Node self = found->second; self.name = leaf(call.to);
         for (auto it = nodes.begin(); it != nodes.end();) { if (it->first.rfind(key + "/", 0) == 0) { Node child = it->second; moved[target + it->first.substr(key.size())] = child; it = nodes.erase(it); } else ++it; }
         nodes.erase(key); nodes[target] = self; for (auto& [k, v] : moved) nodes[k] = v; return r; }
-      case Op::remove: {
-        if (found == nodes.end()) return err("drive_not_found");
+      case Op::remove: case Op::deletable: {
+        if (call.op == Op::deletable && !answersDeletable) return err("drive_unsupported");
+        if (found == nodes.end()) return err("drive_not_found"); if (held.count(key)) return err("drive_busy");
         if (found->second.dir) for (const auto& [k, n] : nodes) { (void)n; if (k.rfind(key + "/", 0) == 0) return err("drive_not_empty"); }
-        nodes.erase(found); return r; }
+        if (call.op == Op::remove) nodes.erase(found);
+        return r; }
       case Op::touch: if (found == nodes.end()) return err("drive_not_found"); found->second.modified = call.modified; return r;
       case Op::setsize: {
         if (found == nodes.end()) return err("drive_not_found"); if (found->second.dir) return err("drive_is_directory");
@@ -230,6 +233,7 @@ void wireChecks() {
   { Call c; c.op = Op::touch; c.share = "a1"; c.path = "n"; c.modified = 1761300000000; calls.push_back(c); }
   { Call c; c.op = Op::setsize; c.share = "a1"; c.path = "n"; c.size = 9007199254740991ULL; calls.push_back(c); }
   { Call c; c.op = Op::flush; c.share = "a1"; c.path = "n"; calls.push_back(c); }
+  { Call c; c.op = Op::deletable; c.share = "a1"; c.path = "n"; calls.push_back(c); }
   uint32_t id = 1;
   for (const auto& call : calls) {
     const auto bytes = encode(callFrame(id, call)); wire::Frame frame; size_t at = 0;
@@ -259,6 +263,7 @@ void wireChecks() {
   CHECK(reject("{\"op\":\"rename\",\"share\":\"a\",\"path\":\"f\",\"to\":\"f\",\"replace\":false}"));
   CHECK(reject("{\"op\":\"rename\",\"share\":\"a\",\"path\":\"f\",\"to\":\"\",\"replace\":false}"));
   CHECK(reject("{\"op\":\"delete\",\"share\":\"a\",\"path\":\"\"}"));
+  CHECK(reject("{\"op\":\"deletable\",\"share\":\"a\",\"path\":\"\"}"));
   CHECK(reject("{\"op\":\"touch\",\"share\":\"a\",\"path\":\"f\",\"modified\":-1}"));
   CHECK(reject("{\"op\":\"setsize\",\"share\":\"a\",\"path\":\"\",\"size\":1}"));
   CHECK(reject("{\"op\":\"setsize\",\"share\":\"a\",\"path\":\"f\",\"size\":9007199254740992}"));
@@ -493,6 +498,87 @@ void officePatterns() {
   // Rename onto an existing folder / of a missing file / of the root is refused.
   mem.dir("x1"); mem.dir("x2"); CHECK_EQ(v.open(L"\\x1", &ctx, &info), 0); CHECK_EQ(v.t->Rename(fsp.fs, ctx, const_cast<PWSTR>(L"\\x1"), const_cast<PWSTR>(L"\\x2"), TRUE), STATUS_FILE_IS_A_DIRECTORY); CHECK_EQ(v.t->Rename(fsp.fs, ctx, const_cast<PWSTR>(L"\\"), const_cast<PWSTR>(L"\\x3"), FALSE), STATUS_OBJECT_NAME_INVALID); v.close(ctx);
   share.unmount();
+}
+
+// A deletion the PC would refuse says so to the program, before anything is gone: Windows shows its own message, and what was cut
+// out of the share is not lost. The answer is the PC's, asked when a program deletes and at no other time.
+void refusedDeletions() {
+  Mem mem; FakeFsp fsp; const auto api = fsp.api(); auto o = options(); o.callTimeout = std::chrono::milliseconds(300); fs::ShareFs share(api, mem, o); std::wstring l; CHECK_EQ(share.mount(l), 0); Vol v(fsp);
+  mem.dir("work"); mem.file("work/plan.xlsx", "open on the PC"); mem.dir("work/empty"); PVOID ctx = nullptr; FSP_FSCTL_FILE_INFO info{};
+  // As DeleteFile and RemoveDirectory do it: open, ask, close; the last close deletes only when the answer was yes.
+  const auto erased = [&](const wchar_t* name) {
+    const NTSTATUS opened = v.open(name, &ctx, &info); if (opened) return opened;
+    const NTSTATUS status = v.t->SetDelete(fsp.fs, ctx, const_cast<PWSTR>(name), TRUE);
+    v.cleanup(ctx, name, status ? 0 : FspCleanupDelete); v.close(ctx); return status; };
+  UINT32 attr = 0; CHECK_EQ(v.sec(L"\\work\\plan.xlsx", &attr), 0); CHECK_EQ(v.open(L"\\work", &ctx, &info), 0); (void)v.list(ctx); v.cleanup(ctx, L"\\work", 0); v.close(ctx);
+  CHECK_EQ(v.open(L"\\work\\plan.xlsx", &ctx, &info), 0); CHECK_EQ(v.t->SetDelete(fsp.fs, ctx, const_cast<PWSTR>(L"\\work\\plan.xlsx"), FALSE), 0); v.cleanup(ctx, L"\\work\\plan.xlsx", 0); v.close(ctx);
+  CHECK_EQ(mem.count(Op::deletable), 0u);
+  mem.held = {"work/plan.xlsx", "work/empty"};
+  CHECK_EQ(erased(L"\\work\\plan.xlsx"), STATUS_SHARING_VIOLATION); CHECK_EQ(erased(L"\\work\\empty"), STATUS_SHARING_VIOLATION);
+  CHECK(mem.count(Op::remove) == 0 && mem.content("work/plan.xlsx") == "open on the PC" && mem.exists("work/empty"));
+  // The program on the PC closed them.
+  mem.held.clear(); CHECK_EQ(erased(L"\\work"), STATUS_DIRECTORY_NOT_EMPTY);
+  CHECK_EQ(erased(L"\\work\\plan.xlsx"), 0); CHECK(!mem.exists("work/plan.xlsx")); CHECK_EQ(erased(L"\\work\\empty"), 0); CHECK_EQ(erased(L"\\work"), 0); CHECK(!mem.exists("work"));
+  // Every other answer of the PC is told too; what is gone there already is deleted.
+  mem.file("a.txt", "a"); for (const auto& [code, status] : std::map<std::string, NTSTATUS>{{"drive_denied", STATUS_ACCESS_DENIED}, {"drive_unavailable", STATUS_NETWORK_NAME_DELETED}, {"drive_read_only", STATUS_MEDIA_WRITE_PROTECTED}, {"drive_io_failed", STATUS_UNEXPECTED_IO_ERROR}}) { mem.fail["deletable"] = code; CHECK_EQ(erased(L"\\a.txt"), status); CHECK(mem.exists("a.txt")); }
+  mem.fail["deletable"] = "drive_not_found"; CHECK_EQ(erased(L"\\a.txt"), 0); mem.fail.clear(); CHECK(!mem.exists("a.txt"));
+  mem.file("b.txt", "b"); CHECK_EQ(v.open(L"\\b.txt", &ctx, &info), 0); mem.hold = true; CHECK_EQ(v.t->SetDelete(fsp.fs, ctx, const_cast<PWSTR>(L"\\b.txt"), TRUE), STATUS_IO_TIMEOUT); mem.hold = false; v.cleanup(ctx, L"\\b.txt", 0); v.close(ctx); CHECK(mem.exists("b.txt"));
+  // An older app cannot say: a file is taken at its word as before, a folder by its listing.
+  mem.answersDeletable = false; mem.dir("old"); mem.file("old/c.txt", "c"); CHECK_EQ(erased(L"\\old"), STATUS_DIRECTORY_NOT_EMPTY); CHECK_EQ(erased(L"\\old\\c.txt"), 0); CHECK_EQ(erased(L"\\old"), 0); CHECK(!mem.exists("old"));
+  share.unmount();
+}
+
+// The PC gets to the next `later` deletions only on release(): until then they are on their way.
+class LateDeletions final : public Backend {
+ public:
+  explicit LateDeletions(Mem& pc) : pc_(pc) {}
+  std::atomic<size_t> later{0};
+  std::future<Result> submit(Call call) override {
+    std::lock_guard lock(mutex_); if (call.op != Op::remove || !later) return pc_.submit(std::move(call));
+    --later; waiting_.emplace_back(std::move(call), std::promise<Result>()); return waiting_.back().second.get_future();
+  }
+  size_t waiting() { std::lock_guard lock(mutex_); return waiting_.size(); }
+  void release() { std::lock_guard lock(mutex_); for (auto& [call, promise] : waiting_) promise.set_value(pc_.submit(std::move(call)).get()); waiting_.clear(); }
+ private:
+  Mem& pc_; std::mutex mutex_; std::vector<std::pair<Call, std::promise<Result>>> waiting_;
+};
+// Once the PC has agreed to a deletion the program goes on without waiting for it, so asking first costs no time. What has to do
+// with the name does wait: nobody finds the file there, and nothing new is taken for it.
+void deletionsLeftBehind() {
+  Mem mem; LateDeletions link(mem); FakeFsp fsp; const auto api = fsp.api(); auto o = options(); o.callTimeout = std::chrono::seconds(2); fs::ShareFs share(api, link, o); std::wstring l; CHECK_EQ(share.mount(l), 0); Vol v(fsp);
+  PVOID ctx = nullptr; FSP_FSCTL_FILE_INFO info{}; UINT32 attr = 0;
+  const auto erased = [&](std::wstring name) {
+    PVOID c = nullptr; FSP_FSCTL_FILE_INFO i{}; const NTSTATUS opened = v.open(name.c_str(), &c, &i); if (opened) return opened;
+    const NTSTATUS status = v.t->SetDelete(fsp.fs, c, name.data(), TRUE); v.cleanup(c, name.c_str(), status ? 0 : FspCleanupDelete); v.close(c); return status; };
+  // Runs `action` with deletions on their way, which the PC gets to a moment later. True: it had to wait for them.
+  const auto waited = [&](const std::function<void()>& action) {
+    std::atomic<bool> done{false}; std::thread thread([&] { action(); done = true; }); Sleep(150); const bool was = !done; link.release(); thread.join(); return was; };
+  mem.dir("d"); mem.dir("d/sub"); mem.dir("e"); for (const char* name : {"d/a.txt", "d/b.txt", "d/g.txt", "d/sub/c.txt", "e/x.txt"}) mem.file(name, "1");
+  link.later = 1; const auto start = Clock::now(); CHECK_EQ(erased(L"\\d\\a.txt"), 0);
+  CHECK_EQ(erased(L"\\d\\b.txt"), 0); CHECK_EQ(v.sec(L"\\e\\x.txt", &attr), 0);                                                     // the next file, another folder
+  CHECK(Clock::now() - start < std::chrono::seconds(1)); CHECK(link.waiting() == 1 && mem.exists("d/a.txt") && !mem.exists("d/b.txt"));
+  CHECK(waited([&] { CHECK_EQ(v.create(L"\\D\\A.txt", false, &ctx, &info), 0); v.close(ctx); }));                                    // the name again, in other letters
+  CHECK(mem.exists("d/a.txt") && mem.sizeOf("d/a.txt") == 0);
+  link.later = 1; CHECK_EQ(erased(L"\\d\\a.txt"), 0); CHECK(waited([&] { CHECK_EQ(v.sec(L"\\d\\a.txt", &attr), STATUS_OBJECT_NAME_NOT_FOUND); }));   // is it gone?
+  std::vector<std::wstring> names; link.later = 1; CHECK_EQ(erased(L"\\d\\g.txt"), 0);
+  CHECK(waited([&] { CHECK_EQ(v.open(L"\\d", &ctx, &info), 0); names = v.list(ctx); v.close(ctx); })); CHECK(names == (std::vector<std::wstring>{L".", L"..", L"sub"}));
+  link.later = 1; CHECK_EQ(erased(L"\\d\\sub\\c.txt"), 0); CHECK(waited([&] { CHECK_EQ(erased(L"\\d\\sub"), 0); })); CHECK(!mem.exists("d/sub"));           // a folder whose last file goes
+  // As some programs save: the old file goes, the new one takes its name. Any other new name waits too.
+  mem.file("d/new.txt", "2"); mem.file("d/old.txt", "1"); link.later = 1; CHECK_EQ(erased(L"\\d\\old.txt"), 0);
+  CHECK(waited([&] { CHECK_EQ(v.open(L"\\d\\new.txt", &ctx, &info), 0); CHECK_EQ(v.t->Rename(fsp.fs, ctx, const_cast<PWSTR>(L"\\d\\new.txt"), const_cast<PWSTR>(L"\\d\\old.txt"), FALSE), 0); v.close(ctx); }));
+  CHECK(mem.content("d/old.txt") == "2" && !mem.exists("d/new.txt"));
+  link.later = 1; CHECK_EQ(erased(L"\\d\\old.txt"), 0); CHECK(waited([&] { CHECK_EQ(v.create(L"\\e\\other.txt", false, &ctx, &info), 0); v.close(ctx); })); CHECK(!mem.exists("d/old.txt") && mem.exists("e/other.txt"));
+  // Eight at a time and no more. One the PC was not asked about, with an older app, is waited for as ever.
+  for (int i = 0; i < 9; ++i) mem.file("e/" + std::to_string(i), "1");
+  link.later = 8; for (int i = 0; i < 8; ++i) CHECK_EQ(erased(L"\\e\\" + std::to_wstring(i)), 0);
+  CHECK_EQ(link.waiting(), 8u); CHECK(waited([&] { CHECK_EQ(erased(L"\\e\\8"), 0); })); CHECK(!mem.exists("e/0") && !mem.exists("e/8"));
+  mem.answersDeletable = false; link.later = 1; CHECK(waited([&] { CHECK_EQ(erased(L"\\e\\x.txt"), 0); })); CHECK(!mem.exists("e/x.txt")); mem.answersDeletable = true;
+  // The volume goes at once all the same. When the PC does not get to a deletion in time, its name is not given out meanwhile.
+  mem.file("s.txt", "1"); link.later = 1; CHECK_EQ(erased(L"\\s.txt"), 0); const auto end = Clock::now(); share.unmount(); CHECK(Clock::now() - end < std::chrono::seconds(1)); link.release(); CHECK(!mem.exists("s.txt"));
+  o.callTimeout = std::chrono::milliseconds(200); fs::ShareFs slow(api, link, o); CHECK_EQ(slow.mount(l), 0); Vol w(fsp); mem.file("s.txt", "1"); link.later = 1;
+  CHECK_EQ(w.open(L"\\s.txt", &ctx, &info), 0); CHECK_EQ(w.t->SetDelete(fsp.fs, ctx, const_cast<PWSTR>(L"\\s.txt"), TRUE), 0); w.cleanup(ctx, L"\\s.txt", FspCleanupDelete); w.close(ctx);
+  const size_t made = mem.count(Op::create); CHECK_EQ(w.create(L"\\s.txt", false, &ctx, &info), STATUS_IO_TIMEOUT); CHECK_EQ(mem.count(Op::create), made);
+  link.release(); CHECK_EQ(w.create(L"\\s.txt", false, &ctx, &info), 0); w.close(ctx); slow.unmount();
 }
 
 void directories() {
@@ -1205,6 +1291,22 @@ void orchestrator() {
     { std::lock_guard lock(fsm.mutex); CHECK(fsm.mapped.empty()); }
     redirection.stop();
   }
+  // The PC is asked whether it would delete something only where drive.ready says that its app answers that.
+  for (const bool answers : {true, false}) {
+    auto linkOwned = std::make_unique<FakeLink>(); auto fsOwned = std::make_unique<FakeFs>(); auto& link = *linkOwned; auto& fsm = *fsOwned;
+    Redirection redirection(std::move(linkOwned), std::make_unique<FakeMounter>(), std::chrono::milliseconds(3000), std::move(fsOwned));
+    redirection.start(credentials, session, url, 1, true); std::string ready = readyJson(session); if (answers) ready.insert(ready.size() - 1, ",\"deletable\":true"); link.text(ready);
+    link.text("{\"type\":\"drive.shares\",\"shares\":[{\"id\":\"docs\",\"name\":\"Documents\",\"readOnly\":false}]}");
+    CHECK(link.wait([](const std::string& t) { return t.find("\"state\":\"mapped\"") != std::string::npos; }).has_value());
+    Backend* pc = nullptr; { std::lock_guard lock(fsm.mutex); pc = fsm.backend; } CHECK(pc != nullptr);
+    if (pc) {
+      Call ask; ask.op = Op::deletable; ask.share = "docs"; ask.path = "a.txt"; auto asked = pc->submit(ask);
+      CHECK(link.wait([](const std::string& t) { return t.find("\"op\":\"deletable\"") != std::string::npos; }, answers ? 5000 : 50).has_value() == answers);
+      if (answers) link.text("{\"type\":\"drive.response\",\"id\":1,\"ok\":false,\"error\":\"drive_busy\"}");
+      CHECK(asked.get().error == (answers ? "drive_busy" : "drive_unsupported"));
+    }
+    redirection.stop();
+  }
   // 5. The helper ending on its own ends the drive channel (the stream continues, the user reconnects to share again).
   {
     auto linkOwned = std::make_unique<FakeLink>(); auto fsOwned = std::make_unique<FakeFs>(); auto& link = *linkOwned; auto& fsm = *fsOwned;
@@ -1464,7 +1566,7 @@ void realWinFsp() {
 
 int main() {
   WSADATA data{}; WSAStartup(MAKEWORD(2, 2), &data);
-  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"names", trueNames}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", officePatterns}, {"directories", directories}, {"readonly", readOnlyShare}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"queued-bridge", queuedBridgeCalls}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"holds", holds}, {"installer", installer}, {"real", realWinFsp}};
+  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"names", trueNames}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", officePatterns}, {"refused-deletions", refusedDeletions}, {"deletions-behind", deletionsLeftBehind}, {"directories", directories}, {"readonly", readOnlyShare}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"queued-bridge", queuedBridgeCalls}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"holds", holds}, {"installer", installer}, {"real", realWinFsp}};
   try { for (const auto& [name, run] : sections) { try { std::cerr << "[" << name << "]\n"; run(); } catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception in " << name << ": " << error.what() << "\n"; } } }
   catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception: " << error.what() << "\n"; }
   std::cout << "winfsp drive backend checks: " << checks << ", failures: " << failures << "\n";

@@ -1,11 +1,11 @@
 // console-update-v1 on the machine's side: the helper of the `multitap`
-// command (deploy/docker/multitap, "the admin console's server update") on the
-// machine of docker-command-fixture.mjs, and the server's side
+// command (deploy/docker/multitap, "the admin console's server update and
+// restore") on the machine of docker-command-fixture.mjs, and the server's side
 // (DockerConsoleUpdate) on the same folders: the console's request is taken by
 // `multitap console-run`, the update runs as `multitap update` does, and the
 // server reads how it ended. What this cannot show is real Docker and systemd:
 // that the path unit starts the service, and the container's own view of the
-// two mounted folders.
+// two mounted folders. The restore has its own tests (docker-console-restore.test.mjs).
 // Needs bash (Git Bash on Windows); skipped without it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -38,25 +38,26 @@ test('the helper is set up once: two units, the shared folders, and the file tha
   const m = commandMachine(t, { version: VERSION, env: seeded, prefix: 'multitap-console-helper-' });
   const first = m.run(['status']);
   assert.equal(first.status, 0, first.out);
-  assert.match(first.out, /The server can now be updated from the admin console > Updates as well\./);
+  assert.match(first.out, /The server can now be updated, and a backup restored, from the admin console as well\./);
   const path = readFileSync(join(m.units, 'multitap-console.path'), 'utf8'), service = readFileSync(join(m.units, 'multitap-console.service'), 'utf8');
   // The folder as the command's shell names it (Git Bash on Windows: /c/...).
   const posixOpt = posix(m.opt);
-  assert.match(path, /^# Multitap: the admin console's server update/); assert.ok(path.includes(`PathExists=${posixOpt}/console/request/update.json\n`), path); assert.match(path, /^Unit=multitap-console\.service$/m); assert.match(path, /^WantedBy=multi-user\.target$/m);
-  // Exactly the command's own update, nothing the server can name.
+  assert.match(path, /^# Multitap: the admin console's server update/); for (const waits of ['request/update.json', 'request/restore.json', 'restoring']) assert.ok(path.includes(`PathExists=${posixOpt}/console/${waits}\n`), path);
+  assert.match(path, /^Unit=multitap-console\.service$/m); assert.match(path, /^WantedBy=multi-user\.target$/m);
+  // Exactly the command's own update and restore, nothing the server can name.
   assert.match(service, /^Type=oneshot$/m); assert.match(service, /^ExecStart=\/usr\/local\/bin\/multitap console-run$/m); assert.ok(service.includes(`Environment=MULTITAP_DIR=${posixOpt}\n`)); assert.match(service, /^TimeoutStartSec=30min$/m);
-  assert.doesNotMatch(service, /ExecStart=.*(update|sh -c|\$)/);
+  assert.doesNotMatch(service, /ExecStart=.*(update|restore|sh -c|\$)/);
   assert.match(first.systemctl, /^daemon-reload$/m); assert.match(first.systemctl, /^enable --now multitap-console\.path$/m);
-  assert.deepEqual(JSON.parse(readFileSync(join(m.opt, 'console', 'state', 'helper.json'), 'utf8')), { schema: 1, protocol: 'console-update-v1', commands: ['update'] });
+  assert.deepEqual(JSON.parse(readFileSync(join(m.opt, 'console', 'state', 'helper.json'), 'utf8')), { schema: 1, protocol: 'console-update-v1', commands: ['update', 'restore'] });
   assert.deepEqual(readdirSync(join(m.opt, 'console')).sort(), ['request', 'state']);
   // Again: nothing new to say and nothing to reload.
   const again = m.run(['status']);
-  assert.doesNotMatch(again.out, /can now be updated from the admin console/); assert.doesNotMatch(again.systemctl.slice(first.systemctl.length), /daemon-reload/);
+  assert.doesNotMatch(again.out, /can now be updated/); assert.doesNotMatch(again.systemctl.slice(first.systemctl.length), /daemon-reload/);
   // A unit that cannot be turned on: the server is not told that something waits.
   const n = commandMachine(t, { version: VERSION, env: seeded, prefix: 'multitap-console-helper-' });
   writeFileSync(join(n.root, 'bin', 'systemctl'), '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$FAKE_ROOT/systemctl-calls"\ncase "$1" in enable) exit 1 ;; esac\n');
   const refused = n.run(['status']);
-  assert.equal(refused.status, 0, refused.out); assert.match(refused.out, /Could not turn on the helper that updates the server from the admin console\. Update with multitap update\./);
+  assert.equal(refused.status, 0, refused.out); assert.match(refused.out, /Could not turn on the helper that updates the server and restores a backup from the admin console\. Use multitap update and multitap restore\./);
   assert.equal(existsSync(join(n.opt, 'console', 'state', 'helper.json')), false);
 });
 
@@ -130,7 +131,7 @@ test('the helper after an update is the new release\'s own: its command sets it 
     const helper = join(m.opt, 'console', 'state', 'helper.json');
     return { asked: m.read('asked'), helper: existsSync(helper) ? readFileSync(helper, 'utf8').trim() : null, systemctl: result.systemctl };
   };
-  const mine = '{"schema":1,"protocol":"console-update-v1","commands":["update"]}';
+  const mine = '{"schema":1,"protocol":"console-update-v1","commands":["update","restore"]}';
   // The new command writes what it can do; nothing of the old one's writes over it.
   const next = update('#!/usr/bin/env bash\nprintf \'%s %s\\n\' "$*" "$MULTITAP_DIR" >> "$FAKE_ROOT/asked"\nmkdir -p "$MULTITAP_DIR/console/state"\necho next > "$MULTITAP_DIR/console/state/helper.json"\n');
   assert.match(next.asked, /^console-helper \S*\/opt\n$/); assert.equal(next.helper, 'next'); assert.equal(next.systemctl, '');

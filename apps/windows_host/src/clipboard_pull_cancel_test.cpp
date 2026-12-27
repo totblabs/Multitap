@@ -493,6 +493,8 @@ void answerOrderChecks(const std::filesystem::path& root) {
 // the same files copied again), and the first file is still served. Kept copy: a file that waits behind a large one is served although
 // something else was copied meanwhile. Taken up: the worker is just taking a request when the last file ends; it still follows the list
 // that was waiting before it. Slow line: a new copy is announced behind a file's data, and is given time while that data arrives.
+// Prompt: a UAC prompt covers the desktop in the middle of a paste, which goes on to its end: the file under way, the folder's list that
+// waits behind it, the file behind that. The lock screen ends the file it meets, and nothing begins behind it.
 void waitingPasteChecks(const std::filesystem::path& root) {
   const auto file = root / L"src" / L"waiting.bin", tiny = root / L"src" / L"waiting.txt", folder = root / L"src" / L"list";
   std::vector<uint8_t> content(12 * 1024 * 1024); for (size_t i = 0; i < content.size(); ++i) content[i] = uint8_t(i * 7 % 243);
@@ -503,7 +505,7 @@ void waitingPasteChecks(const std::filesystem::path& root) {
   for (size_t i = 0; i < many; ++i) { std::ofstream out(folder / (L"f" + std::to_wstring(i) + L".txt")); out << i; }
   const std::string prefix = "0123456789abcdef0123456789abcdef-", first = prefix + "0000000000000001", second = prefix + "0000000000000002", third = prefix + "0000000000000003";
   struct Desk {
-    Peer peer; std::atomic<DWORD> sequence{7}, workerThread{0}; std::atomic<HWND> listening{nullptr}; std::atomic<bool> holding{false}, held{false};
+    Peer peer; std::atomic<DWORD> sequence{7}, workerThread{0}; std::atomic<HWND> listening{nullptr}; std::atomic<bool> holding{false}, held{false}, covered{false}, locked{false};
     std::mutex shared; std::vector<std::filesystem::path> selection; std::unique_ptr<ClipboardWorker> worker; size_t taken = 0; std::map<std::string, uint64_t> got; std::vector<std::string> order; bool acknowledge = true;
     void select(DWORD number, const std::filesystem::path& path) { { std::lock_guard lock(shared); selection = {path}; } sequence = number; }
     clip::Snapshot snapshot() { clip::Snapshot out; std::lock_guard lock(shared); out.sequence = sequence; out.files = selection; return out; }
@@ -543,7 +545,8 @@ void waitingPasteChecks(const std::filesystem::path& root) {
     access.watch.sequence = [&desk] {
       if (desk.holding && GetCurrentThreadId() == desk.workerThread) { desk.held = true; for (int i = 0; desk.holding && i < 1000; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
       return desk.sequence.load(); };
-    desk.worker = std::make_unique<ClipboardWorker>("qa-waiting", [&desk](const std::string& out) { desk.peer.output(out); }, [] { return true; }, root / folderName, access);
+    access.sessionOpen = [&desk] { return !desk.locked.load(); };
+    desk.worker = std::make_unique<ClipboardWorker>("qa-waiting", [&desk](const std::string& out) { desk.peer.output(out); }, [&desk] { return !desk.covered && !desk.locked; }, root / folderName, access);
     auto ready = readyJson("qa-waiting", true); ready.insert(ready.size() - 1, ",\"clipboardDeferred\":\"manifest-on-paste-v1\"");
     desk.send(ready);
   };
@@ -601,17 +604,33 @@ void waitingPasteChecks(const std::filesystem::path& root) {
     desk.send("{\"type\":\"clipboard.read\",\"requestId\":\"" + third + "\"}");
     require(desk.peer.waitFor([&] { return desk.peer.count("clipboard.error", third) == 1; }), "waiting: a copy nobody answers did not end");
   }
-  std::cout << "{\"waitingPasteChecks\":4}\n";
+  {
+    Desk desk; start(desk, L"transfers-prompt", file); desk.offered(first);
+    desk.ask("clipboard.pull", "pullc-1", first);
+    require(desk.peer.waitFor([&] { return desk.peer.count("clipboard.chunk", "pullc-1") >= 80; }), "waiting: the large file was not served");
+    desk.select(8, folder); desk.offered(second); desk.covered = true;
+    desk.ask("clipboard.manifest", "pullc-2", second); desk.ask("clipboard.pull", "pullc-3", first); desk.take("pullc-3");
+    { std::lock_guard lock(desk.peer.m); size_t entries = 0; for (const auto& p : desk.peer.packets) if (p.get("type").string() == "clipboard.entries" && p.get("requestId").string() == "pullc-2") entries += std::get<Json::Array>(p.get("entries").value).size();
+      require(desk.got["pullc-1"] == content.size() && entries == many + 1 && desk.got["pullc-3"] == content.size(), "waiting: a paste under a UAC prompt did not arrive whole"); }
+    const auto refused = [&](const std::string& id) { return desk.peer.waitFor([&] { for (const auto& p : desk.peer.packets) if (p.get("type").string() == "clipboard.error" && p.get("requestId").string() == id) return p.get("reason").string() == "no_interactive_session"; return false; }); };
+    // Larger than the window: it waits for acknowledgements that do not come.
+    desk.ask("clipboard.pull", "pullc-4", first);
+    require(desk.peer.waitFor([&] { return desk.peer.count("clipboard.chunk", "pullc-4") >= 1; }), "waiting: the file was not served again");
+    desk.locked = true; require(refused("pullc-4"), "waiting: the lock screen did not end a paste");
+    desk.ask("clipboard.pull", "pullc-5", first); desk.ask("clipboard.manifest", "pullc-6", second);
+    require(refused("pullc-5") && refused("pullc-6"), "waiting: a paste began behind the lock screen");
+  }
+  std::cout << "{\"waitingPasteChecks\":5}\n";
 }
-// A paste that meets a UAC prompt or the lock screen while the PC pulls a file: the pull ends with the reason the PC shows for a
+// A paste that meets the lock screen while the PC pulls a file: the pull ends with the reason the PC shows for a
 // secure desktop (no_interactive_session), not as a failed transfer, and the record carries the same reason.
 void pullAwayChecks(const std::filesystem::path& root) {
   const auto file = root / L"src" / L"away.bin";
   { std::vector<char> bytes(6 * 1024 * 1024); for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = char(i * 11 % 241); std::ofstream out(file, std::ios::binary); out.write(bytes.data(), std::streamsize(bytes.size())); }
   for (const bool queue : {true, false}) {
     Peer peer;
-    std::atomic<bool> allowed{true};
-    ClipboardWorker worker("qa-pull-away", [&](const std::string& text) { peer.output(text); }, [&] { return allowed.load(); }, root / (queue ? L"transfers-away-queue" : L"transfers-away"), standIn(file));
+    std::atomic<bool> allowed{true}; auto access = standIn(file); access.sessionOpen = [] { return false; };
+    ClipboardWorker worker("qa-pull-away", [&](const std::string& text) { peer.output(text); }, [&] { return allowed.load(); }, root / (queue ? L"transfers-away-queue" : L"transfers-away"), access);
     const auto send = [&](const std::string& json) { worker.message(JsonParser::parse(json)); };
     send(readyJson("qa-pull-away", queue));
     const std::string read = "0123456789abcdef0123456789abcdef-0000000000000001";
@@ -619,15 +638,15 @@ void pullAwayChecks(const std::filesystem::path& root) {
     require(peer.waitFor([&] { return peer.count("clipboard.entries", read) == 1; }), "pull away: the copy was not offered");
     send("{\"type\":\"clipboard.complete\",\"requestId\":\"" + read + "\"}");
     send("{\"type\":\"clipboard.pull\",\"requestId\":\"pullc-1\",\"offerId\":\"" + read + "\",\"index\":0,\"offset\":0}");
-    // The file is larger than the window, so the pull waits for acknowledgements that do not come; then the secure desktop.
+    // The file is larger than the window, so the pull waits for acknowledgements that do not come; then the lock screen.
     require(peer.waitFor([&] { return peer.count("clipboard.chunk", "pullc-1") >= 1; }), "pull away: the pull did not start");
     allowed = false;
-    require(peer.waitFor([&] { return peer.count("clipboard.error", "pullc-1") == 1; }), "pull away: the pull did not end on a secure desktop");
+    require(peer.waitFor([&] { return peer.count("clipboard.error", "pullc-1") == 1; }), "pull away: the pull did not end behind the lock screen");
     {
       std::lock_guard lock(peer.m);
       std::string reason;
       for (const auto& p : peer.packets) if (p.get("type").string() == "clipboard.error" && p.get("requestId").string() == "pullc-1") reason = p.get("reason").string();
-      require(reason == "no_interactive_session", ("pull away: the PC was told " + reason + " for a secure desktop").c_str());
+      require(reason == "no_interactive_session", ("pull away: the PC was told " + reason + " for the lock screen").c_str());
       require(peer.count("clipboard.item.end", "pullc-1") == 0, "pull away: the pull ended as complete");
       size_t failed = 0;
       for (const auto& d : peer.diagnostics)
@@ -651,6 +670,8 @@ int wmain(int argc, wchar_t** argv) {
     const auto root = std::filesystem::absolute(argv[1]);
     require(!std::filesystem::exists(root) && root.filename().wstring().rfind(L"run-", 0) == 0, "Unsafe QA directory");
     std::filesystem::create_directories(root / L"src");
+    // What Windows says of this very session: a desktop that is ready is in front and unlocked.
+    require(!clipboardDesktopReady() || clipboardSessionOpen(), "the session of a ready desktop reads as locked or switched away");
     watchStartChecks(root);
     desktopAwayRaceChecks(root);
     desktopAwayChecks(root);

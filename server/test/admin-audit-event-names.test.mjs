@@ -87,3 +87,16 @@ test('a 절전하지 않기 that did not change says which way it was asked and 
   const odd = row(24, 'pc-fixture:sideways:no_answer');
   assert.deepEqual(odd.detail, []); assert.equal(odd.code, undefined);
 });
+
+test('a PC that did not carry out what its Windows took says which request it was, and why it may be, in 기록', async () => {
+  const { auditEntry, causeCell } = await import('../admin/js/timeline.js');
+  const desktops = new Map([['pc-fixture', { id: 'pc-fixture', name: 'PC' }]]);
+  const row = (id, subject) => auditEntry({ id, created_at: Date.now(), event: 'pc_power_timeout', actor: 'u1', subject }, new Map([['u1', { id: 'u1', username: 'owner' }]]), desktops);
+  const restart = row(30, 'pc-fixture:reboot');
+  assert.deepEqual([restart.failure, restart.desktopId, restart.actor, restart.title, restart.detail], [true, 'pc-fixture', 'owner', 'PC가 꺼지지 않음', ['다시 시작']]);
+  assert.equal(causeCell(restart), 'Windows가 요청을 받고도 끝나지 않음 (저장을 묻는 프로그램이 있거나 Windows가 멈췄을 수 있음)');
+  assert.deepEqual(row(31, 'pc-fixture:shutdown').detail, ['정상 종료']);
+  // A subject that is not of this shape adds nothing.
+  const odd = row(32, 'pc-fixture:sideways');
+  assert.deepEqual([odd.detail, odd.code], [[], undefined]);
+});

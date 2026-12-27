@@ -147,7 +147,7 @@ export class DockerReleaseCheck {
 // to the release the request names, and only when that release is the newest
 // public one and newer than the one running: nothing here can choose what else
 // runs on the machine or take the server back to an older release.
-//   state/helper.json  {schema:1, protocol, commands:['update']}: the helper is installed
+//   state/helper.json  {schema:1, protocol, commands:['update', …]}: the helper is installed, and what it does
 //   state/update.json  the last request it took: its operation, the two releases, its state
 //   request/update.json {schema, operationId, version, fromVersion}: written here, taken there
 // Without the helper (a Compose install of one's own, or an install command
@@ -164,8 +164,14 @@ export function consoleUpdateDir(value) {
   return value;
 }
 const exactKeys = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
-function readSmall(path, limit = 4096) {
+export function readSmall(path, limit = 4096) {
   try { const stat = lstatSync(path); if (!stat.isFile() || stat.size > limit) return null; return readFileSync(path, 'utf8'); } catch { return null; }
+}
+// The helper is set up on this machine, does that, and can be asked: 'update' here, 'restore' in docker-restore.mjs.
+export function consoleHelperDoes(dir, command) {
+  let value; try { value = JSON.parse(readSmall(join(dir, 'state', 'helper.json'))); } catch { return false; }
+  if (!exactKeys(value, ['schema', 'protocol', 'commands']) || value.schema !== 1 || value.protocol !== consoleUpdateProtocol || !Array.isArray(value.commands) || !value.commands.includes(command)) return false;
+  try { accessSync(join(dir, 'request'), constants.W_OK); return true; } catch { return false; }
 }
 // What the helper wrote about the last request, or null for anything else.
 export function decodeConsoleOperation(text) {
@@ -193,12 +199,7 @@ export class DockerConsoleUpdate extends DockerReleaseCheck {
     Object.assign(this, { pickupMs, resultMs, stuckMs });
     this.pending = null; this.lost = null; this.dismissed = null;
   }
-  helperReady() {
-    const text = readSmall(join(this.dir, 'state', 'helper.json'));
-    let value; try { value = JSON.parse(text); } catch { return false; }
-    if (!exactKeys(value, ['schema', 'protocol', 'commands']) || value.schema !== 1 || value.protocol !== consoleUpdateProtocol || !Array.isArray(value.commands) || !value.commands.includes('update')) return false;
-    try { accessSync(join(this.dir, 'request'), constants.W_OK); return true; } catch { return false; }
-  }
+  helperReady() { return consoleHelperDoes(this.dir, 'update'); }
   operation() { const text = readSmall(join(this.dir, 'state', 'update.json')); return text === null ? null : decodeConsoleOperation(text); }
   stuck(op, now) { return activePhases.has(op.state) && !(now - Date.parse(op.updatedAt) < this.stuckMs); }
   // An update was asked for and may still be taken, or is under way.

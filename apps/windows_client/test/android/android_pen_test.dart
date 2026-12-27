@@ -75,10 +75,12 @@ PointerEvent _event(
 class _Rig {
   _Rig() {
     input = AndroidPenInput(
-      project: (point) =>
-          point.dx < 0 || point.dy < 0 || point.dx > 100 || point.dy > 100
-          ? null
-          : point / 100,
+      project: (glass) {
+        final point = glass - picture;
+        return point.dx < 0 || point.dy < 0 || point.dx > 100 || point.dy > 100
+            ? null
+            : point / 100;
+      },
       clamp: (point) => Offset(
         (point.dx / 100).clamp(0.0, 1.0),
         (point.dy / 100).clamp(0.0, 1.0),
@@ -99,6 +101,9 @@ class _Rig {
     );
   }
   late final AndroidPenInput input;
+
+  /// Where the picture's corner is on the glass.
+  Offset picture = Offset.zero;
   final events = <Map<String, dynamic>>[];
   final order = <String>[];
   int takeovers = 0;
@@ -988,6 +993,194 @@ void main() {
     expect(rig.buttons, isEmpty);
     expect(rig.input.active, isFalse);
     expect(rig.input.buttons, 0);
+  });
+
+  group('Double tap', () {
+    late _Rig rig;
+    setUp(() => rig = _Rig()..input.signal(_ready));
+
+    // Milliseconds here, on a picture of 100 by 100 logical pixels.
+    void pen(
+      String phase,
+      int ms,
+      double x,
+      double y, {
+      int device = 7,
+      int buttons = 0,
+      PointerDeviceKind kind = PointerDeviceKind.stylus,
+    }) => rig.input.handle(
+      _event(
+        phase,
+        time: ms * 1000,
+        point: Offset(x, y),
+        device: device,
+        buttons: buttons,
+        kind: kind,
+      ),
+    );
+    void tap(int ms, double x, double y) {
+      pen('down', ms, x, y);
+      pen('up', ms + 60, x, y);
+    }
+
+    void other(PointerDeviceKind kind, int ms) {
+      for (final phase in ['down', 'up']) {
+        rig.input.handle(
+          _event(
+            phase,
+            kind: kind,
+            device: 1,
+            pointer: 1,
+            time: ms++ * 1000,
+            point: const Offset(40, 50),
+            buttons: phase == 'down' && kind == PointerDeviceKind.mouse
+                ? kPrimaryMouseButton
+                : 0,
+          ),
+        );
+      }
+    }
+
+    (double, double) at(Map<String, dynamic> event) =>
+        (event['x'] as double, event['y'] as double);
+    List<(bool, (double, double))> clicks() => [
+      for (final event in rig.events)
+        if (event['event'] == 'button') (event['down'] as bool, at(event)),
+    ];
+
+    test('is two clicks on one point, however the pen comes down', () {
+      pen('down', 100, 40, 50);
+      pen('move', 120, 42, 50);
+      pen('up', 160, 42, 50);
+      pen('hover', 200, 45, 54);
+      expect(at(rig.events.last), (.45, .54));
+      pen('down', 300, 46, 57); // 9.2 from the first
+      pen('move', 330, 48, 59);
+      pen('up', 360, 48, 60);
+      expect(clicks(), [
+        (true, (.40, .50)),
+        (false, (.42, .50)),
+        (true, (.40, .50)),
+        (false, (.40, .50)),
+      ]);
+      pen('hover', 400, 50, 60);
+      expect(at(rig.events.last), (.50, .60));
+      rig.wire();
+    });
+
+    test('may leave the air above the glass in between', () {
+      tap(100, 40, 50);
+      rig.input.signal(_exit(time: 200000));
+      expect(rig.input.active, isFalse);
+      tap(590, 45, 50);
+      expect(clicks().last, (false, (.40, .50)));
+      expect(clicks()[2], (true, (.40, .50)));
+
+      // The same without the plugin, where every lift retires the pen.
+      rig = _Rig();
+      tap(100, 40, 50);
+      tap(300, 45, 50);
+      expect(clicks()[2], (true, (.40, .50)));
+      expect(clicks().last, (false, (.40, .50)));
+      expect(rig.input.active, isFalse);
+    });
+
+    test('is not undone by the hand that rests on the glass', () {
+      tap(100, 40, 50);
+      other(PointerDeviceKind.touch, 200);
+      tap(300, 45, 50);
+      expect(clicks()[2], (true, (.40, .50)));
+    });
+
+    test('that goes on is a stroke and follows the pen for good', () {
+      tap(100, 40, 50);
+      pen('down', 300, 44, 50);
+      pen('move', 310, 52, 50);
+      expect(at(rig.events.last), (.40, .50));
+      pen('move', 320, 53, 50);
+      expect(at(rig.events.last), (.53, .50));
+      pen('move', 330, 44, 50);
+      expect(at(rig.events.last), (.44, .50));
+      pen('up', 340, 45, 50);
+      expect(clicks().last, (false, (.45, .50)));
+      // The next contact follows a stroke, not a tap.
+      pen('down', 400, 46, 50);
+      expect(clicks().last, (true, (.46, .50)));
+    });
+
+    final own = <String, void Function()>{
+      'too late': () {
+        tap(100, 40, 50);
+        pen('down', 601, 45, 50);
+      },
+      'too far': () {
+        tap(100, 34, 50);
+        pen('down', 300, 45, 50);
+      },
+      'a third tap': () {
+        tap(100, 40, 50);
+        tap(300, 42, 50);
+        pen('down', 400, 45, 50);
+      },
+      'after a stroke that came back': () {
+        pen('down', 100, 40, 50);
+        pen('move', 110, 60, 50);
+        pen('up', 120, 40, 50);
+        pen('down', 300, 45, 50);
+      },
+      'after a contact that was taken back': () {
+        pen('down', 100, 40, 50);
+        pen('cancel', 110, 40, 50);
+        pen('down', 300, 45, 50);
+      },
+      'after a barrel click': () {
+        pen('down', 100, 40, 50, buttons: kPrimaryStylusButton);
+        pen('up', 160, 40, 50);
+        pen('down', 300, 45, 50);
+      },
+      'with the barrel button': () {
+        tap(100, 40, 50);
+        pen('down', 300, 45, 50, buttons: kPrimaryStylusButton);
+      },
+      'with the eraser': () {
+        tap(100, 40, 50);
+        rig.input.signal(_exit(time: 200000));
+        pen('down', 300, 45, 50, kind: PointerDeviceKind.invertedStylus);
+      },
+      'with another pen': () {
+        tap(100, 40, 50);
+        rig.input.signal(_exit(time: 200000));
+        pen('down', 300, 45, 50, device: 8);
+      },
+      'after a mouse click': () {
+        tap(100, 40, 50);
+        other(PointerDeviceKind.mouse, 200);
+        pen('down', 300, 45, 50);
+      },
+      'after a finger tap': () {
+        tap(100, 40, 50);
+        rig.input.signal(_exit(time: 200000));
+        other(PointerDeviceKind.touch, 210);
+        pen('down', 300, 45, 50);
+      },
+      'after a menu': () {
+        tap(100, 40, 50);
+        rig.input.reset();
+        pen('down', 300, 45, 50);
+      },
+      'on a picture that moved': () {
+        tap(100, 41, 50);
+        rig.picture = const Offset(1, 0);
+        pen('down', 300, 46, 50);
+      },
+    };
+    for (final MapEntry(key: name, value: play) in own.entries) {
+      test('$name is a press of its own', () {
+        play();
+        expect(clicks().last, (true, (.45, .50)));
+        rig.wire();
+      });
+    }
   });
 
   test(

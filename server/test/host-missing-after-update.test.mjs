@@ -29,7 +29,7 @@ async function until(predicate, label) {
   assert.fail('timeout: ' + label);
 }
 
-async function fixture(t, { hostUpdateOptions = {}, vmStateOptions, relayOptions = {}, seed } = {}) {
+async function fixture(t, { hostUpdateOptions = {}, vmStateOptions, relayOptions = {}, pcPowerOptions, seed } = {}) {
   const store = new Store(':memory:'), vault = new Vault(randomBytes(32));
   const directory = await mkdtemp(join(tmpdir(), 'multitap-host-missing-'));
   await writeFile(join(directory, 'releases.json'), JSON.stringify([release('0.2.145'), release('0.2.146')]));
@@ -50,7 +50,7 @@ async function fixture(t, { hostUpdateOptions = {}, vmStateOptions, relayOptions
   store.replaceVmAssignments('alice', ['pve-149', pcId], 'fixture');
   seed?.(store);
   const server = await buildServer({ store, vault, publicOrigin: origin, downloadDir: directory, proxmox: { inventory: async () => vms.map(vm => ({ ...vm })) },
-    relayOptions: { authorizationMs: 20, heartbeatMs: 1000, ...relayOptions }, ...(vmStateOptions ? { vmStateOptions } : {}), powerOptions: { cacheMs: 50 }, desktopEventOptions: { tickMs: 20, authorizationMs: 20, heartbeatMs: 1000 },
+    relayOptions: { authorizationMs: 20, heartbeatMs: 1000, ...relayOptions }, ...(vmStateOptions ? { vmStateOptions } : {}), ...(pcPowerOptions ? { pcPowerOptions } : {}), powerOptions: { cacheMs: 50 }, desktopEventOptions: { tickMs: 20, authorizationMs: 20, heartbeatMs: 1000 },
     hostUpdateOptions: { tickMs: 20, retryMs: 0, catalogMs: 0, missingMs, ...hostUpdateOptions }, logger: { error: value => assert.fail(value) } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const sockets = [];
@@ -182,16 +182,32 @@ test('a completed update whose Host then disappears is reported for a PC as well
 });
 
 test('a PC shut down through Multitap after the update is off, not missing', async t => {
-  const f = await fixture(t), h = await f.host(pcId);
-  await f.update(h, pcId, 'failed', 'install_failed');
-  const submitted = await f.client('POST', `/desktops/${pcId}/power`, { action: 'shutdown' });
-  assert.equal(submitted.status, 202);
+  // Its Host says that Windows stops its service, or its line only drops and the shutdown is still waited for.
+  for (const goodbye of [true, false]) {
+    const f = await fixture(t), h = await f.host(pcId);
+    await f.update(h, pcId, 'failed', 'install_failed');
+    const submitted = await f.client('POST', `/desktops/${pcId}/power`, { action: 'shutdown' });
+    assert.equal(submitted.status, 202);
+    const request = await h.take(v => v.type === 'host.power.request');
+    h.json({ type: 'host.power.result', requestId: request.requestId, state: 'accepted', code: '' });
+    await until(async () => (await f.desktop(pcId)).pcPower.task?.status === 'running', 'shutdown accepted');
+    if (goodbye) { h.json({ type: 'host.closing', reason: 'service_stopping' }); await once(h, 'close'); } else await f.leave(h);
+    await until(async () => (await f.desktop(pcId)).host.connected === false, 'the PC gone');
+    await delay(missingMs + 200);
+    const gone = await f.desktop(pcId);
+    assert.deepEqual([Object.hasOwn(gone, 'hostMissingAfterUpdate'), gone.pcPower.task.status], [false, goodbye ? 'stopped' : 'running']);
+  }
+});
+
+test('an update waits for a restart Windows took, and is sent once it is known that the PC stays on', async t => {
+  const f = await fixture(t, { pcPowerOptions: { tickMs: 20, endMs: 500 } }), h = await f.host(pcId);
+  const submitted = await f.client('POST', `/desktops/${pcId}/power`, { action: 'reboot' });
   const request = await h.take(v => v.type === 'host.power.request');
   h.json({ type: 'host.power.result', requestId: request.requestId, state: 'accepted', code: '' });
-  await until(async () => (await f.desktop(pcId)).pcPower.busy === false, 'shutdown accepted');
-  await f.leave(h);
-  await delay(missingMs + 200);
-  assert.equal(Object.hasOwn(await f.desktop(pcId), 'hostMissingAfterUpdate'), false);
+  await until(async () => (await f.desktop(pcId)).pcPower.task?.status === 'running', 'restart accepted');
+  assert.equal((await f.client('POST', `/desktops/${pcId}/host-update`, { version: '0.2.146' })).status, 202);
+  await h.take(v => v.type === 'host.update.start');
+  assert.equal((await f.client('GET', `/desktops/${pcId}/power/tasks/${submitted.body.powerTask.id}`)).body.powerTask.exitStatus, 'windows_still_on');
 });
 
 test('a refused attempt, or a Host that left long after the attempt, is not the update\'s to explain', async t => {

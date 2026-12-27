@@ -54,7 +54,7 @@ bool DirectPicture::Show(HWND top, POINT at, uint32_t width, uint32_t height, So
   std::shared_ptr<Source> before;  // (let go of outside the lock)
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stop_ || FAILED(stats_.failure)) return false;
+    if (stop_ || over_) return false;
     if (!wake_ && !(wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr))) return false;
     before = std::move(want_.source);
     want_ = {true, want_.change + 1, top, at, width, height, std::make_shared<Source>(std::move(source))};
@@ -80,9 +80,20 @@ void DirectPicture::Close() {
   if (wake_) { CloseHandle(wake_); wake_ = nullptr; }
 }
 
+// Not S_OK: the card was reset, or its driver replaced, and nothing that was made on this device works any more.
+HRESULT DirectPicture::Gone(ID3D11Device* device) const { return fail_at_ == kLost ? E_FAIL : device->GetDeviceRemovedReason(); }
+
 void DirectPicture::Fail(Stage& stage, int step, HRESULT why) {
+  // A card that goes away fails whichever call comes next.
+  const bool lost = stage.device && FAILED(Gone(stage.device.Get()));
   std::shared_ptr<Source> before;
-  { std::lock_guard<std::mutex> lock(mutex_); stats_.failure = FAILED(why) ? why : E_FAIL; stats_.step = step; want_.on = false; ++want_.change; before = std::move(want_.source); }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_.failure = FAILED(why) ? why : E_FAIL; stats_.step = step;
+    if (!lost || ++lost_ >= kLostMost) over_ = true;
+    // (Another stream, or another place, that was asked for meanwhile is tried for itself.)
+    if (over_ || want_.change == stage.change) { want_.on = false; ++want_.change; before = std::move(want_.source); }
+  }
   HandOver(stage);
   stage.Drop();
 }
@@ -157,17 +168,21 @@ bool DirectPicture::DrawHandle(Stage& stage, const Image& image) {
 // the layer with it goes up: nothing older is ever seen, and none that came meanwhile is lost. False: not now.
 bool DirectPicture::Enter(Stage& stage, const Want& want) {
   const auto began = Clock::now();
+  stage.change = want.change;
   const auto usable = [&](const std::shared_ptr<DecodedFrame>& f) {
     return f && f->width == want.width && f->height == want.height && (f->gpu ? f->gpu->owner && f->gpu->texture : f->rgba.size() == size_t(f->width) * f->height * 4);
   };
   std::shared_ptr<gpu::Device> owner;
   { const auto newest = want.source->look(); if (!usable(newest)) return false; if (newest->gpu) owner = newest->gpu->owner; }
   const bool gpu = owner != nullptr;
-  if (!stage.device || stage.shared != owner) {
+  // The stream's card is gone, and the stream does not know yet: the pictures after it come from another device.
+  if (gpu && FAILED(Gone(owner->device.Get()))) return false;
+  if (!stage.device || stage.shared != owner || FAILED(Gone(stage.device.Get()))) {
     stage.Drop();
     HRESULT hr = fail_at_ == kDevice ? E_FAIL : S_OK;
     if (SUCCEEDED(hr) && gpu) { stage.shared = owner; stage.device = stage.shared->device; stage.context = stage.shared->context; }
     else if (SUCCEEDED(hr)) {
+      if (at_) at_(kDevice);
       const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
       const auto adapter = want.source->adapter;
       const auto type = warp_ ? D3D_DRIVER_TYPE_WARP : adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
@@ -235,10 +250,10 @@ bool DirectPicture::Enter(Stage& stage, const Want& want) {
   if (SUCCEEDED(hr)) hr = stage.target->SetRoot(stage.root.Get());
   if (SUCCEEDED(hr)) hr = stage.composition->Commit();
   if (FAILED(hr)) { Fail(stage, kVisual, hr); return false; }
-  stage.up = true; stage.change = want.change;
+  stage.up = true;
   showing_ = true;
   std::lock_guard<std::mutex> lock(mutex_);
-  ++stats_.entered; stats_.enterMs = Ms(began);
+  ++stats_.entered; stats_.enterMs = Ms(began); stats_.failure = S_OK; stats_.step = kNone;
   return true;
 }
 
@@ -246,7 +261,7 @@ void DirectPicture::Run() noexcept {
   const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   Stage stage;
-  const auto lost = [&] { const HRESULT why = fail_at_ == kLost ? E_FAIL : stage.device->GetDeviceRemovedReason(); if (FAILED(why)) Fail(stage, kLost, why); };
+  const auto lost = [&] { if (const HRESULT why = Gone(stage.device.Get()); FAILED(why)) Fail(stage, kLost, why); };
   try {
     for (;;) {
       Want want; std::shared_ptr<Image> handle; uint64_t handleChange = 0;
@@ -287,7 +302,7 @@ void DirectPicture::Run() noexcept {
       Picture(stage, *frame);
     }
   } catch (...) {
-    std::lock_guard<std::mutex> lock(mutex_); stats_.failure = E_FAIL; want_.on = false;
+    std::lock_guard<std::mutex> lock(mutex_); stats_.failure = E_FAIL; over_ = true; want_.on = false;
   }
   if (stage.source) { stage.source->route(nullptr); stage.source.reset(); }
   showing_ = false;

@@ -21,7 +21,7 @@ const errors = new Set(driveErrors), mountErrors = new Set(driveMountErrors);
 export const driveNoticeCodes = Object.freeze(['drive_webclient_old_limit', 'drive_file_too_large']);
 const noticeCodes = new Set(driveNoticeCodes);
 const pairReasons = new Set(['drive_invalid_message', 'drive_limits_exceeded', 'drive_out_of_order', 'drive_rate_limit']);
-const modifying = new Set(['create', 'rename', 'delete', 'touch', 'write', 'setsize']);
+const modifying = new Set(['create', 'rename', 'delete', 'deletable', 'touch', 'write', 'setsize']);
 const maxTime = 253402300799999; // 9999-12-31T23:59:59.999Z
 const maxSize = Number.MAX_SAFE_INTEGER;
 const exact = (value, keys) => Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -98,10 +98,10 @@ function mounted(value) {
   }
 }
 // A Host request's operation fields (beyond type/id/op/share/path).
-const requestFields = { stat: [], list: ['cursor'], read: ['offset', 'length'], create: ['dir', 'truncate'], rename: ['to', 'replace'], delete: [], touch: ['modified'], setsize: ['size'], flush: [] };
+const requestFields = { stat: [], list: ['cursor'], read: ['offset', 'length'], create: ['dir', 'truncate'], rename: ['to', 'replace'], delete: [], touch: ['modified'], setsize: ['size'], flush: [], deletable: [] };
 const fsOps = new Set(['setsize', 'flush']);
-function request(value, fs = false) {
-  require(!fsOps.has(value.op) || fs === true);
+function request(value, fs = false, deletable = false) {
+  require((!fsOps.has(value.op) || fs === true) && (value.op !== 'deletable' || deletable === true));
   const fields = requestFields[value.op];
   require(typeof value.op === 'string' && Object.hasOwn(requestFields, value.op) && exact(value, ['type', 'id', 'op', 'share', 'path', ...fields]));
   require(typeof value.share === 'string' && shareId.test(value.share) && safeDrivePath(value.path));
@@ -109,7 +109,7 @@ function request(value, fs = false) {
   if (value.op === 'read') require(integer(value.offset, 0, maxSize) && integer(value.length, 1, driveLimits.chunkBytes));
   if (value.op === 'create') require(typeof value.dir === 'boolean' && typeof value.truncate === 'boolean' && !(value.dir && value.truncate) && value.path !== '');
   if (value.op === 'rename') require(typeof value.replace === 'boolean' && value.path !== '' && value.to !== '' && safeDrivePath(value.to) && value.to !== value.path);
-  if (value.op === 'delete') require(value.path !== '');
+  if (value.op === 'delete' || value.op === 'deletable') require(value.path !== '');
   if (value.op === 'touch') require(value.path !== '' && integer(value.modified, 0, maxTime));
   if (value.op === 'setsize') require(value.path !== '' && integer(value.size, 0, maxSize));
 }
@@ -169,8 +169,9 @@ export class DriveRelay {
     pair[role] = ws; pair[role + 'Alive'] = true;
     pair[role + 'Open'] = req?.headers?.['x-multitap-drive-open'] === driveOpenProtocol;
     // A client that understands drive.notice says so in a header (an older client
-    // never does, and would close the pair on a message it does not know).
-    if (role === 'client') pair.clientNotices = req?.headers?.['x-multitap-drive-notices'] === '1';
+    // never does, and would close the pair on a message it does not know); one that
+    // answers the op `deletable` in another.
+    if (role === 'client') { pair.clientNotices = req?.headers?.['x-multitap-drive-notices'] === '1'; pair.clientDeletable = req?.headers?.['x-multitap-drive-deletable'] === '1'; }
     const rate = { at: Date.now(), messages: 0, bytes: 0 };
     ws.on('pong', () => { if (this.current(pair, role, ws)) pair[role + 'Alive'] = true; });
     ws.on('error', () => this.closePair(pair, 'drive_transport_closed'));
@@ -201,8 +202,10 @@ export class DriveRelay {
       const ready = { type: 'drive.ready', sessionId: session.id, protocol: driveProtocol, limits: driveLimits };
       pair.openEnabled = pair.clientOpen === true && pair.hostOpen === true;
       if (pair.openEnabled) ready.openProtocol = driveOpenProtocol;
-      // The Host is told it may send notices (released Hosts ignore the extra field).
-      this.send(pair, 'client', ready); this.send(pair, 'host', { ...ready, notices: true });
+      // The Host is told it may send notices, and whether it may ask `deletable`, which
+      // only its WinFsp volumes do (released Hosts ignore the extra fields).
+      pair.deletable = pair.clientDeletable === true && session.driveFs === true;
+      this.send(pair, 'client', ready); this.send(pair, 'host', { ...ready, notices: true, ...(pair.deletable ? { deletable: true } : {}) });
     }
   }
   // Stop reading this peer's socket for ms; the sender's TCP window fills and it waits.
@@ -273,7 +276,7 @@ export class DriveRelay {
       pair.mapped = current; this.send(pair, 'client', value); return;
     }
     if (role === 'host' && value.type === 'drive.request') {
-      request(value, pair.session.driveFs === true); this.admit(pair, value.id);
+      request(value, pair.session.driveFs === true, pair.deletable === true); this.admit(pair, value.id);
       const refused = this.refusal(pair, value.op, value.share);
       if (refused) { this.send(pair, 'host', { type: 'drive.response', id: value.id, ok: false, error: refused }); return; }
       pair.outstanding.set(value.id, { op: value.op, path: value.path, length: value.length ?? 0, cursor: value.cursor ?? 0, at: Date.now() });

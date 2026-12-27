@@ -161,6 +161,7 @@ class MainActivity : FlutterActivity() {
     private var shortcuts: AndroidShortcuts? = null
     private var network: AndroidNetwork? = null
     private var penInput: PenInputPlugin? = null
+    private var touchpad: AndroidTouchpad? = null
     private var sessionForeground = false
     private var sessionLease: String? = null
     private var notificationReply: MethodChannel.Result? = null
@@ -202,6 +203,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(engine)
         penInput?.dispose()
         penInput = PenInputPlugin(engine.dartExecutor.binaryMessenger)
+        touchpad = AndroidTouchpad(this) { applicationChannel?.invokeMethod("touchpad", it) }
         televisionMode = AndroidTv.isTelevision(this)
         tvTextEditor = AndroidTvTextEditor(this)
         applicationChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "multitap/android/application")
@@ -366,6 +368,9 @@ class MainActivity : FlutterActivity() {
     }
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         ClientAuthActivity.human(ClientAuthActivity.owner)
+        return touchpad?.dispatch(event, ::touch, ::motion) ?: touch(event)
+    }
+    private fun touch(event: MotionEvent): Boolean {
         if (!ClientAuthActivity.check()) return super.dispatchTouchEvent(event)
         gameMouse?.observe(event)
         return penInput?.dispatchTouch(event) { super.dispatchTouchEvent(it) }
@@ -374,6 +379,9 @@ class MainActivity : FlutterActivity() {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_HOVER_MOVE || event.action == MotionEvent.ACTION_SCROLL || event.action == MotionEvent.ACTION_MOVE)
             ClientAuthActivity.human(ClientAuthActivity.owner)
+        return touchpad?.dispatch(event, ::touch, ::motion) ?: motion(event)
+    }
+    private fun motion(event: MotionEvent): Boolean {
         if (!ClientAuthActivity.check()) return super.dispatchGenericMotionEvent(event)
         if (gamepad?.motion(event) == true) return true
         gameMouse?.observe(event)

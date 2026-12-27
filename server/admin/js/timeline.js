@@ -3,7 +3,7 @@
 // diagnostics events. Each entry keeps its source; times are as reported by
 // that source (client/Host PCs use their own clocks).
 import { el, button, stateDot, facts, board, detailWindow, clock, day, date, emptyState, fixed, integer, ms } from './dom.js';
-import { own, messages, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, endReasons, eventLabel, windowsStopDetail, auditFailures, hostUpdateCodeText, serverUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, consoleProofCodeText } from './labels.js';
+import { own, messages, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, endReasons, eventLabel, windowsStopDetail, auditFailures, hostUpdateCodeText, serverUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostLiveReportKinds, hostLiveReportCodes, hostLiveReportText, hostLiveReportUsuallyText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostDisplayCallText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, consoleProofCodeText } from './labels.js';
 import { t } from './i18n.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -57,6 +57,8 @@ export function auditEntry(e, usersById, desktopsById) {
   else if (e.event === 'backup_reauthentication_failed') { entry.code = 'current_password_incorrect'; entry.codeLabel = t('timeline.backupPasswordWrong'); }
   // desktopId:code (server/src/pc-power.mjs): why no wake packet left, the system's error code (EPERM...) or unknown.
   else if (e.event === 'pc_wake_failed' && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(rest[0] ?? '')) { entry.code = rest[0]; entry.codeLabel = rest[0] === 'unknown' ? t('timeline.wakeFailedUnknown') : rest[0] === 'NO_LAN_SENDER' ? t('timeline.wakeFailedNoLan') : rest[0] === 'RELAY_NO_ANSWER' ? t('timeline.wakeFailedRelayNoAnswer') : rest[0].startsWith('RELAY_') ? t('timeline.wakeFailedRelay', { code: rest[0].slice(6).toLowerCase() }) : t('timeline.wakeFailedCode', { code: rest[0] }); }
+  // desktopId:action (server/src/pc-power.mjs): what the PC's Windows took and did not carry out.
+  else if (e.event === 'pc_power_timeout' && ['shutdown', 'reboot'].includes(rest[0])) { entry.detail.push(powerActions[rest[0]]); entry.code = 'windows_still_on'; entry.codeLabel = t('timeline.stillOn'); }
   // desktopId:on|off:code (host-awake-v1): which way 절전하지 않기 was asked, and why the PC did not change it.
   else if (e.event === 'pc_awake_failed' && ['on', 'off'].includes(rest[0])) { entry.detail.push(t(rest[0] === 'on' ? 'timeline.awakeOn' : 'timeline.awakeOff')); if (/^[a-z_]{1,31}$/.test(rest[1] ?? '')) { entry.code = rest[1]; entry.codeLabel = t(rest[1] === 'no_answer' ? 'timeline.awakeNoAnswer' : rest[1] === 'request_failed' ? 'timeline.awakeRequestFailed' : rest[1] === 'save_failed' ? 'timeline.awakeSaveFailed' : 'timeline.awakeUnknown'); } }
   // desktopId:host:relayDesktopId (wake-relay-v1): the desktop whose Host sent the packet (a server that can send has a row of its own).
@@ -188,7 +190,8 @@ function displayOrThumbnail(v) {
   if (exact(['action','stage','ok','cause']) && v.stage === 5 && v.ok === false && v.cause === 1) {
     return {title:t('timeline.93'),detail:[t('timeline.94'),t('timeline.95'),raw()],failure:false};
   }
-  if (exact(['action','stage','active','ok','format','cause','error','owned','pending']) && v.stage === 3 &&
+  // (`items`, since Host 1.1.108: the displays that came during the stream and are on again.)
+  if ((exact(['action','stage','active','ok','format','cause','error','owned','pending']) || exact(['action','stage','items','active','ok','format','cause','error','owned','pending']) && uint('items',64)) && v.stage === 3 &&
       ['active','ok','owned','pending'].every(bit) && uint('format',3) && uint('cause',9) && uint('error') &&
       (v.owned || !v.pending) && (v.active ? v.ok === (v.format !== 3) : !v.ok && v.format === 0 && v.cause === 0 && v.error === 0)) {
     const complete = v.active && v.ok && v.format === 1 && v.cause === 0 && v.error === 0 && v.owned && !v.pending;
@@ -198,7 +201,7 @@ function displayOrThumbnail(v) {
     // owned is statePreserved.has_value(); pending is its value: state-file
     // evidence, never device ownership or an operation waiting in a queue.
     const state = !v.owned ? t('timeline.102') : v.pending ? t('timeline.103') : t('timeline.104');
-    return {title:t('timeline.93'),detail:[result,state,v.cause ? t('timeline.105', { cause: v.cause }) : null,v.error ? t('timeline.106', { error: v.error }) : null,t('timeline.107'),raw()],failure:v.active && v.format === 3};
+    return {title:t('timeline.93'),detail:[result,v.items ? t('timeline.275', { count: v.items }) : null,state,v.cause ? t('timeline.105', { cause: v.cause }) : null,v.error ? t('timeline.106', { error: v.error }) : null,t('timeline.107'),raw()],failure:v.active && v.format === 3};
   }
   if (exact(['action','stage','items','monitors','owned','ok','active','changed','width','height','expected','missing','recovery','stale']) &&
       [1,2,4].includes(v.stage) && ['owned','ok','active','changed','recovery','stale'].every(bit) && uint('items',2) && uint('monitors',2) &&
@@ -279,6 +282,26 @@ const refreshCeilingDetail = v => {
     : v.stage === 4 ? [t('timeline.234'), still]
     : [t('timeline.20', { stage: v.stage })];
 };
+// display-watch-v1 (hostAction 200 stage 262, apps/windows_host/src/display_call_watch.hpp): a call of Windows' display part that took
+// long: call | phase << 5 (2 = the stream was ending) | came back << 7 | ms << 8. Null for another record.
+const displayCallDetail = v => {
+  if (v?.action !== 200 || v.stage !== 262 || !Number.isInteger(v.error) || v.error <= 0) return null;
+  const call = v.error & 31, value = ((v.error >>> 8) / 1000).toFixed(1);
+  return [t(v.error & 128 ? 'timeline.270' : 'timeline.269', { value, call: hostDisplayCallText[call] ?? call }), (v.error >> 5 & 3) === 2 ? t('timeline.271') : null];
+};
+// layout-keep-v1 (hostAction 200 stage 260): the text for what became of the stream's layout, null for another record.
+const layoutKept = v => {
+  if (v?.action !== 200 || v.stage !== 260 || !Number.isInteger(v.error) || v.error <= 0) return null;
+  const back = [1, 2].includes(v.error & 15), beside = v.error >> 4 & 8;
+  return beside ? (back ? 'timeline.266' : 'timeline.267') : back ? 'timeline.264' : 'timeline.265';
+};
+// hostAction 303: what Windows noted, what that usually has to do with, and when it did. Whether Windows was started since
+// is absent when the report lies ahead of the desktop's clock.
+function liveReportDetail(v) {
+  const [noted, usually] = hostLiveReportCodes[v.win32] ?? [], code = '0x' + (v.win32 ?? 0).toString(16).toUpperCase(), kind = hostLiveReportKinds[v.cause];
+  return [noted ? `${hostLiveReportText[noted]} (${code})` : t('timeline.283', { code: kind ? `${code} (${kind})` : code }), usually ? hostLiveReportUsuallyText[usually] : null,
+    Number.isInteger(v.reportUtc) ? t(v.started === true ? 'timeline.280' : v.started === false ? 'timeline.281' : 'timeline.282', { date: date(v.reportUtc * 1000) }) : null];
+}
 const arrivalRateDetail = error => {
   const told = error & 0xff, paced = (error >>> 8) & 0xff;
   return [told < paced ? t('timeline.225', { told, paced }) : t('timeline.226', { paced }), t('timeline.227', { count: (error >>> 16) & 0xff, run: error >>> 24 })];
@@ -346,15 +369,16 @@ export function speakerMuteDetail(v) {
   return [what, hostSpeakerMuteCauseText[v.cause] ?? (v.cause ? valueText('cause', v.cause) : null), v.stage === 6 && v.items ? valueText('items', v.items) : null];
 }
 // A Console park (hostAction 215, labels.js hostConsoleParkText): the Host stopped its own virtual outputs so that the
-// Proxmox console shows Windows, and why no worker could do it instead.
+// Proxmox console shows Windows, and why no worker could do it instead. Stages 3 and 4: the same for a local PC whose stream
+// ended with the desktop locked or signed out, so that its own monitor shows the sign-in screen.
 export function consoleParkDetail(v) {
-  if (v.stage === 2) return [hostConsoleParkText[2]];
-  if (v.stage !== 1) return [t('timeline.20', { stage: v.stage })];
+  if (v.stage === 2 || v.stage === 4) return [hostConsoleParkText[v.stage]];
+  if (v.stage !== 1 && v.stage !== 3) return [t('timeline.20', { stage: v.stage })];
   const why = hostConsoleParkCauseText[v.cause] ?? (v.cause ? valueText('cause', v.cause) : null);
-  if (v.ok) return [hostConsoleParkText[1], why];
+  if (v.ok) return [hostConsoleParkText[v.stage], why];
   // Refused before the stop, or the stop itself failed (changed: it was tried).
   const refusal = v.error === 1 && v.changed ? t('timeline.173') : hostConsoleParkRefusalText[v.error] ?? (v.error ? valueText('error', v.error) : null);
-  return [t('timeline.174'), refusal, why];
+  return [t(v.stage === 3 ? 'timeline.277' : 'timeline.174'), refusal, why];
 }
 // Input counts and levels (hostAction 200 stage 246, labels.js hostInputKindText): never an input itself.
 export function inputRecordObservation(v) {
@@ -399,9 +423,11 @@ export function hostEntries(hostList) {
     const displayTrace = row.event === 'hostAction' && v.action === 280 ? displayOrThumbnail(v) : null;
     // Hosts 0.2.73-0.2.76 sent print records as 240 too; those carry `ok`.
     const print = v.action === 242 || (v.action === 240 && Object.hasOwn(v, 'ok'));
-    const action = row.event === 'hostAction' ? hostActions[print ? 242 : v.action] : null;
+    const action = row.event !== 'hostAction' ? null : v.action === 215 && v.stage > 2 ? t('timeline.278') : hostActions[print ? 242 : v.action];
     // A remote Host update names its state and reason instead of index numbers.
     const update = gpuObservation ? gpuObservation.detail : renderObservation ? renderGpuDetail(v) : encoderUsage ? encoderUsage.detail : v.action === 230 ? [hostUpdateStateText[hostUpdateEventStates[v.stage - 1]], hostUpdateCodeText[hostUpdateEventCodes[v.error]]]
+      // The spooler that did not answer (242 stage 35) did after all: `expected` seconds after it was asked.
+      : print && v.stage === 35 ? [v.ok === true ? t('timeline.276', { value: v.expected ?? 0 }) : hostPrintText[35]]
       : print ? [hostPrintText[v.stage] ?? t('timeline.20', { stage: v.stage }), v.error ? (v.stage === 30 ? hostPrintDefaultReasonText[v.error] : null) ?? valueText('error', v.error) : null, v.expected ? valueText('expected', v.expected) : null, v.cause ? t('timeline.200', { cause: v.cause }) : null]
       // Streaming drive sharing (hostAction 247): the stage, the reason and, for a failed mapping, the Windows error.
       : v.action === 250 ? usbHostDetail(v)
@@ -459,6 +485,8 @@ export function hostEntries(hostList) {
       : v.action === 284 ? cardGapDetail(v)
       // Windows stopped without shutting down (hostAction 286, apps/windows_host/src/windows_stop_record.hpp).
       : v.action === 286 ? windowsStopDetail([String(v.runSeconds ?? ''), v.cause === 1 && v.win32 ? 'bugcheck' : v.cause === 2 ? 'silent' : 'unknown', '0x' + (v.win32 ?? 0).toString(16).toUpperCase(), String(v.graphicsVendor ?? ''), '', String(v.graphicsDriver ?? '')])
+      // A report Windows wrote about itself while it went on running (hostAction 303, apps/windows_host/src/live_report.hpp).
+      : v.action === 303 ? liveReportDetail(v)
       // The highest frame rate the Host says its encoder takes (hostAction 279, apps/windows_host/src/refresh_ceiling.hpp).
       : v.action === 279 ? refreshCeilingDetail(v)
       // The desktop's own frame rate, as the encoder is told it.
@@ -470,6 +498,18 @@ export function hostEntries(hostList) {
       // apps/windows_host/src/stream_prepare_diagnostics.hpp).
       : v.action === 200 && (v.stage === 257 || v.stage === 258) ? [t(v.stage === 257 ? 'timeline.257' : 'timeline.258'), v.error ? valueText('error', v.error) : null]
       : v.action === 200 && v.stage === 259 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.259', { value: (v.error / 1000).toFixed(1) })]
+      // Windows had laid its displays out again under the stream (stage 260, apps/windows_host/src/layout_keep.hpp: result | place << 4 |
+      // asks << 8 | ms << 16; 8 in the place = only a monitor beside the stream), or under a change of the monitor count (212 stage 412: how often).
+      : layoutKept(v) ? [t(layoutKept(v), { value: ((v.error >>> 16) / 1000).toFixed(1) })]
+      : v.action === 212 && v.stage === 412 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.268', { value: v.error })]
+      : displayCallDetail(v) ? displayCallDetail(v)
+      // The capture's graphics device went (a driver reset or update) and the stream goes on with a new one; `error` is Windows' reason.
+      : v.action === 200 && v.stage === 263 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.279', { count: v.error })]
+      : v.action === 200 && v.stage === 261 && Number.isInteger(v.error) ? [t('timeline.274'), valueText('error', '0x' + (v.error >>> 0).toString(16))]
+      // Putting the displays back had no answer at all (214 stage 0): `cause` 1 the helper process never reached the service, 2 it did.
+      : v.action === 214 && v.ok === false && !v.stage && [1, 2].includes(v.cause) ? [t(v.cause === 1 ? 'timeline.272' : 'timeline.273')]
+      // One that had an answer keeps its own fields; the displays that came during the stream and are on again are told in words.
+      : v.action === 214 && Number.isInteger(v.items) ? [...(v.items ? [t('timeline.275', { count: v.items })] : []), ...Object.entries(v).filter(([key]) => key !== 'action' && key !== 'items').map(([key, value]) => valueText(key, value))]
       // The desktop at the Host's start (302, apps/windows_host/src/worker_desktop_wait.hpp), and who waited for the Host's own look (220).
       : v.action === 302 && Number.isInteger(v.stale) ? [t(v.ok ? 'timeline.260' : 'timeline.261', { value: (v.stale / 1000).toFixed(1) })]
       : v.action === 220 && (v.stage === 6 || v.stage === 7) && Number.isInteger(v.stale) ? [t(v.stage === 6 ? 'timeline.262' : 'timeline.263', { value: (v.stale / 1000).toFixed(1) })]
@@ -477,7 +517,9 @@ export function hostEntries(hostList) {
       : displayTrace ? displayTrace.detail : null;
     // 282 waits and skips are recorded ok:false; only an unorderly re-arm or a re-arm that cannot happen is a problem.
     // 302: a desktop that does not show yet is no problem either.
-    const rearmFailure = row.event === 'hostAction' && v.action === 302 ? false : row.event === 'hostAction' && v.action === 282 ? (v.stage === 2 ? v.ok === false : v.stage === 3 && [2, 3, 7].includes(v.error)) : null;
+    // 200 stage 260: a monitor left on beside the stream takes nothing from it.
+    // 303: a report of long ago, which a Host tells once after its update, is no failure of today.
+    const rearmFailure = row.event === 'hostAction' && (v.action === 302 || layoutKept(v) === 'timeline.267' || v.action === 303 && v.reportAgeSeconds > 86400) ? false : row.event === 'hostAction' && v.action === 282 ? (v.stage === 2 ? v.ok === false : v.stage === 3 && [2, 3, 7].includes(v.error)) : null;
     const rawDiagnostic = (gpuObservation ?? displayTrace)?.detail.find(value => typeof value === 'string' && value.startsWith(t('timeline.91')));
     const detail = update ? update.filter(value => value && value !== rawDiagnostic) : Object.entries(row.values ?? {}).filter(([key]) => !(action && key === 'action')).map(([key, value]) => valueText(key, value));
     out.push({ key: `host:${host.desktopId}:${index}:${row.time}`, time: Date.parse(row.time), source: 'host', event: row.event, title: gpuObservation?.title ?? displayTrace?.title ?? encoderUsage?.title ?? (action ? t('timeline.206', { action }) : own(hostEvents, row.event) ?? row.event), detail, ...(rawDiagnostic ? {rawDiagnostic} : {}), failure: gpuObservation ? gpuObservation.failure : displayTrace ? displayTrace.failure : rearmFailure !== null ? rearmFailure : !renderObservation && row.values?.ok === false, desktopId: host.desktopId, account: null, version: row.version ?? host.diagnostics.version });

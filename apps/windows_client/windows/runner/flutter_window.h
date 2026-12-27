@@ -132,6 +132,8 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   // Its user is leaving the desktop: open until the connection is cleaned up,
   // and no place to go to any more.
   bool session_leaving_ = false;
+  // Its connection is over, and only the user starts it again.
+  bool session_over_ = false;
   // The one of [key], or null.
   FlutterWindow* OpenSessionWindow(const std::string& key) const;
   // Open, and its user is not leaving it.

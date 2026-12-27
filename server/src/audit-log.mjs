@@ -2,7 +2,7 @@
 
 // What the console calls a failure: admin/js/labels.js auditFailures, and the two events whose subject decides it
 // (admin/js/timeline.js auditEntry). test/admin-audit-log.test.mjs compares both sides.
-const failures = ['mfa_failed', 'mfa_locked', 'backup_reauthentication_failed', 'backup_restore_failed', 'backup_restore_access_failed', 'login_failed', 'power_failed', 'power_no_graphics', 'pc_power_refused',
+const failures = ['mfa_failed', 'mfa_locked', 'backup_reauthentication_failed', 'backup_restore_failed', 'backup_restore_access_failed', 'login_failed', 'power_failed', 'power_no_graphics', 'pc_power_refused', 'pc_power_timeout',
   'pc_wake_failed', 'pc_awake_failed', 'pc_wake_timeout', 'host_update_failed', 'host_update_rejected', 'host_auto_update_stopped', 'server_auto_update_stopped', 'host_update_unknown', 'host_update_expired',
   'host_request_rejected', 'host_channel_closed', 'windows_stopped', 'host_machine_changed', 'session_resume_expired', 'stream_console_identity_refused'];
 const failed = `(event IN (${failures.map(event => `'${event}'`).join(',')}) OR (event='display_completed' AND subject NOT LIKE '%:succeeded')

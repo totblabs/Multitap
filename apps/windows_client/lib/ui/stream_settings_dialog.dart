@@ -65,6 +65,7 @@ class StreamSettingsBody extends StatefulWidget {
     rate: initial.rateChoice,
     mbps: _manualMbps(machine, initial),
     auto: initial.automaticBitrate,
+    cap: initial.bitrateCap,
   );
 
   static int _maxMbps(DesktopMachine machine) =>
@@ -78,6 +79,7 @@ class StreamSettingsBody extends StatefulWidget {
     required int rate,
     required int mbps,
     required bool auto,
+    required int cap,
   }) => StreamOptions(
     // This is a codec safety ceiling. Actual Windows output size follows the
     // active viewport through the authenticated resize protocol.
@@ -93,13 +95,16 @@ class StreamSettingsBody extends StatefulWidget {
     audio: true,
     monitor: base.monitor,
     bitrateMode: auto ? StreamBitrateMode.auto : StreamBitrateMode.fixed,
+    bitrateCap: auto ? cap : 0,
   );
 
   /// Whether [a] and [b] ask for the same stream (the user-facing choices).
   static bool sameChoices(StreamOptions a, StreamOptions b) =>
       a.rateChoice == b.rateChoice &&
       a.bitrateMode == b.bitrateMode &&
-      (a.automaticBitrate || a.bitrate == b.bitrate);
+      (a.automaticBitrate
+          ? a.bitrateCap == b.bitrateCap
+          : a.bitrate == b.bitrate);
 
   @override
   State<StreamSettingsBody> createState() => _StreamSettingsBodyState();
@@ -169,12 +174,16 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
   // host support it; elsewhere the preference stays and the manual slider
   // keeps the released 4-20 Mbps.
   late bool _auto = widget.initialOptions.automaticBitrate;
+  // The most a mode lets the automatic rate reach (절약), 0 for all that the
+  // desktop takes.
+  late int _cap = widget.initialOptions.bitrateCap;
   bool get _adaptive => widget.machine.maxBitrate != null;
   int get _maxMbps => StreamSettingsBody._maxMbps(widget.machine);
   bool get _showAuto => _auto && _adaptive;
-  // Automatic preference on a released desktop: the request becomes 20 Mbps.
+  // The number this desktop is asked for: the most of an automatic rate, else
+  // the fixed one, which an automatic choice is on a released desktop.
   int get _shownMbps =>
-      _auto ? StreamOptions.legacyMaximumBitrate ~/ 1000000 : _mbps;
+      _request.negotiated(widget.machine.maxBitrate).bitrate ~/ 1000000;
 
   StreamOptions get _request => StreamSettingsBody._request(
     widget.machine,
@@ -182,6 +191,7 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
     rate: _rate,
     mbps: _mbps,
     auto: _auto,
+    cap: _cap,
   );
 
   void _update(VoidCallback change) {
@@ -203,7 +213,9 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
   void _choose(StreamPreset preset) => _update(() {
     _rate = preset.options.rateChoice;
     _auto = preset.options.automaticBitrate;
-    if (!_auto) _mbps = preset.options.bitrate ~/ 1000000;
+    _cap = preset.options.bitrateCap;
+    // 직접 설정 then starts at the mode's number.
+    if (_cap > 0) _mbps = preset.options.bitrate ~/ 1000000;
   });
 
   @override
@@ -266,7 +278,7 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
         ),
         const SizedBox(height: 12),
         KeepAllText(
-          '$_rateText · ${_showAuto ? l10n.autoBitrateMaxMbps(_maxMbps) : '$_shownMbps Mbps'}',
+          '$_rateText · ${_showAuto ? l10n.autoBitrateMaxMbps(_shownMbps) : '$_shownMbps Mbps'}',
           key: const Key('stream-current-summary'),
           style: uiText(size: 13, color: p.muted),
         ),
@@ -363,8 +375,11 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
                 ButtonSegment(value: false, label: KeepAllText(l10n.manual2)),
               ],
               selected: {_auto},
-              onSelectionChanged: (values) =>
-                  _update(() => _auto = values.single),
+              // Pressed here, 자동 is the whole automatic rate again.
+              onSelectionChanged: (values) => _update(() {
+                _auto = values.single;
+                _cap = 0;
+              }),
             ),
           ],
           if (_showAuto)
@@ -372,7 +387,7 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
               key: const Key('stream-bitrate-auto-note'),
               padding: const EdgeInsets.fromLTRB(2, 8, 2, 4),
               child: KeepAllText(
-                l10n.adjustsBitrateConnectionMaxMbps(_maxMbps),
+                l10n.adjustsBitrateConnectionMaxMbps(_shownMbps),
                 style: uiText(size: 12, height: 1.45, color: p.muted),
               ),
             )

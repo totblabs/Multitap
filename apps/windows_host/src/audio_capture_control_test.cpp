@@ -6,11 +6,14 @@
 // render endpoint, the real Loopback for a moment (read only: nothing is
 // played, no setting changes) to see it start, record and stop: once the
 // endpoint's loopback, once the process-loopback capture a streamed physical
-// PC uses, with the rule for when an open asks for it.
+// PC uses, with the rule for when an open asks for it. A device that comes
+// after the stream's start, goes and comes back is the real Loopback over
+// substituted devices (sound_device_fixture.hpp).
 #include "support.hpp"
 #include "audio_capture_control.hpp"
 #include "stream_prepare_diagnostics.hpp"
 #include "media.hpp"
+#include "sound_device_fixture.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -90,6 +94,15 @@ void restart() {
   AudioCaptureRestart j; Time at{}; uint32_t written = 0;
   for (int n = 0; n < 3600; ++n, at += 1s) if (j.record(at)) ++written;  // an hour, one event a second
   require(written == AudioCaptureRestart::burst + 59, "journal limiter: " + std::to_string(written));
+  ++checks;
+  // A desktop without a sound device: the owner's row of the first open is the only one, however long it is asked. Another failure is
+  // another row, and so are the attempt and the failure after a capture that opened.
+  const uint32_t absent = audioCaptureFailed(AudioCaptureStep::endpoint, int32_t(0x80070490u)), refused = audioCaptureFailed(AudioCaptureStep::initialize, int32_t(0x8889000Au));
+  AudioCaptureUnopened unopened(absent);
+  for (int n = 0; n < 10000; ++n) require(!unopened.attempt() && !unopened.failed(absent), "a desktop without a sound device filled the journal");
+  require(unopened.failed(refused) && !unopened.failed(refused) && !unopened.attempt() && unopened.failed(absent), "a capture that fails in another way is heard");
+  unopened.opened(); require(unopened.attempt() && unopened.failed(absent) && !unopened.attempt(), "a capture that had opened starts over");
+  require(AudioCaptureUnopened(0).attempt(), "a stream whose capture opened hears of its first attempt");
   ++checks;
 }
 
@@ -173,6 +186,45 @@ void ptsClock() {
   gap.advance(480);
   require(gap.stamp(100000, false) == 100000 && gap.restarts() == 4, "a measurement far behind restarts the stamps");
   gap.reset(); require(gap.stamp(777, false) == 777, "reset");
+  ++checks;
+}
+
+// A stream that begins while Windows has no sound device: a desktop that has just started, or a PC whose only speakers are in the
+// monitor the stream switched off. The capture keeps looking and opens the device that comes, whether Windows says so or not. A desktop
+// that never gets one is asked for the whole stream, and the journal hears of it once.
+void laterDevice() {
+  struct Apartment { HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED); ~Apartment() { if (SUCCEEDED(com)) CoUninitialize(); } } apartment;
+  soundfixture::Devices sound; auto& windows = *sound.state;
+  Loopback loopback;
+  const auto absent = audioCaptureFailed(AudioCaptureStep::endpoint, HRESULT_FROM_WIN32(ERROR_NOT_FOUND)), started = audioCaptureStarted(48000, 2, true, AudioCaptureSample::float32);
+  require(!loopback.available() && loopback.failureRecord() == absent, "without a device the open says why");
+  std::atomic<bool> stop{false}, ended{false}; std::atomic<size_t> packets{0}; std::mutex mutex; std::vector<uint32_t> seen;
+  std::thread runner([&] {
+    Apartment own;
+    loopback.run(stop, Clock::now(), [&](std::vector<uint8_t> bytes) { if (bytes.size() == 12 + 480 * 4 && bytes[0] == 2) ++packets; }, nullptr, nullptr, [&](uint32_t value) { std::lock_guard lock(mutex); seen.push_back(value); });
+    ended = true;
+  });
+  struct Join { std::atomic<bool>& stop; std::thread& runner; ~Join() { stop = true; if (runner.joinable()) runner.join(); } } join{stop, runner};
+  const auto until = [&](auto done) { for (const auto limit = Clock::now() + 10s; Clock::now() < limit; std::this_thread::sleep_for(5ms)) if (done()) return true; return false; };
+  // What the journal has heard since the last look.
+  const auto journal = [&] { std::lock_guard lock(mutex); return std::exchange(seen, {}); };
+  const auto asked = windows.asked.load();
+  require(until([&] { return ended || windows.asked >= asked + 4; }) && !ended, "a stream that began without a sound device has no sound for good: its capture gave up");
+  require(journal().empty() && !packets, "every attempt of a desktop without a sound device went to the journal");
+  windows.device = true; sound.changed();
+  require(until([&] { return packets >= 5; }) && journal() == std::vector<uint32_t>{audioCaptureDeviceChanged(false), started}, "the device that came was not opened");
+  ++checks;
+  // It goes: that, the first attempt and its failure are heard, the attempts after it are not.
+  windows.device = false; const auto before = windows.asked.load();
+  require(until([&] { return windows.asked >= before + 4; }), "the capture gave up on a device that went");
+  const auto rows = journal();
+  require(rows.size() == 3 && uint32_t(audioCaptureJournal(rows[0]).error) == uint32_t(AUDCLNT_E_DEVICE_INVALIDATED) && audioCaptureJournal(rows[1]).stage == uint32_t(AudioCaptureEvent::restarting) && rows[2] == absent,
+          "the journal of a device that went: " + std::to_string(rows.size()));
+  // It comes back and Windows says nothing: the next attempt finds it.
+  const size_t sent = packets; windows.device = true;
+  require(until([&] { return packets >= sent + 5; }) && journal() == std::vector<uint32_t>{started}, "a device that came back unannounced was not opened");
+  const auto stopped = Clock::now(); stop = true; runner.join();
+  require(Clock::now() - stopped < 200ms, "the capture stops promptly");
   ++checks;
 }
 
@@ -292,7 +344,7 @@ void liveProcess() {
 
 int main() {
   try {
-    records(); restart(); cadence(); ptsClock(); processRules(); live(); liveProcess();
+    records(); restart(); cadence(); ptsClock(); processRules(); laterDevice(); live(); liveProcess();
     std::cout << "{\"kind\":\"audio-capture-control\",\"passed\":" << checks << "}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "audio capture control check failed: " << error.what() << "\n"; return 1; }

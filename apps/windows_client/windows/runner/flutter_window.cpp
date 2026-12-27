@@ -754,6 +754,16 @@ void FlutterWindow::ConfigureSessionWindows() {
       RequestSessionWindowsClose(*reason, false);
       return;
     }
+    if (call.method_name() == "front") {
+      // Connecting to a desktop whose window is open and connected is no new
+      // connection: the window comes forward. Any other is the launcher's.
+      const auto* key = CredentialArgument(*args, "key");
+      auto* const open = key ? OpenSessionWindow(*key) : nullptr;
+      const bool stands = open && open->SwitchTarget() && !open->session_over_ &&
+          open->authentication_owner_ == authentication_owner_ && CheckAuthenticationDeadline();
+      if (stands) LeadTo(open);
+      result->Success(V(stands)); return;
+    }
     if (call.method_name() == "prepare") {
       const auto* key = CredentialArgument(*args, "key");
       const auto* title = CredentialArgument(*args, "title");
@@ -1739,6 +1749,12 @@ bool FlutterWindow::OnCreate() {
       if (!leaving) { result->Error("invalid_arguments", "Expected whether this window closes."); return; }
       session_leaving_ = *leaving;
       if (session_owner_) session_owner_->TellNextDesktops();
+      result->Success(); return;
+    }
+    if (call.method_name() == "over") {
+      const auto* over = std::get_if<bool>(call.arguments());
+      if (!over) { result->Error("invalid_arguments", "Expected whether this window's connection is over."); return; }
+      session_over_ = *over;
       result->Success(); return;
     }
     if (call.method_name() == "nextDesktop") {

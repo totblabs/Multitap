@@ -20,8 +20,9 @@
 
 namespace host::drive {
 struct Entry { std::string name; bool dir = false; uint64_t size = 0; int64_t modified = 0, created = 0; bool readOnly = false, hasSpace = false; uint64_t free = 0, total = 0; };
-// setsize and flush exist only on a session that negotiated driveFs (WinFsp backend); WebDAV never uses them.
-enum class Op { stat, list, read, write, create, rename, remove, touch, setsize, flush };
+// setsize and flush exist only on a session that negotiated driveFs (WinFsp backend); WebDAV never uses them. So does deletable (would
+// the PC delete this now? nothing is changed), and only with an app that answers it (drive.ready).
+enum class Op { stat, list, read, write, create, rename, remove, touch, setsize, flush, deletable };
 struct Call { Op op = Op::stat; std::string share, path, to; uint64_t offset = 0, size = 0; uint32_t length = 0, cursor = 0; bool dir = false, truncate = false, replace = false; int64_t modified = 0; std::vector<uint8_t> data; };
 struct Result { std::string error; Entry entry; std::vector<Entry> entries; std::optional<uint32_t> next; std::vector<uint8_t> data; bool ok() const { return error.empty(); } };
 inline std::future<Result> readyResult(std::string error) { std::promise<Result> promise; Result result; result.error = std::move(error); promise.set_value(std::move(result)); return promise.get_future(); }

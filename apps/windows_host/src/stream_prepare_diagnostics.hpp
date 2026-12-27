@@ -2,6 +2,8 @@
 #include <string_view>
 #include "support.hpp"
 #include "audio_capture_control.hpp"
+#include "display_call_watch.hpp"
+#include "layout_keep.hpp"
 #include "speaker_mute.hpp"
 namespace host {
 struct StreamViewportDiagnostic {uint32_t nativeStage=0,nativeError=0,profileStage=0,nativeReason=0;bool consoleReturned=false;};
@@ -54,6 +56,14 @@ inline bool streamObservationOk(uint32_t stage,uint32_t error)noexcept{
   // the commands behind it waited. An observation; the stream goes on.
   if(stage==slowCommandStage)return true;
   if(stage==trackSettledStage)return true;
+  // 60: Windows laid its displays out again under the stream, and the stream's layout was asked for (layout_keep.hpp). An
+  // observation where it was put back or right already; a refused or failed one is a failure, whatever the stream does then.
+  if(stage==layoutKeepRecordStage)return layoutKeepRecordOk(error);
+  // 63: a monitor was switched on during the stream (layout_keep.hpp): an observation.
+  if(stage==displayArrivedStage)return true;
+  // 62: a call of Windows' display part that takes long (display_call_watch.hpp): a failure while it stands, an observation once it
+  // came back.
+  if(stage==displayCallStage)return displayCallCameBack(error);
   // 47: the stream's sound capture (audio_capture_control.hpp): started, restarting and a changed default
   // device are observations; a failed capture is a failure, which the capture itself answers by opening again.
   if(stage==audioCaptureRecordStage)return audioCaptureRecordOk(error);

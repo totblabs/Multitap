@@ -169,24 +169,26 @@ test('A short actual session expires without a mocked clock', async t => {
 });
 
 test('Renewal slides the same token forward, within an absolute maximum lifetime', async t => {
+  // The clock is moved by the test: on a slow machine a sign-in this short was over before its renewal was asked for.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await fixture(t, { sessionTtlMs: 400, sessionMaxLifetimeMs: 700 });
   const login = await f.login(); const token = login.body.sessionToken;
-  const first = Date.parse(login.body.expiresAt);
-  await new Promise(resolve => setTimeout(resolve, 250));
+  const created = f.store.db.prepare('SELECT created_at FROM sessions').get().created_at;
+  assert.equal(Date.parse(login.body.expiresAt), created + 400);
+  t.mock.timers.tick(250);
   const renewed = await f.call('/api/v1/auth/renew', { token, method: 'POST' });
   assert.equal(renewed.status, 200); assert.equal(renewed.headers.get('cache-control'), 'no-store');
-  assert.ok(Date.parse(renewed.body.expiresAt) > first);
+  assert.equal(Date.parse(renewed.body.expiresAt), created + 650);
   // How long is left, for a PC whose clock is off.
   for (const body of [login.body, renewed.body]) assert.ok(body.expiresInMs > 0 && body.expiresInMs <= 400, String(body.expiresInMs));
   assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM sessions').get().n, 1, 'renewal rotates nothing');
-  await new Promise(resolve => setTimeout(resolve, 250)); // past the original expiry
+  t.mock.timers.tick(250); // past the original expiry
   assert.equal((await f.call('/api/v1/auth/me', { token })).status, 200);
-  const created = f.store.db.prepare('SELECT created_at FROM sessions').get().created_at;
-  assert.ok(Date.parse(renewed.body.expiresAt) <= created + 700, 'never past the absolute maximum');
-  await new Promise(resolve => setTimeout(resolve, 150));
+  t.mock.timers.tick(100);
   const capped = await f.call('/api/v1/auth/renew', { token, method: 'POST' });
-  if (capped.status === 200) assert.ok(Date.parse(capped.body.expiresAt) <= created + 700);
-  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(capped.status, 200);
+  assert.equal(Date.parse(capped.body.expiresAt), created + 700, 'never past the absolute maximum');
+  t.mock.timers.tick(100);
   const gone = await f.call('/api/v1/auth/renew', { token, method: 'POST' });
   assert.equal(gone.status, 401); assert.equal(gone.body.error.code, 'session_expired');
 });

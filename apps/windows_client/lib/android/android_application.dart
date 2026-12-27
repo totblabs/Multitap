@@ -10,6 +10,10 @@ abstract final class AndroidApplication {
   /// The native activity sends only input class, never key text or device IDs.
   static bool hardwareNavigation = false;
 
+  /// A touchpad moves Android's pointer now, not a mouse. Its events come as a
+  /// mouse's either way (AndroidTouchpad.kt).
+  static bool touchpad = false;
+
   /// Visibility, independent of the keyboard's occluding height (TV overlay IME).
   static final imeVisible = ValueNotifier<bool>(false);
   static final imeInsetVisible = ValueNotifier<bool>(false);

@@ -208,6 +208,11 @@ class PrintSession extends ChangeNotifier {
   /// Documents waiting for the person, here or for the next channel.
   int get waiting => pending.length + _carried.length;
 
+  /// Documents the end of the connection would delete unprinted: what waits,
+  /// and the one still on its way (or to come again after a lost channel).
+  int get unprinted =>
+      waiting + (_opening || receiving || _awaited != null ? 1 : 0);
+
   /// The document arriving now (for a progress line), or null.
   String? get receivingTitle => _receiving?.title;
   int get receivedBytes => _receiving?.received ?? 0;

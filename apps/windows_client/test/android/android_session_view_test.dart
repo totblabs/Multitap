@@ -1000,7 +1000,7 @@ void main() {
           await pad.panZoomStart(at);
           await pad.panZoomUpdate(at, pan: const Offset(-48, 1));
           await pad.panZoomEnd();
-          await scroll(const Offset(-40, .05));
+          await scroll(const Offset(-64, .05));
           await scroll(Offset.zero);
           expect(
             wheels().map((e) => e['delta']),
@@ -1021,6 +1021,42 @@ void main() {
     );
   }
 
+  testWidgets('A mouse wheel on Android scrolls by whole notches', (
+    tester,
+  ) async {
+    // 306 dpi: Android scrolls 122 whole pixels there for one notch.
+    const notch = 122 / 1.9125;
+    final h = await _open(
+      tester,
+      physical: const Size(2400, 1500),
+      devicePixelRatio: 1.9125,
+      density: const AndroidScreenDensity(
+        xdpi: 306,
+        ydpi: 306,
+        width: 2400,
+        height: 1500,
+        wheel: Offset(notch, notch),
+      ),
+    );
+    try {
+      for (var n = 0; n < 4; n++) {
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            position: tester.getCenter(_penPicture),
+            scrollDelta: const Offset(0, notch),
+            timeStamp: Duration(milliseconds: n * 20),
+          ),
+        );
+      }
+      expect(
+        h.inputs.where((e) => e['event'] == 'wheel').map((e) => e['delta']),
+        [-120, -120, -120, -120],
+      );
+    } finally {
+      await _close(tester);
+    }
+  });
+
   testWidgets(
     'Tablet trackpad fractional wheel movement, right tap and drag stay separate',
     (tester) async {
@@ -1032,7 +1068,7 @@ void main() {
       );
       try {
         final at = tester.getCenter(_penPicture);
-        for (var n = 0; n < 40; n++) {
+        for (var n = 0; n < 64; n++) {
           await tester.sendEventToBinding(
             PointerScrollEvent(
               position: at,
@@ -3853,6 +3889,36 @@ void main() {
     await _close(tester);
   });
 
+  testWidgets('a desktop whose capture or encoder ends is connected again, '
+      'once', (tester) async {
+    final h = await _open(tester);
+    void fail(String reason) => h.socket.incoming.add(
+      jsonEncode({
+        'type': 'stream.unavailable',
+        'sessionId': h.session.connection.sessionId,
+        'reason': reason,
+      }),
+    );
+    fail('capture_failed');
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(h.requested, hasLength(2), reason: 'connected again by itself');
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    await _frame(tester, h);
+    // It ends again right away: not a third time without being asked.
+    final second = h.session;
+    expect(second.hasPresentedFrame, isTrue);
+    fail('encoder_failed');
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(second.diagnosticCode, 'encoder_failed');
+    expect(second.canAutomaticallyReconnect, isTrue);
+    await tester.pump(const Duration(seconds: 40));
+    expect(h.requested, hasLength(2));
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    await _close(tester);
+  });
+
   testWidgets('initial WS failures other than maintenance are not retried', (
     tester,
   ) async {
@@ -6432,6 +6498,770 @@ void main() {
     await _close(tester);
   });
 
+  // Ctrl, Alt and Shift of the key row on the picture: down with what is done
+  // there, as those of a keyboard, and up after it.
+  group('Key row on the picture', () {
+    /// Keys, text, buttons, touch contacts and wheel steps in the order the
+    /// desktop gets them. The steps of a scroll count as one W.
+    List<String> actions(_Harness h) {
+      final list = <String>[];
+      for (final m in h.inputs) {
+        final way = m['down'] == true ? '↓' : '↑';
+        final what = switch (m['event']) {
+          'button' =>
+            '${const {'left': 'L', 'right': 'R'}[m['button']] ?? m['button']}$way',
+          'key' => '${(m['vk'] as int).toRadixString(16)}$way',
+          'text' => '«${m['text']}»',
+          'wheel' => 'W',
+          'touch' => [
+            for (final contact in m['contacts'] as List)
+              if ((contact as Map)['phase'] != 'move') 'T ${contact['phase']}',
+          ].join(','),
+          _ => '',
+        };
+        if (what.isEmpty || what == 'W' && list.lastOrNull == 'W') continue;
+        list.add(what);
+      }
+      return list;
+    }
+
+    AndroidKeyRow row(WidgetTester tester) =>
+        tester.widget<AndroidKeyRow>(find.byType(AndroidKeyRow));
+    Finder key(String id) => find.byKey(Key('android-key-$id'));
+    const at = Offset(180, 400);
+
+    Future<_Harness> open(
+      WidgetTester tester, {
+      bool touchInput = false,
+      _CaptureReplies? captureReplies,
+      AndroidTouchMode touch = AndroidTouchMode.trackpad,
+    }) async {
+      final h = await _open(
+        tester,
+        textInput: true,
+        touchInput: touchInput,
+        horizontalWheel: true,
+        captureReplies: captureReplies,
+        settings: AndroidSessionSettings(helpSeen: true, touch: touch),
+      );
+      await openKeyboard(tester);
+      expect(h.session.captured, isTrue);
+      return h;
+    }
+
+    Future<void> press(WidgetTester tester, String id) async {
+      await tester.tap(key(id));
+      await tester.pump();
+    }
+
+    Future<void> lock(WidgetTester tester, String id) async {
+      await tester.longPress(key(id));
+      await tester.pump();
+    }
+
+    /// A tap whose click no second tap can hold back any more.
+    Future<void> tap(WidgetTester tester) async {
+      await tester.tapAt(at);
+      await tester.pump(const Duration(milliseconds: 400));
+    }
+
+    /// Two fingers up the picture; at rest before they lift, so nothing
+    /// glides on.
+    Future<List<TestGesture>> scroll(WidgetTester tester) async {
+      final fingers = [
+        await tester.startGesture(at - const Offset(40, 0), pointer: 801),
+        await tester.startGesture(at + const Offset(40, 0), pointer: 802),
+      ];
+      for (var step = 0; step < 6; step++) {
+        for (final finger in fingers) {
+          await finger.moveBy(const Offset(0, -12));
+        }
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      return fingers;
+    }
+
+    testWidgets('a locked Ctrl goes with every tap until it is let go', (
+      tester,
+    ) async {
+      final h = await open(tester);
+      await lock(tester, 'ctrl');
+      expect(actions(h), isEmpty, reason: 'nothing is pressed by itself');
+      for (var n = 1; n <= 3; n++) {
+        await tap(tester);
+        expect(actions(h), [
+          for (var i = 0; i < n; i++) ...['a2↓', 'L↓', 'L↑', 'a2↑'],
+        ]);
+        expect(row(tester).locked, {AndroidModifier.ctrl});
+      }
+      // A long press is its right click.
+      h.socket.sent.clear();
+      await tester.longPressAt(at);
+      await tester.pump();
+      expect(actions(h), ['a2↓', 'R↓', 'R↑', 'a2↑']);
+      h.socket.sent.clear();
+      await press(tester, 'ctrl');
+      expect(row(tester).locked, isEmpty);
+      await tap(tester);
+      expect(actions(h), ['L↓', 'L↑']);
+      await _close(tester);
+    });
+
+    testWidgets('a Shift pressed once goes with the next tap alone, or with '
+        'both of a double tap', (tester) async {
+      final h = await open(tester);
+      await press(tester, 'shift');
+      await tester.tapAt(at);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(row(tester).latched, {AndroidModifier.shift});
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(actions(h), ['a0↓', 'L↓', 'L↑', 'a0↑']);
+      expect(row(tester).latched, isEmpty);
+      await tap(tester);
+      expect(actions(h).skip(4), ['L↓', 'L↑']);
+      h.socket.sent.clear();
+      await press(tester, 'shift');
+      await tester.tapAt(at);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tapAt(at);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(actions(h), ['a0↓', 'L↓', 'L↑', 'L↓', 'L↑', 'a0↑']);
+      expect(row(tester).latched, isEmpty);
+      await _close(tester);
+    });
+
+    testWidgets('it stays down and lit through a drag, also when a key is '
+        'typed meanwhile', (tester) async {
+      final h = await open(tester);
+      for (final locked in [false, true]) {
+        h.socket.sent.clear();
+        locked ? await lock(tester, 'ctrl') : await press(tester, 'ctrl');
+        await tester.tapAt(at);
+        await tester.pump(const Duration(milliseconds: 100));
+        final drag = await tester.startGesture(at);
+        await drag.moveBy(const Offset(40, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(actions(h), ['a2↓', 'L↓']);
+        expect(
+          locked ? row(tester).locked : row(tester).latched,
+          {AndroidModifier.ctrl},
+        );
+        await press(tester, 'escape');
+        expect(actions(h), ['a2↓', 'L↓', '1b↓', '1b↑']);
+        await drag.moveBy(const Offset(40, 0));
+        await drag.up();
+        await tester.pump();
+        expect(actions(h), ['a2↓', 'L↓', '1b↓', '1b↑', 'L↑', 'a2↑']);
+        expect(row(tester).latched, isEmpty);
+      }
+      expect(row(tester).locked, {AndroidModifier.ctrl});
+      await _close(tester);
+    });
+
+    testWidgets('a two-finger scroll has it from the first step to the last, '
+        'and the next one not', (tester) async {
+      final h = await open(tester);
+      await press(tester, 'ctrl');
+      final fingers = await scroll(tester);
+      expect(actions(h), ['a2↓', 'W']);
+      // Fingers resting on the glass are still in it.
+      await tester.pump(const Duration(seconds: 1));
+      expect(row(tester).latched, {AndroidModifier.ctrl});
+      for (final finger in fingers) {
+        await finger.moveBy(const Offset(0, 40));
+      }
+      for (final finger in fingers) {
+        await finger.up();
+      }
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(actions(h), ['a2↓', 'W', 'a2↑']);
+      expect(row(tester).latched, isEmpty);
+      h.socket.sent.clear();
+      for (final finger in await scroll(tester)) {
+        await finger.up();
+      }
+      await tester.pump(const Duration(seconds: 1));
+      expect(actions(h), ['W']);
+      await _close(tester);
+    });
+
+    testWidgets('a flick has it until the page stands still; one pressed '
+        'while it glides is for what comes next', (tester) async {
+      final h = await open(tester);
+      int steps() => h.inputs.where((m) => m['event'] == 'wheel').length;
+      Duration ms(int value) => Duration(milliseconds: value);
+      Future<void> flick() async {
+        final fingers = [
+          await tester.createGesture(pointer: 803),
+          await tester.createGesture(pointer: 804),
+        ];
+        await fingers[0].down(at - const Offset(40, 0), timeStamp: ms(10));
+        await fingers[1].down(at + const Offset(40, 0), timeStamp: ms(11));
+        for (var step = 1; step <= 5; step++) {
+          for (final finger in fingers) {
+            await finger.moveBy(
+              const Offset(0, -20),
+              timeStamp: ms(10 + step * 16),
+            );
+          }
+          await tester.pump(ms(16));
+        }
+        for (final finger in fingers) {
+          await finger.up(timeStamp: ms(100));
+        }
+        await tester.pump();
+      }
+
+      await press(tester, 'ctrl');
+      await flick();
+      final lifted = steps();
+      expect(actions(h), ['a2↓', 'W']);
+      for (var frame = 0; frame < 20; frame++) {
+        await tester.pump(ms(16));
+      }
+      expect(steps(), greaterThan(lifted), reason: 'the page glides on');
+      expect(actions(h), ['a2↓', 'W']);
+      await tester.pump(const Duration(seconds: 3));
+      expect(actions(h), ['a2↓', 'W', 'a2↑']);
+      expect(row(tester).latched, isEmpty);
+
+      h.socket.sent.clear();
+      await flick();
+      await press(tester, 'ctrl');
+      final pressed = steps();
+      await tester.pump(const Duration(seconds: 3));
+      expect(steps(), pressed, reason: 'the page stopped under the key');
+      await tap(tester);
+      expect(actions(h), ['W', 'a2↓', 'L↓', 'L↑', 'a2↑']);
+      await _close(tester);
+    });
+
+    testWidgets('a mouse and its wheel have it', (tester) async {
+      final h = await open(tester);
+      await lock(tester, 'ctrl');
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.down(at);
+      await mouse.moveBy(const Offset(40, 0));
+      await mouse.up();
+      await tester.pump();
+      expect(actions(h), ['a2↓', 'L↓', 'L↑', 'a2↑']);
+      h.socket.sent.clear();
+      Future<void> notch() => tester.sendEventToBinding(
+        const PointerScrollEvent(position: at, scrollDelta: Offset(0, 64)),
+      );
+      for (var n = 0; n < 3; n++) {
+        await notch();
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+      expect(actions(h), ['a2↓', 'W']);
+      // A click right after the wheel, and a wheel that is not turned on.
+      await mouse.down(at);
+      await mouse.up();
+      expect(actions(h), [
+        'a2↓', 'W', 'a2↑', //
+        'a2↓', 'L↓', 'L↑', 'a2↑',
+      ]);
+      h.socket.sent.clear();
+      await press(tester, 'ctrl');
+      await press(tester, 'shift');
+      await notch();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(actions(h), ['a0↓', 'W', 'a0↑']);
+      await notch();
+      expect(actions(h), ['a0↓', 'W', 'a0↑', 'W']);
+      await _close(tester);
+    });
+
+    testWidgets('a pen stroke and the pen button have it', (tester) async {
+      final h = await open(tester);
+      await _penSignal(tester, const {
+        'type': 'ready',
+        'protocol': 'pen-signals-v1',
+      });
+      await press(tester, 'shift');
+      final pen = await tester.createGesture(kind: PointerDeviceKind.stylus);
+      await pen.down(at, timeStamp: const Duration(milliseconds: 10));
+      await pen.moveBy(
+        const Offset(40, 0),
+        timeStamp: const Duration(milliseconds: 30),
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(actions(h), ['a0↓', 'L↓']);
+      expect(row(tester).latched, {AndroidModifier.shift});
+      await pen.up(timeStamp: const Duration(milliseconds: 50));
+      await tester.pump();
+      expect(actions(h), ['a0↓', 'L↓', 'L↑', 'a0↑']);
+      expect(row(tester).latched, isEmpty);
+      h.socket.sent.clear();
+      await lock(tester, 'ctrl');
+      Future<void> hover(int ms, int buttons) => tester.sendEventToBinding(
+        PointerHoverEvent(
+          kind: PointerDeviceKind.stylus,
+          position: at,
+          buttons: buttons,
+          timeStamp: Duration(milliseconds: ms),
+        ),
+      );
+      await hover(900, kPrimaryStylusButton);
+      await _penDrain(tester);
+      expect(actions(h), ['a2↓', 'R↓']);
+      // The pen leaves with its button held: Android says only that.
+      await _penSignal(tester, const {
+        'type': 'exit',
+        'device': 0,
+        'kind': 'stylus',
+        'timeMicros': 950000,
+      });
+      expect(actions(h), ['a2↓', 'R↓', 'R↑', 'a2↑']);
+      await _close(tester);
+    });
+
+    testWidgets('real Windows touch has it from the first finger to the last', (
+      tester,
+    ) async {
+      final h = await open(
+        tester,
+        touchInput: true,
+        touch: AndroidTouchMode.direct,
+      );
+      await press(tester, 'ctrl');
+      final first = await tester.startGesture(at, pointer: 811);
+      final second = await tester.startGesture(
+        at + const Offset(60, 0),
+        pointer: 812,
+      );
+      await first.moveBy(const Offset(20, 0));
+      await first.up();
+      expect(actions(h), ['a2↓', 'T down', 'T down', 'T up']);
+      await second.up();
+      await tester.pump();
+      expect(actions(h), [
+        'a2↓', 'T down', 'T down', 'T up', 'T up', 'a2↑', //
+      ]);
+      expect(row(tester).latched, isEmpty);
+      h.socket.sent.clear();
+      await tester.tapAt(at);
+      await tester.pump();
+      expect(actions(h), ['T down', 'T up']);
+      await _close(tester);
+    });
+
+    testWidgets('what is typed right after a tap or a scroll is not under its '
+        'Ctrl', (tester) async {
+      final h = await open(tester);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: at);
+      Future<void> notch() => tester.sendEventToBinding(
+        const PointerScrollEvent(position: at, scrollDelta: Offset(0, 64)),
+      );
+      await press(tester, 'ctrl');
+      await tester.tapAt(at);
+      await tester.pump(const Duration(milliseconds: 50));
+      tester.testTextInput.updateEditingValue(typed('c'));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(actions(h), ['a2↓', 'L↓', 'L↑', 'a2↑', '«c»']);
+      h.socket.sent.clear();
+      await press(tester, 'ctrl');
+      await notch();
+      await tester.pump(const Duration(milliseconds: 50));
+      // The syllable goes on: its field is not started over as after Ctrl+ㅎ.
+      tester.testTextInput.updateEditingValue(typed('ㅎ', composeFrom: 0));
+      await tester.pump();
+      tester.testTextInput.updateEditingValue(typed('하', composeFrom: 0));
+      await tester.pump();
+      expect(actions(h), ['a2↓', 'W', 'a2↑', '«ㅎ»', '8↓', '8↑', '«하»']);
+      expect(row(tester).latched, isEmpty);
+      // The same for a real keyboard.
+      h.socket.sent.clear();
+      await press(tester, 'ctrl');
+      await notch();
+      for (final down in [true, false]) {
+        tester.binding.channelBuffers.push(
+          'multitap/remote/input',
+          const StandardMethodCodec().encodeSuccessEnvelope({
+            'lease': h.native.lease,
+            'type': 'input',
+            'event': 'key',
+            'vk': 0x41,
+            'scan': 0,
+            'down': down,
+            'extended': false,
+          }),
+          (_) {},
+        );
+        await tester.pump();
+      }
+      expect(actions(h), ['a2↓', 'W', 'a2↑', '41↓', '41↑']);
+      await _close(tester);
+    });
+
+    testWidgets('a key pressed or let go after a tap does not change that tap', (
+      tester,
+    ) async {
+      final h = await open(tester);
+      await tester.tapAt(at);
+      await tester.pump(const Duration(milliseconds: 100));
+      await press(tester, 'ctrl');
+      expect(actions(h), ['L↓', 'L↑']);
+      expect(row(tester).latched, {AndroidModifier.ctrl});
+      h.socket.sent.clear();
+      await tester.tapAt(at);
+      await tester.pump(const Duration(milliseconds: 100));
+      await press(tester, 'ctrl');
+      expect(actions(h), ['a2↓', 'L↓', 'L↑', 'a2↑']);
+      expect(row(tester).latched, isEmpty, reason: 'let go, not pressed anew');
+      await _close(tester);
+    });
+
+    testWidgets('it waits with the tap that takes the input, and is dropped '
+        'with one that does not get it', (tester) async {
+      final replies = _CaptureReplies();
+      final h = await open(tester, captureReplies: replies);
+      await lock(tester, 'ctrl');
+      for (final given in [true, false]) {
+        await h.session.capture(false);
+        await tester.pump();
+        expect(h.session.captured, isFalse);
+        h.socket.sent.clear();
+        final asked = replies.requests;
+        final gate = Completer<bool>();
+        replies.answer = gate.future;
+        await tap(tester);
+        expect(actions(h), isEmpty);
+        gate.complete(given);
+        await _penDrain(tester);
+        replies.answer = null;
+        expect(replies.requests, asked + 1, reason: 'never just to let go');
+        expect(actions(h), given ? ['a2↓', 'L↓', 'L↑', 'a2↑'] : isEmpty);
+      }
+      await tap(tester);
+      await _penDrain(tester);
+      expect(actions(h), ['a2↓', 'L↓', 'L↑', 'a2↑']);
+      await _close(tester);
+    });
+
+    testWidgets('a side button has it; one whose release never came holds '
+        'nothing back', (tester) async {
+      final h = await open(tester);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: at);
+      await mouse.moveBy(const Offset(10, 0));
+      Future<void> side(bool down) async {
+        AndroidApplication.mouseSideButton({'button': 'x1', 'down': down});
+        await tester.pump();
+      }
+
+      await lock(tester, 'ctrl');
+      await side(true);
+      await mouse.moveBy(const Offset(10, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(actions(h), ['a2↓', 'x1↓']);
+      await side(false);
+      expect(actions(h), ['a2↓', 'x1↓', 'x1↑', 'a2↑']);
+      // MainActivity keeps a release that came after the input went.
+      await side(true);
+      await h.session.capture(false);
+      await tester.pump();
+      await tap(tester);
+      await _penDrain(tester);
+      h.socket.sent.clear();
+      await tap(tester);
+      expect(actions(h), ['a2↓', 'L↓', 'L↑', 'a2↑']);
+      await _close(tester);
+    });
+
+    testWidgets('leaving the app lets it go with everything else', (
+      tester,
+    ) async {
+      final h = await open(tester);
+      await lock(tester, 'ctrl');
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.down(at);
+      await tester.pump();
+      expect(actions(h), ['a2↓', 'L↓']);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(h.socket.sent.last['type'], 'input.reset');
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await mouse.up();
+      await tester.pump(const Duration(seconds: 1));
+      expect(actions(h), ['a2↓', 'L↓']);
+      expect(row(tester).locked, isEmpty);
+      await tap(tester);
+      expect(actions(h), ['a2↓', 'L↓', 'L↓', 'L↑']);
+      await _close(tester);
+    });
+  });
+
+  // Split screen, a pop-up window, DeX: Android sends the first Down after
+  // another window before the focus it brings, so the app is still inactive.
+  group('First contact after another window', () {
+    Duration ms(int value) => Duration(milliseconds: value);
+
+    Future<_Harness> away(
+      WidgetTester tester, {
+      AndroidTouchMode touch = AndroidTouchMode.direct,
+      bool resizable = false,
+    }) async {
+      final h = await _open(
+        tester,
+        resizable: resizable,
+        settings: AndroidSessionSettings(helpSeen: true, touch: touch),
+      );
+      await _penSignal(tester, const {
+        'type': 'ready',
+        'protocol': 'pen-signals-v1',
+      });
+      restoreLifecycle(tester);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      h.socket.sent.clear();
+      return h;
+    }
+
+    Future<void> front(WidgetTester tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await _penDrain(tester);
+    }
+
+    for (final (name, kind, touch, x, y) in [
+      ('tap', PointerDeviceKind.touch, AndroidTouchMode.direct, .25, .75),
+      // The click of pointer mode is where the pointer is.
+      ('trackpad tap', PointerDeviceKind.touch, AndroidTouchMode.trackpad, .5, .5),
+      ('mouse click', PointerDeviceKind.mouse, AndroidTouchMode.direct, .25, .75),
+      ('pen tap', PointerDeviceKind.stylus, AndroidTouchMode.direct, .25, .75),
+    ]) {
+      testWidgets('a $name that is over before the focus comes is one click', (
+        tester,
+      ) async {
+        final h = await away(tester, touch: touch);
+        final rect = tester.getRect(_penPicture);
+        final contact = await tester.createGesture(kind: kind);
+        await contact.down(
+          rect.topLeft + Offset(.25 * rect.width, .75 * rect.height),
+          timeStamp: ms(1000),
+        );
+        await contact.up(timeStamp: ms(1080));
+        await tester.pump(ms(60));
+        expect(h.inputs, isEmpty, reason: 'nothing before the app is in front');
+        await front(tester);
+        await tester.pump(ms(400));
+        expect(h.sequence, ['L↓', 'L↑']);
+        final press = h.inputs.firstWhere((e) => e['event'] == 'button');
+        expect(press['x'], closeTo(x, .001));
+        expect(press['y'], closeTo(y, .001));
+        await _close(tester);
+      });
+    }
+
+    for (final kind in [PointerDeviceKind.mouse, PointerDeviceKind.stylus]) {
+      testWidgets('a ${kind.name} drag goes on from where it began', (
+        tester,
+      ) async {
+        final h = await away(tester);
+        final rect = tester.getRect(_penPicture);
+        final at = rect.center - const Offset(100, 0);
+        final contact = await tester.createGesture(kind: kind);
+        await contact.down(at, timeStamp: ms(1000));
+        for (var step = 1; step <= 4; step++) {
+          await contact.moveTo(
+            at + Offset(step * 10, step.isEven ? 0 : 20),
+            timeStamp: ms(1000 + step * 8),
+          );
+        }
+        expect(h.inputs, isEmpty);
+        await front(tester);
+        expect(h.sequence, ['L↓']);
+        await contact.moveTo(at + const Offset(80, 0), timeStamp: ms(1060));
+        await contact.up(timeStamp: ms(1070));
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑']);
+        int travelled(Map<String, dynamic> event) =>
+            ((event['x'] as double) * rect.width - (at.dx - rect.left)).round();
+        expect(
+          [
+            for (final e in h.inputs)
+              if (e['event'] == 'button') travelled(e),
+          ],
+          [0, 80],
+        );
+        if (kind == PointerDeviceKind.stylus) {
+          expect(
+            h.inputs.map(travelled),
+            containsAllInOrder([0, 10, 20, 30, 40, 80]),
+            reason: 'a stroke keeps every point of it',
+          );
+        }
+        await _close(tester);
+      });
+    }
+
+    testWidgets('two taps are a double click, a finger that stays is a right '
+        'click, two fingers scroll', (tester) async {
+      final h = await away(tester);
+      final at = tester.getCenter(_penPicture);
+      for (final from in [1000, 1180]) {
+        final tap = await tester.createGesture(pointer: 820 + from);
+        await tap.down(at, timeStamp: ms(from));
+        await tap.up(timeStamp: ms(from + 60));
+      }
+      await front(tester);
+      await tester.pump(ms(400));
+      expect(h.sequence, ['L↓', 'L↑', 'L↓', 'L↑']);
+
+      Future<void> again() async {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        await tester.pump();
+        h.socket.sent.clear();
+      }
+
+      await again();
+      final held = await tester.startGesture(at, pointer: 821);
+      await front(tester);
+      await tester.pump(ms(600));
+      expect(h.sequence, ['R↓', 'R↑']);
+      await held.up();
+
+      await again();
+      final fingers = [
+        await tester.startGesture(at - const Offset(40, 0), pointer: 822),
+        await tester.startGesture(at + const Offset(40, 0), pointer: 823),
+      ];
+      await front(tester);
+      for (var step = 0; step < 6; step++) {
+        for (final finger in fingers) {
+          await finger.moveBy(const Offset(0, -12));
+        }
+      }
+      for (final finger in fingers) {
+        await finger.up();
+      }
+      await tester.pump(ms(400));
+      expect(h.inputs.where((e) => e['event'] == 'wheel'), isNotEmpty);
+      expect(h.sequence, isEmpty);
+      await _close(tester);
+    });
+
+    testWidgets('what Android makes a gesture of its own is forgotten, and so '
+        'is what is not on the picture', (tester) async {
+      final h = await away(tester, touch: AndroidTouchMode.trackpad);
+      final rect = tester.getRect(_penPicture);
+      final swipe = await tester.startGesture(rect.center, pointer: 831);
+      await swipe.moveBy(const Offset(60, 0));
+      await swipe.cancel();
+      await tester.startGesture(rect.center, pointer: 832);
+      tester.binding.cancelPointer(832);
+      await tester.pump();
+      final beside = await tester.startGesture(
+        rect.topCenter - const Offset(0, 40),
+        pointer: 833,
+      );
+      await beside.up();
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: rect.center,
+          scrollDelta: const Offset(0, 64),
+        ),
+      );
+      await front(tester);
+      await tester.pump(ms(700));
+      expect(h.inputs, isEmpty);
+      await _close(tester);
+    });
+
+    testWidgets('a press that waits more than a second is dropped with its '
+        'release', (tester) async {
+      final h = await away(tester);
+      final at = tester.getCenter(_penPicture);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.down(at);
+      await tester.pump(ms(1100));
+      await front(tester);
+      await mouse.moveBy(const Offset(40, 0));
+      await mouse.up();
+      await _penDrain(tester);
+      expect(h.sequence, isEmpty);
+      await mouse.down(at);
+      await mouse.up();
+      await _penDrain(tester);
+      expect(h.sequence, ['L↓', 'L↑']);
+      await _close(tester);
+    });
+
+    testWidgets('the home screen in between ends it', (tester) async {
+      final h = await away(tester);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.down(tester.getCenter(_penPicture));
+      await mouse.up();
+      final binding = tester.binding;
+      for (final state in const [
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+      ]) {
+        binding.handleAppLifecycleStateChanged(state);
+      }
+      await front(tester);
+      expect(h.inputs, isEmpty);
+      await _close(tester);
+    });
+
+    testWidgets('a press never goes on without the release a changing screen '
+        'took', (tester) async {
+      final h = await away(tester, resizable: true);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.down(tester.getCenter(_penPicture));
+      final change = h.session.resizeViewport(1346, 812);
+      await tester.pump();
+      await tester.pump(ms(20));
+      expect(h.session.resizing, isTrue);
+      await mouse.up();
+      h.socket.incoming.add(
+        jsonEncode({
+          'type': 'stream.resize.failed',
+          'requestId': h.socket.sent.lastWhere(
+            (m) => m['type'] == 'stream.resize',
+          )['requestId'],
+          'unchanged': true,
+          'reason': 'unsupported_display_mode',
+        }),
+      );
+      await tester.pump();
+      await tester.pump(ms(20));
+      expect(await change, isFalse);
+      expect(h.session.resizing, isFalse);
+      await front(tester);
+      expect(h.sequence, isEmpty);
+      await _close(tester);
+    });
+
+    testWidgets('a pen that has left again does not keep the fingers out', (
+      tester,
+    ) async {
+      final h = await away(tester);
+      final at = tester.getCenter(_penPicture);
+      final pen = await tester.createGesture(kind: PointerDeviceKind.stylus);
+      await pen.down(at, timeStamp: ms(1000));
+      await pen.up(timeStamp: ms(1080));
+      await _penSignal(tester, const {
+        'type': 'exit',
+        'device': 0,
+        'kind': 'stylus',
+        'timeMicros': 1200000,
+      });
+      await front(tester);
+      expect(h.sequence, ['L↓', 'L↑']);
+      await tester.tapAt(at);
+      await tester.pump(ms(400));
+      expect(h.sequence, ['L↓', 'L↑', 'L↓', 'L↑']);
+      await _close(tester);
+    });
+  });
+
   testWidgets('real Windows touch is sent and counted: a window of touching '
       'is not one nobody used', (tester) async {
     final h = await _open(
@@ -6692,7 +7522,7 @@ void main() {
 
   for (final audio in [true, false]) {
     testWidgets('화질 (the former 설정): 재연결 waits for a change; '
-      '절약 reconnects once with 30 fps, fixed 8 Mbps and sound (connection audio=$audio)', (tester) async {
+      '절약 reconnects once with 30 fps, at most 8 Mbps and sound (connection audio=$audio)', (tester) async {
     final h = await _open(tester, options: StreamOptions(audio: audio));
     expect(h.requested, hasLength(1));
     await _openPanel(tester, 'settings', 'android-settings-panel');
@@ -6730,8 +7560,9 @@ void main() {
     final asked = h.requested.last;
     expect(
       (asked.fps, asked.bitrate, asked.automaticBitrate),
-      (30, 8000000, false),
+      (30, 8000000, true),
     );
+    expect(asked.negotiated(100000000).bitrate, 8000000);
     // Sound is always on: the reconnect asks for it.
     expect(asked.audio, isTrue);
     expect(find.byKey(const Key('session-command-bar')), findsNothing);

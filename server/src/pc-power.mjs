@@ -3,6 +3,7 @@ import dgram from 'node:dgram';
 import { networkInterfaces } from 'node:os';
 import { readFileSync } from 'node:fs';
 import { HttpError } from './errors.mjs';
+import { hostResourcesFreshMs } from './host-resources.mjs';
 
 // Power for approved physical PCs (pc-power-v1).
 // 종료 and 다시 시작 go to the PC's Host over its authenticated
@@ -169,13 +170,30 @@ export async function sendWakePackets(macs, { targets = broadcastTargets(), port
 
 // Operation status in the VM power task vocabulary, so a client follows a PC
 // action like a Proxmox task: submitted (sent to the Host / packets going
-// out), running (packets sent, waiting for the Host), stopped with exitStatus
-// 'OK' or a fixed code, unknown (no answer).
+// out), running (packets sent, waiting for the Host, or a 종료 or 다시 시작
+// Windows took, waiting for the PC to end), stopped with exitStatus 'OK' or a
+// fixed code, unknown (no answer), superseded (another request took its place).
 const active = operation => !!operation && ['submitted', 'running'].includes(operation.status);
 
+// Windows may take a 종료 or 다시 시작 and never carry it out: a program with an
+// unsaved document holds it until somebody answers in front of the PC, and a
+// Windows that stands still does nothing at all. So one it took is followed
+// until the PC has ended: its Host's service is stopped then, and says so. A
+// channel that only drops proves nothing; the Host that dials again tells since
+// when its Windows runs. A PC still on after endMs ends the task as
+// windows_still_on. Nothing is asked twice, and nothing is ever forced.
+// endMs: a PC that ends goes within seconds. The screen on which Windows names
+// the programs that hold it waits a minute for an answer before Windows gives
+// up, and after a late answer its services need seconds again to stop.
+const stillOn = 'windows_still_on';
+const followed = operation => operation?.status === 'running' && operation.action !== 'start';
+// Since when the Windows of this report runs (host-resources-v2), on this server's clock; null when it does not tell.
+const startedAt = report => report?.uptimeSeconds === undefined ? null : report.at - report.uptimeSeconds * 1000;
+
 export class PcPower {
-  constructor(relay, { now = Date.now, tickMs = 1000, replyMs = 15000, wakeMs = 240000, rebootMs = 300000, relayMs = 5000, awakeMs = 5000, sendWake = sendWakePackets, wakeBlocked = () => null, onChange = () => {} } = {}) {
-    Object.assign(this, { relay, now, replyMs, wakeMs, rebootMs, relayMs, awakeMs, sendWake, wakeBlocked, onChange });
+  constructor(relay, { now = Date.now, tickMs = 1000, replyMs = 15000, endMs = 75000, wakeMs = 240000, rebootMs = 300000, relayMs = 5000, awakeMs = 5000, sendWake = sendWakePackets, wakeBlocked = () => null, onChange = () => {} } = {}) {
+    Object.assign(this, { relay, now, replyMs, endMs, wakeMs, rebootMs, relayMs, awakeMs, sendWake, wakeBlocked, onChange });
+    // desktopId -> its last request. In memory only: a restart of this server claims nothing of one from before it.
     this.operations = new Map();
     // host-awake-v1: the one choice a PC's Host is being asked for, by desktop.
     this.awakeWaits = new Map();
@@ -188,18 +206,30 @@ export class PcPower {
   changed() { try { this.onChange(); } catch { /* A watcher cannot fail power bookkeeping. */ } }
   audit(event, actor, detail) { try { this.store.audit(event, actor, detail); } catch { /* Audit I/O cannot fail a power state change. */ } }
   busy(desktopId) { return active(this.operations.get(desktopId)); }
+  // A request that is being asked. One Windows took is no reason to end a stream whose line drops or to refuse a
+  // display change: the PC may stay on.
+  asking(desktopId) { const operation = this.operations.get(desktopId); return active(operation) && !followed(operation); }
   working() { for (const operation of this.operations.values()) if (active(operation)) return true; return false; }
   // Whether this broker's own record says the PC is off or restarting since
   // `since` (hostMissingAfterUpdate): an action under way, a 종료 its Host
   // accepted (or whose answer the closing channel cut off), or a 다시 시작
-  // still within rebootMs. A wake that timed out says nothing.
+  // still within rebootMs. One that Windows had not carried out in time may
+  // still end the PC. A wake that timed out says nothing.
   explainsAbsence(desktopId, since) {
     const operation = this.operations.get(desktopId);
     if (!operation) return false;
     if (active(operation)) return true;
     if (operation.action === 'start' || operation.checkedAt === null || operation.checkedAt < since) return false;
-    const accepted = operation.exitStatus === 'OK' || (operation.status === 'unknown' && operation.exitStatus === 'host_disconnected');
+    const accepted = operation.exitStatus === 'OK' || operation.exitStatus === stillOn || (operation.status === 'unknown' && operation.exitStatus === 'host_disconnected');
     return accepted && (operation.action === 'shutdown' || this.now() - operation.checkedAt < this.rebootMs);
+  }
+  // For the administrator console: which request this PC's Windows took and did not carry out, 'shutdown' or 'reboot',
+  // as long as that is how the PC still stands: on, not started and not used since (the app's own rule, power_failure.dart).
+  stillOn(desktopId) {
+    const operation = this.operations.get(desktopId);
+    if (operation?.exitStatus !== stillOn || !this.relay.hostConnected(desktopId) || startedAt(this.relay.hostResources(desktopId)) > operation.checkedAt) return null;
+    const used = this.store.db.prepare('SELECT max(last_used_at) AS at FROM assignments WHERE desktop_id=?').get(desktopId).at;
+    return used > operation.checkedAt ? null : operation.action;
   }
   // The last reported adapters of this PC (server and administrator data).
   adapters(desktopId) {
@@ -351,15 +381,19 @@ export class PcPower {
     const operation = this.operations.get(host.identity.desktop_id);
     if (!operation || operation.id !== value.requestId || operation.status !== 'submitted' || operation.action === 'start') return;
     if (value.state === 'accepted' && (value.code ?? '') === '') {
-      this.finish(operation, 'stopped', 'OK');
+      operation.status = 'running'; operation.channel = host; operation.acceptedAt = operation.checkedAt = this.now();
+      // Windows has this one now, not the one it was pressed over.
+      if (followed(operation.beside)) { operation.beside.status = 'superseded'; operation.beside.checkedAt = this.now(); }
+      this.changed();
       this.audit('pc_power_accepted', operation.actor, `${operation.desktopId}:${operation.action}`);
     } else if (value.state === 'refused' && pcPowerRefusals.has(value.code)) {
       this.finish(operation, 'stopped', value.code);
       this.audit('pc_power_refused', operation.actor, `${operation.desktopId}:${operation.action}:${value.code}`);
     }
   }
-  // Host channel events from the relay: a Host that comes back ends a wake.
-  hostEvent(desktopId, kind) {
+  // Host channel events from the relay: a Host that comes back ends a wake, one whose service is stopped ends a
+  // 종료 or 다시 시작.
+  hostEvent(desktopId, kind, detail) {
     // A Host that went away answers no choice.
     if (kind === 'disconnected') this.awakeWaits.get(desktopId)?.settle(null);
     // A new channel or none: the Host object a late answer could come from is gone.
@@ -369,19 +403,45 @@ export class PcPower {
     if (kind === 'connected' && operation.action === 'start' && active(operation)) {
       this.finish(operation, 'stopped', 'OK');
       this.audit('pc_wake_online', operation.actor, desktopId);
-    } else if (kind === 'disconnected' && operation.action !== 'start' && operation.status === 'submitted') {
+    } else if (kind === 'disconnected' && operation.action !== 'start') {
       // Windows may have accepted and closed the channel before the answer left.
-      this.finish(operation, 'unknown', 'host_disconnected');
+      if (operation.status === 'submitted') this.finish(operation, 'unknown', 'host_disconnected');
+      // Windows is ending, also one that needed longer than endMs (it installs its updates first). The installer of a
+      // Host update stops the service too.
+      const taken = this.operations.get(desktopId);
+      if ((followed(taken) || taken.exitStatus === stillOn) && detail?.detail === 'host_service_stopping' && this.relay.hostUpdate?.ending(desktopId) !== true) this.finish(taken, 'stopped', 'OK');
     }
   }
   finish(operation, status, exitStatus) {
-    operation.status = status; operation.exitStatus = exitStatus; operation.checkedAt = this.now();
+    operation.status = status; operation.exitStatus = exitStatus; operation.checkedAt = this.now(); operation.channel = null;
+    // Windows did not take this one: the one it was pressed over goes on, and this one stays beside it for the app
+    // that asks how it ended.
+    const under = operation.beside;
+    if (followed(under)) { operation.beside = null; under.beside = operation; this.operations.set(operation.desktopId, under); }
     this.changed();
+  }
+  // A request Windows took, until its PC has ended or endMs is over.
+  follow(operation, now) {
+    const id = operation.desktopId, host = this.relay.hostConnected(id) ? this.relay.hosts.get(id) : null, report = this.relay.hostResources(id), started = startedAt(report);
+    if (host && host !== operation.channel && started !== null) {
+      if (started > operation.acceptedAt) { this.finish(operation, 'stopped', 'OK'); return; }
+      operation.channel = host; // the same Windows on a new line
+    }
+    const over = now - operation.acceptedAt - this.endMs;
+    if (over <= 0) return;
+    if (host && host === operation.channel) {
+      this.finish(operation, 'stopped', stillOn);
+      this.audit('pc_power_timeout', operation.actor, `${id}:${operation.action}`);
+    }
+    // Gone, or back from a Host that does not tell (one before host-resources-v2). One that is just back tells it
+    // with its first heartbeat.
+    else if (!host || report || over > hostResourcesFreshMs) this.finish(operation, 'stopped', 'OK');
   }
   tick() {
     const now = this.now();
     for (const operation of this.operations.values()) {
-      if (operation.action !== 'start' && operation.status === 'submitted' && now - operation.submittedAt > this.replyMs) this.finish(operation, 'unknown', 'host_no_response');
+      if (followed(operation)) this.follow(operation, now);
+      else if (operation.action !== 'start' && operation.status === 'submitted' && now - operation.submittedAt > this.replyMs) this.finish(operation, 'unknown', 'host_no_response');
       // Only relay Hosts were asked and none answered that a packet left.
       else if (operation.action === 'start' && operation.relayOnly && operation.status === 'submitted' && now - operation.submittedAt > this.relayMs) this.wakeUnsent(operation, 'RELAY_NO_ANSWER');
       else if (operation.action === 'start' && active(operation) && now - operation.submittedAt > this.wakeMs) {
@@ -422,8 +482,8 @@ export class PcPower {
   async status(authorize, actor, taskId) {
     const desktop = authorize();
     if (taskId === undefined) return this.view(desktop.id, actor);
-    const operation = this.operations.get(desktop.id);
-    if (!uuid.test(taskId) || !operation || operation.id !== taskId || operation.actor !== actor) throw new HttpError(404, 'power_task_not_found');
+    const current = this.operations.get(desktop.id), operation = [current, current?.beside].find(value => value?.id === taskId);
+    if (!uuid.test(taskId) || !operation || operation.actor !== actor) throw new HttpError(404, 'power_task_not_found');
     return this.view(desktop.id, actor, operation);
   }
   async submit(authorize, actor, action) {
@@ -431,14 +491,18 @@ export class PcPower {
     const desktop = authorize(), id = desktop.id;
     if (desktop.kind !== 'pc') throw new HttpError(400, 'invalid_power_action');
     this.relay.assertPowerAllowed(id);
-    if (this.busy(id)) throw new HttpError(409, 'power_in_progress');
+    // One that Windows took leaves the way free for another: whoever sees that a 다시 시작 hangs may try 종료.
+    const last = this.operations.get(id), taken = followed(last) ? last : null;
+    if (active(last) && !taken) throw new HttpError(409, 'power_in_progress');
     const online = this.relay.hostConnected(id), host = this.relay.hosts.get(id);
     const adapters = action === 'start' ? this.adapters(id) : [];
     if ((action === 'start') === online) throw new HttpError(409, 'invalid_power_state');
     if (action === 'start' && !adapters.length) throw new HttpError(409, 'pc_wake_unavailable');
     if (action !== 'start' && !host.pcPower?.has(action)) throw new HttpError(409, 'pc_power_unsupported');
     if (this.operations.size >= 10000 && !this.operations.has(id)) throw new HttpError(503, 'power_busy');
-    const operation = { id: randomUUID(), desktopId: id, actor, action, status: 'submitted', exitStatus: null, submittedAt: this.now(), checkedAt: null };
+    const operation = { id: randomUUID(), desktopId: id, actor, action, status: 'submitted', exitStatus: null, submittedAt: this.now(), checkedAt: null, beside: taken };
+    // Two are kept at most. 켜기 asks no Windows that could refuse it: it takes the place at once.
+    if (taken) { taken.beside = null; if (action === 'start') { taken.status = 'superseded'; taken.checkedAt = this.now(); } }
     this.operations.set(id, operation);
     this.audit('power_submitted', actor, `${id}:${action}`);
     if (action === 'start') {

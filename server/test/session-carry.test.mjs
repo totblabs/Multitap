@@ -171,6 +171,36 @@ test('A client that comes back over another network takes its media there, also 
   assert.equal(f.server.relay.udp.stats().bindings, 2);
 });
 
+// udp-again-v1: the server that takes a stream up must know whether its media may be on UDP.
+for (const [name, keyed, written, after] of [
+  ['a key had passed: its legs stay', true, true, true],
+  ['none had: both legs are granted anew', false, false, false],
+  ['a server before this wrote nothing about it, and both legs were bound: they stay', false, undefined, true],
+]) test(`UDP after a restart: ${name}`, async t => {
+  const f = await fixture(t), host = await f.host(), s = await streaming(f, host), { legs: [mine, theirs], passes } = await mediaLegs(t, f, s, host);
+  if (keyed) { s.client.json({ type: 'udp.key', protocol: 'udp-media-v1', publicKey: randomBytes(32).toString('base64') }); await host.take(type('udp.key')); }
+  await f.stop();
+  const path = join(f.directory, carryFile), file = JSON.parse(readFileSync(path, 'utf8')); assert.equal(file.sessions[0].udpKeyed, keyed); assert.equal('udpAgain' in file.sessions[0], false);
+  if (written === undefined) { delete file.sessions[0].udpKeyed; writeFileSync(path, JSON.stringify(file)); }
+  await f.start(); const session = f.server.relay.sessions.get(s.id); assert.equal(session.udpKeyed, after);
+  const back = await returning(f, s), client = await f.client(s.id, resuming(s.token)); await client.take(type('session.resumed'));
+  assert.equal((await client.take(type('udp.grant'))).id, mine.id.toString('base64'), 'the leg it has, at once'); session.udpAgain.at = 0;
+  if (after) { await delay(100); assert.equal(client.messages.some(type('udp.grant')) || back.messages.some(type('udp.grant')), false); await passes(theirs, mine, 'after'); return; }
+  const next = [await client.take(type('udp.grant')), await back.take(type('udp.grant'))]; assert.ok(!next.some(grant => [mine, theirs].some(leg => leg.id.toString('base64') === grant.id)), 'legs of their own');
+  await until(() => f.server.relay.udp.stats().bindings === 0);
+});
+
+test('Neither side is granted anything while one is away, and with its return the wait begins anew', async t => {
+  const f = await fixture(t), host = await f.host(), s = await streaming(f, host), session = f.server.relay.sessions.get(s.id);
+  const first = await s.client.take(type('udp.grant')); await host.take(type('udp.grant')); assert.equal(session.udpAgain.waitMs, 30000);
+  s.client.terminate(); await until(() => session.detached);
+  session.udpAgain = { at: 0, waitMs: 960000 }; await delay(100); assert.equal(host.messages.some(type('udp.grant')), false);
+  const from = Date.now(), client = await f.client(s.id, resuming(s.token)); await client.take(type('session.resumed'));
+  assert.equal((await client.take(type('udp.grant'))).id, first.id, 'the leg it has, at once');
+  assert.equal(session.udpAgain.waitMs, 30000); assert.ok(session.udpAgain.at >= from + 30000);
+  await delay(100); assert.equal(host.messages.some(type('udp.grant')), false);
+});
+
 test('A stream nobody comes back to ends by itself, at the time the server stopped', async t => {
   const f = await fixture(t, { resumeGraceMs: 300, hostResumeGraceMs: 300 }), s = await streaming(f, await f.host()), stopped = Date.now(); assert.equal(await f.restart(), 1); assert.equal(f.server.relay.sessions.size, 1);
   await until(() => !f.server.relay.sessions.size); const [row] = history(f); assert.equal(row.session_id, s.id); assert.equal(row.end_reason, 'server_stopping'); assert.ok(Math.abs(row.ended_at - stopped) < 500);

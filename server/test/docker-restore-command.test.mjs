@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { writeBackup } from '../src/backup-format.mjs';
 import { snapshotDatabase, sanitizeSnapshot } from '../src/backup-database.mjs';
@@ -128,8 +129,8 @@ test('a multitap backup copy with anything but plain files and folders (here a h
   const script = readFileSync(fileURLToPath(new URL('../../deploy/docker/multitap', import.meta.url)), 'utf8');
   const unpack = script.slice(script.indexOf('put_volume() {'), script.indexOf('\n}\n', script.indexOf('put_volume() {')));
   assert.ok(unpack.includes('--user "$BROKER_UID:$BROKER_GID" --cap-drop ALL --security-opt no-new-privileges --entrypoint tar'), unpack);
-  assert.ok(unpack.includes('xzf - -C /data --no-same-owner --no-same-permissions'), unpack);
-  assert.match(unpack, /^put_volume\(\) \{ # put_volume <file> <keep\|whole>\n  local empty unpack=\(\)\n  plain_copy "\$1" \|\|/, 'the copy is checked first');
+  assert.ok(unpack.includes('"x$(packed "$1")f" - -C /data --no-same-owner --no-same-permissions'), unpack);
+  assert.match(unpack, /^put_volume\(\) \{ # put_volume <file> <keep\|back\|whole>\n  local empty unpack=\(\)\n  plain_copy "\$1" \|\|/, 'the copy is checked first');
   assert.doesNotMatch(script, /--numeric-owner/);
 });
 
@@ -209,10 +210,15 @@ test('a copy made before an update carries no installer files and still goes bac
   writeFileSync(join(downloads, 'releases.json'), '[{"listed":"by the newer release"}]'); writeFileSync(join(downloads, 'Multitap-9.9.9-windows-x64.exe'), 'client of the newer release');
   const restored = m.run(['restore', posix(join(m.opt, 'backups', copy)), '--yes']);
   assert.equal(restored.status, 0, restored.out);
-  assert.match(restored.out, /A copy made before an update: it carries no app or Host setup files\./);
+  assert.match(restored.out, /A copy made before an update or a restore: it carries no app or Host setup files\./);
   assert.equal(readFileSync(join(downloads, 'releases.json'), 'utf8'), '[{"listed":"at the time of the copy"}]');
   for (const [name, text] of [['MultitapClient.exe', 'client of B'], ['Multitap-1.0.0-android-arm64-v8a.apk', 'apk of the earlier release'], ['Multitap-9.9.9-windows-x64.exe', 'client of the newer release']]) assert.equal(readFileSync(join(downloads, name), 'utf8'), text, name);
   assert.equal(files(m.volume)['broker.sqlite'], m.original['broker.sqlite']);
+  // The same copy as it is while it has not been made small: a full disk leaves it so.
+  const plain = join(m.root, copy.slice(0, -3)), small = readFileSync(join(m.opt, 'backups', copy)), wanted = files(m.volume);
+  writeFileSync(plain, gunzipSync(small)); writeFileSync(join(downloads, 'releases.json'), '[]'); writeFileSync(join(m.volume, 'vault.key'), 'x'.repeat(32));
+  const again = m.run(['restore', posix(plain), '--yes']);
+  assert.equal(again.status, 0, again.out); assert.match(again.out, /A multitap backup copy\. The file is intact\./); assert.deepEqual(files(m.volume), wanted);
   // A copy someone asked for holds everything.
   assert.equal(m.run(['backup']).status, 0);
   const [whole] = m.backups().filter(name => /^multitap-data-[0-9.]+-\d{8}-\d{6}\.tar\.gz$/.test(name));

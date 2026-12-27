@@ -5,6 +5,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <mmsystem.h>
+#pragma comment(lib, "winmm.lib")
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -20,6 +22,7 @@
 #include <thread>
 #include <vector>
 #include "udp_media_leg.h"
+#include "thread_wakes.h"
 #include "../../../../native/windows_video/udp_media_crypto.hpp"
 
 using namespace multitap;
@@ -55,7 +58,11 @@ struct ProbeSim {
   void until(uint64_t ms) {
     for (;; now += 1000) {
       while (!later.empty() && later.begin()->first <= now) { auto action = later.begin()->second; later.erase(later.begin()); action(); }
+      // The leg sleeps until dueUs when nothing comes: a tick before it has nothing to do, and one leaves nothing due.
+      const bool early = now < probe.dueUs(); const size_t before = sent.size(); const int code = probe.report().code; const uint32_t lost = probe.report().keepLost;
       probe.tick(now);
+      require(!early || (sent.size() == before && probe.report().code == code && probe.report().keepLost == lost), "A tick before its time had something to do");
+      require(probe.over() || probe.dueUs() > now, "A tick left something that was due");
       if (now >= base_ + ms * 1000) break;
     }
   }
@@ -260,13 +267,14 @@ std::vector<uint8_t> media(uint8_t kind, bool key, uint16_t epoch, uint64_t pts,
 std::vector<uint8_t> tile(uint16_t epoch, uint64_t pts) { auto packet = media(1, false, epoch, pts); packet[12] = 'T'; packet[13] = 'S'; packet[14] = 'L'; packet[15] = '1'; return packet; }
 std::vector<uint8_t> wire(std::vector<uint8_t> packet) { packet[2] = packet[3] = 0; return packet; }
 
+uint64_t nowUs() { return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 struct FakeEngine {
   UdpPathGate::Offer offer() {
     return [this](const std::vector<uint8_t>& packet, bool watch) {
       std::lock_guard<std::mutex> lock(mutex);
       if (refuse > 0) { --refuse; ++refused; return MediaPushResult::full; }
       if (stopped) { ++afterStop; return MediaPushResult::stopped; }
-      taken.push_back(packet); watches += watch ? 1 : 0;
+      taken.push_back(packet); takenAt = nowUs(); watches += watch ? 1 : 0;
       return MediaPushResult::accepted;
     };
   }
@@ -275,6 +283,7 @@ struct FakeEngine {
   void refuseNext(int n) { std::lock_guard<std::mutex> lock(mutex); refuse = n; }
   std::mutex mutex;
   std::vector<std::vector<uint8_t>> taken;
+  uint64_t takenAt = 0;  // the last one
   int refuse = 0, refused = 0, watches = 0, afterStop = 0;
   bool stopped = false;
 };
@@ -396,7 +405,6 @@ void pathRule() {
 }
 
 // ---- Fake relay and Host on a real socket ------------------------------------------------
-uint64_t nowUs() { return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 void waitFor(const std::function<bool()>& done, int ms, const std::string& what) {
   const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
   while (!done()) { if (std::chrono::steady_clock::now() > end) throw std::runtime_error("Timed out: " + what); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
@@ -630,6 +638,52 @@ void idleFeedbackAndBind() {
   require(host.firstBind() == bindBytes, "The real BIND differs from the relay's reference");
   // One socket from BIND to media: the relay pinned it.
   require(session.engine.count() == 0, "Media from nowhere");
+}
+
+// A desktop that stands still: the leg's thread rests between its FEEDBACKs, which keep their time, and what comes after a
+// quiet while is taken as soon as it is there.
+std::string stillSummary;
+void stillPicture() {
+  timeBeginPeriod(1);  // as the app has it (Flutter asks for it): without it Windows stretches the short waits
+  FakeHost host;
+  const auto others = ThreadWakes::Threads();
+  Session session(host);
+  host.Video(frame(true, 1, 1000, 3000), true);
+  waitFor([&] { return session.engine.count() == 1; }, 2000, "The first key frame");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const int before = host.feedbacks.load();
+  const auto rate = ThreadWakes::Of(others, 3000);
+  const int feedbacks = host.feedbacks.load() - before;
+  // From the Host's thread to the engine, so that only the leg counts and not how soon this thread looks.
+  std::vector<double> took;
+  for (uint64_t n = 0; n < 40; ++n) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(45));
+    const size_t count = session.engine.count(); std::atomic<uint64_t> left{0};
+    host.VideoRightAfter([&] { left = nowUs(); }, frame(false, 1, 2000 + n, 3000), false);
+    waitFor([&] { return session.engine.count() > count; }, 1000, "A frame after a quiet while");
+    std::lock_guard<std::mutex> lock(session.engine.mutex); took.push_back(double(session.engine.takenAt - left) / 1000);
+  }
+  std::sort(took.begin(), took.end());
+  timeEndPeriod(1);
+  stillSummary = "\"stillWakesPerSecond\":" + std::to_string(rate.wakes) + ",\"stillProcessorMsPerSecond\":" + std::to_string(rate.processorMs) + ",\"stillFeedbacksIn3s\":" + std::to_string(feedbacks) + ",\"frameAfterAPauseMs\":[" + std::to_string(took[20]) + "," + std::to_string(took[36]) + "],";
+  // (30; on a PC with every processor busy 24 were seen, each timed wait ends later there. The Host waits for three.)
+  require(feedbacks >= 20 && feedbacks <= 31, "FEEDBACK did not keep its time: " + stillSummary);
+  require(took[20] < 4, "A frame after a quiet while waited: " + stillSummary);  // (0.1 on a busy PC too; without the event about 10)
+  require(host.keyRequests.load() == 0, "A quiet while asked for a key frame");
+  require(rate.wakes >= 0 && rate.wakes < 200, "The leg's thread does not rest: " + stillSummary);
+}
+// Where UDP does not come through, the picture goes over WSS for the whole session, and the leg has its keepalives only.
+std::string blockedSummary;
+void blockedPath() {
+  timeBeginPeriod(1);
+  FakeHost host(FakeHost::Mode::ackOnly);
+  const auto others = ThreadWakes::Threads();
+  UdpMediaLeg leg(grantFor({host.port}), std::make_shared<UdpPathGate>(), 0);
+  waitFor([&] { return leg.Read().report.code != 0; }, 5000, "No PONG");
+  const auto rate = ThreadWakes::Of(others, 2000);
+  timeEndPeriod(1);
+  blockedSummary = "\"blockedWakesPerSecond\":" + std::to_string(rate.wakes) + ",\"blockedProcessorMsPerSecond\":" + std::to_string(rate.processorMs) + ",";
+  require(rate.wakes >= 0 && rate.wakes < 200, "A leg that leads nowhere does not rest: " + blockedSummary);
 }
 
 void pathsOverSockets() {
@@ -1059,7 +1113,9 @@ int main() {
   const int pure = checks;
   failed += run({{"media with loss", mediaWithLoss}, {"idle feedback", idleFeedbackAndBind}, {"paths", pathsOverSockets}, {"hostile datagrams", hostileDatagrams}, {"announced epochs", announcedEpochs}, {"full queue", fullQueue}, {"refused switch key", refusedSwitchKey}, {"given up", givenUp}, {"given up, recovered", givenUpRecovered}, {"given up, tiles kept", givenUpKeepsTiles}, {"phase 2 only", phase2Only}, {"closed relay", firstRelayClosed}, {"late Host", lateHost}, {"failures", failures}, {"teardown", teardown},
                  {"a new ticket in place", rebindInPlace}, {"a new ticket elsewhere", rebindElsewhere}, {"a new ticket without a name", rebindWithoutName}});
+  // One after the other: they count the wake-ups of the leg's own thread.
+  for (const Case& entry : {Case{"a still picture", stillPicture}, Case{"a blocked path", blockedPath}}) failed += run({entry});
   WSACleanup();
-  std::cout << "{\"kind\":\"udp-media-leg-test\",\"pureChecks\":" << pure << ",\"loopbackChecks\":" << checks - pure << ",\"failed\":" << failed << "," << lossSummary << "\"realNetwork\":false,\"realHost\":false,\"realRelay\":false}" << std::endl;
+  std::cout << "{\"kind\":\"udp-media-leg-test\",\"pureChecks\":" << pure << ",\"loopbackChecks\":" << checks - pure << ",\"failed\":" << failed << "," << lossSummary << stillSummary << blockedSummary << "\"realNetwork\":false,\"realHost\":false,\"realRelay\":false}" << std::endl;
   return failed ? 1 : 0;
 }

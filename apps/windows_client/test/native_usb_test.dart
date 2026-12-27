@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/native_usb.dart';
 import 'package:multitap_client/data/usb_redirection.dart';
+
+import 'usb_redirection_test.dart' as fixture;
 
 // The Dart side of the runner's USB capture (channel multitap/usb), with the
 // platform side replaced by a script. The real UsbDk path needs a test PC.
@@ -383,6 +386,68 @@ void main() {
       isEmpty,
       reason: 'a runner without the picker fields still lists',
     );
+    await backend.dispose();
+  });
+
+  // The runner brings the descriptors a USB 3 device has in a USB 3 port, which
+  // the broker and the Host refuse: the desktop gets the same device at high
+  // speed, and the person sees a device like any other.
+  test('a USB 3 device in a USB 3 port is listed and goes to the desktop at high speed', () async {
+    final backend = NativeUsbBackend(channel);
+    Map<String, Object?> listed(
+      String id,
+      Uint8List descriptors, {
+      bool needed = false,
+    }) => {
+      'id': id,
+      'name': id,
+      'descriptors': descriptors,
+      'speed': 'high', // the runner's word for SuperSpeed as well
+      'neededByPc': needed,
+    };
+    script = (call) => switch (call.method) {
+      'environment' => {'driver': 'ready'},
+      'list' => [
+        listed('drive', fixture.usb3Stick),
+        listed('board', fixture.usb3Composite),
+        listed('hub', fixture.usb3Hub, needed: true),
+        listed('webcam', fixture.usb3Webcam),
+      ],
+      _ => null,
+    };
+    final socket = fixture.FakeSocket();
+    final session = UsbSession(
+      url: Uri.parse('wss://vdi.example/api/v1/sessions/x/usb'),
+      token: 'token',
+      sessionId: fixture.sessionId,
+      backend: backend,
+      dialer: (url, token) async => socket,
+    );
+    await session.start();
+    socket
+      ..emit(fixture.ready)
+      ..emit({'type': 'usb.status', 'state': 'ready'});
+    await fixture.settle();
+    expect(session.entries.map((e) => e.device.id), ['drive', 'board']);
+    expect(session.hiddenNeeded, 1, reason: 'a hub is what it always was');
+    expect(
+      [session.superSpeed, session.unreadable],
+      [0, 0],
+      reason: 'a USB 2.0 port would change nothing for a webcam either',
+    );
+    for (final (index, made) in [
+      'usb 3 drive at high speed (made by the client)',
+      'usb 3 serial port with a drive at high speed (made by the client)',
+    ].indexed) {
+      expect(session.share(session.entries[index]), isNull);
+      final attach = await socket.text('usb.attach');
+      expect(attach['speed'], 'high');
+      expect(
+        base64Decode(attach['descriptors'] as String),
+        fixture.vector(made),
+      );
+    }
+    await session.close();
     await backend.dispose();
   });
 

@@ -29,7 +29,7 @@ git -C <public working folder> -c user.name=ToTB -c user.email=241687781+totblab
 git -C <public working folder> push origin main
 ```
 
-The push starts **Server tests** under Actions when the release changes `server/` (every release does: its version is there). It runs the server's tests on Linux, once as an ordinary account and once as root, each in four parts side by side, in about 7 minutes. All of them must pass before the tag. A failure is fixed in the source and exported again.
+The push starts **Server tests** under Actions when the release changes `server/` (every release does: its version is there). It runs the server's tests on Linux, once as an ordinary account and once as root, each in four parts side by side, in about 7 minutes. The same run installs the release's server from its source on a fresh machine with real Docker and systemd and restores a backup in the admin console, also with restores that fail or are cut off in the middle (`tools/oss/console-restore-test.sh`). All of them must pass before the tag. A failure is fixed in the source and exported again.
 
 ### 2. Tag
 

@@ -25,7 +25,7 @@ async function until(predicate, ms = 4000) {
   while (!predicate()) { assert.ok(Date.now() < end, 'fixture_timeout'); await delay(2); }
 }
 // A Host offers the key, or does not; `udp: null` is a broker with no UDP port.
-async function broker(t, { hostOffers = true, directOffers = false, inputOffers = false, capability = udpMediaProtocol, udp = {} } = {}) {
+async function broker(t, { hostOffers = true, directOffers = false, inputOffers = false, adaptive = false, capability = udpMediaProtocol, udp = {}, relay = {} } = {}) {
   const store = new Store(':memory:'), vault = new Vault(randomBytes(32)), sockets = [], warnings = [];
   store.addUser({ name: 'alice', role: 'user', passwordHash: 'fixture-unused' });
   store.syncProxmox([{ vmid: 149, node: 'fixture', name: 'VM149', status: 'running' }], 'fixture');
@@ -35,7 +35,7 @@ async function broker(t, { hostOffers = true, directOffers = false, inputOffers 
   store.issueEnrollment('pve-149', machine, tokenHash(code), 'fixture');
   store.consumeEnrollment(tokenHash(code), machine, { hostname: 'Fixture', version: '9.0.0', tokenHash: tokenHash(tokens.host) });
   const options = udp && { host: '127.0.0.1', port: 0, relays, logger: { warn: line => warnings.push(line) }, ...udp };
-  const server = await buildServer({ store, vault, publicOrigin: 'https://relay-fixture.example', relayOptions: { udp: options }, logger: { error: value => assert.fail(value) } });
+  const server = await buildServer({ store, vault, publicOrigin: 'https://relay-fixture.example', relayOptions: { udp: options, ...relay }, logger: { error: value => assert.fail(value) } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { for (const ws of sockets) ws.terminate(); await new Promise(resolve => server.close(resolve)); store.close(); });
   const base = '127.0.0.1:' + server.address().port;
@@ -52,7 +52,7 @@ async function broker(t, { hostOffers = true, directOffers = false, inputOffers 
     return { status: response.status, body: await response.json() };
   };
   const host = await open('/api/v1/hosts/channel', 'Host ' + tokens.host);
-  host.send(JSON.stringify({ type: 'host.capabilities', capabilities: { ...baseCapabilities, ...(hostOffers ? { udpMediaProtocol: capability } : {}), ...(directOffers ? {udpDirectHostProtocol:'udp-direct-v1'} : {}), ...(inputOffers ? {inputLatencyProtocol:'input-latency-v1'} : {}) } }));
+  host.send(JSON.stringify({ type: 'host.capabilities', capabilities: { ...baseCapabilities, ...(hostOffers ? { udpMediaProtocol: capability } : {}), ...(directOffers ? {udpDirectHostProtocol:'udp-direct-v1'} : {}), ...(inputOffers ? {inputLatencyProtocol:'input-latency-v1'} : {}), ...(adaptive ? { bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000 } : {}) } }));
   await until(() => host.messages.some(value => value.type === 'host.capabilities.ack'));
   // Connect, attach, start the stream, and prove the session runs on WebSocket.
   const start = async (body = { udpMediaProtocol }, afterConnect = async () => {}) => {
@@ -193,6 +193,67 @@ test('Each leg gets only its own ticket, in the contract shape, once per session
   await until(() => client.messages.filter(value => value.type === 'stream.info').length === 2);
   await delay(30);
   assert.equal(grants(client).length, 1); assert.equal(grants(f.host).length, 1);
+});
+
+// udp-again-v1. The waits are as long as in use, 30 s and more, and the test says when one is over; with tickets of
+// 60 ms they pass by themselves.
+const automatic = { udpMediaProtocol, options: { maxWidth: 1920, maxHeight: 1080, fps: 60, bitrate: 100000000, bitrateMode: 'auto', audio: true, monitor: '0' } };
+const again = (udp = {}) => ({ adaptive: true, udp: { media: true, ...udp }, relay: { authorizationMs: 10 } });
+const offered = () => JSON.stringify({ type: 'udp.key', protocol: udpMediaProtocol, publicKey: randomBytes(32).toString('base64') });
+const granted = (f, client, count) => until(() => grants(client).length === count && grants(f.host).length === count);
+
+test('While no key has passed both legs are granted anew, after twice as long each time, and the newest pair works', async t => {
+  const f = await broker(t, again()), { client, id } = await f.start(automatic), session = f.relay.sessions.get(id);
+  for (const [n, waitMs] of [30000, 60000, 120000, 240000].entries()) {
+    await granted(f, client, n + 1);
+    const left = session.udpAgain?.at - Date.now(); assert.ok(left > waitMs - 5000 && left <= waitMs, `grant ${n + 2} in ${left} ms, not ${waitMs}`);
+    await delay(50); assert.equal(grants(client).length + grants(f.host).length, 2 * n + 2, 'none before its time');
+    if (n < 3) session.udpAgain.at = 0;
+  }
+  for (const ws of [client, f.host]) for (const field of ['id', 'ticket']) assert.equal(new Set(grants(ws).map(grant => grant[field])).size, 4);
+  assert.equal(f.udp.stats().sessions, 1);
+  const [mine, theirs] = [client, f.host].map(ws => secret(grants(ws)[3])), near = await udpPeer(t, f), far = await udpPeer(t, f);
+  const before = secret(grants(client)[2]), unknown = f.udp.stats().dropped.unknown_id;
+  await near.send(bindDatagram(before.ticket, before.id));
+  await until(() => f.udp.stats().dropped.unknown_id === unknown + 1);
+  await bind(near, mine); await bind(far, theirs);
+  await near.send(dataDatagram(mine.id, Buffer.from('ping'))); await until(() => far.received.length === 1);
+  await far.send(dataDatagram(theirs.id, Buffer.from('pong'))); await until(() => near.received.length === 1);
+  // Its key goes out, and that was the last grant, however long the session lasts.
+  client.send(offered());
+  await until(() => f.host.messages.some(value => value.type === 'udp.key'));
+  session.udpAgain.at = 0; await delay(100);
+  assert.equal(grants(client).length, 4); assert.equal(grants(f.host).length, 4); assert.equal(f.udp.stats().bindings, 2);
+  assert.equal(f.relay.sessions.has(id), true); assert.equal(client.readyState, WebSocket.OPEN);
+});
+
+for (const [name, udp, body] of [
+  ['a fixed bitrate', { ticketMs: 60 }, { udpMediaProtocol }],
+  ['MULTITAP_UDP_MEDIA off', { ticketMs: 60, media: false }, automatic],
+]) test(`No key can come with ${name}: one grant only`, async t => {
+  const f = await broker(t, again(udp)), { client } = await f.start(body);
+  await granted(f, client, 1); await delay(300);
+  assert.equal(grants(client).length, 1); assert.equal(grants(f.host).length, 1);
+});
+
+test('A key that came to nobody does not count: only one the Host was given ends the grants', async t => {
+  const f = await broker(t, again({ ticketMs: 60 })), { client, id } = await f.start(automatic);
+  await until(() => grants(client).length > 0);
+  client.send(JSON.stringify({ type: 'udp.key', protocol: udpMediaProtocol, publicKey: 'short' }));
+  f.host.send(JSON.stringify({ ...JSON.parse(offered()), sessionId: id })); // the Host never speaks first
+  await until(() => client.messages.some(value => value.type === 'udp.key'));
+  const { length } = grants(client); await until(() => grants(client).length > length + 1 && grants(f.host).length > length + 1);
+  assert.equal(f.host.messages.some(value => value.type === 'udp.key'), false);
+});
+
+test('A relay that was down when the picture came is granted from once it is back', async t => {
+  const f = await broker(t, again({ restartMs: 3600000 }));
+  const { client, id } = await f.start(automatic, async () => { await f.udp.worker.terminate(); await until(() => !f.udp.running); });
+  const session = f.relay.sessions.get(id); session.udpAgain.at = 0; await delay(50);
+  assert.equal(grants(client).length + grants(f.host).length, 0);
+  f.udp.start(); await until(() => f.udp.running); session.udpAgain.at = 0;
+  await granted(f, client, 1);
+  await bind(await udpPeer(t, f), secret(grants(client)[0])); await bind(await udpPeer(t, f), secret(grants(f.host)[0]));
 });
 
 test('Each leg receives only its own relay list, and a client never sees a Host-only address', async t => {

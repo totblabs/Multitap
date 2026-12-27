@@ -98,7 +98,7 @@ static_assert([] {
   constexpr uint32_t stages[]{streamStartCheckStage, workerLoopExceptionStage, 41, 42, gpucapture::gpuPathStage, secureDesktopNoticeStage, 45,
                               secure::inputRecordStage, audioCaptureRecordStage, cursor::cursorRecordStage, speakerMuteRecordStage,
                               captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage, arrivalRateRecordStage, displayScaleSlowStage, slowCommandStage,
-                              trackCaptureStartStage, trackCaptureRunStage, trackSettledStage};
+                              trackCaptureStartStage, trackCaptureRunStage, trackSettledStage, layoutKeepRecordStage, captureDeviceLostStage, displayCallStage, displayArrivedStage};
   for (size_t i = 0; i < std::size(stages); ++i) for (size_t j = i + 1; j < std::size(stages); ++j) if (stages[i] == stages[j]) return false;
   return true;
 }(), "two worker records share a stage");
@@ -510,6 +510,9 @@ class Agent {
   }
   // Set before starting this agent; called only on a failed capture path.
   void captureDiagnostic(std::function<void(uint32_t,uint32_t)> sink){captureDiagnostic_=std::move(sink);}
+  // layout-keep-v1 (layout_keep.hpp), the session worker only; set before its first stream. Called on a capture thread, which
+  // every start, resize and stop of a stream joins first.
+  void keepLayout(LayoutKeeper keeper){layoutKeeper_=std::move(keeper);}
   void start(Credentials credentials) { stop(true); credentials_ = std::move(credentials); updater_.reset(); if (hostUpdateEnvironment_) updater_ = std::make_unique<HostUpdater>(hostUpdateEnvironment_(credentials_.origin), [this](const std::string& message) { text(message); }); power_.reset(); if (hostPowerEnvironment_) power_ = std::make_unique<HostPower>(hostPowerEnvironment_(), [this](const std::string& message) { text(message); }); closing_ = false; stopped_ = false; worker_ = std::thread([this] { run(); }); }
   // reload: the service connects again right after (a new registration or
   // server), so the status says the connection is being prepared, not
@@ -597,6 +600,8 @@ class Agent {
     const bool adaptiveRate=adaptiveTracksBitrateRequest(command).adaptive;
     {std::lock_guard lock(trackRateMutex_);trackRates_.reset();trackRepairs_={};}
     capture_=std::thread([this,plan=std::move(plan),input,sizesV2,cursorSeparated,speakerMute,adaptiveRate]{
+      // Destroyed after the pipeline that asks it.
+      LayoutKeep layoutKeep(layoutKeeper_,[this](uint32_t value){if(captureDiagnostic_)captureDiagnostic_(layoutKeepRecordStage,value);});
       std::thread audio;std::atomic<bool> audioGo{false},audioEnabled{false};std::shared_ptr<TrackSourcePipeline> pipeline;bool announced=false;
       // Whether the stream was told to stop before its own cleanup below says so: such an end is no failure.
       std::optional<bool> stopAsked;
@@ -622,30 +627,32 @@ class Agent {
         // and the encoder starts; otherwise PCM, and the metadata says which.
         std::optional<OpusAudioEncoder> opusEncoder;if(plan.audio&&plan.audioOpus)opusEncoder=OpusAudioEncoder::create();
         auto sent=plan;sent.audioOpus=opusEncoder.has_value();
-        // track-settle-v1 (track_source.hpp): Windows may have moved the outputs since the change was confirmed.
-        {std::function<std::vector<CaptureMonitor>()> monitors=currentCaptureMonitors;
-#ifdef MULTITAP_TRACK_SOURCE_TEST
-         if(trackMonitors_)monitors=trackMonitors_;
-#endif
-         uint32_t waited=0;const auto moved=settleTrackSources(sent,monitors,currentDisplayModeRect,streamStop_,&waited);
-         for(const auto& [id,rect]:moved){input->follow(id,rect,[this](RECT area){input_.area(area);});
-           if(captureDiagnostic_)try{captureDiagnostic_(41,(uint32_t(std::min<LONG>(rect.right-rect.left,0xffff))<<16)|uint32_t(std::min<LONG>(rect.bottom-rect.top,0xffff)));}catch(...){ }}
-           if(waited&&captureDiagnostic_)try{captureDiagnostic_(trackSettledStage,waited);}catch(...){ }}
         std::promise<bool> audioReady;auto ready=audioReady.get_future();
         if(plan.audio)audio=std::thread([this,beginning,&audioGo,&audioEnabled,&pipeline,promise=std::move(audioReady),opus=std::move(opusEncoder),speakerMute]()mutable{
           const auto com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);bool announced=false;
           // speaker_mute.hpp: with the marker the capture is process loopback where Windows has it, and
           // only that capture lets this worker's session mute the PC's default endpoint.
           const AudioProcessCapture speaker=speakerMute_.hooks();
-          try{check(com,"Track audio COM");Loopback loopback(speakerMute?&speaker:nullptr);const bool available=loopback.available();promise.set_value(available);announced=true;
-            if(!available){audioCaptureRecord(loopback.failureRecord());}
-            if(available){while(!audioGo&&!streamStop_)std::this_thread::sleep_for(std::chrono::milliseconds(2));
-              if(!streamStop_&&audioEnabled)loopback.run(streamStop_,beginning,[this,&pipeline](std::vector<uint8_t> bytes){if(auto packet=pipeline->audio(bytes))enqueue({false,std::move(*packet)});},nullptr,opus?&*opus:nullptr,[this](uint32_t value){audioCaptureRecord(value);});
-            }
+          try{check(com,"Track audio COM");Loopback loopback(speakerMute?&speaker:nullptr);if(!loopback.available())audioCaptureRecord(loopback.failureRecord());promise.set_value(true);announced=true;
+            while(!audioGo&&!streamStop_)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if(!streamStop_&&audioEnabled)loopback.run(streamStop_,beginning,[this,&pipeline](std::vector<uint8_t> bytes){if(auto packet=pipeline->audio(bytes))enqueue({false,std::move(*packet)});},nullptr,opus?&*opus:nullptr,[this](uint32_t value){audioCaptureRecord(value);});
           }catch(...){if(!announced)promise.set_value(false);report(L"소리 캡처를 사용할 수 없습니다.");}
           if(SUCCEEDED(com))CoUninitialize();
         });
-        const bool available=plan.audio&&ready.wait_for(std::chrono::seconds(3))==std::future_status::ready&&ready.get();
+        // The metadata says sound also where Windows has no device now, or none within this wait: the relay and the client take no
+        // sound packet of a stream whose metadata said that there is none, and one that comes during the stream is captured (Loopback::run).
+        const bool available=plan.audio&&(ready.wait_for(std::chrono::seconds(3))!=std::future_status::ready||ready.get());
+        // track-settle-v1 (track_source.hpp): Windows may have moved the outputs since the change was confirmed, or laid its
+        // displays out again (layout-keep-v1). Right before the captures are made: the sound may have taken a while.
+        {std::function<std::vector<CaptureMonitor>()> monitors=currentCaptureMonitors;
+#ifdef MULTITAP_TRACK_SOURCE_TEST
+         if(trackMonitors_)monitors=trackMonitors_;
+#endif
+         uint32_t waited=0;std::vector<std::pair<uint8_t,RECT>> moved;
+         {LayoutKeep::Look look(layoutKeep,LayoutPlace::start,[this]{return streamStop_||stopped_;});moved=settleTrackSources(sent,monitors,currentDisplayModeRect,streamStop_,look,&waited);}
+         for(const auto& [id,rect]:moved){input->follow(id,rect,[this](RECT area){input_.area(area);});
+           if(captureDiagnostic_)try{captureDiagnostic_(41,(uint32_t(std::min<LONG>(rect.right-rect.left,0xffff))<<16)|uint32_t(std::min<LONG>(rect.bottom-rect.top,0xffff)));}catch(...){ }}
+           if(waited&&captureDiagnostic_)try{captureDiagnostic_(trackSettledStage,waited);}catch(...){ }}
 #ifdef MULTITAP_TRACK_SOURCE_TEST
         if(trackMonitors_&&trackCapture_)pipeline=std::make_shared<TrackSourcePipeline>(sent,available,micros,trackMonitors_,trackCapture_,currentDisplayModeRect,captureDiagnostic_);else
 #endif
@@ -657,7 +664,7 @@ class Agent {
         // capture_follow.hpp: an output followed an application's mode change;
         // input maps onto its new rectangle. Fixed record as for one output
         // (hostAction 200 stage 241, error = width<<16|height), at most every 10 s.
-        pipeline->stopWhen(streamStop_);
+        pipeline->stopWhen(streamStop_);pipeline->keepLayout(layoutKeep);
         pipeline->onFollow([this,input,followRecordedAt=Clock::time_point{}](uint8_t id,RECT rect)mutable{
           input->follow(id,rect,[this](RECT area){input_.area(area);});
           const auto now=Clock::now();
@@ -867,6 +874,9 @@ class Agent {
   std::function<HostUpdateEnvironment(const std::wstring&)> hostUpdateEnvironment_; std::unique_ptr<HostUpdater> updater_;
   std::function<HostPowerEnvironment()> hostPowerEnvironment_; std::unique_ptr<HostPower> power_; std::function<void()> machineChanged_;
   std::function<void(uint32_t,uint32_t)> captureDiagnostic_;
+  LayoutKeeper layoutKeeper_;
+  // The capture thread's way out when the stream is stopped before it has captured anything.
+  struct CaptureStopped {};
   // audio_capture_control.hpp: one sound capture record (stage 47 of the worker's fixed record; 0 is none).
   void audioCaptureRecord(uint32_t value) noexcept { if(value&&captureDiagnostic_)try{captureDiagnostic_(audioCaptureRecordStage,value);}catch(...){ } }
   // speaker_mute.hpp: one speaker mute record (stage 49 of the worker's fixed record). The session object
@@ -1314,7 +1324,10 @@ class Agent {
     const auto sourceNumber=[&](const char* key,double minimum,double maximum){const auto n=control.get(key).number(minimum-1);if(!std::isfinite(n)||n!=std::floor(n)||n<minimum||n>maximum)throw std::runtime_error("Validated virtual display geometry required");return int(n);};
     const LONG sourceLeft=LONG(sourceNumber("captureLeft",INT32_MIN,INT32_MAX)),sourceTop=LONG(sourceNumber("captureTop",INT32_MIN,INT32_MAX));const int sourceWidth=sourceNumber("captureWidth",16,INT32_MAX),sourceHeight=sourceNumber("captureHeight",16,INT32_MAX);
     if(!checkedFrameLayout(uint64_t(sourceWidth),uint64_t(sourceHeight),false)||!displayRectangleFits(sourceLeft,sourceTop,uint64_t(sourceWidth),uint64_t(sourceHeight)))throw std::runtime_error("Validated virtual display geometry required");
-    const RECT source{sourceLeft,sourceTop,sourceLeft+sourceWidth,sourceTop+sourceHeight};const auto selectedCapture=parseCaptureSelection(control,source);validateCaptureSelection(selectedCapture,currentCaptureMonitors());input_.area(source);systemInputNow_=false;systemButtons_.clear();systemInputArea(control.get("sessionId").string(),source);watchReach(control.get("sessionId").string());const std::wstring device=wide(control.get("displayDeviceName").string());const bool audioRequested=control.get("audio").boolean(true),audioOpusRequested=opusAudioRequested(control);
+    const RECT source{sourceLeft,sourceTop,sourceLeft+sourceWidth,sourceTop+sourceHeight};const auto selectedCapture=parseCaptureSelection(control,source);
+    // With a keeper (layout_keep.hpp) the capture thread looks at the monitors first, where the layout can be put back.
+    if(!layoutKeeper_)validateCaptureSelection(selectedCapture,currentCaptureMonitors());
+    input_.area(source);systemInputNow_=false;systemButtons_.clear();systemInputArea(control.get("sessionId").string(),source);watchReach(control.get("sessionId").string());const std::wstring device=wide(control.get("displayDeviceName").string());const bool audioRequested=control.get("audio").boolean(true),audioOpusRequested=opusAudioRequested(control);
     // speaker-mute-v1 (speaker_mute.hpp): only the session worker's stream of a command carrying the broker's marker (a physical PC).
     const bool speakerMute=local_&&speakerMuteSessionRequested(control);
     // cursor-v1: only a session.start carrying the granted marker separates it.
@@ -1390,11 +1403,15 @@ class Agent {
           // stream stops; each start, failure, restart and change is a fixed record (hostAction 297 in the service).
           // speaker_mute.hpp: with the marker the capture is process loopback where Windows has it, and only that
           // capture lets this worker's session mute the PC's default endpoint (hostAction 298).
+          // The stream.info says whether there is a device now; the sound of one that comes later goes out all the same.
           const AudioProcessCapture speaker = speakerMute_.hooks();
-          try { check(com, "Audio COM startup"); Loopback loopback(speakerMute ? &speaker : nullptr); const bool available = loopback.available(); promise.set_value(available); announced = true; if (!available) audioCaptureRecord(loopback.failureRecord()); if (available) { while (!audioGo && !streamStop_) std::this_thread::sleep_for(std::chrono::milliseconds(2)); if (!streamStop_) loopback.run(streamStop_, beginning, [this](std::vector<uint8_t> bytes) { enqueue({false, std::move(bytes)}); }, &audioCapture_, opus ? &*opus : nullptr, [this](uint32_t value) { audioCaptureRecord(value); }); } }
+          try { check(com, "Audio COM startup"); Loopback loopback(speakerMute ? &speaker : nullptr); const bool available = loopback.available(); promise.set_value(available); announced = true; if (!available) audioCaptureRecord(loopback.failureRecord()); while (!audioGo && !streamStop_) std::this_thread::sleep_for(std::chrono::milliseconds(2)); if (!streamStop_) loopback.run(streamStop_, beginning, [this](std::vector<uint8_t> bytes) { enqueue({false, std::move(bytes)}); }, &audioCapture_, opus ? &*opus : nullptr, [this](uint32_t value) { audioCaptureRecord(value); }); }
           catch (...) { if (!announced) promise.set_value(false); report(L"소리 캡처를 사용할 수 없습니다. 화면 연결은 유지합니다."); }
           if (SUCCEEDED(com)) CoUninitialize();
         });
+        // layout-keep-v1 (layout_keep.hpp): Windows laying its displays out again does not end this stream.
+        LayoutKeep layoutKeep(layoutKeeper_,[this](uint32_t value){if(captureDiagnostic_)captureDiagnostic_(layoutKeepRecordStage,value);});
+        const auto stopping=[this]{return streamStop_||stopped_;};
         // capture_follow.hpp: the output this capture reads now. An application
         // may change its mode under the stream; the announced source stays
         // sourceWidth x sourceHeight and the picture keeps its size.
@@ -1402,7 +1419,17 @@ class Agent {
         auto stages=resizeStages.value_or(ResizeStages{});auto stageBegan=std::chrono::steady_clock::now();
         // media_start_stages.hpp: an initial start's own steps, for the service's first-video record.
         MediaStartStages mediaStages;mediaStages.preMs=resizeStageMs(startBegan,stageBegan);
-        failureReason="capture_failed";captureStage=2;validateCaptureSelection(selectedCapture,currentCaptureMonitors());captureStage=3;
+        failureReason="capture_failed";captureStage=2;
+        // Where the first capture is made: the command's place, or where the output settled (settleCaptureStart). The
+        // stream then follows it before its first picture (stage 6 below), like any later change.
+        RECT startRect=source;
+        if(selectedCapture.monitors.size()==1&&!device.empty()){
+          LayoutKeep::Look look(layoutKeep,LayoutPlace::start,stopping);
+          const auto found=settleCaptureStart(selectedCapture,currentCaptureMonitors,[&device]{return currentDisplayModeRect(device);},look,streamStop_);
+          if(!found)throw CaptureStopped{};
+          startRect=*found;
+        }else validateCaptureSelection(selectedCapture,currentCaptureMonitors());
+        captureStage=3;
         // media_warmup.hpp retryWgcOnDevice: the WGC tries below build again on the device this build is given.
         std::shared_ptr<ID3D11Device> startDevice;
         {auto warmDevice=captureDevices_.take();mediaStages.warm=captureDevices_.lastTake();startDevice=warmDevice;auto step=std::chrono::steady_clock::now();mediaStages.deviceMs=resizeStageMs(stageBegan,step);
@@ -1412,7 +1439,7 @@ class Agent {
          if(warmDevice){shareCaptureDevice(warmDevice.get());const auto adapter=captureDeviceGpuAdapter(warmDevice.get());earlyEncoder.begin(adapter,warmDevice.get(),[this,&encoderSlot,width,height,fps,applied,adapter,device=warmDevice]{
            struct Apartment{HRESULT entered=CoInitializeEx(nullptr,COINIT_MULTITHREADED);~Apartment(){if(SUCCEEDED(entered))CoUninitialize();}}apartment;
            captureDevices_.awaitEncoder();encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,adapter,device.get());});}
-         mediaStages.capHold=captureService_.standing();captureSlot.emplace(width, height, source, std::move(warmDevice));mediaStages.captureMs=resizeStageMs(step,std::chrono::steady_clock::now());
+         mediaStages.capHold=captureService_.standing();captureSlot.emplace(width, height, startRect, std::move(warmDevice));mediaStages.captureMs=resizeStageMs(step,std::chrono::steady_clock::now());
          const auto built=captureSlot->buildStages();mediaStages.capGdiMs=built.gdiMs;mediaStages.capDeviceMs=built.deviceMs;mediaStages.capItemMs=built.itemMs;mediaStages.capPoolMs=built.poolMs;mediaStages.capSessionMs=built.sessionMs;mediaStages.capStartMs=built.startMs;mediaStages.capListMs=built.listMs;}
         Capture& capture=*captureSlot;
         // capture_wgc_retry.hpp: WGC made while Windows still applies the new mode can fail and leave a GDI copy (17-33 ms a
@@ -1434,7 +1461,7 @@ class Agent {
             [&](const std::shared_ptr<ID3D11Device>& given){try{captureSlot.reset();captureSlot.emplace(width,height,rect,given);}catch(...){captureSlot.reset();captureSlot.emplace(width,height,rect,std::shared_ptr<ID3D11Device>{});}},
             noteCapture);
         };
-        {const auto retryBegan=std::chrono::steady_clock::now();retryWgcStart(source,std::move(startDevice));mediaStages.wgcMs=resizeStageMs(retryBegan,std::chrono::steady_clock::now());}
+        {const auto retryBegan=std::chrono::steady_clock::now();retryWgcStart(startRect,std::move(startDevice));mediaStages.wgcMs=resizeStageMs(retryBegan,std::chrono::steady_clock::now());}
         stages.captureMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());stageBegan=std::chrono::steady_clock::now();
         // The early open stands only for the capture as it is now (after its WGC retries). Anything else is dropped
         // and opened as a start always did, where a failure is this start's encoder failure.
@@ -1463,6 +1490,14 @@ class Agent {
         gpucapture::GpuPathSession gpuPath([this](uint32_t record){if(captureDiagnostic_)captureDiagnostic_(gpucapture::gpuPathStage,record);});
         const auto armGpu=[&]{gpuPath.armed(capture.armGpuOutput(encoder.textureDevice(),hardwareEncoderBackend(encoder.backend()),hardwareEncoderBackend(encoder.backend())));};
         armGpu();
+        // A driver reset takes the encoder's device with the capture's. Every capture made again leaves through dropCapture,
+        // and once one stands the encoder is opened anew beside it (its steps: observeGpuRetry).
+        bool deviceLost=false;
+        const auto dropCapture=[&]{
+          if(const uint32_t reason=captureSlot?captureSlot->deviceLost():0){deviceLost=true;if(captureDiagnostic_)try{captureDiagnostic_(captureDeviceLostStage,reason);}catch(...){ }}
+          captureSlot.reset();
+        };
+        const auto renewEncoder=[&]{if(deviceLost)encoder.renewDevice(capture.adapterLuid(),capture.gpuDevice());deviceLost=false;};
         // stream_gpu_priority.hpp: the worker's GPU scheduling while it streams
         // (a hardware capture only; every capture rebuild raises its device again).
         // Fixed record: hostAction 200 stage 242 (what was applied).
@@ -1507,7 +1542,7 @@ class Agent {
         const auto announce = [&] { std::ostringstream info; info << "{\"type\":\"stream.info\",\"codec\":\"h264\",\"width\":" << width << ",\"height\":" << height << ",\"sourceWidth\":" << sourceWidth << ",\"sourceHeight\":" << sourceHeight << ",\"captureBackend\":"<<jsonQuote(capture.backend())<<",\"fpsTarget\":" << fps << (pathRate ? ",\"fpsFloor\":" + std::to_string(pathRate->lowest()) : std::string()) << ",\"bitrate\":" << applied << (rate.adaptive ? ",\"bitrateMode\":\"auto\",\"bitrateMax\":" + std::to_string(rate.maximum) : std::string()) << ",\"audio\":" << streamAudioInfoJson(audioAvailable, audioOpus) << (scaler ? ",\"encodeScale\":" + std::to_string(scaler->scalePermille()) + ",\"encodeLimit\":\"" + encodeLimitName(scaler->reason()) + '"' : std::string()) <<epochFields;
           if(resizeStages&&!announced){stages.startMs=resizeStageMs(startBegan,std::chrono::steady_clock::now());info<<",\"resizeStages\":"<<resizeStagesJson(stages);}
           info<<'}'; text(info.str()); };
-        announce(); announced = true; audioGo = audioAvailable;
+        announce(); announced = true; audioGo = true;
         uint64_t captured = 0, encoded = 0, bytes = 0; auto measured = Clock::now(), next = measured;
         StreamMetricsWindow metrics; EncodeHostWindow scaleWindow;
         std::optional<FrameEncodePolicy> policySlot(std::in_place, size_t(width)*height*3/2,FrameRefinement::forCbr(applied,fps)); FrameEncodePolicy& encodePolicy=*policySlot;
@@ -1554,10 +1589,12 @@ class Agent {
         // The owned selection and the device's geometry, re-checked every
         // 100 ms off this thread (it used to run on every tick; see
         // CaptureTopologyWatch). One synchronous check precedes the first tick.
-        const auto topologyCheck = [&device](CaptureSelection expectedSelection, RECT expected) {
-          return [&device, expectedSelection = std::move(expectedSelection), expected] {
-            validateCaptureSelection(expectedSelection,currentCaptureMonitors());
+        // With a keeper it also reports a display that came on beside the outputs (layout_keep.hpp).
+        const auto topologyCheck = [&device,&layoutKeep](CaptureSelection expectedSelection, RECT expected) {
+          return [&device, expectedSelection = std::move(expectedSelection), expected, alone = layoutKeep.alone()] {
+            const auto monitors=currentCaptureMonitors();validateCaptureSelection(expectedSelection,monitors);
             if(!device.empty()){DEVMODEW mode{};mode.dmSize=sizeof(mode);if(!EnumDisplaySettingsExW(device.c_str(),ENUM_CURRENT_SETTINGS,&mode,0)||mode.dmPosition.x!=expected.left||mode.dmPosition.y!=expected.top||int(mode.dmPelsWidth)!=expected.right-expected.left||int(mode.dmPelsHeight)!=expected.bottom-expected.top)throw std::runtime_error("Virtual display geometry changed; reconnect the session");}
+            if(alone&&ownedOutputsPlace(expectedSelection.monitors,monitors)==OwnedPlace::beside)throw std::runtime_error(displayBesideCapture);
           };
         };
         std::optional<CaptureTopologyWatch> topology;
@@ -1571,8 +1608,11 @@ class Agent {
         // that failed while the output kept its rectangle (Windows briefly
         // unreadable) only re-arms the check; a capture that saw another frame
         // size (`captureChanged`) is always rebuilt.
+        // layout-keep-v1 (layout_keep.hpp): where Windows took the output's place itself, the stream's layout is put back
+        // first, and the capture is made again also when the output is where it was.
         const bool followable=selection.monitors.size()==1&&!device.empty();
-        Clock::time_point followedAt{},followRecordedAt{};bool tilesAllowed=true;
+        // tilesRetire: the client drops every tile with the next tick's video before new ones come (the capture is another one).
+        Clock::time_point followedAt{},followRecordedAt{};bool tilesAllowed=true,tilesRetire=false;
         // motion-rest-v1 (tile_motion.hpp): tiles rest while the whole picture keeps moving.
         TileMotion tileMotion;uint64_t tileMovesSeen=0;
         // hostAction 200 stage 250: the last reading of a follow that could not hold its output (capture_follow.hpp).
@@ -1587,41 +1627,51 @@ class Agent {
           if(!followable){recordTopology();throw std::runtime_error(reason);}
           struct FollowTime{CaptureLoopStats& stats;Clock::time_point began=Clock::now();~FollowTime(){stats.skipped(CaptureLoopStats::Skip::follow,Clock::now()-began);}}followTime{loopStats};
           topology.reset();
-          const bool wgc=std::string_view(capture.backend())!="gdi";
+          // No capture: the last try here could not make one (a UAC prompt came meanwhile).
+          const bool wgc=captureSlot?std::string_view(capture.backend())!="gdi":!wgcRetry.onGdi();
           // gpu-capture-v1: the rebuilt capture keeps this device (an encoder may take its textures).
           const auto keepDevice=captureSlot?captureSlot->sharedDevice():std::shared_ptr<ID3D11Device>{};
-          const auto deadline=Clock::now()+captureFollowSettle;
+          LayoutKeep::Look look(layoutKeep,LayoutPlace::running,stopping);
+          // The time Windows takes to put the layout back is not the output's to settle in.
+          const auto clock=[&look]{return Clock::now()-look.asked();};
+          const auto deadline=clock()+captureFollowSettle;
           for(;;){
-            const auto settled=settledOwnedOutput([&]()->std::optional<RECT>{try{return followedOwnedOutput(selection.monitors.front(),currentCaptureMonitors(),currentDisplayModeRect(device));}catch(...){return std::nullopt;}},
-              [](std::chrono::milliseconds step){std::this_thread::sleep_for(step);},[]{return Clock::now();},deadline,streamStop_);
+            const auto settled=settledOwnedOutput([&]()->std::optional<RECT>{
+                try{const auto monitors=currentCaptureMonitors();if(look.hold(ownedOutputsPlace(selection.monitors,monitors)))return std::nullopt;
+                  return followedOwnedOutput(selection.monitors.front(),monitors,currentDisplayModeRect(device));}catch(...){return std::nullopt;}},
+              [&](std::chrono::milliseconds step){
+                // The layout cannot be put back under a UAC prompt of this unlocked session: its notice now (followOrSecure).
+                if(look.refused()&&!interactiveDesktopAvailable()&&ownSessionUnlocked())throw std::runtime_error(secureDesktopUnavailable);
+                std::this_thread::sleep_for(step);},clock,deadline,streamStop_);
             if(streamStop_||stopped_)return false;
             if(!settled){recordTopology();throw std::runtime_error(reason);}
-            if(!captureChanged&&captureSlot&&sameRect(*settled,current)){topology.emplace(topologyCheck(selection,current),std::chrono::milliseconds(100));return true;}
+            if(!captureChanged&&!look.lost()&&captureSlot&&sameRect(*settled,current)){topology.emplace(topologyCheck(selection,current),std::chrono::milliseconds(100));return true;}
             // At most one rebuild per captureFollowGap (a game may flip modes); the output is read again after it.
-            if(followedAt!=Clock::time_point{}&&Clock::now()<followedAt+captureFollowGap){std::this_thread::sleep_until(std::min(followedAt+captureFollowGap,deadline));continue;}
+            if(followedAt!=Clock::time_point{}&&Clock::now()<followedAt+captureFollowGap){std::this_thread::sleep_until(std::min(followedAt+captureFollowGap,deadline+look.asked()));continue;}
             bool rebuilt=false;
             try{
-              captureSlot.reset();captureSlot.emplace(width,height,*settled,keepDevice);
+              dropCapture();captureSlot.emplace(width,height,*settled,keepDevice);
               if(cursorSeparated)capture.composeCursor(false);
               capture.observeReadback(observability_.enabled());raiseCaptureGpu();
-              // WGC created while Windows still changes the mode can fall back to GDI.
-              if(wgc&&std::string_view(capture.backend())=="gdi"&&Clock::now()+captureFollowStep<deadline)throw std::runtime_error("capture_backend_changed");
+              // WGC created while Windows still changes the mode can fall back to GDI, and a graphics card whose driver
+              // still starts again is not there yet.
+              if(((wgc&&std::string_view(capture.backend())=="gdi")||(keepDevice&&!capture.gpuDevice()))&&clock()+captureFollowStep<deadline)throw std::runtime_error("capture_backend_changed");
               (void)capture.frame();  // the new mode's first frame; throws while it still changes
               rebuilt=true;noteCapture();
             }catch(const std::exception&){
               // A UAC prompt of this unlocked session: its notice now (followOrSecure), not 8 s of a frozen picture.
               if(!interactiveDesktopAvailable()&&ownSessionUnlocked())throw std::runtime_error(secureDesktopUnavailable);
-              if(Clock::now()+captureFollowStep>=deadline)throw std::runtime_error(reason);}
+              if(clock()+captureFollowStep>=deadline)throw std::runtime_error(reason);}
             if(!rebuilt){std::this_thread::sleep_for(captureFollowStep);continue;}
             current=*settled;selection.bounds=current;selection.monitors.front().bounds=current;
-            armGpu();
+            renewEncoder();armGpu();
             input_.area(current);cursorArea(current);systemInputArea(session,current);
             if(cursorChannel)cursorChannel->rebase(current,sourceWidth,sourceHeight);
             if(caretGranted_)caret_.configure(session,current);
-            // Tiles describe the announced source at its own pixels; none after a
-            // follow. The client's decoder keeps running, so the next tick drops
+            // Tiles describe the announced source at its own pixels: none while the output has another size, and again once
+            // it is back at that one. The client's decoder keeps running, so the next tick drops
             // every tile it still shows (losslessStreamTick) with an IDR of the new capture.
-            tilesAllowed=false;keyFrameRequested_=true;
+            tilesAllowed=current.right-current.left==sourceWidth&&current.bottom-current.top==sourceHeight;tilesRetire=true;keyFrameRequested_=true;
             topology.emplace(topologyCheck(selection,current),std::chrono::milliseconds(100));
             followedAt=Clock::now();
             // Fixed record (hostAction 200 stage 241, error = new width<<16|height), at most every 10 s.
@@ -1739,11 +1789,14 @@ class Agent {
         const auto resumeCapture=[&]()->bool{
           const auto keep=captureSlot?captureSlot->sharedDevice():std::shared_ptr<ID3D11Device>{};
           failureReason="capture_failed";captureStage=3;
-          try{captureSlot.reset();captureSlot.emplace(width,height,current,keep);}
+          // layout-keep-v1: Windows may have laid its displays out again under the prompt, where nothing could be put back. Once:
+          // what is still not right then is followed like any other change.
+          if(followable){LayoutKeep::Look look(layoutKeep,LayoutPlace::resumed,stopping);try{(void)look.hold(ownedOutputsPlace(selection.monitors,currentCaptureMonitors()));}catch(...){ }}
+          try{dropCapture();captureSlot.emplace(width,height,current,keep);}
           catch(const std::exception&){if(!interactiveDesktopAvailable()&&ownSessionUnlocked())return false;throw;}
           noteCapture();
           if(cursorSeparated)capture.composeCursor(false);
-          capture.observeReadback(observability_.enabled());raiseCaptureGpu();armGpu();
+          capture.observeReadback(observability_.enabled());raiseCaptureGpu();renewEncoder();armGpu();
           topology.emplace(topologyCheck(selection,current),std::chrono::milliseconds(100));
           keyFrameRequested_=true;captured=encoded=bytes=0;metrics.reset();measured=Clock::now();scaleWindow={};
           return true;
@@ -1788,9 +1841,9 @@ class Agent {
           }
           const auto captureBegan = Clock::now();
           // The client wants tiles now (opted in, not paused by 게임 마우스) and the
-          // capture still describes the announced source (no follow since).
+          // capture shows the announced source at its own size (no follow to another one).
           // Decided before frame(): tiles read the CPU picture (gpu-capture-v1).
-          const bool tilesWanted=tilesAllowed&&losslessRequested(session)&&!tileMotion.resting();
+          const bool tilesWanted=tilesAllowed&&!tilesRetire&&losslessRequested(session)&&!tileMotion.resting();
           capture.gpuOutput(gpuPath.tick(tilesWanted,encoder.textureDevice()&&encoder.textureDevice()==capture.gpuDevice()));
           // Injections reported before this point precede this frame's capture.
           inputLatency_.beginCapture(hostMonotonicUs());
@@ -1803,7 +1856,7 @@ class Agent {
             // the notice instead of the end of the stream (secure_desktop_notice.hpp).
             if((std::string_view(error.what())==secureDesktopUnavailable||!interactiveDesktopAvailable())&&ownSessionUnlocked()&&secureDesktop.step(false,true,Clock::now())==SecureDesktopStep::notice){
               if(const auto wait=secureFill(Clock::now());wait.count()>0)std::this_thread::sleep_for(wait);loopStats.skipped(secureTickKind,Clock::now()-iteration);continue;}
-            if(!followable||std::string_view(error.what()).rfind("Windows capture failed (0x",0)!=0)throw;if(!followOrSecure(error.what(),true))break;continue;}
+            if(!followable||!captureMayFollow(error.what()))throw;if(!followOrSecure(error.what(),true))break;continue;}
           // input-latency-v1: the arrival of the newest WGC frame this tick took (guest vs loop split).
           inputLatency_.arrived(capture.lastArrivedUs());
           if(const auto gpuFailure=capture.takeGpuFailure())gpuPath.failed(*gpuFailure);
@@ -1853,6 +1906,9 @@ class Agent {
           // longer wanted: one packet drops every tile with this tick's video.
           std::vector<Frame> outputs;std::optional<LosslessTick> tiled;
           const auto collect=[&]{encoder.encode(encoderInput,uint64_t(pts),[&](Frame output){outputs.push_back(std::move(output));});};
+          // The capture's device can go away between its frame and what is read of it here: the tiles, or the picture of a
+          // GPU encoder that failed with it (withCaptureDevice). Followed like a frame() that failed.
+          try{
           // A GPU tick never has tiles wanted; it can only retire them.
           if(lossless)lossless->moves(losslessMoves(session));
           // tiles-hold-v1: until the key frame the media path asks for next is coded: the stream goes on UDP with it.
@@ -1860,12 +1916,16 @@ class Agent {
           if(lossless&&!gpuPicture)tiled=losslessStreamTick(*lossless,losslessRetired,tilesWanted,*losslessHelper,composed,encodePolicy,frame,uint64_t(pts),collect,force);
           else if(lossless)tiled=losslessRetireTick(*lossless,losslessRetired,[&](bool forced){return encodePolicy.prepareChanged(capture.gpuPictureChanged(),uint64_t(pts),forced);},uint64_t(pts),collect,force);
           if(keyFrame&&lossless)lossless->release();
+          if(!lossless||losslessRetired)tilesRetire=false;
           if(tiled){
             losslessMs+=tiled->tileMs;submitted=tiled->decision.submit;changedTick=tiled->decision.contentChanged;sentMore=tiled->payload.has_value()||(submitted&&(!tiled->decision.refresh||tiled->decision.forced));
             inputLatency_.submitted(uint64_t(pts),tiled->decision.contentChanged);
             if(tiled->payload){losslessBytes+=tiled->payload->size();++losslessPackets;enqueue({false,mediaPacket(1,uint64_t(pts)-1,*tiled->payload,false)});}
             for(auto& output:outputs)emit(std::move(output));
           }else{const auto decision=gpuPicture?encodePolicy.prepareChanged(capture.gpuPictureChanged(),uint64_t(pts),force):encodePolicy.prepare(frame,uint64_t(pts),force);submitted=decision.submit;changedTick=decision.contentChanged;sentMore=submitted&&(!decision.refresh||decision.forced);inputLatency_.submitted(uint64_t(pts),decision.contentChanged);if(decision.submit)encoder.encode(encoderInput, uint64_t(pts), emit);}
+          }catch(const std::runtime_error& error){
+            if(!followable||!captureMayFollow(error.what()))throw;
+            failureReason="capture_failed";captureStage=7;if(!followOrSecure(error.what(),true))break;continue;}
           if(submitted||capture.frameUpdated())lastWork=iteration;
           if(submitted&&changedTick)arrival.changed(uint64_t(pts),pacedFps);
           // motion-rest-v1: this tick for the tiles' rest. The share is measured only where the tiles compared the
@@ -2010,7 +2070,8 @@ class Agent {
         }
         // The notice leaves before this scope's capture, encoder and threads are torn down.
         }catch(const std::exception& error){failed(error.what());}
-      } catch (const std::exception& error) { failed(error.what()); }
+      } catch (const CaptureStopped&) { }  // told to stop while its output settled: no failure, nobody waits for a word
+      catch (const std::exception& error) { failed(error.what()); }
       streamStop_ = true; audioGo = true; if (audio.joinable()) audio.join(); active_ = false;
     });
   }

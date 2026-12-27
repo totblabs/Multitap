@@ -1175,7 +1175,7 @@ export class Relay {
     const current = this.hosts.get(host.identity.desktop_id) === host;
     if (current) this.hosts.delete(host.identity.desktop_id);
     if (this.signinEnabled) this.signinOffers.forgetDisconnected(host);
-    if (current) this.hostEvent(host.identity.desktop_id, 'disconnected', { reason, unexpected: reason !== 'host_revoked' && reason !== 'server_stopping' });
+    if (current) this.hostEvent(host.identity.desktop_id, 'disconnected', { reason, detail, unexpected: reason !== 'host_revoked' && reason !== 'server_stopping' });
     let ended = 0, displayInterrupted = 0, held = 0;
     // update-live-v1: the service stopped for its installer. No session comes back from that, and the client waits for the update.
     const updating = current && reason !== 'server_stopping' && reason !== 'host_revoked' && this.hostUpdate?.ending(host.identity.desktop_id) === true;
@@ -1234,7 +1234,8 @@ export class Relay {
       // and arrive after completion on the other socket. Its capabilities gate
       // later operations; current source deadlines and authorization stay active.
       else if (session.trackState?.ready && !session.profileTracks && !tracksSupported(session.host,Date.now(),this.heartbeatMs)) this.unavailable(session,'track_streaming_unavailable');
-      if(this.sessions.get(session.id)===session&&session.udpTracks)this.tickUdpTracks(session);
+      if (this.sessions.get(session.id) !== session) continue;
+      if (session.udpTracks) this.tickUdpTracks(session); else this.repeatUdpMedia(session);
     }
     this.udp?.sweep();
     this.previews?.sweep();
@@ -1696,7 +1697,7 @@ export class Relay {
       if (value.type === 'session.stop') return this.stop(session, clientStopReason(value));
       if(value.type==='udp.tracks.feedback'){udpTrackFeedback(session,value);return;}
       if(value.type==='udp.tracks.local'){const local=udpTrackLocal(session,value);if(local&&session.udpDirect&&udpPeerDirectAllowed(this.udp))this.udp.local(session.id,'client',local);return;}
-      if(value.type==='udp.tracks.key'){const key=udpTrackKey(session,value);if(key&&session.trackTunnel&&!session.trackHeld)this.send(session.trackTunnel,{...value,publicKey:key.publicKey});return;}
+      if(value.type==='udp.tracks.key'){const key=udpTrackKey(session,value);if(key&&session.trackTunnel&&!session.trackHeld&&this.send(session.trackTunnel,{...value,publicKey:key.publicKey}))session.udpKeyed=true;return;}
       if (session.profilePreparing) return; // no input/resize before profile authorization
       // display-scale-v1: the Windows scale of the streamed owned output (of
       // every owned output with display-scale-outputs-v1), only in a session
@@ -1764,7 +1765,8 @@ export class Relay {
       // udp-media-v1: only with a grant; a refused key leaves the session as it is.
       if (value.type === 'udp.key') {
         const key = !session.udpTracks && session.udpGranted && udpMediaAllowed(this.udp, session.desktopId) ? udpKeyMessage(value) : null;
-        if (key && !this.send(session.host.ws, { ...key, sessionId: session.id })) this.dropHost(session.host, 'host_backpressure');
+        if (!key) return;
+        if (this.send(session.host.ws, { ...key, sessionId: session.id })) session.udpKeyed = true; else this.dropHost(session.host, 'host_backpressure');
         return;
       }
       // caret-v1: start/stop of the Host's caret reports, only in a session
@@ -1873,8 +1875,9 @@ export class Relay {
     }
     void this.dispatchSessionStart(session, { type: 'session.start', sessionId: session.id, mode: 'stream', ...(session.observability ? { observabilityProtocol } : {}), width: session.options.maxWidth, height: session.options.maxHeight, fps: session.options.fps, ...startBitrateFields(session.options, session.bitrateAdaptive), audio: session.options.audio, ...(session.audioOpus ? { audioCodec: audioOpusCodec } : {}), ...speakerMuteStartFields(session), monitor: session.options.monitor, clipboardPolicy: session.clipboardPolicy, ...(session.inputLatency ? { inputLatencyProtocol, inputFrameTimingProtocol } : {}), ...(session.cursor ? { cursorProtocol, ...(session.cursorEcho ? { cursorEchoProtocol } : {}), ...(session.cursorCompose ? { cursorComposeProtocol } : {}) } : {}), ...(session.backgroundVideo ? { backgroundVideoProtocol } : {}), ...(session.gamepad ? { gamepadProtocol } : {}), ...(session.textInput ? { textInputProtocol } : {}), ...(session.displayScaleControl ? { displayScaleProtocol, ...(session.displayScale !== null ? { displayScale: session.displayScale } : {}) } : {}), ...(session.touchInput ? { touchInputProtocol } : {}), ...(session.relativeMouse ? { relativeMouseProtocol } : {}), ...(session.caret ? { caretProtocol } : {}), ...this.usbStartFields(session), ...(session.channelResume ? { channelResumeProtocol } : {}), ...(session.streamSize ? { streamSizeProtocol:session.streamSizeVersion, decoderLimits: session.streamSize } : {}), ...(session.viewportEncoderLimits ? {viewportEncoderLimitsProtocol} : {}), ...(session.initialViewport ? {initialViewportProtocol,initialViewport:session.initialViewport} : {}), ...(session.clipboardProtocol ? { clipboardProtocol: session.clipboardProtocol } : {}), ...(session.epochMedia ? { resizeProtocol: 'epoch-v1', epoch: 0 } : {}), ...(session.clipboardEnabled ? { clipboardUrl: brokerWebSocketOrigin(session.host.origin ?? this.publicOrigin) + '/api/v1/hosts/sessions/' + session.id + '/clipboard' } : {}) , ...this.printStartFields(session), ...this.driveStartFields(session) });
   }
-  // udp-media-v1: once per session, each leg's own ticket and relay list over
-  // its own channel. A client never gets the Host's list: it would send proofs
+  // udp-media-v1: with the first picture, and again while no key has passed
+  // (repeatUdpMedia), each leg's own ticket and relay list over its own
+  // channel. A client never gets the Host's list: it would send proofs
   // to whatever owns those private addresses on its own network. Reconnect and
   // takeover are new sessions, so stop() revoked the old grant and this issues
   // a new one. No ticket means the session stays on WebSocket.
@@ -1887,7 +1890,11 @@ export class Relay {
   grantUdpMedia(session) {
     if(session.udpTracks){this.maybeGrantUdpTracks(session);return;}
     if (!session.udpMedia || session.udpGranted) return;
-    session.udpGranted = true;
+    session.udpGranted = true; session.udpKeyed = false;
+    this.issueUdpMedia(session, this.udp.ticketMs);
+  }
+  issueUdpMedia(session, waitMs) {
+    session.udpAgain = { at: Date.now() + waitMs, waitMs };
     const relays = this.udpRelays(session);
     if (!relays) return;
     const allowPeerDirect = udpPeerDirectAllowed(this.udp);
@@ -1897,11 +1904,23 @@ export class Relay {
     this.send(session.ws, udpGrantMessage(grant, relays.client, grant.client, keys, session.udpDirect, this.udp.stun, allowPeerDirect));
     this.send(session.host.ws, udpGrantMessage(grant, relays.host, grant.host, keys, session.udpDirect, this.udp.stun, allowPeerDirect));
   }
+  // udp-again-v1: a leg asks for the other one for a few seconds and never again, and the session used to stay on
+  // WebSocket to its end whatever had kept them apart then: a relay that was starting, a name looked up too slowly,
+  // datagrams lost in the first moments. So while no key has passed both legs are granted anew, once the tickets before
+  // are over and then after twice as long each time. A network that lets no UDP through costs ten grants in eight hours,
+  // each at most some 25 small datagrams a side. A client at a fixed rate offers no key, so it gets none.
+  repeatUdpMedia(session) {
+    if (!this.udpDue(session) || !session.bitrateAdaptive || this.resume.held(session) || !udpMediaAllowed(this.udp, session.desktopId)) return;
+    this.issueUdpMedia(session, session.udpAgain.waitMs * 2);
+  }
+  udpDue(session) { return !!session.udpAgain && !session.udpKeyed && Date.now() >= session.udpAgain.at; }
   // udp-rebind-v1: a client that came back may be on another network (Wi-Fi to mobile data), and the UDP relay knows
   // only the address it had. It is given its grant again with a new ticket for the same leg: a client that knows this
   // proves its new address with it, one that does not ignores a second grant as it always did.
   regrantUdpMedia(session) {
     if (!this.udp || session.udpTracks || !session.udpGranted) return;
+    // What failed before says nothing about this network: the wait for the next grant of both legs begins anew.
+    session.udpAgain = { at: Date.now() + this.udp.ticketMs, waitMs: this.udp.ticketMs };
     const relays = this.udpRelays(session), grant = relays && this.udp.rebind(session.id);
     if (!grant) return;
     this.send(session.ws, udpGrantMessage(grant, relays.client, grant.client, udpMediaAllowed(this.udp, session.desktopId), session.udpDirect, this.udp.stun, udpPeerDirectAllowed(this.udp)));
@@ -1923,7 +1942,9 @@ export class Relay {
         !session.ws || !session.trackTunnel || session.trackHeld || session.hostHeld ||
         !session.trackState?.ready || !this.udp?.available || !udpMediaAllowed(this.udp,session.desktopId)) return;
     const info = session.trackState.info, signature = udpTrackSignature(info);
-    if (!signature || (session.udpGranted && session.udpTrackSignature === signature && this.udp.grants.has(session.id))) return;
+    // udp-again-v1 here too. The key of one output ends it: a further grant would take the leg that works from it.
+    const same = session.udpGranted && session.udpTrackSignature === signature && this.udp.grants.has(session.id);
+    if (!signature || (same && !this.udpDue(session))) return;
     const generation = (session.udpTrackGeneration ?? 0) + 1;
     if (generation > 0xffffffff) { this.retireUdpTracks(session); return; }
     const scopes = info.tracks.map(row => ({track:row.id,topologyEpoch:info.topologyEpoch,epoch:row.epoch,generation}));
@@ -1936,7 +1957,9 @@ export class Relay {
     session.udpTrackSignature = signature;
     session.udpTrackScopes = new Map(scopes.map(row => [row.track,row]));
     session.udpTrackFeedback = new Map();
-    session.udpGranted = true;
+    session.udpGranted = true; session.udpKeyed = false;
+    const waitMs = same ? session.udpAgain.waitMs * 2 : this.udp.ticketMs;
+    session.udpAgain = { at: Date.now() + waitMs, waitMs };
     const message = role => ({type:'udp.tracks.grant',protocol:udpTracksProtocol,sessionId:session.id,
       topologyEpoch:info.topologyEpoch,generation,tracks:grant.tracks.map(row => {
         const output = info.tracks.find(value => value.id === row.track);

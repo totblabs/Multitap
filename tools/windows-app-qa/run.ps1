@@ -68,6 +68,42 @@ try {
     $null = Wait-For 'a click at the Host' 5 { (State).inputs.button -gt [int]$before.inputs.button }; (State).taps | Where-Object event -eq button | Select-Object -Last 2
   }
   App-Step 'key' { $before = State; [Probe.Keys]::Press(75, 0); $null = Wait-For 'a key at the Host' 5 { $i = (State).inputs; ([int]$i.key + [int]$i.text) -gt ([int]$before.inputs.key + [int]$before.inputs.text) }; (State).text | Select-Object -Last 2 }
+  # The desktop's window is open and connected: connecting to it from the list brings that window forward with the keyboard. Nothing is
+  # asked, and nothing new begins at the Host.
+  if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.104') { App-Step 'cardAgain' {
+    $window = Session-Window; $before = State; [void][ProbeView]::ShowWindow($window, 6); Start-Sleep 2; $null = Click-Words $apps '^Stream$' 10; $at = Get-Date
+    $null = Wait-For 'the window of the desktop in front' 10 { [ProbeView]::GetForegroundWindow() -eq $window }; $ms = [int]((Get-Date) - $at).TotalMilliseconds; $p = Moving 'the open desktop' 10
+    if (Find-Words $apps '^Connect to Probe desktop') { throw 'the app asked about a desktop that is open' }; if ((State).starts -ne $before.starts) { throw 'a new session instead of the same one' }
+    [Probe.Keys]::Press(75, 0); $null = Wait-For 'a key at the Host' 5 { $i = (State).inputs; ([int]$i.key + [int]$i.text) -gt ([int]$before.inputs.key + [int]$before.inputs.text) }; [ordered]@{ frontMs = $ms; picture = $p }
+  } }
+  # The keyboard goes along with a desktop's window that is called to the front, minimised or only covered: by its card in the list,
+  # by the shortcut from the list, and by Windows' taskbar. K is pressed again and again from the moment the window is in front, and
+  # one of them has to arrive. In 6 of 36 tries with the card none did (2026-12-27, before 1.1.104 was out). FRONT_ROUNDS: how often each way.
+  if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.104') { App-Step 'frontKeys' {
+    $window = Session-Window; $main = foreach ($id in App-Ids) { foreach ($w in [ProbeView]::Windows($id)) { if ($w.Value -eq 'Multitap') { $w.Key } } }
+    $list = { $f = [ProbeView]::Frame($main) -split '[, x]'; Click ([int]$f[0] + 500) ([int]$f[1] + 14); Start-Sleep -Milliseconds 700 }
+    $rounds = if ($env:FRONT_ROUNDS) { [int]$env:FRONT_ROUNDS } else { 3 }; $all = [ordered]@{}; $bad = @()
+    foreach ($way in 'card', 'covered', 'shortcut', 'taskbar') { $all[$way] = @(foreach ($round in 1..$rounds) {
+      if ($way -eq 'covered') { & $list } else { [void][ProbeView]::ShowWindow($window, 6) }
+      Start-Sleep -Milliseconds 1200; if ([ProbeView]::GetForegroundWindow() -ne $main) { & $list }
+      $before = (State).inputs; $count = [int]$before.key + [int]$before.text
+      switch ($way) {
+        # Real keys, with their scan codes: without them Flutter takes Ctrl and Alt for held after this, and a dialog ignores Enter.
+        'shortcut' { foreach ($k in 17, 18, 16, 9) { [Probe.Keys]::Hold($k, $true) }; foreach ($k in 9, 16, 18, 17) { [Probe.Keys]::Hold($k, $false) } }
+        'taskbar' { [void][ProbeView]::PostMessage($window, 0x112, [IntPtr]0xF120, [IntPtr]::Zero) }
+        default { $null = Click-Words $apps '^Stream$' 10 }
+      }
+      $watch = [Diagnostics.Stopwatch]::StartNew(); while ([ProbeView]::GetForegroundWindow() -ne $window -and $watch.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 2 }
+      if ([ProbeView]::GetForegroundWindow() -ne $window) { $bad += "$way ${round}: not in front within 5 s"; Save-Screen "behind-$way-$round"; & $list; continue }
+      $watch.Restart(); $ms = -1
+      while ($ms -lt 0 -and $watch.ElapsedMilliseconds -lt 6000) {
+        $now = [int]$watch.ElapsedMilliseconds; [Probe.Keys]::Press(75, 0); Start-Sleep -Milliseconds 25; $i = (State).inputs; if (([int]$i.key + [int]$i.text) -gt $count) { $ms = $now }
+      }
+      if ($ms -lt 0) { $bad += "$way ${round}: no key within 6 s"; Save-Screen "lost-$way-$round"; $p = Wait-For 'the picture' 5 { Picture }; Click ([int]($p.x + $p.width * 3 / 4)) ([int]($p.y + $p.height / 4)); Start-Sleep 1 }
+      $ms
+    }) }
+    if ($bad) { throw "$($bad -join '; ') $($all | ConvertTo-Json -Compress)" }; $all
+  } }
   App-Step 'udp' { $at = Get-Date; $null = Wait-For 'video on UDP' 15 { $s = State; $s.path -eq 'udp' -and $s.udp.feedbacks -gt 5 }; [ordered]@{ ms = [int]((Get-Date) - $at).TotalMilliseconds; picture = Moving 'on UDP' 5; udp = (State).udp } }
   App-Step 'sizes' {
     $window = Session-Window; if (-not $window) { throw 'no window of the desktop' }; $room = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea

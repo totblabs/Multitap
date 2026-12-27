@@ -111,6 +111,10 @@ abstract interface class DriveFileSystem {
     required bool replace,
   });
   Future<void> delete(String share, String path);
+
+  /// Whether [delete] would work now, with nothing deleted: fails as it would
+  /// (a program on the PC has the file open: `drive_busy`). fs only.
+  Future<void> deletable(String share, String path);
   Future<void> touch(String share, String path, int modified);
 }
 
@@ -292,6 +296,10 @@ class NativeDriveFileSystem implements DriveFileSystem {
   @override
   Future<void> delete(String share, String path) =>
       _call<void>('delete', {'share': share, 'path': path});
+
+  @override
+  Future<void> deletable(String share, String path) =>
+      _call<void>('deletable', {'share': share, 'path': path});
 
   @override
   Future<void> touch(String share, String path, int modified) => _call<void>(

@@ -174,8 +174,9 @@ class LocalDisplayLayout {
     // its ceiling, a fixed 100 Mbps, instead of independent outputs' 20 Mbps.
     bitrateMode: quality.bitrateMode,
     // So does a 60, 90 or 120 fps limit, which was otherwise dropped here
-    // and stayed dropped after leaving all monitors.
+    // and stayed dropped after leaving all monitors, and 절약's bitrate limit.
     rateCap: quality.rateCap,
+    bitrateCap: quality.bitrateCap,
   );
 
   /// Current Host source rectangles must still pair with these physical local

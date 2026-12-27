@@ -7,6 +7,7 @@ import { selectServerUpdate } from './docker-update-check.mjs';
 import { loadTlsListener, servedCertificate, refreshServedCertificates } from './tls-listener.mjs';
 import { ServerAccessClient } from './server-access-client.mjs';
 import { ServerRestoreClient } from './server-restore-client.mjs';
+import { selectDockerRestore } from './docker-restore.mjs';
 import { SelfAccess, selfAccessRestartCode } from './self-access.mjs';
 import { serverAccessListeners } from '../update/server-access-policy.mjs';
 import { startupSecurityWarnings } from './startup-security.mjs';
@@ -77,8 +78,8 @@ try {
           accessClient: config.updateSocket ? new ServerAccessClient(config.updateSocket) : selfAccess,
           // 서버 다시 시작 in the console: the entrypoint starts the server again on this exit code.
           restartServer: selfAccess ? () => shutdown(selfAccessRestartCode) : null,
-          // 백업·복원: its working directory, and the updater that applies a restore.
-          backupDir: join(config.dataDir, 'backup-work'), restoreClient: config.updateSocket ? new ServerRestoreClient(config.updateSocket) : null,
+          // 백업·복원: its working directory, and what applies a restore: the updater, or a Docker server's helper.
+          backupDir: join(config.dataDir, 'backup-work'), restoreClient: config.updateSocket ? new ServerRestoreClient(config.updateSocket) : selectDockerRestore(config, VERSION, { serverUpdate }),
           deploymentKind: config.deploymentKind, serverAddress: config.serverAddress, trustedProxies: config.trustedProxies, dataDir: config.dataDir, downloadDir: join(config.dataDir, 'downloads'), serverUpdate, relayOptions: { carried: takeCarried(config.dataDir), udp: config.udp, hostRoute: config.hostRoute, hostChannelRoute: config.hostChannelRoute, signinOptions: { enabled: false, qualifiedService: true } /* signed out -> Console, no in-stream sign-in */ } });
         current = server;
       } else current = server.createAdditionalListener(tls);

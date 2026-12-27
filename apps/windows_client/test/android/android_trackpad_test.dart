@@ -1,5 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:multitap_client/android/android_screen.dart';
 import 'package:multitap_client/android/android_trackpad.dart';
 
 void main() {
@@ -15,6 +16,51 @@ void main() {
         ),
       )
       ?.delta;
+
+  test('A notch of a wheel is 120 units, as on Windows, however fast', () {
+    // Android scrolls 64 dp for one; half a notch of a fine wheel is half.
+    for (var n = 0; n < 5; n++) {
+      expect(wheel(const Offset(0, 64), ms: n * 20), -120);
+      expect(wheel(const Offset(0, -64), ms: n * 20 + 10), 120);
+    }
+    expect(wheel(const Offset(-64, 0), ms: 200), 120);
+    expect(wheel(const Offset(0, -32), ms: 300), 60);
+    expect(wheel(const Offset(0, -192), ms: 320), 360);
+  });
+
+  test('A notch is counted in the whole pixels of this display', () {
+    for (final density in [1.0, 1.9125, 2.0, 2.3375, 2.625, 3.0]) {
+      final metrics = AndroidScreenDensity.parse({
+        'xdpi': 274.3,
+        'ydpi': 274.3,
+        'width': 2560.0,
+        'height': 1600.0,
+        'wheelX': (64 * density).round() / density,
+        'wheelY': (64 * density).round() / density,
+      })!;
+      for (var n = 0; n < 5; n++) {
+        final step = pad.scroll(
+          PointerScrollEvent(
+            timeStamp: Duration(milliseconds: n * 20),
+            scrollDelta: Offset(0, (64 * density).round() / density),
+          ),
+          notch: metrics.wheel,
+        );
+        expect(step, (delta: -120, horizontal: false), reason: '$density');
+      }
+    }
+    // All of the display's measures come together or not at all.
+    expect(
+      AndroidScreenDensity.parse({
+        'xdpi': 274.3,
+        'ydpi': 274.3,
+        'width': 2560.0,
+        'height': 1600.0,
+        'wheelX': 64.0,
+      }),
+      isNull,
+    );
+  });
 
   test('A stray end cannot clear another device or pointer', () {
     const start = PointerPanZoomStartEvent(pointer: 8, device: 4);
@@ -43,8 +89,8 @@ void main() {
 
   test('Trackpad and mouse signals are separated by device during a pan', () {
     pad.start(const PointerPanZoomStartEvent(pointer: 2, device: 9));
-    expect(wheel(const Offset(0, -40)), isNull);
-    expect(wheel(const Offset(0, -40), device: 10), 120);
+    expect(wheel(const Offset(0, -64)), isNull);
+    expect(wheel(const Offset(0, -64), device: 10), 120);
     expect(
       pad.update(
         const PointerPanZoomUpdateEvent(
@@ -56,18 +102,18 @@ void main() {
       (delta: 120, horizontal: true),
     );
     pad.end(const PointerPanZoomEndEvent(pointer: 2, device: 9));
-    expect(wheel(const Offset(-40, 0)), 120);
-    expect(wheel(const Offset(40, 0)), -120);
+    expect(wheel(const Offset(-64, 0)), 120);
+    expect(wheel(const Offset(64, 0)), -120);
   });
 
   test(
     'Small deltas do not bleed into a different device, axis, swipe or session',
     () {
-      const down = Offset(0, .1);
+      const down = Offset(0, .16);
       expect(wheel(down), isNull);
       expect(wheel(down, device: 10), isNull);
       expect(wheel(down), isNull);
-      expect(wheel(const Offset(.1, 0)), isNull);
+      expect(wheel(const Offset(.16, 0)), isNull);
       expect(wheel(down), isNull);
       expect(wheel(down, ms: 300), isNull);
       pad.reset();
@@ -80,7 +126,7 @@ void main() {
     expect(wheel(const Offset(double.nan, 0)), isNull);
     expect(wheel(Offset.zero), isNull);
     expect(wheel(const Offset(0, -10000)), 1200);
-    expect(wheel(const Offset(0, 40)), -120);
+    expect(wheel(const Offset(0, 64)), -120);
     pad.start(const PointerPanZoomStartEvent(pointer: 6, device: 9));
     pad.reset();
     expect(

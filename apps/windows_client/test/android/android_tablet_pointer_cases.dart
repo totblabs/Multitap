@@ -169,11 +169,11 @@ void _tabletPointerCases() {
           PointerPanZoomUpdateEvent(device: 7, pointer: 420, position: at, scale: 1.2),
         );
         await wheel(7, -30);
-        await wheel(8, 40);
+        await wheel(8, 64);
         await tester.sendEventToBinding(
           PointerPanZoomEndEvent(device: 7, pointer: 420, position: at),
         );
-        await wheel(7, -20);
+        await wheel(7, -32);
         await _penDrain(tester);
         expect(h.inputs.where((e) => e['event'] == 'wheel').map((e) => e['delta']), [-120, 60]);
         expect(h.sequence, isEmpty);

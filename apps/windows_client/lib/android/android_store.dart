@@ -36,7 +36,8 @@ class AndroidStreamQuality {
 
   /// [bitrate] value for the automatic rate (bitrate-adaptive-v1 where the
   /// desktop supports it: the Host follows what the network carries; the
-  /// released fixed 20 Mbps elsewhere). Mbps otherwise.
+  /// released fixed 20 Mbps elsewhere). Mbps otherwise: a fixed rate, but the
+  /// most an automatic one may reach in 절약 ([options]).
   static const automatic = 0;
   static const bitrates = [
     automatic,
@@ -53,31 +54,48 @@ class AndroidStreamQuality {
     100,
   ];
 
-  StreamOptions get options => StreamOptions(
-    // Quality memory stores no geometry. Each route supplies its measured
-    // workspace; negotiated decoder capacity belongs to the connection.
-    fps: fps,
-    bitrate: bitrate == automatic ? 20000000 : bitrate * 1000000,
-    monitor: '0',
-    bitrateMode: bitrate == automatic
-        ? StreamBitrateMode.auto
-        : StreamBitrateMode.fixed,
-  );
+  /// 절약's frame rate and number are 절약 however they came about: from the
+  /// mode, one after the other, or saved by a version whose 절약 was a fixed
+  /// 8 Mbps. The panels name the mode by just these two.
+  StreamOptions get options {
+    final saver = StreamPreset.saver.options;
+    if (fps == saver.fps && bitrate * 1000000 == saver.bitrateCap) return saver;
+    return StreamOptions(
+      // Quality memory stores no geometry. Each route supplies its measured
+      // workspace; negotiated decoder capacity belongs to the connection.
+      fps: fps,
+      bitrate: bitrate == automatic ? 20000000 : bitrate * 1000000,
+      monitor: '0',
+      bitrateMode: bitrate == automatic
+          ? StreamBitrateMode.auto
+          : StreamBitrateMode.fixed,
+    );
+  }
 
   /// The choices [options] make, within this device's choices (an unknown
   /// rate reads as 자동, an unknown frame rate as 60 fps).
   static AndroidStreamQuality of(StreamOptions options) {
-    final mbps = options.bitrate ~/ 1000000;
+    final rate = options.automaticBitrate
+        ? options.bitrateCap
+        : options.bitrate;
+    final mbps = rate ~/ 1000000;
     return AndroidStreamQuality(
       fps: options.fps == 30 ? 30 : 60,
-      bitrate: options.automaticBitrate || !bitrates.contains(mbps)
-          ? automatic
-          : mbps,
+      bitrate: bitrates.contains(mbps) ? mbps : automatic,
     );
   }
 
   static String bitrateLabel(int value) =>
       value == automatic ? l10n.auto : '$value Mbps';
+
+  /// [bitrate] in words for a desktop whose bitrate-adaptive-v1 ceiling is
+  /// [maximumBitrate] (null: released, where 절약 is a fixed rate).
+  String bitrateText(int? maximumBitrate) {
+    final sent = options.negotiated(maximumBitrate);
+    return sent.bitrateCap > 0 && sent.automaticBitrate
+        ? l10n.autoBitrateMaxMbps(sent.bitrate ~/ 1000000)
+        : bitrateLabel(bitrate);
+  }
 
   static String frameRateLabel(int fps) => fps == 60 ? '${l10n.targetFrameRate} ${l10n.auto}' : '$fps fps';
 

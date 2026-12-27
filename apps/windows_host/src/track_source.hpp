@@ -170,6 +170,8 @@ class TrackCapture {
   // New-frame event for event-driven pacing (Capture::frameEvent); null = none.
   virtual HANDLE frameEvent(){return nullptr;}
   virtual std::optional<uint64_t> adapterLuid(){return {};}
+  // Why the graphics device it reads on is gone, or 0 (Capture::deviceLost).
+  virtual uint32_t deviceLost(){return 0;}
   virtual void observeReadback(bool){}
   // cursor-tracks-v1: whether frame() composes the cursor, and the one
   // GetCursorInfo result the last frame() read (unknown when not read).
@@ -186,6 +188,7 @@ class WindowsTrackCapture final:public TrackCapture {
   ComposedFrame* composed()override{return &composed_;}
   HANDLE frameEvent()override{return capture_.frameEvent();}
   std::optional<uint64_t> adapterLuid()override{return capture_.adapterLuid();}
+  uint32_t deviceLost()override{return capture_.deviceLost();}
   void observeReadback(bool enabled)override{capture_.observeReadback(enabled);}
   void composeCursor(bool enabled)override{capture_.composeCursor(enabled);}
   cursor::Observation cursorSample()override{const auto& seen=capture_.cursorSample();return {seen.known,seen.flags,seen.handle,seen.position};}
@@ -199,12 +202,20 @@ inline std::unique_ptr<TrackCapture> windowsTrackCapture(const OwnedTrackSource&
 // One capture/encoder owner thread. Audio only accesses the packet gate under
 // gateMutex_; all public callbacks happen after a complete bounded step returns.
 // The same bounded topology monitor used by the single-output capture loop.
+// Every output's own monitor, for ownedOutputsPlace (capture_follow.hpp).
+inline std::vector<CaptureMonitor> trackSourceMonitors(const TrackSourcePlan& plan){
+  std::vector<CaptureMonitor> monitors;for(const auto& output:plan.outputs)for(const auto& monitor:output.capture.monitors)monitors.push_back(monitor);return monitors;
+}
 // Keep one synchronous ownership/geometry check before capture construction;
 // later checks cannot stall a capture tick. Selections are immutable copies;
 // injected monitor callbacks must synchronize any mutable fixture state.
-inline std::unique_ptr<CaptureTopologyWatch> watchTrackSourceTopology(const TrackSourcePlan& plan,const std::function<std::vector<CaptureMonitor>()>& observed){
-  auto check=[outputs=plan.outputs,observed]{const auto monitors=observed();for(const auto& output:outputs)validateCaptureSelection(output.capture,monitors);};
-  check();return std::make_unique<CaptureTopologyWatch>(std::move(check),std::chrono::milliseconds(100));
+// `alone` (LayoutKeep::alone): the later checks, never the one here, report a display that came on beside the outputs.
+inline std::unique_ptr<CaptureTopologyWatch> watchTrackSourceTopology(const TrackSourcePlan& plan,const std::function<std::vector<CaptureMonitor>()>& observed,bool alone=false){
+  const auto check=[outputs=plan.outputs,observed]{auto monitors=observed();for(const auto& output:outputs)validateCaptureSelection(output.capture,monitors);return monitors;};
+  (void)check();
+  return std::make_unique<CaptureTopologyWatch>([check,selected=trackSourceMonitors(plan),alone]{
+    const auto monitors=check();if(alone&&ownedOutputsPlace(selected,monitors)==OwnedPlace::beside)throw std::runtime_error(displayBesideCapture);
+  },std::chrono::milliseconds(100));
 }
 // track-settle-v1. Windows may lay the displays out once more a moment after a change was confirmed, more likely while the
 // change before it still settles (display_v2.hpp, settleConfirmed). A running stream follows its outputs then
@@ -212,24 +223,26 @@ inline std::unique_ptr<CaptureTopologyWatch> watchTrackSourceTopology(const Trac
 // capture_failed: GitHub 51950461709, 3 of 113 connections with two outputs, each time the first resize, within 1.5 s of the
 // start. So a stream that begins gives its outputs the same time to settle, and reads them where they are then. The
 // announced tracks stay as they are, as for follow. Returns the outputs that moved. Throws what the first look found when they do not settle.
+// `look` (layout_keep.hpp): where Windows took the outputs' place itself, the stream's layout is put back first.
 inline std::vector<std::pair<uint8_t,RECT>> settleTrackSources(TrackSourcePlan& plan,const std::function<std::vector<CaptureMonitor>()>& observed,
-    const std::function<std::optional<RECT>(const std::wstring&)>& modes,const std::atomic<bool>& stop,uint32_t* waitedMs=nullptr,std::chrono::milliseconds limit=captureFollowSettle){
+    const std::function<std::optional<RECT>(const std::wstring&)>& modes,const std::atomic<bool>& stop,LayoutKeep::Look& look,uint32_t* waitedMs=nullptr,std::chrono::milliseconds limit=captureFollowSettle){
   std::vector<std::pair<uint8_t,RECT>> moved;std::string reason;
   const auto check=[&]{const auto monitors=observed();for(const auto& output:plan.outputs)validateCaptureSelection(output.capture,monitors);};
   try{check();return moved;}catch(const std::exception& error){reason=error.what();}
-  const auto began=Clock::now(),deadline=began+limit;
+  const auto clock=[&look]{return Clock::now()-look.asked();};
+  const auto began=Clock::now(),deadline=clock()+limit;
   const auto observe=[&]()->std::optional<std::vector<RECT>>{
-    try{const auto monitors=observed();std::vector<RECT> rects;
+    try{const auto monitors=observed();if(look.hold(ownedOutputsPlace(trackSourceMonitors(plan),monitors)))return std::nullopt;std::vector<RECT> rects;
       for(const auto& output:plan.outputs){const auto& selected=output.capture.monitors.front();const auto rect=followedOwnedOutput(selected,monitors,modes(selected.name));if(!rect)return std::nullopt;rects.push_back(*rect);}
       return rects;}catch(...){return std::nullopt;}};
   for(;;){
-    const auto settled=settledOwnedOutputs(observe,[](std::chrono::milliseconds step){std::this_thread::sleep_for(step);},[]{return Clock::now();},deadline,stop);
+    const auto settled=settledOwnedOutputs(observe,[](std::chrono::milliseconds step){std::this_thread::sleep_for(step);},clock,deadline,stop);
     if(!settled)throw std::runtime_error(reason);
     for(size_t n=0;n<plan.outputs.size();++n){auto& output=plan.outputs[n];const RECT rect=(*settled)[n];if(sameRect(rect,output.capture.bounds))continue;
       output.capture.bounds=output.capture.monitors.front().bounds=rect;
       const auto known=std::find_if(moved.begin(),moved.end(),[&](const auto& value){return value.first==output.media.id;});
       if(known==moved.end())moved.emplace_back(output.media.id,rect);else known->second=rect;}
-    try{check();break;}catch(const std::exception&){if(Clock::now()+captureFollowStep>=deadline)throw std::runtime_error(reason);std::this_thread::sleep_for(captureFollowStep);}
+    try{check();break;}catch(const std::exception&){if(clock()+captureFollowStep>=deadline)throw std::runtime_error(reason);std::this_thread::sleep_for(captureFollowStep);}
   }
   if(waitedMs)*waitedMs=uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-began).count());
   return moved;
@@ -308,8 +321,7 @@ class TrackSourcePipeline {
           auto state=std::make_unique<State>(output,std::move(made),plan_.fps);
           state->wgcRetry=retry;
           // Settled at another size than announced (settleTrackSources): scaled into the picture, so no tiles, as after a follow.
-          const auto& rect=output.capture.bounds;const auto& t=output.media;
-          state->tilesAllowed=uint32_t(rect.right-rect.left)==t.sourceWidth&&uint32_t(rect.bottom-rect.top)==t.sourceHeight;
+          state->tilesAllowed=announcedSize(output.capture.bounds,output.media);
           return state;
         };
         if(states_.empty()){states_.push_back(make());continue;}
@@ -363,6 +375,12 @@ class TrackSourcePipeline {
   void onFollow(Followed followed){followed_=std::move(followed);}
   // A follow waiting for the outputs to settle gives up when this turns true.
   void stopWhen(const std::atomic<bool>& stop){stop_=&stop;}
+  // layout-keep-v1 (layout_keep.hpp): the owner's, which outlives this pipeline. Call before the first step.
+  void keepLayout(LayoutKeep& keep){
+    keep_=&keep;
+    // Outputs that moved since the watch began are its own to report: it stays then.
+    if(keep.alone())try{topology_=watchTrackSourceTopology(plan_,observed_,true);}catch(...){ }
+  }
   // Secure desktop: the observations (tests substitute them) and the owner's hooks. Call before the first step.
   void secureDesktop(TrackDesktop desktop){if(desktop.available&&desktop.unlocked)desktop_=std::move(desktop);}
   void onSecure(TrackSecureHooks hooks){secureHooks_=std::move(hooks);}
@@ -473,6 +491,7 @@ class TrackSourcePipeline {
     }out<<"]}";return out.str();
   }
  private:
+  friend struct TrackSourceTestAccess; // An injected GPU encoder only (track_source_test.cpp).
   struct State {
     OwnedTrackSource output;std::unique_ptr<TrackCapture> capture;Encoder encoder;FrameEncodePolicy policy;
     WgcRetry wgcRetry;
@@ -481,9 +500,12 @@ class TrackSourcePipeline {
     // This tick's packets (in gate order) and readback time, taken by step().
     std::vector<std::vector<uint8_t>> packets;std::optional<double> readbackMs;
     // capture_follow.hpp: why this tick's capture must follow its output (empty:
-    // it need not); tiles are never made again once it followed; the client was
-    // told to drop every tile (losslessStreamTick); the next tick codes an IDR.
-    std::string followReason;bool tilesAllowed=true,losslessRetired=false,keyFrame=false;
+    // it need not); whether the output has its announced size (no tiles at another); the client was
+    // told to drop every tile (losslessStreamTick); the next tick codes an IDR; the next tick drops every
+    // tile, before new ones come (the capture is another one).
+    std::string followReason;bool tilesAllowed=true,losslessRetired=false,keyFrame=false,tilesRetire=false;
+    // A driver reset took the capture's device, and the encoder's with it: opened anew once a new capture stands.
+    bool deviceLost=false;
     std::optional<TrackRepair> repair;
     uint32_t answerGeneration=0;
     uint64_t answerFromPts=0;
@@ -516,6 +538,12 @@ class TrackSourcePipeline {
     }
     return made;
   }
+  // A capture made again (on its output's own thread) leaves through dropCapture; renewEncoder follows its first frame.
+  void dropCapture(State& state){
+    if(const uint32_t reason=state.capture?state.capture->deviceLost():0){state.deviceLost=true;if(record_)try{record_(captureDeviceLostStage,reason);}catch(...){ }}
+    state.capture.reset();
+  }
+  static void renewEncoder(State& state){if(state.deviceLost)state.encoder.renewDevice(state.capture->adapterLuid(),nullptr);state.deviceLost=false;}
   void retryCapture(State& state){
     if(!state.wgcRetry.due(Clock::now()))return;
     try{
@@ -561,7 +589,7 @@ class TrackSourcePipeline {
     catch(const std::runtime_error& error){
       // A secure desktop of this unlocked session (a WGC error of the same switch counts): stills, not the end.
       if((std::string_view(error.what())==secureDesktopUnavailable||!desktop_.available())&&desktop_.unlocked()){state.secureLost=true;return;}
-      if(std::string_view(error.what()).rfind("Windows capture failed (0x",0)!=0)throw;state.followReason=error.what();return;}
+      if(!captureMayFollow(error.what()))throw;state.followReason=error.what();return;}
     if(!captured.nv12)throw std::runtime_error("capture_failed");if(captured.updated)state.captured++;
     state.readbackMs=captured.readbackMs;
     const auto pts=now_();
@@ -572,9 +600,13 @@ class TrackSourcePipeline {
     // longer wanted (paused, or the output followed): one packet drops every
     // tile with this tick's video, then plain video.
     std::optional<LosslessTick> tiled;std::vector<Frame> outputs;
+    // The capture's device can go away between its frame and the tiles read of it (withCaptureDevice): followed as well.
+    try{
     if(state.lossless&&state.capture->composed())
-      tiled=losslessStreamTick(*state.lossless,state.losslessRetired,losslessWanted_&&state.tilesAllowed,*state.helper,*state.capture->composed(),state.policy,*captured.nv12,pts,
+      tiled=losslessStreamTick(*state.lossless,state.losslessRetired,losslessWanted_&&state.tilesAllowed&&!state.tilesRetire,*state.helper,*state.capture->composed(),state.policy,*captured.nv12,pts,
         [&]{state.encoder.encode(captured.nv12->data(),pts,[&](Frame frame){outputs.push_back(std::move(frame));});},keyFrame);
+    }catch(const std::runtime_error& error){if(!captureMayFollow(error.what()))throw;state.followReason=error.what();return;}
+    if(!state.lossless||state.losslessRetired)state.tilesRetire=false;
     if(tiled){
       if(tiled->payload)push(0,pts-1,*tiled->payload,false);
       for(auto& output:outputs)emit(std::move(output));
@@ -645,16 +677,25 @@ class TrackSourcePipeline {
     if(state.noticeNv12.size()!=bytes){const auto bgra=secureDesktopNoticePicture(width,height);state.noticeNv12.assign(bytes,0);bgraToNv12(bgra.data(),state.noticeNv12.data(),width,height);}
     return state.noticeNv12;
   }
+  static bool announcedSize(const RECT& rect,const multitap::tracks::Track& t){return uint32_t(rect.right-rect.left)==t.sourceWidth&&uint32_t(rect.bottom-rect.top)==t.sourceHeight;}
   // Every capture again, each on its own thread, with its first frame. false: not all of them yet.
   bool resumeCaptures(){
+    // layout-keep-v1: Windows may have laid its displays out again under the prompt, where nothing could be put back. Once:
+    // what is still not right then is followed (below).
+    if(!std::exchange(resumeLooked_,true)){
+      LayoutKeep::Look look(*keep_,LayoutPlace::resumed,[this]{return stop_->load();});
+      try{(void)look.hold(ownedOutputsPlace(trackSourceMonitors(plan_),observed_()));}catch(...){ }
+      resumeUntil_+=std::chrono::duration_cast<SecureDesktopNotice::Clock::duration>(look.asked());
+    }
     bool all=true;
     for(size_t n=0;n<states_.size();++n){
       auto& state=*states_[n];if(state.secureRebuilt)continue;
       const auto rebuild=[&]{
-        state.capture.reset();state.capture=startCapture(state.output,state.wgcRetry);
+        dropCapture(state);state.capture=startCapture(state.output,state.wgcRetry);
         if(cursor_)state.capture->composeCursor(cursor_->composeFallback());
         if(observability_)state.capture->observeReadback(true);
         (void)state.capture->frame();
+        renewEncoder(state);
       };
       try{if(n)threads_[n-1]->run(rebuild);else rebuild();state.secureRebuilt=true;}
       catch(const std::exception& error){all=false;resumeError_=error.what();}catch(...){all=false;resumeError_="capture_failed";}
@@ -663,7 +704,7 @@ class TrackSourcePipeline {
     for(auto& state:states_){state->secureRebuilt=false;state->keyFrame=true;state->followReason.clear();state->packets.clear();}
     // The outputs as they are now: a rectangle that moved under the prompt is followed like any other change.
     bool armed=true;std::string moved;
-    try{topology_=watchTrackSourceTopology(plan_,observed_);}catch(const std::exception& error){armed=false;moved=error.what();}
+    try{topology_=watchTrackSourceTopology(plan_,observed_,keep_->alone());}catch(const std::exception& error){armed=false;moved=error.what();}
     if(!armed)follow(moved,{});
     return true;
   }
@@ -672,7 +713,7 @@ class TrackSourcePipeline {
     if(!resuming_){
       const auto step=notice_.step(desktop_.available(),desktop_.unlocked(),now);
       if(step==SecureDesktopStep::end){secureRecord(notice_.endedRecord());secureLeave();throw std::runtime_error(secureDesktopUnavailable);}
-      if(step!=SecureDesktopStep::notice){secureRecord(notice_.resumedRecord());secureLeave();resuming_=true;resumeUntil_=now+secureResumeGrace;resumeError_.clear();}
+      if(step!=SecureDesktopStep::notice){secureRecord(notice_.resumedRecord());secureLeave();resuming_=true;resumeLooked_=false;resumeUntil_=now+secureResumeGrace;resumeError_.clear();}
     }
     if(resuming_){
       if(resumeCaptures()){secure_=false;resuming_=false;secureWait_=std::chrono::milliseconds(0);return {};}
@@ -716,47 +757,61 @@ class TrackSourcePipeline {
   // rectangle changed, or whose capture saw another frame size (`changed`),
   // gets a new capture on its own thread on that rectangle, scaled into its
   // unchanged picture (the announced tracks stay); its next tick codes an IDR
-  // and retires its tiles for good, as Agent::stream does. At most one rebuild
+  // and retires its tiles until the output has its announced size, as Agent::stream does. At most one rebuild
   // per captureFollowGap. Throws `reason`, as before, when the outputs do not
-  // settle (another device, an overlapping display, no settled mode).
+  // settle (another device, an overlapping display, no settled mode). Where Windows took their place itself, the
+  // stream's layout is put back first (layout-keep-v1), and every output gets a new capture.
   void follow(const std::string& reason,std::array<bool,2> changed){
     topology_.reset();
-    const auto deadline=Clock::now()+captureFollowSettle;
-    std::array<bool,2> wgc{};for(size_t n=0;n<states_.size();++n)wgc[n]=states_[n]->capture&&states_[n]->capture->backend()!="gdi";
+    LayoutKeep::Look look(*keep_,LayoutPlace::running,[this]{return stop_->load();});unsigned asked=0;
+    // The time Windows takes to put the layout back is not the outputs' to settle in.
+    const auto clock=[&look]{return Clock::now()-look.asked();};
+    const auto deadline=clock()+captureFollowSettle;
+    std::array<bool,2> wgc{},card{};
+    for(size_t n=0;n<states_.size();++n)if(auto* capture=states_[n]->capture.get()){
+      wgc[n]=capture->backend()!="gdi";card[n]=capture->adapterLuid().has_value();
+      if(capture->deviceLost())changed[n]=true;  // a driver reset one output noticed took the other's device as well
+    }
     const auto observe=[&]()->std::optional<std::vector<RECT>>{
-      try{const auto monitors=observed_();std::vector<RECT> rects;
+      try{const auto monitors=observed_();if(look.hold(ownedOutputsPlace(trackSourceMonitors(plan_),monitors)))return std::nullopt;std::vector<RECT> rects;
         for(const auto& state:states_){const auto& selected=state->output.capture.monitors.front();const auto rect=followedOwnedOutput(selected,monitors,modes_(selected.name));if(!rect)return std::nullopt;rects.push_back(*rect);}
         return rects;}catch(...){return std::nullopt;}};
     for(;;){
-      const auto settled=settledOwnedOutputs(observe,[](std::chrono::milliseconds step){std::this_thread::sleep_for(step);},[]{return Clock::now();},deadline,*stop_);
+      const auto settled=settledOwnedOutputs(observe,[&](std::chrono::milliseconds step){
+        // The layout cannot be put back under a UAC prompt of this unlocked session: its stills now (followOrSecure).
+        if(look.refused()&&secureNow())throw std::runtime_error(secureDesktopUnavailable);
+        std::this_thread::sleep_for(step);},clock,deadline,*stop_);
       if(!settled)throw std::runtime_error(reason);
+      if(look.asks()!=asked){asked=look.asks();changed.fill(true);}  // no capture made before the layout was put back
       bool moved=false;for(size_t n=0;n<states_.size();++n)moved|=changed[n]||!states_[n]->capture||!sameRect((*settled)[n],states_[n]->output.capture.bounds);
-      if(moved&&followedAt_!=Clock::time_point{}&&Clock::now()<followedAt_+captureFollowGap){std::this_thread::sleep_until(std::min(followedAt_+captureFollowGap,deadline));continue;}
+      if(moved&&followedAt_!=Clock::time_point{}&&Clock::now()<followedAt_+captureFollowGap){std::this_thread::sleep_until(std::min(followedAt_+captureFollowGap,deadline+look.asked()));continue;}
       bool rebuilt=true;
       for(size_t n=0;n<states_.size()&&rebuilt;++n){
         auto& state=*states_[n];const RECT rect=(*settled)[n];
         if(!changed[n]&&state.capture&&sameRect(rect,state.output.capture.bounds))continue;
         auto source=state.output;source.capture.bounds=rect;source.capture.monitors.front().bounds=rect;
         const auto rebuild=[&]{
-          state.capture.reset();state.capture=startCapture(source,state.wgcRetry);
+          dropCapture(state);state.capture=startCapture(source,state.wgcRetry);
           if(cursor_)state.capture->composeCursor(cursor_->composeFallback());
           if(observability_)state.capture->observeReadback(true);
-          // WGC created while Windows still changes the mode can fall back to GDI.
-          if(wgc[n]&&state.capture->backend()=="gdi"&&Clock::now()+captureFollowStep<deadline)throw std::runtime_error("capture_backend_changed");
+          // WGC created while Windows still changes the mode can fall back to GDI, and a graphics card whose driver still
+          // starts again is not there yet.
+          if(((wgc[n]&&state.capture->backend()=="gdi")||(card[n]&&!state.capture->adapterLuid()))&&clock()+captureFollowStep<deadline)throw std::runtime_error("capture_backend_changed");
           (void)state.capture->frame();  // the new mode's first frame; throws while it still changes
+          renewEncoder(state);
         };
         try{if(n)threads_[n-1]->run(rebuild);else rebuild();}
-        catch(const std::exception&){if(Clock::now()+captureFollowStep>=deadline)throw std::runtime_error(reason);rebuilt=false;continue;}
+        catch(const std::exception&){if(clock()+captureFollowStep>=deadline)throw std::runtime_error(reason);rebuilt=false;continue;}
         state.output.capture=source.capture;plan_.outputs[n].capture=source.capture;changed[n]=false;
-        state.tilesAllowed=false;state.keyFrame=true;
+        state.tilesAllowed=announcedSize(rect,state.output.media);state.tilesRetire=true;state.keyFrame=true;
         if(cursor_)cursor_->moveOutput(n,rect);
         if(followed_)followed_(state.output.media.id,rect);
       }
       if(!rebuilt){std::this_thread::sleep_for(captureFollowStep);continue;}
       if(moved)followedAt_=Clock::now();
       // A transient unreadable topology that kept every rectangle only re-arms the check.
-      try{topology_=watchTrackSourceTopology(plan_,observed_);return;}
-      catch(const std::exception&){if(Clock::now()+captureFollowStep>=deadline)throw std::runtime_error(reason);std::this_thread::sleep_for(captureFollowStep);}
+      try{topology_=watchTrackSourceTopology(plan_,observed_,keep_->alone());return;}
+      catch(const std::exception&){if(clock()+captureFollowStep>=deadline)throw std::runtime_error(reason);std::this_thread::sleep_for(captureFollowStep);}
     }
   }
   // Every later output's state goes on its own thread, then the threads join.
@@ -767,6 +822,7 @@ class TrackSourcePipeline {
   TrackSourcePlan plan_;Micros now_;Monitors observed_;CaptureFactory capture_;Modes modes_;std::vector<std::unique_ptr<State>> states_;
   CaptureRecord record_;
   Followed followed_;inline static const std::atomic<bool> never_{false};const std::atomic<bool>* stop_=&never_;
+  LayoutKeep noKeep_;LayoutKeep* keep_=&noKeep_;  // layout-keep-v1 (keepLayout)
   bool losslessWanted_=false;uint64_t resyncSeen_=0;Clock::time_point followedAt_{};
   // bitrate-adaptive-tracks-v1: automatic rate, and each output's latest share (0: none yet).
   bool adaptive_=false;std::array<int,2> wanted_{};
@@ -774,7 +830,7 @@ class TrackSourcePipeline {
   bool observability_=false;ReadbackObservation readback_;
   // Secure desktop: stills are coded (secure_); the desktop returned and the captures are being made again.
   TrackDesktop desktop_;TrackSecureHooks secureHooks_;SecureDesktopNotice notice_;
-  bool secure_=false,resuming_=false,noticeRecorded_=false;std::chrono::milliseconds secureWait_{0};
+  bool secure_=false,resuming_=false,resumeLooked_=false,noticeRecorded_=false;std::chrono::milliseconds secureWait_{0};
   SecureDesktopNotice::Clock::time_point resumeUntil_{};std::string resumeError_;
   std::array<std::optional<EncoderDiagnosticTrack>,2> outputUsage_;
   std::optional<cursor::Channel> cursor_;

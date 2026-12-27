@@ -1047,7 +1047,7 @@
       "mLabel": {}
     }
   },
-  "pressedCombinesNextKey": "{mLabel} 눌림 · 다음 키와 함께",
+  "pressedCombinesNextKey": "{mLabel} 눌림 · 다음 키, 클릭, 스크롤과 함께",
   "@pressedCombinesNextKey": {
     "placeholders": {
       "mLabel": {}
@@ -1687,6 +1687,10 @@
   "@windowsDidntGivePermissionShut": {},
   "windowsCouldntProcessRequestCheck": "Windows가 요청을 처리하지 못했어요. 로컬 PC에서 직접 확인하세요.",
   "@windowsCouldntProcessRequestCheck": {},
+  "localPcStillOn": "요청을 받고도 로컬 PC가 꺼지지 않았어요.\n본체 화면에 저장을 묻는 창이 있나 보세요.",
+  "@localPcStillOn": {},
+  "localPcHoldPowerButton": "반응이 없으면 본체 전원을 길게 누르세요.",
+  "@localPcHoldPowerButton": {},
   "localPcDidntRespondCheck": "로컬 PC가 응답하지 않았어요. 잠시 후 목록에서 상태를 확인하세요.",
   "@localPcDidntRespondCheck": {},
   "windowsSignedOutLockedSign": "Windows가 로그아웃됐거나 잠겨 있어요.\n로컬 PC에서 직접 로그인하세요.",
@@ -3606,7 +3610,7 @@
   "@n60FpsAutoBitrate": {},
   "saver": "절약",
   "@saver": {},
-  "n30Fps8MbpsUses": "30 fps · 8 Mbps · 데이터 사용량과 처리 부담을 줄여요",
+  "n30Fps8MbpsUses": "30 fps · 최대 8 Mbps · 데이터 사용량과 처리 부담을 줄여요",
   "@n30Fps8MbpsUses": {},
   "restartNeeded": "다시 시작 필요",
   "@restartNeeded": {},
@@ -7905,6 +7909,12 @@
   "@usbSuperSpeedDevices": {
     "placeholders": {
       "count": {}
+    }
+  },
+  "usbKeyIsKeyboard": "{name}: 키보드로도 동작해서 연결할 수 없어요. 보안 키라면 제조사 프로그램에서 키보드 기능(OTP)을 꺼 주세요.",
+  "@usbKeyIsKeyboard": {
+    "placeholders": {
+      "name": {}
     }
   },
   "returnPc": "PC로 되돌리기",

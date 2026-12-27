@@ -4,6 +4,7 @@
 #include "native_display_journal.hpp"
 #include "native_display_digest.hpp"
 #include "display_v2_evidence.hpp"
+#include "layout_keep.hpp"
 #include <optional>
 #include <span>
 #include <tuple>
@@ -39,6 +40,10 @@ using DisplayV2Retired=std::function<bool(LUID)>;
 inline bool displayV2RetiredPath(const DisplayV2Retired& retired,const DISPLAYCONFIG_PATH_INFO& path){return retired&&retired(path.targetInfo.adapterId);}
 inline bool displayV2VirtualMode(const DISPLAYCONFIG_PATH_INFO& path){return (path.flags&DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE)!=0;}
 
+// One display of this boot (a CCD target).
+struct DisplayV2TargetId {LONG adapterHigh=0;DWORD adapterLow=0;UINT32 target=0;auto operator<=>(const DisplayV2TargetId&)const=default;};
+inline DisplayV2TargetId displayV2TargetId(const DISPLAYCONFIG_PATH_INFO& path){return {path.targetInfo.adapterId.HighPart,path.targetInfo.adapterId.LowPart,path.targetInfo.id};}
+
 // The saved pre-stream configuration. `ccd` holds only active paths and the
 // modes they reference (exact QueryDisplayConfig structures).
 struct DisplayV2State {
@@ -46,6 +51,11 @@ struct DisplayV2State {
   NativeCcdData ccd;
   std::vector<NativeDisplayTarget> owned;
   std::optional<DisplayV2Console> console;
+  // The displays that were connected but off. One that is neither on in `ccd` nor named here has come since (displayV2Arrivals).
+  // Absent: saved without them (an earlier Host, the Console's restore point).
+  std::optional<std::vector<DisplayV2TargetId>> off;
+  // What a restore that did not succeed knew to have come, for the next one. No paths: nothing.
+  NativeCcdData came;
 };
 
 // ---------------------------------------------------------------- CCD helpers
@@ -106,18 +116,33 @@ inline NativeCcdData displayV2PathsOnly(NativeCcdData ccd){
   }
   ccd.modes.clear();return ccd;
 }
-// An available path for an owned target, preferring the active one, then the
-// lowest free source on the owned adapter.
-inline std::optional<size_t> displayV2OwnedPath(const NativeCcdData& fresh,const NativeDisplayTarget& target,const std::set<DisplayV2SourceKey>& taken){
+// An available path for an owned target, preferring the source it had
+// (`wanted`, layout-keep-v1), then the active one, then the lowest free source
+// on the owned adapter.
+inline std::optional<size_t> displayV2OwnedPath(const NativeCcdData& fresh,const NativeDisplayTarget& target,const std::set<DisplayV2SourceKey>& taken,const std::optional<DisplayV2SourceKey>& wanted={}){
   std::optional<size_t> best;
   for(size_t i=0;i<fresh.paths.size();++i){const auto& path=fresh.paths[i];
     if(!nativeSameTarget(path,target)||!path.targetInfo.targetAvailable||!nativeSameLuid(path.sourceInfo.adapterId,target.adapter)||taken.count(nativeSourceKey(path)))continue;
+    if(wanted&&nativeSourceKey(path)==*wanted)return i;
     if(!best){best=i;continue;}
     const auto& current=fresh.paths[*best];
     if(displayV2Active(path)!=displayV2Active(current)){if(displayV2Active(path))best=i;continue;}
     if(!displayV2Active(path)&&nativeSourceKey(path)<nativeSourceKey(current))best=i;
   }
   return best;
+}
+// layout-keep-v1: the source an output is on. Its GDI name belongs to the
+// source, and by that name the capture knows the output.
+inline std::optional<DisplayV2SourceKey> displayV2OwnedSource(const NativeCcdData& ccd,const NativeDisplayTarget& target){
+  for(const auto& path:ccd.paths)if(displayV2Active(path)&&nativeSameTarget(path,target))return nativeSourceKey(path);
+  return {};
+}
+// Whether Windows shows an output on another source than in `kept` although
+// that one is there to take (`ours`: every owned output; they change among them).
+inline bool displayV2OtherSource(const NativeCcdData& ccd,const NativeCcdData& kept,const NativeDisplayTarget& target,std::span<const NativeDisplayTarget> ours){
+  const auto had=displayV2OwnedSource(kept,target),has=displayV2OwnedSource(ccd,target);if(!had||!has||*had==*has)return false;
+  std::set<DisplayV2SourceKey> taken;for(const auto& path:ccd.paths)if(displayV2Active(path)&&!nativeOwnedPath(path,ours))taken.insert(nativeSourceKey(path));
+  const auto path=displayV2OwnedPath(ccd,target,taken,had);return path&&nativeSourceKey(ccd.paths[*path])==*had;
 }
 // Only the paths this planner will keep can reserve an available exact source.
 // Reservations are not assignments: unchanged clones may share their exact
@@ -217,8 +242,8 @@ inline void displayV2CloseOwnedGaps(NativeCcdData& plan){
 // inactive console and may pick other modes); supplying the baseline puts
 // those displays back as they were instead of failing the change. Displays
 // that were inactive in the baseline stay inactive because they are not
-// supplied.
-inline NativeCcdData planDisplayV2Streaming(const NativeCcdData& fresh,const NativeCcdData& baseline,const NativeDisplayTarget& stream,std::span<const NativeDisplayTarget> owned,const std::optional<DisplayV2Console>& console,bool* consoleRemoved=nullptr,const DisplayV2Retired& hidden={}){
+// supplied. `was`: the owned output goes back on the source it had there.
+inline NativeCcdData planDisplayV2Streaming(const NativeCcdData& fresh,const NativeCcdData& baseline,const NativeDisplayTarget& stream,std::span<const NativeDisplayTarget> owned,const std::optional<DisplayV2Console>& console,bool* consoleRemoved=nullptr,const DisplayV2Retired& hidden={},const NativeCcdData* was=nullptr){
   if(consoleRemoved)*consoleRemoved=console&&displayV2ConsoleActive(fresh,*console);
   NativeCcdData plan;std::map<UINT32,UINT32> copied;std::set<DisplayV2SourceKey> taken;
   std::vector<DISPLAYCONFIG_PATH_INFO> kept;
@@ -232,7 +257,7 @@ inline NativeCcdData planDisplayV2Streaming(const NativeCcdData& fresh,const Nat
   }
   const auto reserved=displayV2ExactSources(fresh,kept);
   for(const auto& path:kept)(void)displayV2KeepForeign(plan,copied,taken,fresh,baseline,path,reserved);
-  const auto chosen=displayV2OwnedPath(fresh,stream,taken);if(!chosen)throw std::runtime_error("display_v2_owned_target_unavailable");
+  const auto chosen=displayV2OwnedPath(fresh,stream,taken,was?displayV2OwnedSource(*was,stream):std::nullopt);if(!chosen)throw std::runtime_error("display_v2_owned_target_unavailable");
   displayV2SlideRight(plan,stream.width);
   displayV2AddOwned(plan,fresh.paths[*chosen],stream.width,stream.height,0,0,true,stream.refreshHz);
   return plan;
@@ -410,8 +435,8 @@ inline bool displayV2GroupNamesOwned(std::span<const NativeDisplayTarget> owned,
 // re-activates it); every other display active in `baseline` re-supplied with
 // its baseline modes and slid right of the group, top-aligned with the group's
 // right-most output. Displays inactive in `baseline` stay inactive. `ours` are
-// every owned generation (old and new target IDs).
-inline NativeCcdData planDisplayV2Group(const NativeCcdData& fresh,const NativeCcdData& baseline,std::span<const DisplayV2Output> group,std::span<const NativeDisplayTarget> targets,std::span<const NativeDisplayTarget> ours,const std::optional<DisplayV2Console>& console,bool* consoleRemoved=nullptr,const DisplayV2Retired& hidden={}){
+// every owned generation (old and new target IDs). `was`: as for one output.
+inline NativeCcdData planDisplayV2Group(const NativeCcdData& fresh,const NativeCcdData& baseline,std::span<const DisplayV2Output> group,std::span<const NativeDisplayTarget> targets,std::span<const NativeDisplayTarget> ours,const std::optional<DisplayV2Console>& console,bool* consoleRemoved=nullptr,const DisplayV2Retired& hidden={},const NativeCcdData* was=nullptr){
   if(consoleRemoved)*consoleRemoved=console&&displayV2ConsoleActive(fresh,*console);
   NativeCcdData plan;std::map<UINT32,UINT32> copied;std::set<DisplayV2SourceKey> taken;
   std::vector<DISPLAYCONFIG_PATH_INFO> kept;
@@ -426,7 +451,7 @@ inline NativeCcdData planDisplayV2Group(const NativeCcdData& fresh,const NativeC
   for(const auto& output:group){
     const auto target=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return t.id==output.id;});
     if(target==targets.end()||target->width!=output.width||target->height!=output.height)throw std::runtime_error("display_v2_owned_target_unavailable");
-    const auto found=displayV2OwnedPath(fresh,*target,taken);if(!found)throw std::runtime_error("display_v2_owned_target_unavailable");
+    const auto found=displayV2OwnedPath(fresh,*target,taken,was?displayV2OwnedSource(*was,*target):std::nullopt);if(!found)throw std::runtime_error("display_v2_owned_target_unavailable");
     chosen.push_back(*found);taken.insert(nativeSourceKey(fresh.paths[*found]));
     const int64_t right=int64_t(output.left)+output.width;if(right>reach){reach=right;top=output.top;}
   }
@@ -481,7 +506,9 @@ struct DisplayV2RestorePreflight {uint32_t stale=0,named=0;bool resolved=false;}
 // then and Windows switched it on (pve-180, 2026-11-19: a vGPU display beside
 // the console, on again when the SDK removed output 1): known, not a new
 // display, so the plan may switch it off again. Without it (a state file, a
-// restart in between) such a display stays unresolved, as before.
+// restart in between) such a display stays unresolved, as before. A restore
+// lists its own reading once it has named what has come (displayV2Arrivals):
+// one still unnamed then was off at the snapshot.
 inline DisplayV2RestorePreflight preflightDisplayV2Restore(const DisplayV2State& saved,const NativeCcdData& fresh,std::span<const NativeDisplayTarget> current,const DisplayV2Retired& retired={},const NativeCcdData* listed=nullptr){
   using Adapter=std::pair<DWORD,LONG>;using Target=std::tuple<DWORD,LONG,UINT32>;
   const auto adapter=[](LUID value){return Adapter{value.LowPart,value.HighPart};};
@@ -583,6 +610,99 @@ inline NativeCcdData planDisplayV2Restore(const DisplayV2State& saved,const Nati
   if(plan.paths.empty())throw std::runtime_error("display_v2_restore_unavailable");
   return plan;
 }
+// ------------------------------------------------------------- arrivals
+// The displays connected but off in a reading of every path, ours and retired ones left out (DisplayV2State::off).
+inline std::vector<DisplayV2TargetId> displayV2ConnectedOff(const NativeCcdData& ccd,std::span<const NativeDisplayTarget> owned,const DisplayV2Retired& retired={}){
+  std::set<DisplayV2TargetId> on,off;
+  for(const auto& path:ccd.paths)if(displayV2Active(path))on.insert(displayV2TargetId(path));
+  for(const auto& path:ccd.paths)if(path.targetInfo.targetAvailable&&!on.count(displayV2TargetId(path))&&!nativeOwnedPath(path,owned)&&!displayV2RetiredPath(retired,path))off.insert(displayV2TargetId(path));
+  return {off.begin(),off.end()};
+}
+// The displays a change found on, each with the last reading it was on in (one object for all of a reading): the stream switches
+// them off.
+using DisplayV2Seen=std::map<DisplayV2TargetId,std::shared_ptr<const NativeCcdData>>;
+// Every target of our own adapter is an owned output, a departing generation of one included.
+inline bool displayV2OwnAdapter(const DISPLAYCONFIG_PATH_INFO& path,std::span<const NativeDisplayTarget> targets){
+  return std::any_of(targets.begin(),targets.end(),[&](const auto& target){return nativeSameLuid(path.targetInfo.adapterId,target.adapter);});
+}
+inline bool displayV2Touch(const RECT& a,const RECT& b){return displayV2Overlap({a.left-1,a.top,a.right+1,a.bottom},b)||displayV2Overlap({a.left,a.top-1,a.right,a.bottom+1},b);}
+// What has come since the snapshot: somebody switched a monitor on or plugged it in during the stream, and Windows put it on. The
+// snapshot cannot name it, so a restore of the snapshot alone refused while it was on (the saved monitors stayed dark with it) and
+// left it dark once the stream had switched it off. What comes back here is laid out for the saved displays that return:
+// - Its place is the one Windows gave it beside a saved display, or, when no saved display returns, the one it had. Where that does
+//   not fit, it goes to the right of the others, as Windows puts a new display.
+// - One that was connected but off at the snapshot goes off again, except when nothing else would be on: a person may be looking at it.
+// `shown` is set when Windows itself had shown just these displays together, laid out like this: the place its main one has here.
+inline NativeCcdData displayV2Arrivals(const DisplayV2State& saved,const NativeCcdData& fresh,const DisplayV2Seen& seen,std::span<const NativeDisplayTarget> current,const DisplayV2Retired& retired={},std::optional<POINTL>* shown=nullptr){
+  const auto ours=[&](const DISPLAYCONFIG_PATH_INFO& path){return displayV2OwnAdapter(path,current)||displayV2OwnAdapter(path,saved.owned);};
+  std::set<DisplayV2TargetId> available,known;std::vector<DISPLAYCONFIG_PATH_INFO> back;
+  for(const auto& path:fresh.paths)if(path.targetInfo.targetAvailable)available.insert(displayV2TargetId(path));
+  for(const auto& path:saved.ccd.paths){
+    const auto id=displayV2TargetId(path);known.insert(id);
+    if(available.count(id)&&!ours(path)&&!displayV2RetiredPath(retired,path))back.push_back(path);
+  }
+  if(saved.console)known.insert({saved.console->targetAdapter.HighPart,saved.console->targetAdapter.LowPart,saved.console->target});
+  const auto listed=[&](const DisplayV2TargetId& id){return saved.off&&std::find(saved.off->begin(),saved.off->end(),id)!=saved.off->end();};
+  using Arrival=std::pair<const NativeCcdData*,DISPLAYCONFIG_PATH_INFO>;std::vector<Arrival> came,wereOff;std::set<DisplayV2TargetId> on;
+  const auto candidate=[&](const DISPLAYCONFIG_PATH_INFO& path){return displayV2Active(path)&&!known.count(displayV2TargetId(path))&&!ours(path)&&!displayV2RetiredPath(retired,path);};
+  for(const auto& path:fresh.paths)if(candidate(path)){on.insert(displayV2TargetId(path));(listed(displayV2TargetId(path))?wereOff:came).push_back({&fresh,path});}
+  // Without the list nobody knows whether one that is off now was off before the stream.
+  if(saved.off)for(const auto& [id,reading]:seen)if(available.count(id)&&!on.count(id)&&!listed(id))
+    for(const auto& path:reading->paths)if(displayV2TargetId(path)==id&&candidate(path))came.push_back({reading.get(),path});
+  if(came.empty()&&back.empty())came=std::move(wereOff);
+  NativeCcdData out;std::map<const NativeCcdData*,std::map<UINT32,UINT32>> copies;std::vector<RECT> placed;
+  for(const auto& path:back)placed.push_back(displayV2Rect(nativeCcdSource(saved.ccd,path)));
+  auto used=displayV2ExactSources(fresh,back);  // a saved display keeps its source
+  bool whole=true;std::optional<POINTL> moved;  // from Windows' places to the saved ones
+  for(const auto& [reading,path]:came){
+    auto& copied=copies[reading];
+    // Two that show the same picture ('복제') stay so, when they do not have to fit in beside a saved one.
+    const bool duplicated=back.empty()&&std::count_if(reading->paths.begin(),reading->paths.end(),[&](const auto& item){return displayV2Active(item)&&nativeSourceIndex(item)==nativeSourceIndex(path);})>1;
+    if(duplicated&&copied.count(nativeSourceIndex(path))){displayV2CopyPath(out,copied,*reading,path);continue;}
+    const DISPLAYCONFIG_PATH_INFO* offered=nullptr;
+    for(const auto& item:fresh.paths)if(displayV2TargetId(item)==displayV2TargetId(path)&&item.targetInfo.targetAvailable&&!used.count(nativeSourceKey(item))&&
+        (!offered||nativeSourceKey(item)==nativeSourceKey(path)))offered=&item;
+    if(!offered){whole=false;continue;}  // the card has no source left for it beside the saved ones
+    used.insert(nativeSourceKey(*offered));displayV2CopyForeignPath(out,copied,*reading,path,*offered);
+    if(auto& added=out.paths.back();displayV2VirtualMode(added)&&!duplicated)added.sourceInfo.cloneGroupId=DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID;  // the other reading's number may be a saved one's
+    auto& mode=out.modes[nativeSourceIndex(out.paths.back())].sourceMode;
+    whole=whole&&reading==came.front().first;moved.reset();
+    for(const auto& stays:back){
+      const auto then=std::find_if(reading->paths.begin(),reading->paths.end(),[&](const auto& item){return displayV2Active(item)&&displayV2TargetId(item)==displayV2TargetId(stays);});
+      if(then==reading->paths.end()){whole=false;continue;}
+      const auto& was=nativeCcdSource(*reading,*then);const auto& now=nativeCcdSource(saved.ccd,stays);
+      const POINTL by{now.position.x-was.position.x,now.position.y-was.position.y};if(!moved)moved=by;
+      whole=whole&&by.x==moved->x&&by.y==moved->y&&was.width==now.width&&was.height==now.height;
+    }
+    if(moved){mode.position.x+=moved->x;mode.position.y+=moved->y;}
+    const auto rect=displayV2Rect(mode);
+    const bool fits=placed.empty()||(std::none_of(placed.begin(),placed.end(),[&](const RECT& other){return displayV2Overlap(rect,other);})&&
+      std::any_of(placed.begin(),placed.end(),[&](const RECT& other){return displayV2Touch(rect,other);}));
+    if(!fits){whole=false;const auto last=std::max_element(placed.begin(),placed.end(),[](const RECT& a,const RECT& b){return a.right<b.right;});mode.position={last->right,last->top};}
+    placed.push_back(displayV2Rect(mode));
+  }
+  if(back.empty()&&!out.paths.empty())displayV2CloseOwnedGaps(out);
+  if(shown&&whole&&!came.empty()){
+    const auto& reading=*came.front().first;size_t others=0;bool stream=false;  // the stream's own output was the main one
+    for(const auto& path:reading.paths)if(displayV2Active(path)&&!displayV2RetiredPath(retired,path)){
+      const auto& at=nativeCcdSource(reading,path).position;if(!ours(path))++others;else stream=stream||(!at.x&&!at.y);
+    }
+    if(others==back.size()+came.size())*shown=moved&&!stream?*moved:POINTL{};
+  }
+  return out;
+}
+// The saved configuration with what has come, about the main display Windows had chosen for all of them (`shown`; a notebook in its
+// dock: the monitor there). A saved display whose adapter is gone (its driver was updated, and every monitor on it
+// is a new one to Windows) cannot return. What came is what the person has, so that does not hold the restore back; a saved console
+// still does, its identity is never guessed.
+inline DisplayV2State displayV2WithArrivals(DisplayV2State saved,const NativeCcdData& came,const NativeCcdData& fresh,const std::optional<POINTL>& shown={}){
+  if(came.paths.empty())return saved;
+  if(!saved.console)std::erase_if(saved.ccd.paths,[&](const auto& path){return !nativeOwnedPath(path,saved.owned)&&
+    std::none_of(fresh.paths.begin(),fresh.paths.end(),[&](const auto& item){return nativeSameLuid(item.targetInfo.adapterId,path.targetInfo.adapterId);});});
+  std::map<UINT32,UINT32> copied;for(const auto& path:came.paths)displayV2CopyPath(saved.ccd,copied,came,path);
+  if(shown)for(auto& mode:saved.ccd.modes)if(mode.infoType==DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE){mode.sourceMode.position.x-=shown->x;mode.sourceMode.position.y-=shown->y;}
+  return saved;
+}
 // ------------------------------------------------------------- at rest
 // No stream: an owned output is not an invisible screen beside a PC's monitor
 // or a VM's own display (the owner, 2026-11-15). The service's probe, which
@@ -680,17 +800,30 @@ inline void displayV2ValidateCcd(const NativeCcdData& ccd){
     if(displayV2VirtualMode(path)&&path.targetInfo.desktopModeInfoIdx!=DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID)(void)nativeCcdMode(ccd,path.targetInfo.desktopModeInfoIdx,DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE);
   }
 }
+inline std::string displayV2CcdFields(const NativeCcdData& ccd){
+  return "\"paths\":"+jsonQuote(displayV2Hex(ccd.paths.data(),ccd.paths.size()*sizeof(DISPLAYCONFIG_PATH_INFO)))+
+    ",\"modes\":"+jsonQuote(displayV2Hex(ccd.modes.data(),ccd.modes.size()*sizeof(DISPLAYCONFIG_MODE_INFO)));
+}
+inline NativeCcdData displayV2ParseCcd(const Json& value){
+  const auto paths=displayV2Unhex(value.get("paths").string()),modes=displayV2Unhex(value.get("modes").string());
+  if(paths.empty()||paths.size()%sizeof(DISPLAYCONFIG_PATH_INFO)||modes.size()%sizeof(DISPLAYCONFIG_MODE_INFO))throw std::runtime_error("display_v2_state_invalid");
+  NativeCcdData ccd;ccd.paths.resize(paths.size()/sizeof(DISPLAYCONFIG_PATH_INFO));ccd.modes.resize(modes.size()/sizeof(DISPLAYCONFIG_MODE_INFO));
+  std::memcpy(ccd.paths.data(),paths.data(),paths.size());if(!modes.empty())std::memcpy(ccd.modes.data(),modes.data(),modes.size());
+  displayV2ValidateCcd(ccd);return ccd;
+}
 inline std::string displayV2StateBytes(const DisplayV2State& state){
   displayV2ValidateCcd(state.ccd);displayV2ValidateTargets(state.owned);
+  if(!state.came.paths.empty())displayV2ValidateCcd(state.came);
+  if(state.off&&state.off->size()>64)throw std::runtime_error("display_v2_state_invalid");
   if(state.session.size()>128||state.session.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")!=std::string::npos)throw std::runtime_error("display_v2_state_invalid");
   std::string owned="[";
   for(const auto& t:state.owned){if(owned.size()>1)owned+=',';owned+="{\"id\":"+jsonQuote(t.id)+",\"adapterLow\":"+std::to_string(t.adapter.LowPart)+",\"adapterHigh\":"+std::to_string(t.adapter.HighPart)+",\"target\":"+std::to_string(t.target)+",\"width\":"+std::to_string(t.width)+",\"height\":"+std::to_string(t.height)+nativeRefreshField(t.refreshHz)+'}';}
   owned+=']';
   std::string console="null";
   if(state.console){const auto& c=*state.console;console="{\"sourceAdapterLow\":"+std::to_string(c.sourceAdapter.LowPart)+",\"sourceAdapterHigh\":"+std::to_string(c.sourceAdapter.HighPart)+",\"source\":"+std::to_string(c.source)+",\"targetAdapterLow\":"+std::to_string(c.targetAdapter.LowPart)+",\"targetAdapterHigh\":"+std::to_string(c.targetAdapter.HighPart)+",\"target\":"+std::to_string(c.target)+'}';}
-  return "{\"schema\":\"multitap-display-v2\",\"version\":1,\"session\":"+jsonQuote(state.session)+",\"owned\":"+owned+",\"console\":"+console+
-    ",\"paths\":"+jsonQuote(displayV2Hex(state.ccd.paths.data(),state.ccd.paths.size()*sizeof(DISPLAYCONFIG_PATH_INFO)))+
-    ",\"modes\":"+jsonQuote(displayV2Hex(state.ccd.modes.data(),state.ccd.modes.size()*sizeof(DISPLAYCONFIG_MODE_INFO)))+'}';
+  return "{\"schema\":\"multitap-display-v2\",\"version\":1,\"session\":"+jsonQuote(state.session)+",\"owned\":"+owned+",\"console\":"+console+','+displayV2CcdFields(state.ccd)+
+    (state.off?",\"off\":"+jsonQuote(displayV2Hex(state.off->data(),state.off->size()*sizeof(DisplayV2TargetId))):std::string())+
+    (state.came.paths.empty()?std::string():",\"came\":{"+displayV2CcdFields(state.came)+'}')+'}';
 }
 inline DisplayV2State parseDisplayV2State(const std::string& bytes){
   const auto fail=[]{throw std::runtime_error("display_v2_state_invalid");};
@@ -707,11 +840,12 @@ inline DisplayV2State parseDisplayV2State(const std::string& bytes){
     DisplayV2Console c;c.sourceAdapter={DWORD(integer(console.get("sourceAdapterLow"),0,4294967295.0)),LONG(integer(console.get("sourceAdapterHigh"),-2147483648.0,2147483647.0))};c.source=UINT32(integer(console.get("source"),0,4294967295.0));
     c.targetAdapter={DWORD(integer(console.get("targetAdapterLow"),0,4294967295.0)),LONG(integer(console.get("targetAdapterHigh"),-2147483648.0,2147483647.0))};c.target=UINT32(integer(console.get("target"),0,4294967295.0));state.console=c;
   }else if(!std::holds_alternative<std::nullptr_t>(console.value))fail();
-  const auto paths=displayV2Unhex(root.get("paths").string()),modes=displayV2Unhex(root.get("modes").string());
-  if(paths.empty()||paths.size()%sizeof(DISPLAYCONFIG_PATH_INFO)||modes.size()%sizeof(DISPLAYCONFIG_MODE_INFO))fail();
-  state.ccd.paths.resize(paths.size()/sizeof(DISPLAYCONFIG_PATH_INFO));state.ccd.modes.resize(modes.size()/sizeof(DISPLAYCONFIG_MODE_INFO));
-  std::memcpy(state.ccd.paths.data(),paths.data(),paths.size());if(!modes.empty())std::memcpy(state.ccd.modes.data(),modes.data(),modes.size());
-  displayV2ValidateCcd(state.ccd);
+  state.ccd=displayV2ParseCcd(root);
+  if(const auto& listed=root.get("off");!std::holds_alternative<std::nullptr_t>(listed.value)){
+    const auto off=displayV2Unhex(listed.string());if(off.size()%sizeof(DisplayV2TargetId))fail();
+    state.off.emplace(off.size()/sizeof(DisplayV2TargetId));if(!off.empty())std::memcpy(state.off->data(),off.data(),off.size());
+  }
+  if(const auto& came=root.get("came");!std::holds_alternative<std::nullptr_t>(came.value))state.came=displayV2ParseCcd(came);
   if(displayV2StateBytes(state)!=bytes)fail();
   return state;
 }
@@ -775,6 +909,9 @@ struct DisplayV2Access {
   DisplayV2Retired hidden;
   // Optional: repeated attempts found a saved adapter gone; stop retrying that state.
   std::function<bool()> discardStale;
+  // Optional: a change of the stream has found a display on that its snapshot does not name, because somebody switched a monitor on
+  // meanwhile. Told how many there have been, once for each, on the thread of the change.
+  std::function<void(uint32_t)> arrived;
   DisplayV2Store store;
   std::function<bool()> eligible=[]{return true;};
   std::function<uint64_t()> now=[]{return GetTickCount64();};
@@ -799,6 +936,7 @@ struct DisplayV2RestoreResult {
   // Saved non-owned adapters that no longer exist. Counts never authorize a
   // remap; this field stays false without a separate verified binding.
   uint32_t stale=0;bool remapped=false;
+  uint32_t arrived=0;  // displays that came since the snapshot and are part of the restored layout (displayV2Arrivals)
   bool ok()const{return outcome!=DisplayV2Outcome::failed;}
 };
 // Fixed diagnostic stages (no free text leaves the host).
@@ -830,12 +968,13 @@ struct DisplayV2Result {
   // summed over confirmation rounds. settleWhy: what was last not right before it
   // settled or failed (displayV2SettleWhy; 0: right at once).
   uint64_t sdkMs=0,settleMs=0;uint32_t settleRounds=0,settleWhy=0;
+  uint32_t applies=0;  // layouts Windows took in this change (0: it was right already)
   std::vector<NativeDisplayTarget> owned;std::optional<DisplayV2RestoreResult> restore;
 };
 // A fixed number for what was not right yet (DisplayV2Result::settleWhy, hostAction 202 stage 414 `cause`).
 inline uint32_t displayV2SettleWhy(std::string_view why){
   constexpr std::string_view names[]{"display_v2_console_active","display_v2_owned_size_mismatch","display_v2_owned_refresh_mismatch","display_v2_owned_not_primary","display_v2_owned_inactive",
-    "display_v2_overlap","display_v2_mode_invalid","display_v2_hidden_active","display_v2_plan_failed","display_v2_query_failed","display_v2_apply_failed","display_v2_foreign_changed"};
+    "display_v2_overlap","display_v2_mode_invalid","display_v2_hidden_active","display_v2_plan_failed","display_v2_query_failed","display_v2_apply_failed","display_v2_foreign_changed","display_v2_source_changed"};
   for(uint32_t i=0;i<std::size(names);++i)if(why==names[i])return i+1;
   return why.empty()?0u:63u;
 }
@@ -852,8 +991,11 @@ class DisplayV2Timer {
 // be re-laying displays from the previous change when the next one starts
 // (rapid window/fullscreen changes), so three attempts were not always enough.
 inline constexpr int displayV2SettleAttempts=5;
-// Confirmation rounds (the caller's capture binding) per change.
+// Confirmation rounds (the caller's capture binding) per change: at least this many, over at least this time. A round ends
+// early when Windows has laid the displays out again (layoutStands): it says sooner that the change has to be planned
+// again, not that it cannot be made.
 inline constexpr uint32_t displayV2ConfirmRounds=3;
+inline constexpr uint64_t displayV2ConfirmMs=7500;
 // A stream's reads while Windows shows a change (DisplayV2Access::poll and the
 // capture proof): read-only CCD/GDI queries, so a short wait costs little.
 inline constexpr DWORD displayV2StreamPollMs=15;
@@ -914,7 +1056,7 @@ class DisplaySessionV2 {
       snapshotEvidence_={};snapshotEvidence_.before=displayV2GeometryEvidence(before,current);
       snapshotEvidence_.saved=displayV2GeometryEvidence(saved.ccd,saved.owned);
       snapshotEvidence_.reusedExisting=true;snapshotEvidence_.olderSession=saved.session!=logicalSession;
-      active_=true;result.ok=true;result.owned=owned_;result.consoleProof=bool(console_);return result;
+      kept_=before;keptGroup_.clear();active_=true;result.ok=true;result.owned=owned_;result.consoleProof=bool(console_);return result;
     }catch(...){return fail(result,displayV2Stage::internal,"display_v2_handoff_unavailable");}
   }
   // The exact old worker is about to exit under a private service handoff
@@ -982,6 +1124,40 @@ class DisplaySessionV2 {
     }catch(...){if(!result.stage)result.stage=displayV2Stage::internal;result.ok=false;if(result.reason.empty())result.reason="display_v2_internal";}
     if(!result.ok)result.restore=restore();
     result.owned=owned_;return result;
+  }
+  // layout-keep-v1 (layout_keep.hpp): whether the stream's outputs are still where the last change verified them, by a fresh
+  // reading of Windows' own state. Nothing changes. nullopt: no such change, or it could not be read.
+  std::optional<bool> layoutStands(){
+    if(!active_||!kept_)return std::nullopt;
+    try{
+      const auto ccd=access_.query();
+      if(!keptGroup_.empty()){
+        const auto targets=displayV2OrderedTargets(owned_);if(targets.size()!=keptGroup_.size())return std::nullopt;
+        return displayV2GroupSatisfied(ccd,keptGroup_,targets,owned_,console_);
+      }
+      const auto stream=std::find_if(owned_.begin(),owned_.end(),[](const auto& t){return t.id=="0";});if(stream==owned_.end())return std::nullopt;
+      return displayV2StreamingSatisfied(ccd,*stream,console_);
+    }catch(...){return std::nullopt;}
+  }
+  // layout-keep-v1: Windows laid its displays out again by itself while the stream runs. Puts back the layout that the last
+  // change verified, by the same plan and the same proof, each output on the source it had. No SDK call (the outputs kept
+  // their sizes), no state file, no confirmation, and a failure restores nothing: the session stays active and its end restores
+  // the saved original as always, with a display that came meanwhile (displayV2Arrivals). It runs on the capture thread while the worker's command loop serves the session; the loop joins that
+  // thread before every start, resize and restore, and what it calls beside it (resizeRefusal) only reads.
+  LayoutKept reapply(uint64_t deadline,const std::function<bool()>& stop={}){
+    if(!active_||!kept_)return LayoutKept::none;
+    if(!eligible())return LayoutKept::refused;
+    struct Stop{const std::function<bool()>*& slot;~Stop(){slot=nullptr;}}reset{stop_};stop_=&stop;
+    DisplayV2Result result;
+    try{
+      const auto before=*kept_;const auto previous=owned_;
+      if(keptGroup_.empty()){
+        const auto stream=std::find_if(owned_.begin(),owned_.end(),[](const auto& t){return t.id=="0";});if(stream==owned_.end())return LayoutKept::none;
+        change(result,before,stream->width,stream->height,deadline,true,&previous);
+      }else{const auto group=keptGroup_;changeGroup(result,before,group,deadline,true,&previous);}
+    }catch(...){result.ok=false;}
+    if(result.ok)return result.applies?LayoutKept::again:LayoutKept::right;
+    return eligible()?LayoutKept::failed:LayoutKept::refused;
   }
   // Independent outputs (tracks-v1): snapshot -> SDK sizes -> "0" primary at
   // the origin, "1" at the client's relative place -> identified console off
@@ -1071,7 +1247,7 @@ class DisplaySessionV2 {
   }
   // Stop / failure / crash recovery. Idempotent: no state file = nothing to do.
   DisplayV2RestoreResult restore(uint64_t budgetMs=12000){
-    DisplayV2RestoreResult out;active_=false;restoreStatePresence_.reset();
+    DisplayV2RestoreResult out;active_=false;kept_.reset();keptGroup_.clear();restoreStatePresence_.reset();
     const auto deadline=access_.now()+budgetMs;
     std::optional<DisplayV2State> saved;
     // A read that failed (another program holding the file, its rights not readable that once) is not damaged content: the state
@@ -1087,24 +1263,36 @@ class DisplaySessionV2 {
       if(console_&&returnConsole(*console_,nullptr,deadline)){out.outcome=DisplayV2Outcome::consoleOnly;return out;}
       return out;
     }
+    // What an earlier attempt noted, where this stream has not seen it itself.
+    if(!saved->came.paths.empty()){const auto noted=std::make_shared<const NativeCcdData>(saved->came);for(const auto& path:noted->paths)seen_.emplace(displayV2TargetId(path),noted);}
+    // Noted before anything changes: the next attempt may be another worker's, which has not seen this stream.
+    const auto note=[&](const NativeCcdData& came){if(!came.paths.empty())try{saved->came=came;if(const auto text=displayV2StateBytes(*saved);text!=*bytes)(void)access_.store.save(text);}catch(...){ }};
     // A locked/foreign session changes nothing (not even the SDK size); the
     // state stays for the service's next automatic attempt.
-    if(!eligible()){out.outcome=DisplayV2Outcome::failed;out.stage=displayV2Stage::ineligible;return out;}
+    if(!eligible()){try{note(arrivals(*saved,access_.query(),owned_));}catch(...){ }out.outcome=DisplayV2Outcome::failed;out.stage=displayV2Stage::ineligible;return out;}
     if(!saved->console&&console_)saved->console=console_;
     const auto console=saved->console?saved->console:console_;
     const bool consoleExpected=console&&displayV2ConsoleActive(saved->ccd,*console);
     out.consoleExpected=consoleExpected;
-    std::vector<NativeDisplayTarget> current;NativeCcdData atStart;
+    std::vector<NativeDisplayTarget> current;NativeCcdData atStart;DisplayV2State together;std::optional<POINTL> shown;
+    // Field case: a saved adapter stayed gone and the state failed
+    // every minute, which also blocks later cleanup. Time stamps did not prove a
+    // reboot there, so the caller decides from repeated attempts.
+    const auto giveUp=[&](uint32_t stale){
+      out.stale=stale;if(!stale||!access_.discardStale||!access_.discardStale())return false;
+      restoreStatePresence_.reset();try{access_.store.discard();}catch(...){ }
+      out.stage=0;out.error=0;return true;
+    };
     try{
       current=access_.restoreOwned?access_.restoreOwned():access_.owned();const auto fresh=access_.query();atStart=fresh;
       out.consoleActive=console&&displayV2ConsoleActive(fresh,*console);
-      const auto identity=preflightDisplayV2Restore(*saved,fresh,current,access_.retired);
+      const auto came=arrivals(*saved,fresh,current,&shown);out.arrived=uint32_t(came.paths.size());note(came);
+      together=displayV2WithArrivals(*saved,came,fresh,shown);
+      // Any other display that is on and unnamed was connected but off at the snapshot: it goes off again.
+      const auto identity=preflightDisplayV2Restore(together,fresh,current,access_.retired,&fresh);
       out.stale=identity.stale;
       if(!identity.resolved){
-        // Field case: a saved adapter stayed gone and the state failed
-        // every minute, which also blocks later cleanup. Time stamps did not prove a
-        // reboot there, so the caller decides from repeated attempts.
-        if(identity.stale&&access_.discardStale&&access_.discardStale()){restoreStatePresence_.reset();try{access_.store.discard();}catch(...){ }return out;}
+        if(giveUp(identity.stale))return out;
         out.outcome=DisplayV2Outcome::failed;out.stage=displayV2Stage::foreign;return out;
       }
     }catch(const NativeTopologyWindowsError& error){out.outcome=DisplayV2Outcome::failed;out.stage=displayV2Stage::query;out.error=error.code;return out;}
@@ -1145,25 +1333,37 @@ class DisplaySessionV2 {
       // The reading at the start lists every path of this boot: a display Windows switched on in reaction to the SDK size change above
       // goes back off, not taken for one the plan cannot identify (as for a count at rest), but only beside a recorded display that
       // stays on (the console, a monitor). Without one it may be the only display a person sees: the strict check refuses it as
-      // before (without proof of the console). One active and unrecorded at the start was refused by the check before it.
-      const auto now=access_.query();
-      auto plan=planDisplayV2Restore(*saved,now,current,&expected,access_.retired,&ownedOff,&atStart);
-      if(displayV2Foreign(plan,current,std::nullopt).empty())plan=planDisplayV2Restore(*saved,now,current,&expected,access_.retired,&ownedOff);
-      const auto foreign=displayV2Foreign(plan,current,std::nullopt);
-      // Owned outputs left off beside another display: Windows also remembers
-      // that layout (as '1에만 표시' does), else it extends onto them again the
-      // next time one is plugged (the SDK size, a restart). Without the database
-      // save if Windows refuses it.
-      LONG code=apply(plan,displayV2Supplied,ownedOff);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES,ownedOff);
-      if(code!=ERROR_SUCCESS&&ownedOff){code=apply(plan,displayV2Supplied);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES);}
-      out.error=DWORD(code);
-      if(code==ERROR_SUCCESS&&waitUntil(std::min(deadline,access_.now()+2500),[&](const NativeCcdData& ccd){
+      // before (without proof of the console). One active and unrecorded at the start has come since the snapshot, or was listed off.
+      const auto bring=[&](const DisplayV2State& wanted,bool known){
+        const auto now=access_.query();
+        auto plan=planDisplayV2Restore(wanted,now,current,&expected,access_.retired,&ownedOff,&atStart);
+        if(displayV2Foreign(plan,current,std::nullopt).empty())plan=planDisplayV2Restore(wanted,now,current,&expected,access_.retired,&ownedOff);
+        const auto foreign=displayV2Foreign(plan,current,std::nullopt);
+        // Owned outputs left off beside another display: Windows also remembers
+        // that layout (as '1에만 표시' does), else it extends onto them again the
+        // next time one is plugged (the SDK size, a restart). Without the database
+        // save if Windows refuses it, and never a layout this program made up (not
+        // `known`): it would take the place of one the person has arranged.
+        const bool remember=ownedOff&&known;
+        LONG code=apply(plan,displayV2Supplied,remember);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES,remember);
+        if(code!=ERROR_SUCCESS&&remember){code=apply(plan,displayV2Supplied);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES);}
+        out.error=DWORD(code);out.stage=code==ERROR_SUCCESS?displayV2Stage::verify:displayV2Stage::apply;
+        return code==ERROR_SUCCESS&&waitUntil(std::min(deadline,access_.now()+2500),[&](const NativeCcdData& ccd){
           out.consoleActive=console&&displayV2ConsoleActive(ccd,*console);
-          return displayV2RestoreTargetsMatch(ccd,expected)&&displayV2SameForeign(foreign,displayV2Foreign(ccd,current,std::nullopt))&&(!consoleExpected||out.consoleActive);})){
-        if(ratesRestored&&removeState()){out.outcome=DisplayV2Outcome::restored;out.error=0;return out;}
+          return displayV2RestoreTargetsMatch(ccd,expected)&&displayV2SameForeign(foreign,displayV2Foreign(ccd,current,std::nullopt))&&(!consoleExpected||out.consoleActive);});
+      };
+      // The saved ones do not wait for what came: Windows may not light all of them together.
+      bool returned=false;const bool came=out.arrived>0;if(came)try{returned=bring(together,shown.has_value());}catch(...){ }
+      if(!returned){out.arrived=0;returned=bring(*saved,!came);}  // what came is off in it: not for Windows to remember
+      if(returned){
+        if(ratesRestored&&removeState()){out.outcome=DisplayV2Outcome::restored;out.error=0;out.stage=0;return out;}
         out.stage=displayV2Stage::state;
-      }else out.stage=code==ERROR_SUCCESS?displayV2Stage::verify:displayV2Stage::apply;
-    }catch(const DisplayV2RestoreIdentityError& error){out.outcome=DisplayV2Outcome::failed;out.stage=displayV2Stage::foreign;out.stale=error.stale;return out;}
+      }
+    }catch(const DisplayV2RestoreIdentityError& error){
+      // What came had let the restore go on without the gone adapter, but Windows did not bring it back, and the saved ones alone name it.
+      if(giveUp(error.stale))return out;
+      out.outcome=DisplayV2Outcome::failed;out.stage=displayV2Stage::foreign;return out;
+    }
     catch(const NativeTopologyWindowsError& error){out.outcome=DisplayV2Outcome::failed;out.stage=displayV2Stage::query;out.error=error.code;return out;}
     catch(...){out.stage=displayV2Stage::internal;}
     observe(out,expected,console);
@@ -1178,6 +1378,31 @@ class DisplaySessionV2 {
  private:
   bool modeSupported(DWORD width,DWORD height)const{return !access_.modeSupported||access_.modeSupported(width,height);}
   DisplayV2Access access_;DWORD refreshHz_;bool active_=false,identify_=false;std::vector<NativeDisplayTarget> owned_;std::optional<DisplayV2Console> console_;DisplayV2SnapshotEvidence snapshotEvidence_;std::optional<bool> restoreStatePresence_;
+  // layout-keep-v1: Windows' configuration as the last change verified it, and that change's group (empty: one output).
+  std::optional<NativeCcdData> kept_;std::vector<DisplayV2Output> keptGroup_;
+  DisplayV2Seen seen_;  // since the snapshot
+  // What the snapshot names, on or off, and our own outputs in it; nothing where it has no list of those that were off. And the
+  // others a change has found on since (access_.arrived).
+  std::optional<std::set<DisplayV2TargetId>> named_;std::vector<NativeDisplayTarget> namedOwned_;std::set<DisplayV2TargetId> arrived_;
+  void names(const DisplayV2State& state){
+    named_.reset();namedOwned_=state.owned;arrived_.clear();if(!state.off)return;
+    named_.emplace(state.off->begin(),state.off->end());for(const auto& path:state.ccd.paths)named_->insert(displayV2TargetId(path));
+    if(state.console)named_->insert({state.console->targetAdapter.HighPart,state.console->targetAdapter.LowPart,state.console->target});
+  }
+  void see(const NativeCcdData& ccd){
+    try{
+      const auto on=std::make_shared<const NativeCcdData>(displayV2ActiveCcd(ccd,access_.retired));const auto before=arrived_.size();
+      for(const auto& path:on->paths){
+        const auto id=displayV2TargetId(path);seen_.insert_or_assign(id,on);
+        if(named_&&!named_->count(id)&&!displayV2OwnAdapter(path,owned_)&&!displayV2OwnAdapter(path,namedOwned_))arrived_.insert(id);
+      }
+      if(arrived_.size()>before&&access_.arrived)access_.arrived(uint32_t(arrived_.size()));
+    }catch(...){ }
+  }
+  // Nothing where it cannot be told: the saved displays do not wait for it.
+  NativeCcdData arrivals(const DisplayV2State& saved,const NativeCcdData& fresh,std::span<const NativeDisplayTarget> current,std::optional<POINTL>* shown=nullptr)const{try{return displayV2Arrivals(saved,fresh,seen_,current,access_.retired,shown);}catch(...){return {};}}
+  const std::function<bool()>* stop_=nullptr;  // reapply()'s, while it runs
+  bool over(uint64_t until)const{return access_.now()>=until||(stop_&&*stop_&&(*stop_)());}
   bool eligible(){try{return !access_.eligible||access_.eligible();}catch(...){return false;}}
   // A display the stream hides (access_.hidden) that is still on. Without a
   // console proof (the broker has none for a QXL/VirtIO/passthrough display, or
@@ -1205,7 +1430,7 @@ class DisplaySessionV2 {
   template<class Predicate> bool waitUntil(uint64_t until,Predicate&& ready){
     for(;;){
       try{if(ready(access_.query()))return true;}catch(...){ }
-      if(access_.now()>=until)return false;if(access_.poll)access_.poll();else access_.pause();
+      if(over(until))return false;if(access_.poll)access_.poll();else access_.pause();
     }
   }
   // `remember`: the apply (never the validation) also saves the layout to
@@ -1234,12 +1459,13 @@ class DisplaySessionV2 {
         if(!displayV2StateFromEarlierBoot(state,before,owned_,access_.retired)){
           snapshotEvidence_.saved=displayV2GeometryEvidence(state.ccd,state.owned);
           snapshotEvidence_.reusedExisting=true;snapshotEvidence_.olderSession=state.session!=session;
-          if(!state.console&&console_){state.console=console_;return access_.store.save(displayV2StateBytes(state));}
-          return true;
+          const bool identified=!state.console&&console_;if(identified)state.console=console_;names(state);
+          return !identified||access_.store.save(displayV2StateBytes(state));
         }
       }catch(...){try{access_.store.discard();}catch(...){ }}
     }
-    try{const DisplayV2State state{session,displayV2ActiveCcd(before,access_.retired),owned_,console_};if(!access_.store.save(displayV2StateBytes(state)))return false;snapshotEvidence_.saved=displayV2GeometryEvidence(state.ccd,state.owned);snapshotEvidence_.reusedExisting=false;snapshotEvidence_.olderSession=false;if(created)*created=true;return true;}catch(...){return false;}
+    seen_.clear();
+    try{const DisplayV2State state{session,displayV2ActiveCcd(before,access_.retired),owned_,console_,displayV2ConnectedOff(before,owned_,access_.retired),{}};names(state);if(!access_.store.save(displayV2StateBytes(state)))return false;snapshotEvidence_.saved=displayV2GeometryEvidence(state.ccd,state.owned);snapshotEvidence_.reusedExisting=false;snapshotEvidence_.olderSession=false;if(created)*created=true;return true;}catch(...){return false;}
   }
   // The caller's confirmation is part of a settled change. GDI may list a
   // recreated output a moment after CCD does, and Windows may re-lay the
@@ -1249,12 +1475,16 @@ class DisplaySessionV2 {
   // when the sizes are already right; no apply when the layout is still
   // right) and confirms again, before the change counts as failed.
   template<class Change> void settleConfirmed(DisplayV2Result& result,const Confirm& confirm,uint64_t deadline,Change&& change){
+    uint64_t began=0;
     for(uint32_t round=0;;++round){
       change();
       if(!result.ok||!confirm)return;
+      // The time to settle begins after the first change: one Windows display change can take 10 s.
+      if(!round)began=access_.now();
       bool confirmed=false;try{confirmed=confirm();}catch(...){confirmed=false;}
       if(confirmed)return;
-      if(round+1>=displayV2ConfirmRounds||access_.now()>=deadline||!eligible()){fail(result,displayV2Stage::verify,"display_v2_capture_unavailable");return;}
+      const auto now=access_.now();
+      if((round+1>=displayV2ConfirmRounds&&now-began>=displayV2ConfirmMs)||now>=deadline||!eligible()){fail(result,displayV2Stage::verify,"display_v2_capture_unavailable");return;}
       ++result.confirmRetries;result.ok=false;access_.pause();
     }
   }
@@ -1297,26 +1527,31 @@ class DisplaySessionV2 {
     // `streaming` = the owned output is right but other displays still differ;
     // kept so a final failure reports what differs (stage 8) instead of 7.
     std::optional<NativeCcdData> verified,streaming;LONG lastError=ERROR_SUCCESS;std::string why;
+    // A put-back (reapply): on the source the capture knows the output by.
+    const std::optional<NativeCcdData> was=stop_?kept_:std::nullopt;const NativeCcdData* sources=was?&*was:nullptr;
     const auto settled=[&](const NativeCcdData& ccd){
       if(!displayV2StreamingSatisfied(ccd,target,console_,&why)){result.settleWhy=displayV2SettleWhy(why);return false;}
+      if(sources&&displayV2OtherSource(ccd,*sources,target,ours)){why="display_v2_source_changed";result.settleWhy=displayV2SettleWhy(why);streaming=ccd;return false;}
       if(hiddenActive(ccd,ours)){why="display_v2_hidden_active";result.settleWhy=displayV2SettleWhy(why);streaming=ccd;return false;}
       if(displayV2SameForeign(displayV2Foreign(before,ours,console_,access_.hidden),displayV2Foreign(ccd,ours,console_,access_.hidden))){verified=ccd;return true;}
       result.settleWhy=displayV2SettleWhy("display_v2_foreign_changed");streaming=ccd;return false;
     };
     for(int attempt=0;attempt<displayV2SettleAttempts&&!verified;++attempt){
       if(!eligible()){fail(result,displayV2Stage::ineligible,"display_v2_ineligible");return;}
-      if(access_.now()>=deadline)break;
+      if(over(deadline))break;
       ++result.settleRounds;NativeCcdData fresh;
       try{fresh=access_.query();}catch(const NativeTopologyWindowsError& error){lastError=LONG(error.code);result.settleWhy=displayV2SettleWhy("display_v2_query_failed");continue;}
+      see(fresh);
       // A console that was inactive before (so not identifiable then) and that
       // Windows has just activated can be positively identified now.
       if(!console_&&identify_&&access_.identifyConsole)try{console_=access_.identifyConsole(fresh,ours);}catch(...){console_.reset();}
       if(settled(fresh))break;
       bool removed=false;NativeCcdData plan;
-      try{plan=planDisplayV2Streaming(fresh,before,target,ours,console_,&removed,access_.hidden);}catch(...){why="display_v2_plan_failed";result.settleWhy=displayV2SettleWhy(why);access_.pause();continue;}
+      try{plan=planDisplayV2Streaming(fresh,before,target,ours,console_,&removed,access_.hidden,sources);}catch(...){why="display_v2_plan_failed";result.settleWhy=displayV2SettleWhy(why);access_.pause();continue;}
       if(removed&&resizing)result.consoleReturned=true;
       LONG code=apply(plan,displayV2Supplied);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES);
       if(code!=ERROR_SUCCESS){lastError=code;result.settleWhy=displayV2SettleWhy("display_v2_apply_failed");access_.pause();continue;}
+      ++result.applies;
       // Settled only when the baseline displays are back as they were too;
       // otherwise the next attempt re-plans from what Windows did meanwhile.
       waitUntil(std::min(deadline,access_.now()+2000),settled);
@@ -1325,6 +1560,7 @@ class DisplaySessionV2 {
     if(!verified){streaming.reset();try{(void)settled(access_.query());}catch(...){ }if(!verified)verified=streaming;}
     if(!verified){result.error=DWORD(lastError);fail(result,lastError!=ERROR_SUCCESS?displayV2Stage::apply:displayV2Stage::verify,lastError!=ERROR_SUCCESS?"display_v2_apply_failed":"display_v2_verify_failed");return;}
     if(const auto difference=displayV2ForeignDifference(displayV2Foreign(before,ours,console_,access_.hidden),displayV2Foreign(*verified,ours,console_,access_.hidden))){result.foreignDifference=difference;fail(result,displayV2Stage::foreign,"display_v2_foreign_changed");return;}
+    kept_=*verified;keptGroup_.clear();
     result.ok=true;result.stage=0;result.error=0;result.reason.clear();
   }
   // `group` is canonical (displayV2GroupLayout) and names exactly owned_.
@@ -1354,33 +1590,52 @@ class DisplaySessionV2 {
     // Windows may re-lay displays after every target arrival; re-plan from
     // fresh state up to three times within the deadline (same as change()).
     std::optional<NativeCcdData> verified,partial;LONG lastError=ERROR_SUCCESS;std::string why;
+    const std::optional<NativeCcdData> was=stop_?kept_:std::nullopt;const NativeCcdData* sources=was?&*was:nullptr;  // as in change()
     const auto settled=[&](const NativeCcdData& ccd){
       if(!displayV2GroupSatisfied(ccd,group,targets,ours,console_,&why))return false;
+      if(sources&&std::any_of(targets.begin(),targets.end(),[&](const auto& t){return displayV2OtherSource(ccd,*sources,t,ours);})){why="display_v2_source_changed";partial=ccd;return false;}
       if(hiddenActive(ccd,ours)){why="display_v2_hidden_active";partial=ccd;return false;}
       if(displayV2SameForeign(displayV2Foreign(before,ours,console_,access_.hidden),displayV2Foreign(ccd,ours,console_,access_.hidden))){verified=ccd;return true;}
       partial=ccd;return false;
     };
     for(int attempt=0;attempt<displayV2SettleAttempts&&!verified;++attempt){
       if(!eligible()){fail(result,displayV2Stage::ineligible,"display_v2_ineligible");return;}
-      if(access_.now()>=deadline)break;
+      if(over(deadline))break;
       NativeCcdData fresh;
       try{fresh=access_.query();}catch(const NativeTopologyWindowsError& error){lastError=LONG(error.code);continue;}
+      see(fresh);
       // A console that was inactive before and that Windows has just
       // activated can be positively identified now (with a proof).
       if(!console_&&identify_&&access_.identifyConsole)try{console_=access_.identifyConsole(fresh,ours);}catch(...){console_.reset();}
       if(settled(fresh))break;
       bool removed=false;NativeCcdData plan;
-      try{plan=planDisplayV2Group(fresh,before,group,targets,ours,console_,&removed,access_.hidden);}catch(...){why="display_v2_plan_failed";access_.pause();continue;}
+      try{plan=planDisplayV2Group(fresh,before,group,targets,ours,console_,&removed,access_.hidden,sources);}catch(...){why="display_v2_plan_failed";access_.pause();continue;}
       if(removed&&resizing)result.consoleReturned=true;
       LONG code=apply(plan,displayV2Supplied);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES);
       if(code!=ERROR_SUCCESS){lastError=code;access_.pause();continue;}
+      ++result.applies;
       waitUntil(std::min(deadline,access_.now()+2000),settled);
     }
     result.consoleIdentified=console_.has_value();result.foreignBefore=uint32_t(displayV2Foreign(before,ours,console_,access_.hidden).size());
     if(!verified){partial.reset();try{(void)settled(access_.query());}catch(...){ }if(!verified)verified=partial;}
     if(!verified){result.error=DWORD(lastError);fail(result,lastError!=ERROR_SUCCESS?displayV2Stage::apply:displayV2Stage::verify,lastError!=ERROR_SUCCESS?"display_v2_apply_failed":"display_v2_verify_failed");return;}
     if(const auto difference=displayV2ForeignDifference(displayV2Foreign(before,ours,console_,access_.hidden),displayV2Foreign(*verified,ours,console_,access_.hidden))){result.foreignDifference=difference;fail(result,displayV2Stage::foreign,"display_v2_foreign_changed");return;}
+    kept_=*verified;keptGroup_=group;
     result.ok=true;result.stage=0;result.error=0;result.reason.clear();
+  }
+  // The last look of a count change: Windows' GDI/capture side lists exactly
+  // the owned outputs. Windows may lay its displays out once more after they
+  // had settled (GitHub 52022670949, the first count change on a new
+  // installation: the output came on beside the other display, the look waited
+  // 2.5 s for one that is off, and the change was taken back). So the change is
+  // settled and looked at again, like a stream's (settleConfirmed), before
+  // it counts as failed. nullopt: once more; else whether it is confirmed.
+  std::optional<bool> confirmCount(DisplayV2Result& result,uint32_t round,uint64_t deadline){
+    bool usable=!access_.usable;
+    if(!usable)try{usable=access_.usable(owned_);}catch(...){usable=false;}
+    if(usable)return true;
+    if(round+1>=displayV2ConfirmRounds||access_.now()>=deadline||!eligible()){fail(result,displayV2Stage::verify,"display_v2_capture_unavailable");return false;}
+    ++result.confirmRetries;access_.pause();return std::nullopt;
   }
   void changeCount(DisplayV2Result& result,const NativeCcdData& before,size_t wanted,uint64_t deadline){
     const auto previous=owned_;
@@ -1418,29 +1673,32 @@ class DisplaySessionV2 {
       for(const auto& path:ccd.paths)if(displayV2Active(path)&&!nativeOwnedPath(path,ours)&&!displayV2TargetActive(before,path.targetInfo.adapterId,path.targetInfo.id))return true;
       return false;
     };
-    for(int attempt=0;attempt<3&&!verified;++attempt){
-      if(!eligible()){fail(result,displayV2Stage::ineligible,"display_v2_ineligible");return;}
-      if(access_.now()>=deadline)break;
-      NativeCcdData fresh;
-      try{fresh=access_.query();}catch(const NativeTopologyWindowsError& error){lastError=LONG(error.code);continue;}
-      if(returned(fresh))result.displaysReturned=true;
-      // A console Windows has just activated can be positively identified now
-      // (with a proof); it is still only put back to its pre-change state.
-      if(!console_&&identify_&&access_.identifyConsole)try{console_=access_.identifyConsole(fresh,ours);}catch(...){console_.reset();}
-      if(attempt&&settled(fresh))break;
-      NativeCcdData plan;
-      try{plan=planDisplayV2Count(fresh,before,owned_,ours);}catch(...){why="display_v2_plan_failed";access_.pause();continue;}
-      LONG code=apply(plan,displayV2Supplied);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES);
-      if(code!=ERROR_SUCCESS){lastError=code;access_.pause();continue;}
-      waitUntil(std::min(deadline,access_.now()+2000),settled);
+    for(uint32_t round=0;;++round){
+      verified.reset();lastError=ERROR_SUCCESS;
+      for(int attempt=0;attempt<3&&!verified;++attempt){
+        if(!eligible()){fail(result,displayV2Stage::ineligible,"display_v2_ineligible");return;}
+        if(access_.now()>=deadline)break;
+        NativeCcdData fresh;
+        try{fresh=access_.query();}catch(const NativeTopologyWindowsError& error){lastError=LONG(error.code);continue;}
+        if(returned(fresh))result.displaysReturned=true;
+        // A console Windows has just activated can be positively identified now
+        // (with a proof); it is still only put back to its pre-change state.
+        if(!console_&&identify_&&access_.identifyConsole)try{console_=access_.identifyConsole(fresh,ours);}catch(...){console_.reset();}
+        if((attempt||round)&&settled(fresh))break;
+        NativeCcdData plan;
+        try{plan=planDisplayV2Count(fresh,before,owned_,ours);}catch(...){why="display_v2_plan_failed";access_.pause();continue;}
+        LONG code=apply(plan,displayV2Supplied);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES);
+        if(code!=ERROR_SUCCESS){lastError=code;access_.pause();continue;}
+        waitUntil(std::min(deadline,access_.now()+2000),settled);
+      }
+      result.consoleIdentified=console_.has_value();result.foreignBefore=uint32_t(expected.size());
+      if(!verified){partial.reset();try{(void)settled(access_.query());}catch(...){ }if(!verified)verified=partial;}
+      if(!verified){result.error=DWORD(lastError);fail(result,lastError!=ERROR_SUCCESS?displayV2Stage::apply:displayV2Stage::verify,lastError!=ERROR_SUCCESS?"display_v2_apply_failed":"display_v2_verify_failed");return;}
+      if(const auto difference=displayV2ForeignDifference(expected,displayV2Foreign(*verified,ours,std::nullopt))){result.foreignDifference=difference;fail(result,displayV2Stage::foreign,"display_v2_foreign_changed");return;}
+      // Windows' CCD is settled; the change is kept only when GDI/capture also
+      // lists exactly the owned outputs (never a console or foreign display).
+      if(const auto confirmed=confirmCount(result,round,deadline)){if(!*confirmed)return;break;}
     }
-    result.consoleIdentified=console_.has_value();result.foreignBefore=uint32_t(expected.size());
-    if(!verified){partial.reset();try{(void)settled(access_.query());}catch(...){ }if(!verified)verified=partial;}
-    if(!verified){result.error=DWORD(lastError);fail(result,lastError!=ERROR_SUCCESS?displayV2Stage::apply:displayV2Stage::verify,lastError!=ERROR_SUCCESS?"display_v2_apply_failed":"display_v2_verify_failed");return;}
-    if(const auto difference=displayV2ForeignDifference(expected,displayV2Foreign(*verified,ours,std::nullopt))){result.foreignDifference=difference;fail(result,displayV2Stage::foreign,"display_v2_foreign_changed");return;}
-    // Windows' CCD is settled; the change is kept only when GDI/capture also
-    // lists exactly the owned outputs (never a console or foreign display).
-    if(access_.usable){bool usable=false;try{usable=access_.usable(owned_);}catch(...){usable=false;}if(!usable){fail(result,displayV2Stage::verify,"display_v2_capture_unavailable");return;}}
     result.ok=true;result.stage=0;result.error=0;result.reason.clear();
   }
   // The count at rest beside another display (standby, "At rest" in
@@ -1463,25 +1721,27 @@ class DisplaySessionV2 {
       }
       return displayV2SameForeign(expected,displayV2Foreign(ccd,ours,std::nullopt))&&displayV2SamePlaces(before,ccd,ours);
     };
-    LONG lastError=ERROR_SUCCESS;bool verified=false;
-    for(int attempt=0;attempt<3&&!verified;++attempt){
-      if(!eligible()){fail(result,displayV2Stage::ineligible,"display_v2_ineligible");return;}
-      if(access_.now()>=deadline)break;
-      NativeCcdData fresh;
-      try{fresh=access_.query();}catch(const NativeTopologyWindowsError& error){lastError=LONG(error.code);continue;}
-      if(settled(fresh)){verified=true;break;}
-      for(const auto& path:fresh.paths)if(displayV2Active(path)&&!nativeOwnedPath(path,ours)&&!displayV2TargetActive(before,path.targetInfo.adapterId,path.targetInfo.id))result.displaysReturned=true;
-      NativeCcdData plan;
-      // `before` lists every display of this boot: one Windows switched on
-      // meanwhile is switched off again, not taken for an unknown display.
-      try{plan=planDisplayV2Restore(saved,fresh,owned_,nullptr,access_.retired,nullptr,&before);}catch(...){access_.pause();continue;}
-      LONG code=apply(plan,displayV2Supplied,true);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES,true);
-      if(code!=ERROR_SUCCESS){code=apply(plan,displayV2Supplied);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES);}
-      if(code!=ERROR_SUCCESS){lastError=code;access_.pause();continue;}
-      verified=waitUntil(std::min(deadline,access_.now()+2000),settled);
+    for(uint32_t round=0;;++round){
+      LONG lastError=ERROR_SUCCESS;bool verified=false;
+      for(int attempt=0;attempt<3&&!verified;++attempt){
+        if(!eligible()){fail(result,displayV2Stage::ineligible,"display_v2_ineligible");return;}
+        if(access_.now()>=deadline)break;
+        NativeCcdData fresh;
+        try{fresh=access_.query();}catch(const NativeTopologyWindowsError& error){lastError=LONG(error.code);continue;}
+        if(settled(fresh)){verified=true;break;}
+        for(const auto& path:fresh.paths)if(displayV2Active(path)&&!nativeOwnedPath(path,ours)&&!displayV2TargetActive(before,path.targetInfo.adapterId,path.targetInfo.id))result.displaysReturned=true;
+        NativeCcdData plan;
+        // `before` lists every display of this boot: one Windows switched on
+        // meanwhile is switched off again, not taken for an unknown display.
+        try{plan=planDisplayV2Restore(saved,fresh,owned_,nullptr,access_.retired,nullptr,&before);}catch(...){access_.pause();continue;}
+        LONG code=apply(plan,displayV2Supplied,true);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES,true);
+        if(code!=ERROR_SUCCESS){code=apply(plan,displayV2Supplied);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES);}
+        if(code!=ERROR_SUCCESS){lastError=code;access_.pause();continue;}
+        verified=waitUntil(std::min(deadline,access_.now()+2000),settled);
+      }
+      if(!verified){result.error=DWORD(lastError);fail(result,lastError!=ERROR_SUCCESS?displayV2Stage::apply:displayV2Stage::verify,lastError!=ERROR_SUCCESS?"display_v2_apply_failed":"display_v2_verify_failed");return;}
+      if(const auto confirmed=confirmCount(result,round,deadline)){if(!*confirmed)return;break;}
     }
-    if(!verified){result.error=DWORD(lastError);fail(result,lastError!=ERROR_SUCCESS?displayV2Stage::apply:displayV2Stage::verify,lastError!=ERROR_SUCCESS?"display_v2_apply_failed":"display_v2_verify_failed");return;}
-    if(access_.usable){bool usable=false;try{usable=access_.usable(owned_);}catch(...){usable=false;}if(!usable){fail(result,displayV2Stage::verify,"display_v2_capture_unavailable");return;}}
     result.ok=true;result.stage=0;result.error=0;result.reason.clear();
   }
   bool returnConsole(const DisplayV2Console& console,const DisplayV2State* saved,uint64_t deadline){

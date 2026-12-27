@@ -16,6 +16,7 @@
 namespace multitap {
 namespace {
 constexpr DWORD kWaitMs = 2;  // Input/keys wake the socket; this only bounds receiver timers.
+constexpr DWORD kQuietMs = 20;  // the same while nothing is missing, held, looked up or being proven
 constexpr int kReceiveBuffer = 2 * 1024 * 1024;
 constexpr unsigned kReceiveBurst = 256;  // datagrams per pass, so timers keep running
 constexpr size_t kMaxArrivals = 256 * 3;
@@ -207,6 +208,15 @@ struct UdpMediaLeg::Impl {
     return true;
   }
 
+  // How long the leg may wait for a datagram, a key or an input: those wake it. On a picture that stands still nothing
+  // else is due but the next FEEDBACK (where UDP is blocked, a keepalive), and looking every 2 ms kept the processor of a
+  // small PC from resting. kQuietMs is for what wakes nobody: what WSS announced (Sync).
+  DWORD Pause(const udp::Probe& probe, const std::vector<bool>& looked) const {
+    if (rebind || grant.direct || !held.empty() || std::find(looked.begin(), looked.end(), false) != looked.end()) return kWaitMs;
+    const uint64_t now = SteadyUs(), due = receiver ? std::min(probe.dueUs(), receiver->dueUs()) : probe.dueUs();
+    return due <= now ? kWaitMs : DWORD(std::min<uint64_t>((due - now + 999) / 1000, kQuietMs));
+  }
+
   void Loop() {
     const auto bindProof = ProofOf(1, "multitap-udp-bind-v1", grant), ackProof = ProofOf(2, "multitap-udp-ack-v1", grant);
     SecureZeroMemory(grant.ticket.data(), grant.ticket.size());
@@ -222,7 +232,7 @@ struct UdpMediaLeg::Impl {
         if (relay < relays.size()) { relays[relay] = address; probe.resolved(relay); }
         else if (grant.direct) stun.server(Endpoint(address));
       });
-      const HANDLE events[]{readable,wake};const DWORD signaled=WaitForMultipleObjects(2,events,FALSE,kWaitMs);
+      const HANDLE events[]{readable,wake};const DWORD signaled=WaitForMultipleObjects(2,events,FALSE,Pause(probe,looked));
       if(signaled==WAIT_FAILED){probe.socketLost();Publish(probe);return;}
       if(stop)return;
       if(signaled==WAIT_OBJECT_0)WSAResetEvent(readable);

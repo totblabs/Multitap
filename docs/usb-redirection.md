@@ -252,11 +252,32 @@ Code: `lib/data/usb_redirection.dart`, `lib/data/usb_picker.dart`,
   is listed under 기타 like a FIDO key.
 - **기타 USB 장치 (N)**, collapsed: printers, phones (MTP), cameras (PTP) and
   other devices. Classes the policy denies are not listed at all.
+- **USB 3 devices.** The wire, the relay and the Host's controller know low, full
+  and high speed only. A device that runs at SuperSpeed (a USB 3 device in a
+  USB 3 port, `bMaxPacketSize0` 9) is offered as the same device at high speed:
+  `UsbDescriptors.atHighSpeed` turns its descriptors into USB 2.0 ones where the
+  list is read (`native_usb.dart`), and the policy, the panel and the desktop
+  see only those. They say USB 2.00, 64 bytes for endpoint 0, 512 for a bulk
+  endpoint and power in units of 2 mA (at most 500 mA), and carry no endpoint
+  companions and no UAS setting (08/06/62), whose commands run on streams: the
+  desktop uses the drive's Bulk-Only setting. Numbers, strings and classes stay.
+  The PC goes on talking to the device at SuperSpeed; what crosses is whole
+  requests, not packets. A bulk request can end in the middle of the device's
+  packet of 1,024 bytes, though, where at high speed a packet of 512 ends:
+  `RunInHalves` (`usb_capture_core.h`) then reads the whole packet and begins
+  the next read with the other half, and does not send the empty packet after a
+  write that has already ended in a short one. A drive whose only setting is UAS
+  has no high speed form: it is not offered, and one line in the panel says to
+  use a USB 2.0 port.
 - **Never offered** (counted in one line under 기타): hubs (including docks),
   keyboards and mice (boot-protocol HID **or** a keyboard/mouse child device,
   which also catches gaming keyboards without a boot interface) and USB network
   adapters (CDC ECM/NCM, RNDIS, a phone's USB tethering), because sharing one
-  could cut the connection the session runs over.
+  could cut the connection the session runs over. A keyboard with a smart card
+  interface beside it is named in a line of its own instead: mostly a security
+  key whose keyboard function (OTP) is on, as many are delivered. The line says
+  that the maker's program can turn that off, and the key is then offered. A key
+  without a smart card interface cannot be told from a keyboard: it is counted.
 - **Order.** Devices plugged in within 2 minutes (`DEVPKEY_Device_LastArrivalDate`)
   come first with the badge 방금 연결됨, then devices given to a VM before (a
   hash of "vid:pid[:serial]" in `%LOCALAPPDATA%\Multitap\Client\usb-memory.json`,
@@ -389,6 +410,11 @@ they are held in memory and not kept.
   and storage also needs `drives`.
 - A keyboard without a boot interface is denied only by the client's own
   listing, not by the broker or the Host.
+- The desktop sees a USB 3 device as a USB 2.0 one. A drive whose only setting
+  is UAS works from a USB 2.0 port alone. A driver that waits for the empty
+  packet at the end of a message of 512, 1,536, … bytes waits in vain: at
+  SuperSpeed the device ends it with a short packet, and nothing tells the PC
+  that it would have sent an empty one at high speed.
 - The 다른 세션에서 사용 중 state is a heuristic: a device Windows has no name
   for and that this client does not hold.
 - usbip-win2 is attestation-signed (no Windows Server), and HVCI compatibility
@@ -420,9 +446,8 @@ needs the first two rows in ordinary use: Windows sends commands many sticks
 answer with a stall, and the Bulk-Only recovery is exactly CLEAR_FEATURE with
 a toggle reset. With inferred statuses a stick would enumerate, then fail in
 ways that look like a broken stick. A mounted stick would also have to be
-taken from Android without an unmount call. Devices at SuperSpeed (a USB 3
-stick in a USB 3 phone port) are refused by the shared descriptor rule
-(`bMaxPacketSize0` must be 8-64) on every client.
+taken from Android without an unmount call. A USB 3 stick in a USB 3 phone
+port needs its high speed form there too (`UsbDescriptors.atHighSpeed`).
 
 The way to do it properly is native: `UsbDeviceConnection.getFileDescriptor()`
 is the usbfs descriptor, and usbfs ioctls from a small JNI library give the

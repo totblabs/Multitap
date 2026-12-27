@@ -40,6 +40,11 @@ test('exact thumbnail shape retains locked and sign-in privacy without a capture
   assert.ok(rows.every(row=>/미리보기/.test(row.title)));
 });
 
+test('a restore that says how many monitors came during the stream is read like one that does not',()=>{
+  const [plain,none,came]=entries([restore(),restore({items:0}),restore({items:2})]);
+  assert.equal(none.title,plain.title);assert.deepEqual(none.detail,plain.detail);
+  assert.ok(came.detail.includes('스트리밍 중에 켜진 모니터 2대도 함께 켬'));assert.notEqual(came.failure,true);
+});
 test('mixed incomplete contradictory and unknown action280 records stay neutral with raw evidence',()=>{
   const values=[{action:280,stage:3,ok:false},restore({kib:0}),{action:280,stage:5,ok:false,cause:1,kib:0},geometry(1,{error:87}),restore({active:false}),restore({owned:false,pending:true}),{action:280,stage:99,ok:false,kib:0},restore({format:99}),restore({stage:'3'})];
   for(const row of entries(values)){

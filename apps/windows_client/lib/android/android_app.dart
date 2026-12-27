@@ -218,6 +218,8 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
         AndroidApplication.hardwareNavigation = call.arguments == true;
       } else if (call.method == 'mouseSideButton') {
         AndroidApplication.mouseSideButton(call.arguments);
+      } else if (call.method == 'touchpad' && call.arguments is bool) {
+        AndroidApplication.touchpad = call.arguments == true;
       }
     });
     unawaited(_share.start());
@@ -640,6 +642,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   /// The broker's stop permission from the latest answer to that request
   /// (a listing read meanwhile predates it).
   final _powerCanStop = <String, bool>{};
+
+  /// That request's task by the same answer, 'requesting' before the first.
+  final _powerTask = <String, BrokerPowerTask>{};
   int _powerSequence = 0;
 
   final _flows = <String, _StartFlow>{};
@@ -2743,6 +2748,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       canForceStop: _powerPending.containsKey(desktop.id)
           ? _powerCanStop[desktop.id] ?? false
           : null,
+      ownTask: _powerTask[desktop.id],
     ).withResources(_resourcesOf(desktop));
     final reply = _hostUpdateReplies[desktop.id];
     if (reply != null &&
@@ -3333,12 +3339,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       builder: (_) => AndroidStreamDialog(desktop: desktop, initial: _quality),
     );
     if (selected == null || !current()) return;
-    final quality = AndroidStreamQuality(
-      fps: selected.fps,
-      bitrate: selected.automaticBitrate
-          ? AndroidStreamQuality.automatic
-          : selected.bitrate ~/ 1000000,
-    );
+    final quality = AndroidStreamQuality.of(selected);
     _quality = quality;
     try {
       await _store.saveQuality(quality);
@@ -3724,6 +3725,13 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     setState(() {
       _powerPending[id] = operation;
       _powerCanStop[id] = false;
+      _powerTask[id] = BrokerPowerTask(
+        id: '',
+        desktopId: id,
+        // Its task is a restart ([clientVmPowerActions]).
+        action: action == 'power-cycle' ? 'reboot' : action,
+        status: 'requesting',
+      );
     });
     final deadline = DateTime.now().add(powerActionLimit(action, pc: pc));
     try {
@@ -3733,11 +3741,15 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           throw const BrokerException('session_expired', 401);
         }
         if (!current()) throw const BrokerException('power_superseded');
-        if (_powerCanStop[id] != result.canForceStop) {
-          setState(() => _powerCanStop[id] = result.canForceStop);
-        }
         final task = result.task;
         if (task == null) throw const BrokerException('invalid_response');
+        if (_powerCanStop[id] != result.canForceStop ||
+            _powerTask[id]?.status != task.status) {
+          setState(() {
+            _powerCanStop[id] = result.canForceStop;
+            _powerTask[id] = task;
+          });
+        }
         if (task.status == 'stopped') {
           if (task.exitStatus != 'OK') {
             throw BrokerException(
@@ -3775,6 +3787,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         setState(() {
           _powerPending.remove(id);
           _powerCanStop.remove(id);
+          _powerTask.remove(id);
         });
         if (actor()) await _refresh(quiet: true);
       }
@@ -5676,18 +5689,17 @@ class AndroidStreamDialog extends StatefulWidget {
 class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
   late int _fps = widget.initial.fps, _bitrate = widget.initial.bitrate;
 
-  StreamPreset? get _preset => StreamPreset.of(
-    AndroidStreamQuality(fps: _fps, bitrate: _bitrate).options,
-    widget.desktop.maxBitrate,
-  );
+  AndroidStreamQuality get _quality =>
+      AndroidStreamQuality(fps: _fps, bitrate: _bitrate);
+  StreamPreset? get _preset =>
+      StreamPreset.of(_quality.options, widget.desktop.maxBitrate);
 
   // A mode sets the frame rate and the bitrate; changing either of them
   // afterwards reads 사용자 설정.
   void _choose(StreamPreset preset) {
-    _fps = preset.options.fps;
-    _bitrate = preset.options.automaticBitrate
-        ? AndroidStreamQuality.automatic
-        : preset.options.bitrate ~/ 1000000;
+    final quality = AndroidStreamQuality.of(preset.options);
+    _fps = quality.fps;
+    _bitrate = quality.bitrate;
   }
 
   Widget _label(AppPalette p, String text) => Padding(
@@ -5805,7 +5817,7 @@ class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
         ),
         const SizedBox(height: 12),
         KeepAllText(
-          '${AndroidStreamQuality.frameRateLabel(_fps)} · ${AndroidStreamQuality.bitrateLabel(_bitrate)}',
+          '${AndroidStreamQuality.frameRateLabel(_fps)} · ${_quality.bitrateText(widget.desktop.maxBitrate)}',
           key: const Key('android-c-stream-summary'),
           style: uiText(size: 12.5, weight: FontWeight.w600, color: p.ink),
         ),
@@ -5869,10 +5881,7 @@ class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
           child: Text(l10n.cancel),
         ),
         FilledButton(
-          onPressed: () => Navigator.pop(
-            context,
-            AndroidStreamQuality(fps: _fps, bitrate: _bitrate).options,
-          ),
+          onPressed: () => Navigator.pop(context, _quality.options),
           style: AndroidTvFocus.style(
             context,
             AppButtons.filled(p).copyWith(

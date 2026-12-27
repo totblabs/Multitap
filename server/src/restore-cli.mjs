@@ -24,6 +24,12 @@
 //   inspect-volume --work <dir>
 //       Checks the database and vault key taken out of a `multitap backup`
 //       volume copy into <dir>/volume (schema not newer than this image).
+//   console-check | console-apply --data <data dir> --operation <uuid>
+//       --database-sha256 <hex> --database-size <n> --vault-sha256 <hex> --schema <n>
+//       A restore started in the admin console (docker-restore.mjs): the server
+//       has read the file itself and staged the two files, marker included, in
+//       its own folder on the data volume. check: they are what the request says.
+//       apply, with the server stopped: the same once more, then into place.
 //
 // Output: `key=value` lines (ok=1 or ok=0 and code=<fixed code>), nothing else.
 // No secret, path from a file, SQL text or row content is ever printed.
@@ -31,7 +37,7 @@ import { readFileSync } from 'node:fs';
 import { mkdir, rm, writeFile, readFile, lstat, copyFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BackupError, readBackupHeader, readBackup, backupPassphrase, backupMaxDatabaseBytes } from './backup-format.mjs';
 import { backupCounts } from './backup-database.mjs';
@@ -39,7 +45,7 @@ import { spawnBackupHelper, writeRestoreMarker, defaultBackupHelperPath } from '
 import { Store } from './store.mjs';
 import { Vault } from './vault.mjs';
 import { compareVersion } from '../update/protocol.mjs';
-import { ServerRestoreDeployment, restoreStagedFiles } from '../update/restore-deployment.mjs';
+import { ServerRestoreDeployment, restoreStagedFiles, restoreStagingPath } from '../update/restore-deployment.mjs';
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 export const restoreCliActor = 'multitap restore';
@@ -110,6 +116,33 @@ export async function applyStaged({ work, data, origin = null, now = Date.now, v
   return { operationId: plan.operationId };
 }
 
+// ---- console-check, console-apply: what the server has staged itself -----
+// Its staging folder is on the data volume, which is this account's own: the
+// files are held to the hashes the request carries, before the server is
+// stopped and again when nothing else can write them any more.
+async function consoleStaged({ data, operationId, database, vault, schemaVersion }) {
+  if (!uuid.test(operationId ?? '') || !hex.test(database?.sha256 ?? '') || !Number.isSafeInteger(database.size) || !hex.test(vault?.sha256 ?? '') || !Number.isSafeInteger(schemaVersion)) fail('restore_staging_invalid');
+  const staging = restoreStagingPath(data, operationId), files = deployment(dirname(staging), data);
+  for (const path of [data, join(data, 'backup-work'), dirname(staging), staging]) { try { await files.plainDirectory(path); } catch { fail('restore_staging_invalid'); } }
+  for (const name of restoreStagedFiles) {
+    let actual;
+    try { actual = await files.hashOf(join(staging, name), name === 'vault.key' ? 32 : backupMaxDatabaseBytes); } catch { fail('restore_staging_invalid'); }
+    const expected = name === 'vault.key' ? { sha256: vault.sha256, size: 32 } : database;
+    if (actual.sha256 !== expected.sha256 || actual.size !== expected.size) fail('restore_staging_changed');
+  }
+  await files.checkDatabase(join(staging, 'broker.sqlite'), schemaVersion);
+  if (schemaVersion !== currentSchemaVersion()) fail('restore_staging_invalid');
+  return files;
+}
+export async function checkConsoleStaged(input) { await consoleStaged(input); return { operationId: input.operationId }; }
+// The order of applyStaged. The marker the restored server reads is in the database already (backup.mjs apply).
+export async function applyConsoleStaged(input) {
+  const files = await consoleStaged(input), { operationId } = input, job = { operation: files.directory, operationId };
+  await files.remove('broker.sqlite-wal'); await files.remove('broker.sqlite-shm');
+  await files.place(job, operationId, 'vault.key'); await files.place(job, operationId, 'broker.sqlite');
+  return { operationId };
+}
+
 // ---- inspect-volume: a `multitap backup` copy ----------------------------
 // The copy is this server's own command's output, the whole volume as it was.
 // Its database is checked on a scratch copy and brought up to this image's
@@ -176,23 +209,30 @@ async function readSecretLine(stream) {
   const text = Buffer.concat(chunks).toString('utf8'), end = text.indexOf('\n');
   return (end < 0 ? text : text.slice(0, end)).replace(/\r$/, '');
 }
-const usage = 'usage: restore-cli.mjs inspect --input <file> --work <dir> [--passphrase-stdin]\n       restore-cli.mjs apply --work <dir> --data <dir> [--origin <url>]\n       restore-cli.mjs inspect-volume --work <dir>\n';
+const usage = 'usage: restore-cli.mjs inspect --input <file> --work <dir> [--passphrase-stdin]\n       restore-cli.mjs apply --work <dir> --data <dir> [--origin <url>]\n       restore-cli.mjs inspect-volume --work <dir>\n       restore-cli.mjs console-check|console-apply --data <dir> --operation <id> --database-sha256 <hex> --database-size <n> --vault-sha256 <hex> --schema <n>\n';
+const named = ['--input', '--work', '--data', '--origin', '--operation', '--database-sha256', '--database-size', '--vault-sha256', '--schema'];
+const needed = { inspect: ['input', 'work'], apply: ['work', 'data'], 'inspect-volume': ['work'], 'console-check': ['data', 'operation', 'database-sha256', 'database-size', 'vault-sha256', 'schema'] };
+needed['console-apply'] = needed['console-check'];
 export async function main(argv, { stdin = process.stdin, stdout = process.stdout, env = process.env, ...options } = {}) {
   const [command, ...rest] = argv, flags = {};
   for (let index = 0; index < rest.length; index++) {
     const name = rest[index];
     if (name === '--passphrase-stdin') flags.passphraseStdin = true;
-    else if (['--input', '--work', '--data', '--origin'].includes(name) && index + 1 < rest.length) flags[name.slice(2)] = rest[++index];
+    else if (named.includes(name) && index + 1 < rest.length) flags[name.slice(2)] = rest[++index];
     else { stdout.write(usage); return 64; }
   }
-  if (!['inspect', 'apply', 'inspect-volume'].includes(command) || !flags.work || (command === 'inspect' && !flags.input) || (command === 'apply' && !flags.data)) { stdout.write(usage); return 64; }
+  if (!Object.hasOwn(needed, command ?? '') || needed[command].some(name => !flags[name])) { stdout.write(usage); return 64; }
   try {
     let result;
     if (command === 'inspect') {
       const passphrase = flags.passphraseStdin ? await readSecretLine(stdin) : env.MULTITAP_BACKUP_PASSPHRASE;
       result = await inspectBackup({ input: resolve(flags.input), work: resolve(flags.work), passphrase, ...options });
     } else if (command === 'apply') result = { kind: 'applied', ...(await applyStaged({ work: resolve(flags.work), data: resolve(flags.data), origin: flags.origin ?? null, ...options })) };
-    else result = await inspectVolume({ work: resolve(flags.work) });
+    else if (command === 'inspect-volume') result = await inspectVolume({ work: resolve(flags.work) });
+    else {
+      const input = { data: resolve(flags.data), operationId: flags.operation, database: { sha256: flags['database-sha256'], size: Number(flags['database-size']) }, vault: { sha256: flags['vault-sha256'] }, schemaVersion: Number(flags.schema) };
+      result = { kind: command === 'console-check' ? 'checked' : 'applied', ...(command === 'console-check' ? await checkConsoleStaged(input) : await applyConsoleStaged(input)) };
+    }
     stdout.write(formatResult(result));
     return 0;
   } catch (error) { stdout.write('ok=0\ncode=' + codeOf(error) + '\n'); return 2; }

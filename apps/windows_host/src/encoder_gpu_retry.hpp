@@ -23,7 +23,8 @@ inline constexpr uint32_t gpuRetryCodeInitializationFailed = 38, gpuRetryCodeOut
 // that did not complete (the driver was still busy). A lost device (which is
 // also what NVENC reports once this process holds an encoder it could not
 // close), an unsupported format or capability, a broken output contract and a
-// refused reconfiguration never are.
+// refused reconfiguration never are. (After a driver reset the capture has a
+// new device, and the encoder is opened anew with it: Encoder::renewDevice.)
 inline constexpr bool gpuRetryTransient(uint32_t code, bool attempt) {
   return code == gpuRetryCodeOutputTimeout || (attempt && code == gpuRetryCodeInitializationFailed);
 }

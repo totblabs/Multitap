@@ -96,6 +96,16 @@ Sender provenSender(int target = 20000000, uint64_t now = 0) {
   return sender;
 }
 
+// The app's leg sleeps until dueUs when nothing comes. So a tick before that time has nothing to do, and one leaves
+// nothing that is due already.
+void tickWhenDue(Receiver& receiver, uint64_t now, Receiver::Output& out) {
+  const auto told = [&] { return std::array<size_t, 6>{out.messages.size(), out.control.size(), receiver.windowMessages(), receiver.gaps(), size_t(receiver.awaitingKey()), size_t(receiver.repaired())}; };
+  const bool early = now < receiver.dueUs(); const auto before = told();
+  receiver.tick(now, out);
+  require(!early || told() == before, "A tick before its time had something to do");
+  require(!receiver.dueUs() || receiver.dueUs() > now, "A tick left something that was due");
+}
+
 // A Receiver with its output kept, and a clock.
 struct Client {
   Receiver receiver;
@@ -105,7 +115,7 @@ struct Client {
   explicit Client(uint64_t rtt = 0, uint16_t epoch = 1, bool parity = false) : receiver(epoch, 1000000, parity) { if (rtt) feed(tailFor(0, 1, testChallenge, uint32_t(rtt))); }
   void feed(const Bytes& plain) { receiver.datagram(plain.data(), plain.size(), now, out); }
   void feed(const std::vector<Bytes>& plains) { for (const auto& p : plains) feed(p); }
-  void tick() { receiver.tick(now, out); }
+  void tick() { tickWhenDue(receiver, now, out); }
   void at(uint64_t us) { now = us; tick(); }
   size_t controls(uint8_t kind) const { size_t n = 0; for (const auto& c : out.control) n += c[0] == kind; return n; }
   std::vector<Bytes> taken(uint8_t kind) { std::vector<Bytes> result; for (const auto& c : out.control) if (c[0] == kind) result.push_back(c); return result; }
@@ -1969,7 +1979,7 @@ Result simulate(const Scenario& s, uint64_t seed, bool recovery = false) {
       receiver.datagram(opened, n, now, out);
     });
     if (now % 1000 == 0) {
-      receiver.tick(now, out);
+      tickWhenDue(receiver, now, out);
       if (receiver.awaitingKey() && !waitingSince) { waitingSince = now; ++result.giveUps; }
       if (!receiver.awaitingKey() && waitingSince) { result.longestKeyWaitUs = std::max(result.longestKeyWaitUs, now - waitingSince); result.waitUs += now - waitingSince; result.longWaits += now - waitingSince >= longWaitUs; waitingSince = 0; }
       for (const auto& c : out.control) { result.nacks += c[0] == kindNack; const size_t n = keys.clientSeal.seal(c.data(), c.size(), sealed); require(n != 0, "Seal failed in the simulation"); reverse.send(sealed, n, now); }

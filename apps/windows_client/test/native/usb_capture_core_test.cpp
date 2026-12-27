@@ -8,6 +8,7 @@
 #include "usbdk_api.h"
 #include <usb.h>
 #include <array>
+#include <deque>
 #include <iostream>
 #include <optional>
 
@@ -42,6 +43,9 @@ struct Shared {
   std::atomic<bool> holdAbort{false}, abortEntered{false};
   // A configuration read after UsbDk took the device.
   std::atomic<bool> configAfterStart{false};
+  // Pipes that move packets of [packet] bytes (0: Transfer answers as set above). [sends]: the packets the device has
+  // for the PC; [wrote]: the length of every write that reached it.
+  size_t packet = 0; std::deque<std::vector<uint8_t>> sends; std::vector<size_t> wrote;
   void note(const std::string& text) { std::lock_guard lock(mutex); log.push_back(text); }
   bool has(const std::string& text) { std::lock_guard lock(mutex); return std::find(log.begin(), log.end(), text) != log.end(); }
 };
@@ -75,6 +79,18 @@ class FakeApi final : public Api {
       --s->blocking;
       if (s->forceReturn) return ERROR_DEVICE_NOT_CONNECTED;
       return ERROR_OPERATION_ABORTED;
+    }
+    if (s->packet && type == 2) {
+      std::lock_guard lock(s->mutex); usbd = 0; actual = 0;
+      if ((address & 0x80) == 0) { s->wrote.push_back(buffer.size()); actual = buffer.size(); return 0; }
+      // A read ends with a short packet or with its buffer full. A packet that does not fit is lost with it.
+      while (!s->sends.empty() && actual < buffer.size()) {
+        const auto next = std::move(s->sends.front()); s->sends.pop_front();
+        if (actual + next.size() > buffer.size()) { usbd = kUsbdBabble; return ERROR_GEN_FAILURE; }
+        std::copy(next.begin(), next.end(), buffer.begin() + long(actual)); actual += next.size();
+        if (next.size() < s->packet) break;
+      }
+      return 0;
     }
     if (!s->response.empty()) { const size_t offset = type == 0 ? 8 : 0; for (size_t i = 0; i < s->response.size() && offset + i < buffer.size(); ++i) buffer[offset + i] = s->response[i]; }
     usbd = s->usbd; actual = s->actual;
@@ -774,6 +790,70 @@ void oneEndpointKeepsItsOrder() {
   require(entered() == std::vector<int64_t>({61}), "A release sent the queued request to the device");
 }
 
+// A USB 3 device in a USB 3 port sends and takes packets of 1,024 bytes, while the desktop, which knows it at high speed,
+// counts in packets of 512. Every request gets what it would get of the same device at high speed.
+void packetsOfSuperSpeed() {
+  std::vector<uint8_t> all(2700); for (size_t i = 0; i < all.size(); ++i) all[i] = uint8_t(i / 512 * 40 + i % 37);
+  const auto part = [&](size_t from, size_t to) { return std::vector<uint8_t>(all.begin() + long(from), all.begin() + long(to)); };
+  struct Fast : Rig {
+    explicit Fast(bool super = true) {
+      shared->packet = super ? 1024 : 512;
+      if (super) { shared->devices[0].speed = 4; shared->devices[0].descriptor[7] = 9; }
+    }
+    void send(const std::vector<uint8_t>& data) {
+      std::lock_guard lock(shared->mutex);
+      for (size_t at = 0; at < data.size(); at += shared->packet) shared->sends.emplace_back(data.begin() + long(at), data.begin() + long(std::min(data.size(), at + shared->packet)));
+    }
+  };
+  // The same 2,700 bytes read in the same steps, whichever speed the device has.
+  for (const bool super : {false, true}) {
+    Fast rig(super); const auto handle = rig.capture(); auto& s = *rig.shared;
+    rig.send(all);
+    int64_t token = 0; size_t at = 0;
+    for (const auto& [asked, given] : std::vector<std::pair<size_t, size_t>>{{512, 512}, {1536, 1536}, {512, 512}, {4096, 140}}) {
+      const auto read = rig.run(handle, bulk(++token, 0x81, asked));
+      require(read.status == kOk && read.data == part(at, at + given), super ? "A read at SuperSpeed was not what high speed gives" : "The fake device is wrong");
+      at += given;
+    }
+    require(at == all.size() && s.sends.empty(), "Bytes were left in the device");
+    // A drive answers one sector and its status, two transfers: the first read must not reach into the second.
+    rig.send(part(0, 512)); rig.send(part(600, 613));
+    require(rig.run(handle, bulk(++token, 0x81, 512)).data == part(0, 512) && rig.run(handle, bulk(++token, 0x81, 512)).data == part(600, 613), "One sector and the status after it");
+    // A write of 512 bytes is a short packet at SuperSpeed and ended there; at high speed the empty one ends it.
+    for (const size_t length : {size_t(512), size_t(0), size_t(0), size_t(1024), size_t(0), size_t(512), size_t(31), size_t(0)})
+      require(rig.run(handle, bulk(++token, 0x02, length, std::vector<uint8_t>(length, 1))).status == kOk, "A write failed");
+    require(s.wrote == (super ? std::vector<size_t>({512, 0, 1024, 0, 512, 31, 0}) : std::vector<size_t>({512, 0, 0, 1024, 0, 512, 31, 0})), "The empty packets that reached the device are wrong");
+  }
+  // A buffer too small for what is left of a packet is the overrun it is at high speed.
+  {
+    Fast rig; const auto handle = rig.capture(); rig.send(part(0, 700));
+    require(rig.run(handle, bulk(1, 0x81, 512)).data == part(0, 512) && rig.run(handle, bulk(2, 0x81, 100)).status == kOverflow, "188 bytes went into 100");
+  }
+  // A pipe set back begins anew: the half that was kept goes with what it belonged to.
+  for (const auto& setup : std::vector<std::array<uint8_t, 8>>{{0x02, 0x01, 0, 0, 0x81, 0, 0, 0}, {0x01, 0x0b, 0, 0, 0, 0, 0, 0}, {0x00, 0x09, 1, 0, 0, 0, 0, 0}}) {
+    Fast rig; const auto handle = rig.capture(); rig.send(part(0, 1024)); rig.send(part(2048, 2100));
+    require(rig.run(handle, bulk(1, 0x81, 512)).data == part(0, 512), "The first half");
+    require(rig.run(handle, control(2, setup, 0)).status == kOk, "Setting back");
+    require(rig.run(handle, bulk(3, 0x81, 512)).data == part(2048, 2100), "A pipe set back still had the half from before");
+  }
+  // Another pipe set back leaves it alone, and so does a read that is cancelled while it waits for its turn.
+  {
+    Fast rig; const auto handle = rig.capture(); auto& s = *rig.shared; rig.send(part(0, 1024));
+    { std::lock_guard guard(s.mutex); s.held = {1}; }
+    std::mutex lock; std::map<int64_t, Result> ended;
+    const auto record = [&](int64_t token) { return [&, token](Result value) { std::lock_guard guard(lock); ended[token] = std::move(value); }; };
+    rig.captures->Transfer(handle, bulk(1, 0x81, 512), record(1));
+    require(waitFor([&] { return s.transfers == 1; }), "The first read never reached the device");
+    rig.captures->Transfer(handle, bulk(2, 0x81, 512), record(2));
+    rig.captures->Cancel(handle, 2);
+    { std::lock_guard guard(s.mutex); s.held.clear(); }
+    require(waitFor([&] { std::lock_guard guard(lock); return ended.size() == 2; }), "The two reads were not answered");
+    { std::lock_guard guard(lock); require(ended[1].data == part(0, 512) && ended[2].status == kReset && ended[2].data.empty(), "The read before the cancelled one"); }
+    require(rig.run(handle, control(3, {0x02, 0x01, 0, 0, 0x82, 0, 0, 0}, 0)).status == kOk, "Another pipe was not set back");
+    require(rig.run(handle, bulk(4, 0x81, 512)).data == part(512, 1024) && s.transfers == 1, "The half that was there was lost or asked for again");
+  }
+}
+
 void completionCanDestroyItsEngine() {
   Rig rig;
   const auto handle = rig.capture();
@@ -791,7 +871,7 @@ void completionCanDestroyItsEngine() {
 
 int main() {
   try {
-    listing(); answering(); startedAfterInstallation(); creationTimes(); capturing(); heldUntilUsbDkLetsGo(); requests(); translated(); firstConfiguration(); statuses(); cancelling(); unplugging(); everythingGivenBack(); controlCancelAndTimeout(); listingNeverBlocksTheVm(); countersAndReturn(); fieldStallAndRawStatus(); pendingRequestsBelongToTheirCapture(); lateCompletionDoesNotUseTheDestroyedEngine(); restartedRedirectorRejectsOldIdentity(); independentApiNamespacesKeepLateCleanupLocal(); lateReleasedCaptureCannotStopItsReplacement(); completionCanDestroyItsEngine(); oneEndpointKeepsItsOrder();
+    listing(); answering(); startedAfterInstallation(); creationTimes(); capturing(); heldUntilUsbDkLetsGo(); requests(); translated(); firstConfiguration(); statuses(); cancelling(); unplugging(); everythingGivenBack(); controlCancelAndTimeout(); listingNeverBlocksTheVm(); countersAndReturn(); fieldStallAndRawStatus(); pendingRequestsBelongToTheirCapture(); lateCompletionDoesNotUseTheDestroyedEngine(); restartedRedirectorRejectsOldIdentity(); independentApiNamespacesKeepLateCleanupLocal(); lateReleasedCaptureCannotStopItsReplacement(); completionCanDestroyItsEngine(); oneEndpointKeepsItsOrder(); packetsOfSuperSpeed();
     std::cout << "Multitap client USB capture regression passed (" << checks << " checks)\n";
     return 0;
   } catch (const std::exception& error) {

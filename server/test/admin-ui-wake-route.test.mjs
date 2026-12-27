@@ -102,3 +102,24 @@ test('절전하지 않기 is turned on and off from its row, says what happened,
   release(); held = null; await f.settle();
   assert.equal(word(), '켜짐'); assert.equal(turn().disabled, false);
 });
+
+// A 종료 or 다시 시작 this PC's Windows took and did not carry out (server/src/pc-power.mjs): the row says so beside the
+// name, and the window says what to look at. The PC answers, so it stays 접속 가능.
+test('a PC that did not carry out a 종료 or 다시 시작 says so in its row and in its window', async t => {
+  const { user, inventory } = workspaceFixture();
+  const cases = [['pc-restart', '재시작 PC', 'reboot', '다시 시작되지 않았어요'], ['pc-shutdown', '종료 PC', 'shutdown', '종료되지 않았어요'], ['pc-fine', '멀쩡한 PC', undefined, null], ['pc-newer', '모르는 말', 'hibernate', null]];
+  for (const [id, name] of cases) inventory.desktops.push({ ...pc(id, name, { server: true, relays: 0, network: 'known' }), host: { connected: true, version: '1.1.108' } });
+  inventory.fixtureHosts.push(...cases.map(([id, , stillOn], index) => ({ desktopId: id, hostId: `00000000-0000-4000-8000-0000000004${String(index).padStart(2, '0')}`, version: '1.1.108', connected: true, ...(stillOn ? { stillOn } : {}) })));
+  const f = await loadAdmin(t, 'still-on', user, inventory);
+  f.navigate('desktops'); await f.settle();
+  for (const [id, , , words] of cases) {
+    const item = () => f.content.querySelector(`[data-focus=vm-pick-${id}]`);
+    assert.equal(item().getAttribute('data-status'), 'ok', id);
+    assert.equal(item().closest('td').querySelector('.vm-list-why')?.textContent ?? null, words, id);
+    f.pickVm(id); await f.settle();
+    const alert = f.content.querySelector('.dt-alert[data-problem=still-on]');
+    assert.equal(alert?.textContent ?? null, words && words + 'Windows가 요청을 받았지만 PC가 아직 켜져 있어요. 저장할지 묻는 프로그램이 있을 수 있으니 본체 화면을 확인하세요. 화면이 어둡거나 멈춰서 반응이 없으면 전원 버튼을 길게 눌러 끄세요.', id);
+  }
+  const en = (await import('../admin/i18n/en.js')).default;
+  assert.deepEqual([en['hosts.notRestarted'], en['hosts.notShutDown']], ["Didn't restart", "Didn't shut down"]);
+});

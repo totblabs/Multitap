@@ -78,8 +78,14 @@ App-Step 'folderEdit' {
   if ((Get-Item "$here\middle.bin").Length -ne 1000000) { throw 'the length is another' }
   $null = New-Item -ItemType Directory "$there\one\two"; [IO.File]::WriteAllText("$there\one\two\x.txt", 'x'); Rename-Item "$there\one" 'uno'; Both 'uno\two\x.txt' 'x'
   $said.notEmpty = Must-Fail 'removing a folder that holds files' { [IO.Directory]::Delete("$there\uno"); 'gone' }
-  Remove-Item "$there\uno" -Recurse -Force; if (Test-Path "$here\uno") { throw 'removed, and still there' }
+  # A program that deletes does not wait for the PC: gone on the drive at once, on the PC a moment later.
+  Remove-Item "$there\uno" -Recurse -Force; if (Test-Path "$there\uno") { throw 'removed, and still there' }; $null = Wait-For 'the end of a folder on the PC' 5 { -not (Test-Path "$here\uno") }
   Set-ItemProperty "$here\a.txt" IsReadOnly $true; $said.readOnlyFile = Must-Fail 'writing a read-only file' { [IO.File]::WriteAllText("$there\a.txt", 'no'); 'written' }; Set-ItemProperty "$here\a.txt" IsReadOnly $false
+  # A program on the PC has the file open: the desktop hears that it is in use (error 32), and nothing is lost. Closed there, it goes.
+  [IO.File]::WriteAllText("$there\held.txt", 'held'); $file = [IO.File]::Open("$here\held.txt", 'Open', 'Read', 'Read')
+  try { $said.openOnPc = try { [IO.File]::Delete("$there\held.txt"); 'deleted' } catch { '{0:x8}' -f $_.Exception.GetBaseException().HResult } } finally { $file.Dispose() }
+  if ($said.openOnPc -ne '80070020') { throw "deleting a file that is open on the PC: $($said.openOnPc)" }; Both 'held.txt' 'held'
+  [IO.File]::Delete("$there\held.txt"); if (Test-Path "$there\held.txt") { throw 'deleted, and still there' }; $null = Wait-For 'the end of a file on the PC' 5 { -not (Test-Path "$here\held.txt") }
   $said.absent = Must-Fail 'reading what is not there' { [IO.File]::ReadAllText("$there\nothing.txt") }; $said
 }
 # Only the capital letters of a name change: in Explorer, in a command window and in a program, and a folder's too.

@@ -24,7 +24,7 @@ inline std::string displayV2GeometryBytes(const DisplayV2GeometrySet& set){
 }
 inline std::string displayV2TraceBytes(const std::string& session,const DisplayV2TracePacket& packet){
   const auto& s=packet.snapshot;
-  const auto restore=packet.restore?"{\"outcome\":"+std::to_string(int(packet.restore->outcome))+",\"stage\":"+std::to_string(packet.restore->stage)+",\"error\":"+std::to_string(packet.restore->error)+'}':"null";
+  const auto restore=packet.restore?"{\"outcome\":"+std::to_string(int(packet.restore->outcome))+",\"stage\":"+std::to_string(packet.restore->stage)+",\"error\":"+std::to_string(packet.restore->error)+",\"arrived\":"+std::to_string(packet.restore->arrived)+'}':"null";
   return "{\"type\":\"worker.v2.trace\",\"protocol\":\"display-v2-trace-v1\",\"sessionId\":"+jsonQuote(session)+",\"phase\":"+std::to_string(packet.phase)+
     ",\"before\":"+displayV2GeometryBytes(s.before)+",\"saved\":"+displayV2GeometryBytes(s.saved)+",\"reusedExisting\":"+(s.reusedExisting?"true":"false")+
     ",\"olderSession\":"+(s.olderSession?"true":"false")+",\"restore\":"+restore+",\"after\":"+displayV2GeometryBytes(packet.after)+
@@ -65,7 +65,8 @@ inline std::optional<DisplayV2TracePacket> parseDisplayV2Trace(const Json& value
      (p.snapshot.olderSession&&!p.snapshot.reusedExisting))return {};
   if(!std::holds_alternative<std::nullptr_t>(value.get("restore").value)){
     const auto& result=value.get("restore");DisplayV2RestoreResult restore;uint32_t outcome=0,error=0;
-    if(!displayV2TraceKeys(result,{"outcome","stage","error"})||!displayV2TraceNumber(result.get("outcome"),3,outcome)||!displayV2TraceNumber(result.get("stage"),9,restore.stage)||!displayV2TraceNumber(result.get("error"),UINT32_MAX,error))return {};
+    if(!displayV2TraceKeys(result,{"outcome","stage","error","arrived"})||!displayV2TraceNumber(result.get("outcome"),3,outcome)||!displayV2TraceNumber(result.get("stage"),9,restore.stage)||!displayV2TraceNumber(result.get("error"),UINT32_MAX,error)||
+       !displayV2TraceNumber(result.get("arrived"),64,restore.arrived))return {};
     restore.outcome=DisplayV2Outcome(outcome);restore.error=error;p.restore=restore;
   }
   if(!std::holds_alternative<std::nullptr_t>(value.get("statePreserved").value)){bool present=false;if(!displayV2TraceBit(value.get("statePreserved"),present))return {};p.statePreserved=present;}
@@ -89,7 +90,7 @@ class DisplayV2TraceCollector {
       if(!snapshot_){snapshot_=packet->snapshot;emitDisplayV2Geometry(1,snapshot_->before,*snapshot_,emit);emitDisplayV2Geometry(2,snapshot_->saved,*snapshot_,emit);}
       if(packet->phase==2&&!stopped_){
         stopped_=true;const auto& result=packet->restore;
-        emit(DisplayV2TraceValues{{"action",displayV2TraceAction},{"stage",3},{"active",result.has_value()},{"ok",result&&result->ok()},{"format",result?uint32_t(result->outcome):0},{"cause",result?result->stage:0},{"error",result?result->error:0},{"owned",packet->statePreserved.has_value()},{"pending",packet->statePreserved.value_or(false)}});
+        emit(DisplayV2TraceValues{{"action",displayV2TraceAction},{"stage",3},{"items",result?result->arrived:0},{"active",result.has_value()},{"ok",result&&result->ok()},{"format",result?uint32_t(result->outcome):0},{"cause",result?result->stage:0},{"error",result?result->error:0},{"owned",packet->statePreserved.has_value()},{"pending",packet->statePreserved.value_or(false)}});
         emitDisplayV2Geometry(4,packet->after,*snapshot_,emit);
       }
       return true;

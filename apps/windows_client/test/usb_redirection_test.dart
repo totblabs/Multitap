@@ -26,6 +26,118 @@ Map<String, dynamic> vectors() => jsonDecode(
 Uint8List vector(String name) =>
     hex((vectors()[name] as Map)['descriptors'] as String);
 
+/// A stick whose configuration counts one byte more than it has parts.
+Uint8List strayByte() {
+  final good = vector('mass storage stick');
+  return Uint8List.fromList([...good, 7])..[18 + 2] = good[18 + 2] + 1;
+}
+
+// USB 3 devices as they describe themselves in a USB 3 port. Written by hand
+// from the USB 3.2, Bulk-Only, UAS, CDC and video specifications: there was no
+// real device to read. One string is one descriptor.
+const _device3 = '120120030000000934127856000101020301', // packet 0 of 2^9
+    _bulkOnly3 = [
+      '07058102000400', '06300f000000', // in: 1,024 bytes, bursts of 16
+      '07050202000400', '06300f000000', // out
+    ],
+    _uas3 = [
+      '07050602000400', '063000000000', '04240100', // commands
+      '07058502000400', '063000050000', '04240200', // status, 32 streams
+      '07058102000400', '06300f050000', '04240300', // data in
+      '07050202000400', '06300f050000', '04240400', // data out
+    ];
+
+/// A drive with a Bulk-Only and a UAS setting, 896 mA (112 of 8 mA).
+final usb3Stick = hex(
+  [
+    _device3,
+    '090279000101008070',
+    '090400000208065000',
+    ..._bulkOnly3,
+    '090400010408066200',
+    ..._uas3,
+  ].join(),
+);
+
+/// A stick that has Bulk-Only alone, 144 mA.
+final usb3PlainStick = hex(
+  [
+    _device3,
+    '09022c000101008012',
+    '090400000208065000',
+    ..._bulkOnly3,
+  ].join(),
+);
+
+/// A drive that has UAS alone.
+final usb3UasOnly = hex(
+  [
+    _device3,
+    '090256000101008070',
+    '090400000408066200',
+    ..._uas3,
+  ].join(),
+);
+
+/// A serial port (two interfaces, one function) and a drive in one device.
+final usb3Composite = hex(
+  [
+    '12010003ef02010934127956000101020301',
+    '0902cd00030100c00d',
+    '080b000202020100', // interfaces 0 and 1 are one function
+    '090400000102020100',
+    '0524001001', '0524010001', '04240202', '0524060001', // CDC's own
+    '07058313100009', '063000001000', // interrupt, "notification" (bits 5..4)
+    '09040100020a000000',
+    '07058402000400', '063000000000',
+    '07050402000400', '063000000000',
+    '090402000208065000',
+    ..._bulkOnly3,
+    '090402010408066200',
+    ..._uas3,
+  ].join(),
+);
+
+final usb3Hub = hex(
+  [
+    '120100030900030934127a56000101020301',
+    '09021f00010100e000',
+    '090400000109000000',
+    '07058113020008', '063000000200',
+  ].join(),
+);
+
+final usb3Webcam = hex(
+  [
+    '12010003ef02010934127b56000101020301',
+    '090246000201008010',
+    '080b00020e030000',
+    '09040000010e010000',
+    '07058313100008', '063000001000',
+    '09040100000e020000',
+    '09040101010e020000',
+    '07058105000401', '063002020024', // isochronous
+  ].join(),
+);
+
+/// A security key: keyboard (its OTP), FIDO and smart card; or the last two,
+/// with its OTP turned off. By hand as well, and without the 54 bytes a smart
+/// card interface has of its own.
+Uint8List securityKey({required bool otp}) => hex(
+  [
+    '120100020000004034127c56000101020001',
+    if (otp) ...[
+      '090260000301008032',
+      '090400000103010100', '092111010001224700', '0705810308000a',
+    ] else
+      '090247000201008032',
+    '0904${otp ? '01' : '00'}000203000000', '092110010001222200',
+    '07058403400002', '07050403400002',
+    '0904${otp ? '02' : '01'}00030b000000',
+    '07050202400000', '07058202400000', '07058303080020',
+  ].join(),
+);
+
 class FakeSocket extends Fake implements WebSocket {
   final incoming = StreamController<dynamic>();
   final texts = <Map<String, dynamic>>[];
@@ -370,6 +482,7 @@ void main() {
       changed(18 + 9, 1),
       changed(18 + 9 + 4, 3),
       Uint8List.fromList([...good, 0]),
+      strayByte(),
       Uint8List(UsbDescriptors.maxBytes + 1),
     ]) {
       expect(UsbDescriptors.parse(bad), isNull);
@@ -381,6 +494,75 @@ void main() {
     expect([
       for (final a in [0x82, 0x01, 0x03]) device.hasEndpoint(a),
     ], everyElement(isFalse));
+  });
+
+  // The made forms are shared vectors: the broker and the Host check them with
+  // their own rules.
+  test('A USB 3 device in a USB 3 port is described as the same device at high speed', () {
+    expect(
+      UsbDescriptors.atHighSpeed(usb3Stick),
+      vector('usb 3 drive at high speed (made by the client)'),
+      reason: 'without UAS, and 500 mA for 896',
+    );
+    expect(
+      UsbDescriptors.atHighSpeed(usb3Composite),
+      vector('usb 3 serial port with a drive at high speed (made by the client)'),
+      reason: 'the function, what CDC adds and every number stay',
+    );
+    final plain = hex(
+      [
+        '120100020000004034127856000101020301',
+        '090220000101008048', // 144 mA in units of 2
+        '090400000208065000',
+        '07058102000200',
+        '07050202000200',
+      ].join(),
+    );
+    expect(UsbDescriptors.atHighSpeed(usb3PlainStick), plain);
+    // Every configuration for itself: its length, its power, its number.
+    final two = UsbDescriptors.atHighSpeed(
+      Uint8List.fromList([
+        ...usb3PlainStick.sublist(0, 17),
+        2,
+        ...usb3PlainStick.sublist(18),
+        ...usb3Stick.sublist(18)..[5] = 2,
+      ]),
+    );
+    expect(two, [
+      ...plain.sublist(0, 17),
+      2,
+      ...plain.sublist(18),
+      ...vector('usb 3 drive at high speed (made by the client)').sublist(18)
+        ..[5] = 2,
+    ]);
+    // Everything else is the device's own word.
+    for (final name in vectors().keys) {
+      final bytes = vector(name);
+      expect(UsbDescriptors.atHighSpeed(bytes), same(bytes), reason: name);
+    }
+  });
+
+  test('A USB 3 device without a high speed form, or with a broken set, stays as it is and is refused', () {
+    expect(UsbDescriptors.atHighSpeed(usb3UasOnly), same(usb3UasOnly));
+    expect(UsbDescriptors.superSpeed(usb3UasOnly), isTrue);
+    expect(UsbDescriptors.parse(usb3UasOnly), isNull);
+    // Whatever a device answers: no fault, and what comes out is what went in
+    // or a set the shared rules take.
+    for (final good in [usb3Stick, usb3Composite]) {
+      for (var at = 0; at < good.length; at++) {
+        final cut = good.sublist(0, at);
+        expect(UsbDescriptors.atHighSpeed(cut), same(cut), reason: 'cut at $at');
+        for (final value in [0, 1, 2, 3, 4, 5, 7, 8, 9, 0x24, 0x30, 0xff]) {
+          final other = Uint8List.fromList(good)..[at] = value;
+          final made = UsbDescriptors.atHighSpeed(other);
+          expect(
+            identical(made, other) || UsbDescriptors.parse(made) != null,
+            isTrue,
+            reason: 'byte $at is $value',
+          );
+        }
+      }
+    }
   });
 
   test(
@@ -520,6 +702,24 @@ void main() {
       'usbUnreadable': 1,
       'usbDevices': 1,
     });
+    await session.close();
+  });
+
+  test('One device with a stray byte in its descriptors does not take the others out of the list', () async {
+    final (session, _, _) = await started(
+      devices: [
+        stick(),
+        UsbLocalDevice(
+          id: 'odd',
+          name: 'Odd device',
+          descriptors: strayByte(),
+          speed: 'high',
+        ),
+      ],
+    );
+    expect(session.driver, UsbDriverState.ready);
+    expect(session.entries.map((e) => e.device.id), ['stick']);
+    expect(session.unreadable, 1);
     await session.close();
   });
 
@@ -1364,23 +1564,20 @@ void main() {
     },
   );
 
-  // A USB 3 stick in a USB 3 port (bMaxPacketSize0 = 9) must not be
-  // counted as unreadable, with the panel saying to plug it in again.
+  // A drive in a USB 3 port that knows UAS alone must not be counted as
+  // unreadable, with the panel saying to plug it in again.
   test(
-    'A SuperSpeed device is refused as before but counted on its own, not as unreadable',
+    'A SuperSpeed device without a high speed form is counted on its own, not as unreadable',
     () async {
-      final fast = Uint8List.fromList(vector('mass storage stick'))..[7] = 9;
-      expect(UsbDescriptors.parse(fast), isNull);
-      expect(UsbDescriptors.superSpeed(fast), isTrue);
       expect(UsbDescriptors.superSpeed(vector('mass storage stick')), isFalse);
       final (session, _, _) = await started(
         devices: [
           stick(),
           UsbLocalDevice(
             id: 'fast',
-            name: 'USB 3 stick',
-            descriptors: fast,
-            speed: 'super',
+            name: 'USB 3 drive',
+            descriptors: UsbDescriptors.atHighSpeed(usb3UasOnly),
+            speed: 'high',
           ),
         ],
       );

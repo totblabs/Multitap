@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show ViewFocusDirection, ViewFocusEvent, ViewFocusState;
 
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -686,6 +687,71 @@ void main() {
         await fixture.close(tester);
       }
     });
+  }
+
+  // Windows tells of the view's focus, the app that the user was led here, and
+  // in a later turn the app's state. A minimized window's state comes back
+  // through inactive, which releases once more.
+  for (final order in ['as Windows tells it', 'focus told too', 'window active first', 'told between', 'told first']) {
+    for (final left in ['with the keyboard', 'without it']) {
+      testWidgets('A minimized window the user was led to has the keyboard once its release has settled: $order, left $left', (tester) async {
+        final fixture = PointerFixture();
+        try {
+          if (order == 'as Windows tells it') {
+            // There Flutter's focus itself ends and comes back with the app's state.
+            debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+            FocusManager.instance.listenToApplicationLifecycleChangesIfSupported();
+          }
+          await fixture.mount(tester, claim: false, childWindow: true);
+          await tester.pump();
+          expect(fixture.session.captured, isTrue);
+          if (left == 'with the keyboard') {
+            fixture.media.leave();
+          } else {
+            fixture.media.events.add({'type': 'capture.released'});
+          }
+          await tester.pump(Duration.zero);
+          if (order == 'as Windows tells it' || order == 'focus told too') {
+            viewFocus(tester, ViewFocusState.unfocused);
+            await tester.pump(Duration.zero);
+          }
+          lifecycle(tester, [AppLifecycleState.inactive, AppLifecycleState.hidden]);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 2));
+          expect(fixture.session.captured, isFalse);
+          final before = claims(fixture);
+          final reply = fixture.media.releaseReply = Completer<void>();
+          if (order == 'as Windows tells it' || order == 'focus told too') {
+            viewFocus(tester, ViewFocusState.focused);
+            await switchedTo(tester);
+            await tester.pump(Duration.zero);
+          }
+          if (order == 'told first') await switchedTo(tester);
+          lifecycle(tester, [AppLifecycleState.inactive]);
+          if (order == 'told between') await switchedTo(tester);
+          lifecycle(tester, [AppLifecycleState.resumed]);
+          if (order == 'window active first') await switchedTo(tester);
+          await tester.pump();
+          await tester.pump();
+          expect(claims(fixture), before, reason: 'the release is still under way');
+          reply.complete();
+          fixture.media.releaseReply = null;
+          // No time passes: nothing waits for the next change of the session.
+          for (var turn = 0; turn < 4; turn++) {
+            await tester.pump(Duration.zero);
+          }
+          expect(fixture.session.captured, isTrue);
+          expect([claims(fixture), fixture.media.again], [before + 1, 0], reason: 'asked for by name: every key is the desktop\'s');
+          await tester.pump(const Duration(seconds: 1));
+          expect(fixture.session.captured, isTrue);
+          expect(claims(fixture), before + 1);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await fixture.close(tester);
+        }
+      });
+    }
   }
 
   testWidgets('The shortcut does not take the keyboard from an open question', (tester) async {

@@ -7,14 +7,17 @@
 // picture is to be seen, this window's pictures go into a DirectComposition
 // swap chain that lies over the Flutter view instead: one copy each, and
 // Flutter draws nothing at all. The pointer, the keyboard and dropped files
-// still meet the Flutter view below. The folded handle of the session toolbar
-// is the one thing over the picture that stays: Dart hands its image over
+// still meet the Flutter view below. The session toolbar, folded or open, is
+// the one thing over the picture that stays: Dart hands its image over
 // (premultiplied, with its shadow) and it lies above the picture.
 //
 // Dart decides when the picture is uncovered (lib/ui/direct_picture.dart).
 // Anything else - a menu, a notice, another size - is Flutter's: it is asked to
 // draw the newest picture first, and only then this one is taken away, so the
-// window never shows an old picture. Any failure does the same for good.
+// window never shows an old picture. Any failure does the same for good, but
+// not a graphics card that went away (it was reset, its driver was replaced):
+// then the next picture that is uncovered, of the next stream as a rule, comes
+// here again.
 #include "remote_decoder.h"
 #include <atomic>
 #include <chrono>
@@ -24,6 +27,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+struct ID3D11Device;
 struct IDXGIAdapter;
 
 namespace multitap {
@@ -53,8 +57,10 @@ class DirectPicture {
   struct Stats {
     uint64_t frames = 0;  // shown here
     uint64_t entered = 0, left = 0, late = 0;  // late: Flutter did not draw within kHandover
+    // Why Flutter shows the stream after a failure, and where it failed (Step). Both go when a picture is shown here
+    // again: after a lost card (until app 1.1.103 the first failure was for good, whatever it was).
     HRESULT failure = S_OK;
-    int step = 0;  // where it failed (Step)
+    int step = 0;
     double enterMs = 0, leaveMs = 0;  // the last ones
   };
   enum Step { kNone = 0, kDevice, kSwapChain, kTarget, kVisual, kCopy, kPresent, kHandle, kLost };
@@ -65,6 +71,9 @@ class DirectPicture {
   // How often it is looked whether the card is still there while no picture comes or goes: one that was reset says so
   // only when it is asked, and what stood on the screen is gone with it.
   static constexpr unsigned long kLook = 1000;
+  // A card that went away is tried again with the next picture that is uncovered, but not for ever: this way may be
+  // what its driver cannot take.
+  static constexpr int kLostMost = 3;
 
   DirectPicture() = default;
   ~DirectPicture() { Close(); }
@@ -74,7 +83,7 @@ class DirectPicture {
   // Window thread. Pictures of width x height at `at` (client pixels of the top-level window `top`), from the next one on.
   // False: given up for good (Stats failure).
   bool Show(HWND top, POINT at, uint32_t width, uint32_t height, Source source, Image handle);
-  // The handle looks different now.
+  // The toolbar looks different now.
   void Handle(Image handle);
   // Flutter shows the stream again, and when that is so (nothing of this lies over the window any more). An engine
   // is only stopped after that: while it stops, the window's thread draws nothing.
@@ -85,10 +94,10 @@ class DirectPicture {
   // Pictures go here now, not to Flutter. (Pictures of another size than Show was given are Flutter's, until one fits again.)
   bool showing() const { return showing_; }
   Stats stats() const { std::lock_guard<std::mutex> lock(mutex_); return stats_; }
-  // Tests only: the next one fails at this step.
+  // Tests only: the next one fails at this step (kLost: the card says that it is gone).
   void FailForTests(int step) { fail_at_ = step; }
   void WarpForTests() { warp_ = true; }
-  // Tests only: called on the presenting thread when everything is ready and the picture is not taken yet (kPresent), and when it waits for the layer (kVisual).
+  // Tests only: called on the presenting thread when it makes a device of its own (kDevice), when everything is ready and the picture is not taken yet (kPresent), and when it waits for the layer (kVisual).
   void AtForTests(std::function<void(int)> at) { at_ = std::move(at); }
 
  private:
@@ -102,6 +111,7 @@ class DirectPicture {
   void Run() noexcept;
   void Wake();
   void Fail(Stage& stage, int step, HRESULT why);
+  HRESULT Gone(ID3D11Device* device) const;
   bool Enter(Stage& stage, const Want& want);
   bool Picture(Stage& stage, const DecodedFrame& frame);
   bool DrawHandle(Stage& stage, const Image& handle);
@@ -113,6 +123,8 @@ class DirectPicture {
   uint64_t handle_change_ = 0;
   Stats stats_;
   bool stop_ = false, up_ = false;  // up_: the layer is, or is about to be, over the window
+  bool over_ = false;  // given up for good
+  int lost_ = 0;       // cards that went away while they showed the pictures
   std::function<void(int)> at_;
   void* wake_ = nullptr;  // HANDLE of an auto-reset event
   std::thread thread_;

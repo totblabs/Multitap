@@ -3,8 +3,9 @@
 // path's own bytes (convertBlockToNv12, Nv12CursorPatch), the per-tick GPU path
 // decisions, the encode policy across GPU and CPU pictures, the encoder
 // facade's texture input and its CPU fallback with injected backends and the
-// real x264 + client decoder, and the NVENC registration cache. Synthetic
-// textures only: no desktop capture, display, cursor or input is touched.
+// real x264 + client decoder, the NVENC registration cache, and what a capture
+// says once its device is gone (a software device this program removes itself).
+// Synthetic textures only: no desktop capture, display, cursor or input is touched.
 //   --no-restore      the composer keeps the previous cursor (fail-without-fix)
 //   --keep-snapshot   the policy keeps its byte snapshot (fail-without-fix)
 //   --benchmark [w h frames]  CPU readback path vs GPU path per frame
@@ -15,7 +16,9 @@
 #include "lossless_tile_source.hpp"
 #include "remote_decoder.h"
 #include <d3d11.h>
-#include <dxgi.h>
+#include <d3d11on12.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -134,6 +137,38 @@ std::string conversion(const Device& d) {
     json << "{\"size\":\"" << c.w << 'x' << c.h << "\",\"surfaces\":" << c.surfaces.size() << ",\"differentBytes\":" << diff.bytes + partial.bytes << '}';
   }
   json << ']'; return json.str();
+}
+
+// ------------------------------------------------------------- a driver reset
+// media.hpp withCaptureDevice. A program cannot reset a graphics driver, but it can remove a D3D12 device, and a D3D11 device
+// made on that one is then gone as after a reset: the software renderer, so that it works on a PC without a graphics card.
+std::string deviceGone() {
+  Com<IDXGIFactory4> factory; check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "DXGI factory");
+  Com<IDXGIAdapter> adapter; check(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "Software adapter");
+  Com<ID3D12Device5> below; check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&below)), "Removable device");
+  D3D12_COMMAND_QUEUE_DESC direct{}; direct.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  Com<ID3D12CommandQueue> queue; check(below->CreateCommandQueue(&direct, IID_PPV_ARGS(&queue)), "Removable device queue");
+  IUnknown* const queues[] = {queue.Get()}; Com<ID3D11Device> device; Com<ID3D11DeviceContext> context;
+  check(D3D11On12CreateDevice(below.Get(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, queues, 1, 0, &device, &context, nullptr), "D3D11 on the removable device");
+  const int w = 320, h = 180; std::vector<uint8_t> nv12(size_t(w) * h * 3 / 2);
+  FrameComposer composer(device.Get(), w, h, {{0, 0, w, h}});
+  D3D11_TEXTURE2D_DESC desc{}; desc.Width = w; desc.Height = h; desc.MipLevels = desc.ArraySize = 1; desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count = 1; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  Com<ID3D11Texture2D> surface; check(device->CreateTexture2D(&desc, nullptr, &surface), "Removable device texture");
+  composer.surfaceFrame(0, surface.Get()); (void)composer.compose(nullptr);
+  const auto said = [](const std::function<void()>& use) { try { use(); } catch (const std::exception& error) { return std::string(error.what()); } return std::string(); };
+  const auto read = [&] { composer.read(nv12); };
+  // A device that works changes nothing, neither what a use returns nor what it fails with.
+  require(withCaptureDevice(device.Get(), [] { return 7; }) == 7 && said([&] { withCaptureDevice(device.Get(), read); }).empty(), "A read on a working device failed");
+  bool geometry = false; try { withCaptureDevice(device.Get(), [] { throw CaptureGeometryChanged(); }); } catch (const CaptureGeometryChanged&) { geometry = true; }
+  require(geometry, "Another failure on a working device lost its type");
+  // The device goes while it is used (this software one notices it when it is asked, a card's driver by itself). What a stream
+  // follows onto a new device (capture_follow_test.cpp has the same words), not the read's own words, and also when nothing failed yet.
+  const std::string lost = said([&] { withCaptureDevice(device.Get(), [&] { below->RemoveDevice(); (void)device->GetDeviceRemovedReason(); read(); }); }), own = said(read), gone = "Windows capture failed (0x887a0005)";
+  require(own == "GPU capture readback", "Fixture: a read on the removed device did not fail in its own words: " + own);
+  require(lost == gone, "A read that failed with its device does not say that the device is gone: " + lost);
+  bool used = false; require(said([&] { withCaptureDevice(device.Get(), [&] { used = true; }); }) == gone && !used, "A device that is gone was used, as nothing had failed on it yet");
+  require(captureDeviceRemoved(device.Get()) && said([] { withCaptureDevice(nullptr, [] {}); }).empty(), "A capture without a device was called gone");
+  return "{\"device\":\"d3d11on12-warp\",\"removed\":true}";
 }
 
 // ------------------------------------------------------------------ cursors
@@ -548,6 +583,7 @@ int main(int argc, char** argv) {
     retirement();
     registrations();
     const auto converted = conversion(warp);
+    const auto removal = deviceGone();
     const auto cursorResults = cursors(warp);
     std::string encoder = "null";
 #ifdef MULTITAP_X264
@@ -555,7 +591,7 @@ int main(int argc, char** argv) {
 #endif
     const bool passed = failures.empty();
     std::cout << "{\"kind\":\"gpu-capture-test\",\"device\":\"" << warp.name << "\",\"checks\":" << checks << ",\"conversion\":" << converted
-              << ",\"cursors\":" << cursorResults << ",\"encoder\":" << encoder << ",\"realGpu\":false,\"nvenc\":false,\"desktopCaptured\":false,\"passed\":" << (passed ? "true" : "false") << "}\n";
+              << ",\"deviceGone\":" << removal << ",\"cursors\":" << cursorResults << ",\"encoder\":" << encoder << ",\"realGpu\":false,\"nvenc\":false,\"desktopCaptured\":false,\"passed\":" << (passed ? "true" : "false") << "}\n";
     return passed ? 0 : 1;
   } catch (const std::exception& error) {
     std::cout << "{\"kind\":\"gpu-capture-test\",\"passed\":false}\n"; std::cerr << error.what() << '\n'; return 1;

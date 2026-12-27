@@ -21,6 +21,9 @@
 //   is aborted and answers -ETIMEDOUT, so the VM never waits for it for ever.
 // - SET_INTERFACE, SET_CONFIGURATION and CLEAR_FEATURE(ENDPOINT_HALT) are not
 //   control transfers for UsbDk but its own calls, so they are translated.
+// - The desktop knows a device at SuperSpeed as one at high speed: where its
+//   packets of 512 bytes and the device's of 1,024 differ, this layer makes up
+//   for it (RunInHalves).
 // - No capture-registry lock is held across a call into UsbDk: listing a device that is busy with
 //   the VM's traffic never blocks Transfer/Cancel/Release (Transfer runs on the
 //   UI thread).
@@ -327,7 +330,7 @@ class Captures {
         }
         ~Next() { (*this)(); }
       } next{*capture, lane};
-      Result result = Run(*api, *capture, request);
+      Result result = request.type == 2 && capture->device.descriptor[7] == 9 ? RunInHalves(*api, *capture, request) : Run(*api, *capture, request);
       bool gone = false;
       {
         std::lock_guard lock(capture->mutex);
@@ -448,6 +451,10 @@ class Captures {
     std::map<uint8_t, Lane> lanes; std::condition_variable turn;
     std::map<int64_t, Flight> tokens;   // requests in flight
     std::set<int64_t> cancelled, timedOut;
+    // Per bulk endpoint of a device at SuperSpeed (RunInHalves): [rest] came with the last read and has not been asked
+    // for yet; [ended]: the last write ended its transfer with a short packet the desktop does not know of.
+    struct Half { std::vector<uint8_t> rest; bool ended = false; };
+    std::map<uint8_t, Half> halves;
     bool goneReported = false;
     Stats stats;
     std::mutex nativeMutex; bool stopped = false;   // Abort/Cancel never touch a handle that was stopped
@@ -562,6 +569,41 @@ class Captures {
     return (timeout ? capture.timedOut : capture.cancelled).count(token) != 0;
   }
 
+  // A bulk request on a device at SuperSpeed, which the desktop knows at high speed (UsbDescriptors.atHighSpeed in
+  // usb_redirection.dart): it counts in packets of 512 bytes, the device sends and takes 1,024. That shows only where a
+  // request ends in the middle of a packet. A read would fail there whenever the device has more to send, as its packet
+  // does not fit: it asks for the whole packet, and the next read begins with the other half. A write has ended its
+  // transfer there with a short packet: the empty one that ends it at high speed would be a transfer of its own, and
+  // is not sent.
+  static Result RunInHalves(Api& api, Active& capture, Request& request) {
+    constexpr size_t half = 512, whole = 2 * half;
+    if (capture.closing || Marked(capture, request.token, false)) return Run(api, capture, request);
+    Active::Half kept;
+    { std::lock_guard lock(capture.mutex); std::swap(kept, capture.halves[request.endpoint]); }
+    const auto keep = [&](Active::Half value) { std::lock_guard lock(capture.mutex); capture.halves[request.endpoint] = std::move(value); };
+    const size_t length = request.length;
+    Result result;
+    if ((request.endpoint & 0x80) == 0) {
+      if (kept.ended && length == 0) { result.status = kOk; return result; }
+      result = Run(api, capture, request);
+      if (result.status == kOk && length % whole == half) keep({{}, true});
+      return result;
+    }
+    auto& data = kept.rest;
+    if (data.size() > length) { result.status = kOverflow; return result; }
+    // A packet shorter than the desktop's ends its read; after a full one it goes on.
+    if (data.empty() || (data.size() == half && length > half)) {
+      request.length -= data.size();
+      if (request.length % whole == half) request.length += half;
+      result = Run(api, capture, request);
+      if (result.status != kOk) return result;
+      data.insert(data.end(), result.data.begin(), result.data.end());
+      if (data.size() > length) { keep({{data.begin() + long(length), data.end()}, false}); data.resize(length); }
+    }
+    result.status = kOk; result.data = std::move(data);
+    return result;
+  }
+
   static Result Run(Api& api, Active& capture, Request& request) {
     Result result;
     if (capture.closing) { result.status = kShutdown; return result; }
@@ -572,10 +614,15 @@ class Captures {
       if (!request.hasSetup) { result.status = kProtocol; return result; }
       const uint8_t type = request.setup[0], code = request.setup[1];
       const unsigned value = unsigned(request.setup[2] | request.setup[3] << 8), index = unsigned(request.setup[4] | request.setup[5] << 8);
-      // UsbDk has its own calls for what changes the device's configuration state.
-      if (type == 0x01 && code == 0x0b) { result.status = api.SetAltSetting(capture.native, index & 0xff, value & 0xff) ? kOk : kStall; return result; }
-      if (type == 0x00 && code == 0x09) { result.status = value == capture.configuration ? kOk : kStall; return result; }
-      if (type == 0x02 && code == 0x01 && value == 0) { result.status = api.Reset(capture.native, uint8_t(index & 0xff)) ? kOk : kStall; return result; }
+      // UsbDk has its own calls for what changes the device's configuration state. The pipes they set back (one, or all)
+      // begin anew, without what RunInHalves kept of them.
+      const auto done = [&](bool ok, bool all) {
+        if (ok) { std::lock_guard lock(capture.mutex); if (all) capture.halves.clear(); else capture.halves.erase(uint8_t(index & 0xff)); }
+        result.status = ok ? kOk : kStall; return result;
+      };
+      if (type == 0x01 && code == 0x0b) return done(api.SetAltSetting(capture.native, index & 0xff, value & 0xff), true);
+      if (type == 0x00 && code == 0x09) return done(value == capture.configuration, true);
+      if (type == 0x02 && code == 0x01 && value == 0) return done(api.Reset(capture.native, uint8_t(index & 0xff)), false);
       if (type == 0x00 && code == 0x05) { result.status = kStall; return result; }    // SET_ADDRESS is never the VM's to do
     }
     std::vector<uint8_t> buffer;

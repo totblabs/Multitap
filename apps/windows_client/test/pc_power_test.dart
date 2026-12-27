@@ -4,9 +4,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/app.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/desktop_mapping.dart';
+import 'package:multitap_client/models/desktop_machine.dart';
+import 'package:multitap_client/ui/desktop_readiness.dart';
 import 'package:multitap_client/ui/workspace_shell.dart';
 
 import 'auth_flow_test.dart' show TestBroker;
+import 'helpers/hanging_pc.dart';
 import 'helpers/pump_work.dart';
 
 // Local PC power (pc-power-v1) in the Windows client: parsing, the offered
@@ -114,6 +117,8 @@ class PcBroker extends TestBroker implements PowerDiagnosticsBrokerApi {
   );
 }
 
+class HangingPcBroker extends TestBroker with HangingPc {}
+
 void main() {
   test('pcPower parses leniently; a VM never carries it', () {
     final online = BrokerDesktop.fromJson(pcJson());
@@ -203,7 +208,61 @@ void main() {
     expect(released.pcPowerRefusal('reboot'), 'invalid_power_action');
   });
 
-  Future<void> login(WidgetTester tester, PcBroker api) async {
+  test('Only a 종료 or 다시 시작 that Windows took leaves the way free for another', () {
+    DesktopMachine at(String? action, String status, {bool online = true}) =>
+        machineFromBroker(
+          BrokerDesktop.fromJson(
+            pcJson(
+              online: online,
+              pcPower: {
+                'protocol': 'pc-power-v1',
+                'actions': online ? ['shutdown', 'reboot'] : ['start'],
+                'wake': true,
+                'busy': true,
+                if (action != null)
+                  'task': {
+                    'id': taskId,
+                    'desktopId': pcId,
+                    'action': action,
+                    'status': status,
+                    'exitStatus': null,
+                    'submittedAt': '2026-12-27T00:00:00.000Z',
+                    'checkedAt': null,
+                  },
+              },
+            ),
+          ),
+        );
+    List<bool> offers(DesktopMachine m) => [
+      m.canStart,
+      m.canShutdown,
+      m.canReboot,
+    ];
+    final hangs = at('reboot', 'running');
+    expect(offers(hangs), [false, true, true]);
+    expect(hangs.pcPowerRefusal('shutdown', pending: true), isNull);
+    // It is under way all the same: no connection, and the card says which.
+    final card = DesktopReadiness.of(hangs);
+    expect([card.phase, card.canStream], [TilePhase.power, false]);
+    expect(card.headline, '데스크톱을 다시 시작하는 중이에요');
+    // It went off without a word: 켜기 is what it offers.
+    expect(offers(at('shutdown', 'running', online: false)), [
+      true,
+      false,
+      false,
+    ]);
+    for (final (why, waits, action) in [
+      ('Windows has not answered', at('reboot', 'submitted'), 'shutdown'),
+      ('the PC starts', at('start', 'running', online: false), 'start'),
+      // Only that something runs is told of another account's request.
+      ('another account asked', at(null, ''), 'shutdown'),
+    ]) {
+      expect(offers(waits), [false, false, false], reason: why);
+      expect(waits.pcPowerRefusal(action), 'power_in_progress', reason: why);
+    }
+  });
+
+  Future<void> login(WidgetTester tester, TestBroker api) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -265,6 +324,15 @@ void main() {
     await failed;
     expect(api.requested, ['shutdown']);
   });
+
+  testWidgets(
+    'A 종료 can be asked over a 다시 시작 that hangs; one the PC does not carry out either says so on the card',
+    (tester) async {
+      final api = HangingPcBroker();
+      await login(tester, api);
+      await shutDownOverHangingRestart(tester, api);
+    },
+  );
 
   testWidgets('A Host that announced nothing gets no ⏻ while online', (
     tester,

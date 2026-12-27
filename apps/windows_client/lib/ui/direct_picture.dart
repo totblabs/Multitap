@@ -7,9 +7,9 @@
 ///
 /// Whether that is so is read from what was drawn last, not from what the
 /// screens say about themselves: after every frame the layers are walked, and
-/// anything drawn after the picture - a menu, a notice, a tooltip, the open bar
-/// - covers it. The one exception is the folded handle of the session toolbar:
-/// its image goes along and lies over the picture there too.
+/// anything drawn after the picture - a menu, a notice, a tooltip - covers it.
+/// The one exception is the session toolbar, folded or open: its image goes
+/// along and lies over the picture there too.
 library;
 
 import 'dart:async';
@@ -52,31 +52,57 @@ class _RenderRoot extends RenderRepaintBoundary {
 
 /// Around the one thing that may lie over the picture.
 class DirectPictureGrip extends SingleChildRenderObjectWidget {
-  const DirectPictureGrip({super.key, required Widget super.child});
+  const DirectPictureGrip({
+    super.key,
+    this.part,
+    this.reach = 16,
+    required Widget super.child,
+  });
 
-  /// How far its shadow reaches out of its box (logical pixels).
-  static const reach = 16.0;
+  /// Where in its box it draws; null: all over it.
+  final Rect? part;
+
+  /// How far its shadow reaches out of that (logical pixels). What is drawn
+  /// farther out is not seen while Windows shows the picture.
+  final double reach;
   @override
-  RenderObject createRenderObject(BuildContext context) => _RenderGrip();
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderGrip(part, reach);
+  @override
+  void updateRenderObject(BuildContext context, RenderObject renderObject) =>
+      (renderObject as _RenderGrip).draws(part, reach);
 }
 
 class _RenderGrip extends RenderRepaintBoundary {
+  _RenderGrip(this._part, this._reach);
+  Rect? _part;
+  double _reach;
+
+  void draws(Rect? part, double reach) {
+    if (part == _part && reach == _reach) return;
+    _part = part;
+    _reach = reach;
+    markNeedsCompositedLayerUpdate();
+  }
+
   @override
   OffsetLayer updateCompositedLayer({required covariant _GripLayer? oldLayer}) =>
-      (oldLayer ?? _GripLayer())..size = size;
+      (oldLayer ?? _GripLayer())
+        ..part = _part ?? Offset.zero & size
+        ..reach = _reach;
 }
 
 class _GripLayer extends OffsetLayer {
-  Size size = Size.zero;
+  Rect part = Rect.zero;
+  double reach = 0;
 }
 
 /// The picture of [texture] in what was drawn last, in logical pixels of the
 /// window; null when something else is drawn over it, or when it is not drawn
-/// as it is (clipped, faded, turned).
-({Rect rect, OffsetLayer? grip, Rect gripRect})? uncoveredPicture(
-  ContainerLayer root,
-  int texture,
-) {
+/// as it is (clipped, faded, turned). [gripRect] is where the thing over it
+/// draws, its shadow with it; [gripAt] where that thing's box begins.
+({Rect rect, OffsetLayer? grip, Offset gripAt, Rect gripRect})?
+uncoveredPicture(ContainerLayer root, int texture) {
   Rect? rect;
   _GripLayer? grip;
   Offset gripAt = Offset.zero;
@@ -144,7 +170,10 @@ class _GripLayer extends OffsetLayer {
   return (
     rect: found,
     grip: grip,
-    gripRect: grip == null ? Rect.zero : gripAt & grip!.size,
+    gripAt: gripAt,
+    gripRect: grip == null
+        ? Rect.zero
+        : grip!.part.shift(gripAt).inflate(grip!.reach),
   );
 }
 
@@ -226,7 +255,15 @@ class DirectPictureSwitch {
         place.height != want.height) {
       return null;
     }
-    return _Shown(want.media, want.texture, place, ratio, view.grip, view.gripRect);
+    return _Shown(
+      want.media,
+      want.texture,
+      place,
+      ratio,
+      view.grip,
+      view.gripAt,
+      view.gripRect,
+    );
   }
 
   void _look() {
@@ -270,7 +307,7 @@ class DirectPictureSwitch {
     try {
       final grip = await waiting.image();
       if (!identical(_shown, waiting)) {
-        // The handle looks different already, or the picture is covered.
+        // The toolbar looks different already, or the picture is covered.
         final shown = _shown;
         if (shown == null || !shown.samePlace(waiting)) return;
         _shown = null;
@@ -287,7 +324,7 @@ class DirectPictureSwitch {
     if (_shown?.samePlace(waiting) == true) _shown = null;
   }
 
-  /// The handle looks different: its image follows, one at a time.
+  /// The toolbar looks different: its image follows, one at a time.
   Future<void> _grip() async {
     if (_capturing) return;
     _capturing = true;
@@ -298,7 +335,10 @@ class DirectPictureSwitch {
         if (identical(shown, _shown)) await shown.media.directGrip(image);
       }
     } catch (_) {
-      // (The next frame of the handle brings another one.)
+      // Windows shows the toolbar as it was, and it may not change again soon:
+      // Flutter draws it, and what is there goes over anew.
+      if (_shown != null) SchedulerBinding.instance.scheduleFrame();
+      _leave();
     } finally {
       _capturing = false;
     }
@@ -319,6 +359,7 @@ class _Shown {
     this.place,
     this.pixelRatio,
     this.grip,
+    this.gripAt,
     this.gripRect,
   ) : drawn = grip == null ? const [] : _pictures(grip);
   final DirectPictureMedia media;
@@ -326,9 +367,10 @@ class _Shown {
   final DirectPlace place;
   final double pixelRatio;
   final OffsetLayer? grip;
+  final Offset gripAt;
   final Rect gripRect;
 
-  /// What the handle was drawn with: other pictures, another image.
+  /// What the toolbar was drawn with: other pictures, another image.
   final List<Object> drawn;
 
   static List<Object> _pictures(ContainerLayer layer) => [
@@ -348,6 +390,7 @@ class _Shown {
       place == other.place;
   bool sameGrip(_Shown other) {
     if (!identical(grip, other.grip) ||
+        gripAt != other.gripAt ||
         gripRect != other.gripRect ||
         pixelRatio != other.pixelRatio ||
         drawn.length != other.drawn.length) {
@@ -359,24 +402,23 @@ class _Shown {
     return true;
   }
 
-  /// The handle with its shadow, on the picture's own pixels.
+  /// The toolbar with its shadow, on the picture's own pixels.
   Future<DirectGripImage?> image() async {
     final grip = this.grip;
     if (grip == null || !grip.attached) return null;
-    final far = gripRect.inflate(DirectPictureGrip.reach);
-    final left = (far.left * pixelRatio).floor().clamp(
+    final left = (gripRect.left * pixelRatio).floor().clamp(
       place.left,
       place.left + place.width,
     );
-    final top = (far.top * pixelRatio).floor().clamp(
+    final top = (gripRect.top * pixelRatio).floor().clamp(
       place.top,
       place.top + place.height,
     );
-    final right = (far.right * pixelRatio).ceil().clamp(
+    final right = (gripRect.right * pixelRatio).ceil().clamp(
       left,
       place.left + place.width,
     );
-    final bottom = (far.bottom * pixelRatio).ceil().clamp(
+    final bottom = (gripRect.bottom * pixelRatio).ceil().clamp(
       top,
       place.top + place.height,
     );
@@ -385,8 +427,8 @@ class _Shown {
     // (toImage rounds the size up: a hair less than whole stays whole.)
     final image = await grip.toImage(
       Rect.fromLTWH(
-        left / pixelRatio - gripRect.left,
-        top / pixelRatio - gripRect.top,
+        left / pixelRatio - gripAt.dx,
+        top / pixelRatio - gripAt.dy,
         (width - .01) / pixelRatio,
         (height - .01) / pixelRatio,
       ),
@@ -395,7 +437,7 @@ class _Shown {
     try {
       final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
       if (data == null || image.width != width || image.height != height) {
-        throw StateError('The handle cannot be read.');
+        throw StateError('The toolbar cannot be read.');
       }
       return (
         rgba: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),

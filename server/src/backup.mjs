@@ -49,8 +49,9 @@ const terminal = new Set(['succeeded', 'rolled_back', 'failed', 'recovery_requir
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const identifier = () => randomBytes(24).toString('base64url');
 export const defaultBackupHelperPath = fileURLToPath(new URL('./backup-helper.mjs', import.meta.url));
-// A Docker Compose install has no root updater to apply a restore; the
-// `multitap` command on that machine does it (deploy/docker/multitap).
+// A Docker Compose install has no root updater to apply a restore. Its helper
+// does (docker-restore.mjs); where that is not set up, somebody at the machine
+// does it with the `multitap` command (deploy/docker/multitap).
 export const dockerRestoreCommand = 'sudo multitap restore';
 
 // Runs backup-helper.mjs once. The helper gets no environment of its caller
@@ -100,7 +101,8 @@ export class BackupService {
   }
   close() { clearInterval(this.timer); clearTimeout(this.followTimer); }
   get available() { return typeof this.directory === 'string'; }
-  get restoreSupported() { return this.available && !!this.restoreClient && !!this.accessRuntime; }
+  // A Docker server's helper (docker-restore.mjs) says for itself whether it is there; the updater's client is only made where one is.
+  get restoreSupported() { return this.available && !!this.restoreClient && !!this.accessRuntime && (this.restoreClient.ready?.() ?? true); }
   path(...parts) { return join(this.directory, ...parts); }
   // The working directory, emptied once per start. Only this service writes there.
   prepare() {
@@ -333,9 +335,9 @@ export class BackupService {
       restore: { supported: this.restoreSupported, state: this.restoreSupported ? 'unknown' : 'unavailable', chunkBytes: this.uploadChunkBytes, maxFileBytes: this.maxUploadBytes },
       upload: upload ? { uploadId: upload.id, size: upload.size, received: upload.received, state: upload.state, ...(upload.staging ? { preview: upload.staging.preview, operationId: upload.staging.operationId } : {}) } : null,
       ...(restricted ? {} : { last: this.setting(restoreLastSetting) }) };
-    // Docker Compose without an updater: the console checks a file, the server
-    // itself restores with the command it names (no file path: the console
-    // shows its own placeholder after it).
+    // Docker Compose without an updater or a helper that restores: the console
+    // checks a file, the server itself restores with the command it names (no
+    // file path: the console shows its own placeholder after it).
     if (!this.restoreSupported && this.deploymentKind === 'docker') result.restore = { ...result.restore, state: 'docker-command', command: dockerRestoreCommand };
     if (this.restoreSupported) {
       try {
@@ -396,14 +398,26 @@ export class BackupService {
         if (status.busy !== true) break;
         await new Promise(resolve => { const timer = setTimeout(resolve, 1500); timer.unref(); });
       }
-      const context = { managementOrigin: this.origin }, current = await this.accessRuntime.status(context);
+      // Nobody's console asks here, but this server at its own address. A new one, restored in its first setup, has none
+      // yet that this could take away: it is named as http.mjs names it until then.
+      const context = { managementOrigin: this.origin ?? 'http://localhost' }, current = await this.accessRuntime.status(context);
       if (current.revision === serverAccessHash(follow.access)) outcome = { state: 'same' };
       else {
-        const tested = await this.accessRuntime.test({ config: follow.access, baseRevision: current.revision }, context);
-        const saved = await this.accessRuntime.save({ config: follow.access, testId: tested.testId, baseRevision: current.revision, confirm: true }, context, { actor: 'restore' });
+        // A backup holds the addresses and the certificate settings. What a Docker server's page sets beside them
+        // (self-access.mjs: following the public IP, media over UDP) stays as it is here.
+        const applied = current.applied, config = { ...follow.access, ...(applied?.udpMedia === true ? { udpMedia: true } : {}),
+          ...(applied?.http?.followPublicIp === true && follow.access.http.enabled ? { http: { ...follow.access.http, followPublicIp: true } } : {}) };
+        const tested = await this.accessRuntime.test({ config, baseRevision: current.revision }, context);
+        // A Docker server has asked the addresses by now: one that does not lead here is not saved, and that is the reason.
+        const unreached = tested.checks?.find(check => check.status === 'failed'); if (unreached) throw new HttpError(409, unreached.code);
+        const saved = await this.accessRuntime.save({ config, testId: tested.testId, baseRevision: current.revision, confirm: true }, context, { actor: 'restore' });
         outcome = { state: 'requested', operationId: saved.operationId };
       }
-    } catch (error) { outcome = { state: 'failed', errorCode: typeof error?.code === 'string' && /^[a-z_]{1,80}$/.test(error.code) ? error.code : 'server_access_unavailable' }; }
+    } catch (error) {
+      // The same addresses, from a server that listened elsewhere: nothing to change here.
+      if (error?.code === 'server_access_change_required') outcome = { state: 'same' };
+      else outcome = { state: 'failed', errorCode: typeof error?.code === 'string' && /^[a-z_]{1,80}$/.test(error.code) ? error.code : 'server_access_unavailable' };
+    }
     this.updateLast({ access: { ...outcome, at: new Date(this.now()).toISOString() } });
     const event = { same: 'backup_restore_access_same', requested: 'backup_restore_access_requested', failed: 'backup_restore_access_failed' }[outcome.state];
     try { this.store.audit(event, 'server', `${follow.operationId}:${outcome.errorCode ?? outcome.operationId ?? ''}`); } catch { /* best effort */ }

@@ -34,6 +34,19 @@ class AndroidPenInput {
   Offset? _anchor;
   bool _contacting = false, _nativeReady = false;
 
+  /// Windows takes a second press for a double click only when it lands within
+  /// 4×4 pixels of the first, and a pen in the hand comes down a millimetre
+  /// beside it. So the contact that follows a tap this soon (Windows' own time,
+  /// in microseconds) and this near (dp) is pressed where the tap was, for as
+  /// long as it is a tap itself: a contact that stays within Android's own slop.
+  static const _doubleTap = 500000, _near = 10.0, _slop = 8.0;
+
+  /// The contact on the glass, or the last one, while it is a tap of the tip
+  /// alone; and where the tap before it was pressed, while this is its second.
+  ({int device, PointerDeviceKind kind, int at, Offset local, Offset point})?
+  _tap;
+  Offset? _first;
+
   bool get active => _device != null;
   bool get contacting => _contacting;
   int get buttons => _buttons;
@@ -90,6 +103,7 @@ class AndroidPenInput {
           event is PointerDownEvent ||
           event is PointerScrollEvent ||
           (event is PointerMoveEvent && event.buttons != 0);
+      if (explicit) _tap = null;
       if (active && explicit) {
         // Fence queued pen work first. These ups belong to the new pointer
         // epoch and must not be discarded along with the old queued work.
@@ -118,6 +132,7 @@ class AndroidPenInput {
         takeOver();
         release();
       }
+      _tap = null;
       _forwardedFingers.add(event.pointer);
       return false;
     }
@@ -271,18 +286,36 @@ class AndroidPenInput {
         release();
         return;
       }
-      _anchor = point;
+      _first = _second(event) ? _tap!.point : null;
+      _tap = _barrel(event)
+          ? null
+          : (
+              device: event.device,
+              kind: event.kind,
+              at: at,
+              local: event.localPosition,
+              point: point!,
+            );
+      _anchor = _first ?? point;
       _pointer = event.pointer;
       _contacting = true;
     } else if (event is PointerUpEvent) {
-      _point(event.localPosition, anchored: true);
+      _still(event);
+      if (_first == null) {
+        _point(event.localPosition, anchored: true);
+      } else {
+        // The two belong together. A third tap is one of its own again.
+        _first = _tap = null;
+      }
       _contacting = false;
       if (!_nativeReady) {
         release();
         return;
       }
     } else if (event is PointerMoveEvent || hover) {
-      if (!_point(event.localPosition, anchored: _contacting)) {
+      if (_contacting) _still(event);
+      if (_first == null &&
+          !_point(event.localPosition, anchored: _contacting)) {
         if (!_contacting) release();
         return;
       }
@@ -306,6 +339,34 @@ class AndroidPenInput {
     _update(desired);
     // Missing native exit support uses contact-only ownership/suppression.
     if (!_nativeReady && !_contacting) _retire();
+  }
+
+  static bool _barrel(PointerEvent event) =>
+      event.buttons & (kPrimaryStylusButton | kSecondaryStylusButton) != 0;
+
+  /// Whether this contact is the second of a double tap: the same pen again, on
+  /// a picture that has not moved in between.
+  bool _second(PointerEvent down) {
+    final tap = _tap;
+    return tap != null &&
+        !_barrel(down) &&
+        down.device == tap.device &&
+        down.kind == tap.kind &&
+        down.timeStamp.inMicroseconds - tap.at <= _doubleTap &&
+        (down.localPosition - tap.local).distance <= _near &&
+        project(tap.local) == tap.point;
+  }
+
+  /// A contact that goes further or uses the barrel is no tap any more: from
+  /// here on it is where the pen is, also when the pen comes back.
+  void _still(PointerEvent event) {
+    final tap = _tap;
+    if (tap != null &&
+        !_barrel(event) &&
+        (event.localPosition - tap.local).distance <= _slop) {
+      return;
+    }
+    _first = _tap = null;
   }
 
   bool _point(Offset position, {required bool anchored}) {
@@ -360,6 +421,10 @@ class AndroidPenInput {
     }
     _device = _pointer = null;
     _kind = null;
+    // Between two taps the pen may leave and come back; a contact that is
+    // taken away was no tap.
+    if (_contacting) _tap = null;
+    _first = null;
     _contacting = false;
     _buttons = 0;
     _anchor = null;
@@ -388,6 +453,7 @@ class AndroidPenInput {
       _blockedBarrel |= barrel;
     }
     _retire();
+    _tap = null;
     _forwardedFingers.clear();
     _ignoredFingers.clear();
     _heldMice.clear();

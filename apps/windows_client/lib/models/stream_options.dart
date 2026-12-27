@@ -66,7 +66,13 @@ class StreamOptions {
     this.monitor = '0',
     this.bitrateMode = StreamBitrateMode.fixed,
     this.rateCap = 0,
-  }) : assert(rateCap == 0 || (rateCap >= 60 && rateCap <= 240));
+    this.bitrateCap = 0,
+  }) : assert(rateCap == 0 || (rateCap >= 60 && rateCap <= 240)),
+       assert(
+         bitrateCap == 0 ||
+             (bitrateCap >= minimumBitrate &&
+                 bitrateCap <= adaptiveMaximumBitrate),
+       );
   final int maxWidth, maxHeight, fps, bitrate;
 
   /// The user's ceiling on the frame rate, never sent: 0 lets a connection go
@@ -88,9 +94,26 @@ class StreamOptions {
   final String monitor;
   final StreamBitrateMode bitrateMode;
 
+  /// The user's ceiling on the automatic bitrate, never sent as such: 0 lets
+  /// it go up to the desktop's own (the default); 절약 holds it at 8 Mbps.
+  /// [negotiated] makes it the `bitrate` of the request. A field of its own,
+  /// because [bitrate] beside an automatic choice is only the manual value
+  /// kept for later, which must not hold the automatic rate down.
+  final int bitrateCap;
+
   bool get automaticBitrate => bitrateMode == StreamBitrateMode.auto;
 
   StreamOptions withFps(int value) => value == fps ? this : _with(rate: value);
+
+  /// The same choices under another ceiling of the user's ([bitrateCap]).
+  StreamOptions withBitrateCap(int value) =>
+      value == bitrateCap ? this : _with(bitrateCap: value);
+
+  /// The same choices under both ceilings the user chose in [other].
+  StreamOptions withCeilingsOf(StreamOptions other) =>
+      other.rateCap == rateCap && other.bitrateCap == bitrateCap
+      ? this
+      : _with(cap: other.rateCap, bitrateCap: other.bitrateCap);
 
   StreamOptions _with({
     int? rate,
@@ -98,6 +121,7 @@ class StreamOptions {
     StreamBitrateMode? mode,
     String? monitor,
     int? cap,
+    int? bitrateCap,
   }) => StreamOptions(
     maxWidth: maxWidth,
     maxHeight: maxHeight,
@@ -107,13 +131,15 @@ class StreamOptions {
     monitor: monitor ?? this.monitor,
     bitrateMode: mode ?? bitrateMode,
     rateCap: cap ?? rateCap,
+    bitrateCap: bitrateCap ?? this.bitrateCap,
   );
 
   /// The request this desktop's broker and host accept. [maximumBitrate] is
   /// the advertised bitrate-adaptive-v1 ceiling, or null for released peers.
   /// Automatic: the ceiling where supported (independent outputs only where
   /// the desktop also runs it for them, [adaptiveOutputs]:
-  /// bitrate-adaptive-tracks-v1), otherwise the released fixed 20 Mbps.
+  /// bitrate-adaptive-tracks-v1), otherwise the released fixed 20 Mbps; never
+  /// above [bitrateCap] in either.
   /// Manual: bounded by the ceiling.
   StreamOptions negotiated(
     int? maximumBitrate, {
@@ -125,14 +151,15 @@ class StreamOptions {
     final ceiling = supported
         ? math.min(maximumBitrate, adaptiveMaximumBitrate)
         : legacyMaximumBitrate;
+    int capped(int rate) => bitrateCap > 0 ? math.min(bitrateCap, rate) : rate;
     if (automaticBitrate &&
         supported &&
         (!independentOutputs || adaptiveOutputs)) {
-      return _with(bitrate: ceiling);
+      return _with(bitrate: capped(ceiling));
     }
     return _with(
       bitrate: automaticBitrate
-          ? legacyMaximumBitrate
+          ? capped(legacyMaximumBitrate)
           : bitrate.clamp(minimumBitrate, ceiling),
       mode: StreamBitrateMode.fixed,
     );
@@ -172,6 +199,7 @@ class StreamOptions {
           monitor: monitor,
           bitrateMode: bitrateMode,
           rateCap: rateCap,
+          bitrateCap: bitrateCap,
         );
 
   StreamOptions forMonitors(List<RemoteMonitor> monitors) {
@@ -247,9 +275,18 @@ enum StreamPreset {
   /// The new-connection default.
   work(StreamOptions.recommended),
 
-  /// Mobile data and weak PCs: half the frames at a fixed 8 Mbps, one of
-  /// Android's bitrate choices; fixed, so a released Host gets the same.
-  saver(StreamOptions(fps: 30, bitrate: 8000000));
+  /// Slow lines, mobile data and weak PCs: half the frames at an automatic
+  /// bitrate of at most 8 Mbps, one of Android's bitrate choices. Automatic,
+  /// because only that rate follows a line that carries less and may leave
+  /// WebSocket for UDP. A released Host gets the same number as a fixed rate.
+  saver(
+    StreamOptions(
+      fps: 30,
+      bitrate: 8000000,
+      bitrateMode: StreamBitrateMode.auto,
+      bitrateCap: 8000000,
+    ),
+  );
 
   const StreamPreset(this.options);
   String get label => switch (this) {

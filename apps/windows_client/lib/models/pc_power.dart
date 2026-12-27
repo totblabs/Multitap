@@ -101,7 +101,8 @@ class PcPowerState {
 }
 
 /// The fixed results a PC power task may end with besides OK (the PC
-/// Host's refusals and the server's wake results); anything else is the
+/// Host's refusals, the server's wake results, and windows_still_on: Windows
+/// took a 종료 or 다시 시작 and the PC did not turn off); anything else is the
 /// generic power failure.
 const pcPowerTaskCodes = {
   'invalid_request',
@@ -110,6 +111,7 @@ const pcPowerTaskCodes = {
   'other_users_signed_in',
   'machine_locked',
   'shutdown_failed',
+  'windows_still_on',
   'wake_timeout',
   'wake_send_failed',
 };

@@ -1,7 +1,7 @@
 // Multitap Host: connection state, remote program updates (host-update-v1),
 // enrollment approval and the automatic diagnostics of each VM's Host.
 import { el, icon, button, stateDot, table, panel, facts, emptyState, loadingState, errorState, date, relative, until, timeTag, disable } from './dom.js';
-import { messages, hostUpdateActive, hostUpdateLabels, hostUpdateCodeText, hostUpdateDescription, hostUpdateStage, displayReason, activationReason, recoveryLabels, nativePhases, consoleReasons } from './labels.js';
+import { own, messages, hostUpdateActive, hostUpdateLabels, hostUpdateCodeText, hostUpdateDescription, hostUpdateStage, displayReason, activationReason, recoveryLabels, nativePhases, consoleReasons } from './labels.js';
 import { hostEntries } from './timeline.js';
 import { announceFirst, announcements } from './notices.js';
 import { t, localNotes } from './i18n.js';
@@ -30,6 +30,9 @@ export function registeredHostIds(ctx) {
 export const validHostId = id => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 const windowsCapable = desktop => !['linux', 'other'].includes(desktop.pve_os_family);
 
+// A PC that is still on after a 종료 or 다시 시작 its Windows took (GET /hosts stillOn, server/src/pc-power.mjs).
+const stillOnWhy = { shutdown: t('hosts.notShutDown'), reboot: t('hosts.notRestarted') };
+
 // One word for a registered desktop, read the same way by the list, the home
 // page and 지금 할 일: bad (nobody can connect and the operator can fix it),
 // check (no Host, and Proxmox did not tell whether the VM is on: it may simply
@@ -43,7 +46,12 @@ export function desktopStatus(ctx, desktop) {
   const live = (ctx.value('sessions')?.sessions ?? []).filter(session => session.desktopId === desktop.id);
   const base = { state, live, why: null, cause: null };
   if (display?.rebootRequired || display?.recoveryRequired) return { ...base, key: 'bad', label: t('common.94'), tone: 'red', cause: display.rebootRequired ? 'reboot' : 'recovery', why: display.rebootRequired ? t('common.54') : t('common.55') };
-  if (connected) return live.length ? { ...base, key: 'live', label: t('common.49'), tone: 'green' } : { ...base, key: 'ok', label: t('common.95'), tone: 'blue' };
+  if (connected) {
+    if (live.length) return { ...base, key: 'live', label: t('common.49'), tone: 'green' };
+    // Such a PC takes connections like any other: the word stays, and beside it stands what did not happen.
+    const why = own(stillOnWhy, host?.stillOn);
+    return { ...base, key: 'ok', label: t('common.95'), tone: 'blue', ...(why ? { cause: 'still-on', why } : {}) };
+  }
   if (desktop.kind === 'pc') return { ...base, key: 'off', label: t('common.23'), tone: '', cause: 'pc-silent', why: t('hosts.8') };
   if (desktop.pve_power_status === 'stopped') return { ...base, key: 'off', label: t('common.96'), tone: '' };
   const gone = desktop.pve_power_error === 'proxmox_vm_not_found' ? { cause: 'missing', why: t('hosts.vmMissing') } : desktop.pve_power_error === 'proxmox_machine_uuid_mismatch' ? { cause: 'replaced', why: t('hosts.vmReplaced') } : null;

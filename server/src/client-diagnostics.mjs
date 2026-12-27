@@ -61,7 +61,9 @@ const hostLoopNumeric = ['hostBackgroundTicks', 'hostBackgroundMs', 'hostSecureH
   'hostLossAnswers', 'hostLossKeys'];
 const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samples', 'windowMs', 'srcWidth', 'srcHeight', 'decodeFps10', 'decodeFpsMin10', 'textureFps10', 'captureFps10', 'encodeFps10',
   // tracks-v1 clients: the slowest output's rates (the others are summed over outputs).
-  'decodeFpsLow10', 'captureFpsLow10', 'encodeFpsLow10', 'receiveKbps', 'bitrateKbps', 'targetKbps', 'networkDelayMs', 'rttMs', 'rttMaxMs',
+  'decodeFpsLow10', 'captureFpsLow10', 'encodeFpsLow10', 'receiveKbps', 'bitrateKbps', 'targetKbps',
+  // The most an automatic rate may take: the Host's own ceiling, or the user's (8000 in the app's 절약). Absent at a fixed rate.
+  'ceilingKbps', 'networkDelayMs', 'rttMs', 'rttMaxMs',
   // The relay's own measurement of the Host leg of the client's ping (relay -> Host -> relay; the largest in the
   // window, ms), so a slow round trip (rttMaxMs) can be placed on one side of the relay.
   'rttHostMaxMs', 'hostWorkUs', 'hostP95Us', 'hostMaxUs', 'captureUs', 'convertUs', 'encodeUs', 'decodeUs', 'gpuConvertUs', 'gpuWaitUs', 'publishDelayUs', 'decodeChoice', 'decodeMaxUs', 'queueMaxMs', 'skipped', 'losslessTiles', 'losslessKbps',

@@ -109,6 +109,8 @@ docker compose run --rm --no-deps -T --entrypoint node broker /app/src/access-cl
 
 `multitap restore`는 어떤 백업을 되돌려도 `access/`를 이 서버의 것 그대로 둔다. 다른 서버의 복사본에는 그 서버의 주소와 설치 ID가 들어 있고, 같은 서버의 예전 복사본에는 그때의 주소가 들어 있기 때문이다. 복원이 실패해 안전 백업으로 돌아갈 때만 볼륨 전체(`access/` 포함)를 되돌린다.
 
+관리자 페이지의 복원도 `access/`를 건드리지 않는다. **서버 접속 설정도 복원**을 켰으면 복원한 서버가 시작한 뒤에 백업의 주소를 콘솔 저장과 같은 검사로 적용한다. 이 서버로 오지 않는 주소는 저장하지 않고 그 이유를 최근 복원 기록에 남긴다. 백업에 없는 두 스위치(공인 IP 따라가기, UDP 미디어)는 이 서버의 것을 그대로 쓴다. 주소가 아직 없는 새 서버에서도 같다.
+
 ### 상태 응답에 더 있는 것
 
 `GET /api/v1/admin/server-access`의 응답에는 이 방식에서 `selfManaged: true`, `fixed {listenHost, listenPort, httpsMode, certFile, keyFile, idlePorts, publishedPort, publishedHost, serverAddress}`, `publicIp {offered, follow, origin, errorCode?}`, `envAddressesIgnored`, `dockerPorts`, `gateway`(컨테이너의 기본 게이트웨이. 화면의 "프록시가 이 서버에 있어요"가 믿을 프록시에 넣는 주소)가 있다. 모든 설치의 응답에 `udpMedia {running, port, derivedPort, media, relays, hostRoute}`가 있다.

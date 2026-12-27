@@ -20,7 +20,7 @@ const codesOf = (source, name) => {
 };
 
 test('Every Host action that has its own table is named', () => {
-  for (const action of [215, 276, 285]) assert.ok(labels.hostActions[action], `hostAction ${action} has no name`);
+  for (const action of [215, 276, 285, 303]) assert.ok(labels.hostActions[action], `hostAction ${action} has no name`);
   assert.equal(labels.hostActions[215], 'Console 화면 넘김');
   assert.equal(labels.hostActions[276], '설치 마무리');
 });
@@ -28,14 +28,14 @@ test('Every Host action that has its own table is named', () => {
 test('A Console park says what happened and why no worker could act', () => {
   const header = read('../../apps/windows_host/src/qemu_console_route.hpp');
   // The Host's numbers: the action, the refusals and the four causes.
-  assert.match(header, /qemuConsoleParkAction = 215;/);
+  assert.match(header, /qemuConsoleParkAction = 215, qemuLayoutParkBegun = 3, qemuLayoutParkEnded = 4;/);
   const refusals = /enum class QemuConsoleParkRefusal : uint32_t \{([^}]*)\}/.exec(header)[1];
   assert.deepEqual([...refusals.matchAll(/([A-Za-z]+) = (\d+)/g)].map(match => [match[1], Number(match[2])]), [['none', 0], ['displayBusy', 1], ['cancelled', 2]]);
   assert.match(header, /return !facts\.console \? 1u : !facts\.unlocked \? 2u : !facts\.elevated \? 3u : 4u;/);
   for (const cause of [1, 2, 3, 4]) assert.ok(labels.hostConsoleParkCauseText[cause], `cause ${cause} has no label`);
   assert.deepEqual(Object.keys(labels.hostConsoleParkCauseText), ['1', '2', '3', '4']);
   assert.deepEqual(Object.keys(labels.hostConsoleParkRefusalText), ['1', '2']);
-  assert.deepEqual(Object.keys(labels.hostConsoleParkText), ['1', '2']);
+  assert.deepEqual(Object.keys(labels.hostConsoleParkText), ['1', '2', '3', '4']);
 
   const parked = shown({ action: 215, stage: 1, ok: true, cause: 2, error: 0, changed: true });
   assert.equal(parked.entry.title, 'Host 작업 · Console 화면 넘김');
@@ -50,6 +50,10 @@ test('A Console park says what happened and why no worker could act', () => {
   assert.equal(shown({ action: 215, stage: 1, ok: false, cause: 3, error: 2, changed: true }).text, 'Console에 화면을 넘기지 못함 | 넘기는 중에 취소되거나 시간이 지남 | 일반 사용자 계정으로 로그인됨');
   const ended = shown({ action: 215, stage: 2, ok: true });
   assert.equal(ended.text, 'Console이 끝나 가상 화면을 되돌림'); assert.equal(ended.entry.failure, false);
+  // The same park for a local PC whose stream ended locked: no Console is in it.
+  const dark = shown({ action: 215, stage: 3, ok: true, cause: 2, error: 0, changed: true });
+  assert.equal(dark.entry.title, 'Host 작업 · 잠긴 PC의 모니터'); assert.equal(dark.text, '모니터에 로그인 화면이 보이게 가상 화면을 뺌 | Windows 잠김'); assert.equal(dark.entry.failure, false);
+  assert.equal(shown({ action: 215, stage: 4, ok: true }).text, '로그인하거나 잠금을 풀어 가상 화면을 되돌림');
   // A number this console does not know is shown as a number, never as another meaning.
   assert.match(shown({ action: 215, stage: 1, ok: false, cause: 9, error: 7, changed: false }).text, /오류 번호 7.*내부 원인 번호 9/);
 });
@@ -133,6 +137,12 @@ test('The cleanup of a removed Host follows the Host\'s tables', () => {
   assert.match(shown({ action: 285, stage: 1, ok: false, error: 0, items: 0, missing: 0, pending: true, dropped: 0, expected: 0, changed: false, cause: 3, owned: false }).text, /일부가 남음.*아직 남음.*가상 화면 장치가 남음.*기록 남음/);
 });
 
+test('The reports Windows wrote about itself follow the Host\'s list of kinds, and every known code has its words', () => {
+  const kinds = /liveReportKinds\[\]\{([^}]*)\}/.exec(read('../../apps/windows_host/src/live_report.hpp'))?.[1];
+  assert.deepEqual(labels.hostLiveReportKinds.slice(1), [...kinds.matchAll(/L"([A-Za-z0-9]+)"/g)].map(match => match[1]));
+  for (const [code, [noted, usually]] of Object.entries(labels.hostLiveReportCodes)) assert.ok(labels.hostLiveReportText[noted] && (!usually || labels.hostLiveReportUsuallyText[usually]), code);
+});
+
 test('The broker keeps the fields these records use', () => {
   const report = events => safeDiagnosticReport({ protocol: 'host-diagnostics-v1', source: 'host-service', version: '1.0.53', collectedAt: '2026-11-10T06:50:00.000Z', interactiveSession: true, consoleSession: true, captureAvailable: true,
     display: { observed: false, observationAgeMs: null, installed: true, deviceReady: true, owned: true, activeDisplay: true, configurationPending: false, recoveryRequired: false, rebootRequired: false, remoteSession: false, monitorCount: 1, width: 1920, height: 1080, reason: '' },
@@ -140,7 +150,8 @@ test('The broker keeps the fields these records use', () => {
   for (const values of [{ action: 215, stage: 1, ok: false, cause: 2, error: 1, changed: true }, { action: 200, ok: true, stage: 246, error: 11 | 1423 << 8 },
     { action: 276, stage: 1, ok: true, error: 0, installed: true, started: true, reboot: false, changed: true, restartAttempted: false, running: true, recovery: false },
     { action: 276, stage: 2, ok: true, error: 2, installed: false, reboot: false },
-    { action: 285, stage: 1, ok: true, error: 0, items: 1, missing: 0, pending: false, dropped: 1, expected: 0, changed: true, cause: 0, owned: true }]) {
+    { action: 285, stage: 1, ok: true, error: 0, items: 1, missing: 0, pending: false, dropped: 1, expected: 0, changed: true, cause: 0, owned: true },
+    { action: 303, stage: 1, ok: false, cause: 1, win32: 0x141, reportUtc: 1798335067, reportAgeSeconds: 600, started: true }]) {
     assert.deepEqual(report([row(values)]).events[0].values, values);
   }
 });
@@ -152,7 +163,8 @@ test('The diagnostic tables use the product vocabulary', () => {
     hostDriveText: labels.hostDriveText, hostDriveErrorText: labels.hostDriveErrorText, hostUsbText: labels.hostUsbText, clientUsbText: labels.clientUsbText, clientUsbBack: labels.clientUsbBack, clientCodes: labels.clientCodes,
     clientEvents: labels.clientEvents, hostActions: labels.hostActions, hostUpdateLabels: labels.hostUpdateLabels, hostUpdateCodeText: labels.hostUpdateCodeText, hostUpdateStateText: labels.hostUpdateStateText,
     updateLabels: labels.updateLabels, valueNames: labels.valueNames, hostInputKindText: labels.hostInputKindText, hostFinishCodeText: labels.hostFinishCodeText, hostConsoleParkCauseText: labels.hostConsoleParkCauseText,
-    hostRemovalReasonText: labels.hostRemovalReasonText, hostRemovalCertificateText: labels.hostRemovalCertificateText, hostUpdateDescription: { text: labels.hostUpdateDescription } };
+    hostRemovalReasonText: labels.hostRemovalReasonText, hostRemovalCertificateText: labels.hostRemovalCertificateText, hostLiveReportText: labels.hostLiveReportText, hostLiveReportUsuallyText: labels.hostLiveReportUsuallyText,
+    hostUpdateDescription: { text: labels.hostUpdateDescription } };
   const banned = [[/VM/, 'VM (the remote machine is 데스크톱)'], [/재시작|재부팅/, '재시작 (다시 시작)'], [/연결 종료/, '연결 종료 (연결이 끝나다 / 연결 끊김)'], [/설치 EXE/, '설치 EXE (설치 파일)'], [/검증/, '검증 (확인)'],
     [/Proxmox 콘솔|VM 콘솔/, 'the Proxmox console is Console'], [/이 PC|내 PC|이 컴퓨터/, '이 PC']];
   for (const [name, table] of Object.entries(tables)) for (const [key, text] of Object.entries(table)) for (const [pattern, why] of banned) {

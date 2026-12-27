@@ -1434,7 +1434,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String pressedCombinesNextKey(Object mLabel) {
-    return '$mLabel pressed · combines with the next key';
+    return '$mLabel pressed · goes with the next key, click or scroll';
   }
 
   @override
@@ -2441,6 +2441,14 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get windowsCouldntProcessRequestCheck =>
       'Windows couldn\'t process the request. Check on the local PC itself.';
+
+  @override
+  String get localPcStillOn =>
+      'The local PC accepted, but is still on.\nCheck its screen for a save prompt.';
+
+  @override
+  String get localPcHoldPowerButton =>
+      'If it\'s frozen, hold its power button.';
 
   @override
   String get localPcDidntRespondCheck =>
@@ -5278,7 +5286,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get n30Fps8MbpsUses =>
-      '30 fps · 8 Mbps · uses less data and processing';
+      '30 fps · up to 8 Mbps · uses less data and processing';
 
   @override
   String get restartNeeded => 'Restart needed';
@@ -11614,6 +11622,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String usbSuperSpeedDevices(Object count) {
     return '$count USB 3.0 device(s) in a USB 3.0 port can\'t be connected. Plug into a USB 2.0 port.';
+  }
+
+  @override
+  String usbKeyIsKeyboard(Object name) {
+    return '$name: it also works as a keyboard, so it can\'t be connected. If it is a security key, turn off its keyboard function (OTP) in the maker\'s program.';
   }
 
   @override

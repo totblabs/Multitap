@@ -639,6 +639,16 @@ target_compile_definitions(multitap_opus_audio_test PRIVATE NOMINMAX)
 target_compile_options(multitap_opus_audio_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 set_target_properties(multitap_opus_audio_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
+# What an open desktop costs while nothing happens on it: how often the sound thread (on this PC's default device) and the
+# pad thread (behind its channel, with pads of the test) wake up, and that both are there at once when something comes.
+add_executable(multitap_still_session_test EXCLUDE_FROM_ALL "../../test/native/still_session_test.cpp" "remote_audio.cpp")
+target_include_directories(multitap_still_session_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${FLUTTER_MANAGED_DIR}/ephemeral" "${FLUTTER_MANAGED_DIR}/ephemeral/cpp_client_wrapper" "${FLUTTER_MANAGED_DIR}/ephemeral/cpp_client_wrapper/include")
+target_compile_definitions(multitap_still_session_test PRIVATE NOMINMAX)
+target_compile_features(multitap_still_session_test PRIVATE cxx_std_17)
+target_compile_options(multitap_still_session_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8 /wd4100)
+target_link_libraries(multitap_still_session_test PRIVATE "ole32.lib" "user32.lib" "winmm.lib")
+set_target_properties(multitap_still_session_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
 # libopus (BSD 3-clause; native/third_party/opus) decodes audio-opus-v1 in every
 # target that builds remote_audio.cpp, and in the codec test. Its licence goes
 # with the application, like WebView2's.

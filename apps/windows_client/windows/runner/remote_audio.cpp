@@ -107,6 +107,7 @@ namespace {
 // session). Registered for the thread's lifetime only; no reference count.
 class DefaultOutputWatch final : public IMMNotificationClient {
  public:
+  explicit DefaultOutputWatch(HANDLE wake) : wake_(wake) {}
   std::atomic<bool> changed{false};
   STDMETHODIMP QueryInterface(REFIID id, void** out) override {
     if (!out) return E_POINTER;
@@ -116,13 +117,15 @@ class DefaultOutputWatch final : public IMMNotificationClient {
   STDMETHODIMP_(ULONG) AddRef() override { return 1; }
   STDMETHODIMP_(ULONG) Release() override { return 1; }
   STDMETHODIMP OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
-    if (flow == eRender && role == eConsole) changed = true;
+    if (flow == eRender && role == eConsole) { changed = true; if (wake_) SetEvent(wake_); }
     return S_OK;
   }
   STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
   STDMETHODIMP OnDeviceAdded(LPCWSTR) override { return S_OK; }
   STDMETHODIMP OnDeviceRemoved(LPCWSTR) override { return S_OK; }
   STDMETHODIMP OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+ private:
+  const HANDLE wake_;  // the render thread's (UsesTimerWait), or null
 };
 }  // namespace
 
@@ -133,7 +136,7 @@ void RemoteAudio::Run() {
     ComPtr<IMMDeviceEnumerator> devices;
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices));
     if (FAILED(hr)) { error_ = hr; running_ = false; CoUninitialize(); return; }
-    DefaultOutputWatch watch;
+    DefaultOutputWatch watch(opus_wake_);
     const bool watching = SUCCEEDED(devices->RegisterEndpointNotificationCallback(&watch));
     // Opus (UsesTimerWait): every packet wakes this thread and between packets
     // a high-resolution timer looks at the device every 5 ms on time; a plain
@@ -167,6 +170,7 @@ void RemoteAudio::Run() {
       error_ = hr;
       if (SUCCEEDED(hr)) {
         std::vector<uint8_t> scratch(size_t(capacity) * AudioJitterBuffer::kFrameBytes);
+        bool playing = true;
         while (SUCCEEDED(hr) && running_ && !watch.changed) {
           std::unique_lock<std::mutex> decoding(decode_mutex_, std::defer_lock);
           std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
@@ -180,7 +184,10 @@ void RemoteAudio::Run() {
             if (!running_) break;
           } else {
             LARGE_INTEGER due; due.QuadPart = -50000;
-            if (timer && SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
+            // Nothing plays, so nothing runs dry: what comes next is a packet, another default device or the end, and
+            // each of them sets the event. Once a second the device is asked whether it is still there.
+            if (!playing) WaitForSingleObject(opus_wake_, 1000);
+            else if (timer && SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
               const HANDLE wakes[2] = {opus_wake_, timer};
               WaitForMultipleObjects(2, wakes, FALSE, INFINITE);
             } else WaitForSingleObject(opus_wake_, 5);
@@ -196,6 +203,7 @@ void RemoteAudio::Run() {
             while (buffer_.Starving(padding) && decoder_.Conceal([this](uint64_t pts, const uint8_t* pcm, size_t pcm_size) { buffer_.PushConcealed(pts, pcm, pcm_size); })) {}
           }
           const UINT32 frames = buffer_.Pull(scratch.data(), capacity - std::min(capacity, padding), padding, NowUs());
+          playing = buffer_.playing();
           lock.unlock();
           if (decoding.owns_lock()) decoding.unlock();
           if (!frames) continue;

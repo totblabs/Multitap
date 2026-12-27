@@ -2,6 +2,7 @@
 #include "track_source.hpp"
 #include "track_input.hpp"
 #include "track_tunnel.hpp"
+#include "gpu_h264.hpp"
 #include "remote_track_decoder.h"
 #include "../../windows_client/test/native/track_gpu_fixture.hpp"
 #include <barrier>
@@ -10,6 +11,12 @@
 #include <tuple>
 #include <wincrypt.h>
 #pragma comment(lib,"ws2_32.lib")
+namespace host {
+struct EncoderGpuTestAccess {
+  static void install(Encoder& encoder,std::unique_ptr<EncoderImplementation> running,Encoder::GpuReopen reopen){encoder.impl_=std::move(running);encoder.backend_=EncoderBackend::nvenc;encoder.gpuReopen_=std::move(reopen);}
+};
+struct TrackSourceTestAccess {static Encoder& encoder(TrackSourcePipeline& source,size_t output){return source.states_.at(output)->encoder;}};
+}
 namespace wire=multitap::tracks;
 namespace {
 unsigned checks=0;
@@ -549,9 +556,10 @@ void cursorRecords(){
 // capture_follow.hpp on independent outputs (모든 모니터): a game switches one
 // output to another mode, and Windows moves the other beside it. The stream
 // keeps both tracks; each moved output gets a new capture on its own thread at
-// its new rectangle, an IDR and no tiles any more, while the other keeps its
-// tiles; input maps onto the new rectangle. Substituted monitors, display
-// modes and captures: no Windows display is read or changed.
+// its new rectangle, its tiles dropped and an IDR. The one that only moved makes
+// its tiles again, the one in the game's mode makes none; input maps onto the
+// new rectangles. Substituted monitors, display modes and captures: no Windows
+// display is read or changed.
 struct FollowFixture {
   std::mutex mutex;std::vector<host::CaptureMonitor> monitors=observed();
   std::array<std::atomic<bool>,2> geometry{};  // the output's next frame() is of another size
@@ -641,8 +649,10 @@ void followsOutputs(){
     const uint32_t count=tiles::tileColumns(plan.outputs[id].media.width)*tiles::tileRows(plan.outputs[id].media.height);
     require(after.tiles[id].size()==1&&after.tiles[id][0]==std::pair<unsigned,unsigned>{count,0}&&!after.video[id].empty()&&after.video[id].front()&&after.keyPts[id]==after.tilePts[id]+1,"A followed output did not drop every tile with an IDR of its new capture");
   }
-  // Tiles stay off for followed outputs; the stream goes on.
-  for(unsigned n=0;n<30;++n){const auto seen=run(true);require(seen.tiles[0].empty()&&seen.tiles[1].empty(),"A followed output made tiles again");}
+  // The output that only moved settles into tiles again; the one in the game's mode is scaled and makes none. The stream goes on.
+  {const unsigned all=tiles::tileColumns(plan.outputs[1].media.width)*tiles::tileRows(plan.outputs[1].media.height);unsigned again=0;
+   for(unsigned n=0;n<240&&again<all;++n){const auto seen=run(true);require(seen.tiles[0].empty(),"An output in a game's mode made tiles");for(const auto& [drops,adds]:seen.tiles[1])again+=adds;}
+   require(again>=all,"An output that only moved did not make its tiles again");}
   // Input on a followed output maps onto its new rectangle.
   require(host::sameRect(area,RECT{-1600,300,0,1000}),"The input area did not follow the outputs");
   unsigned injected=0;
@@ -659,16 +669,16 @@ void followsOutputs(){
 // them where they are then. Until Host 1.1.106 its only look ended it with capture_failed.
 void settlesOutputs(){
   namespace tiles=multitap::lossless;
-  std::atomic<bool> stop=false;uint32_t waited=0;
+  std::atomic<bool> stop=false;uint32_t waited=0;host::LayoutKeep none;
   const auto fresh=[]{return host::bindOwnedTrackSources(command(),display(),observed());};
   const auto now=[](FollowFixture& f){return [&f]{return f.now();};};const auto mode=[](FollowFixture& f){return [&f](const std::wstring& name){return f.mode(name);};};
   // Nothing moved: one look, no wait.
-  {FollowFixture fixture;auto plan=fresh();require(host::settleTrackSources(plan,now(fixture),mode(fixture),stop,&waited).empty()&&waited==0,"Outputs that did not move were waited for");}
+  {FollowFixture fixture;auto plan=fresh();host::LayoutKeep::Look look(none,host::LayoutPlace::start,{});require(host::settleTrackSources(plan,now(fixture),mode(fixture),stop,look,&waited).empty()&&waited==0,"Outputs that did not move were waited for");}
   // Both outputs were laid out elsewhere with their sizes, and one of them once more while it was waited for.
   const auto usual=fresh();const auto shifted=[&](size_t n,LONG dx,LONG dy){auto r=usual.outputs[n].capture.bounds;OffsetRect(&r,dx,dy);return r;};
   {FollowFixture fixture;auto plan=fresh();fixture.move(1,shifted(0,-200,50));fixture.move(2,shifted(1,-200,0));
    std::thread again([&]{std::this_thread::sleep_for(std::chrono::milliseconds(40));fixture.move(1,shifted(0,-200,0));});
-   const auto moved=host::settleTrackSources(plan,now(fixture),mode(fixture),stop,&waited);again.join();
+   host::LayoutKeep::Look look(none,host::LayoutPlace::start,{});const auto moved=host::settleTrackSources(plan,now(fixture),mode(fixture),stop,look,&waited);again.join();
    require(moved.size()==2&&moved[0].first==plan.outputs[0].media.id&&host::sameRect(moved[0].second,shifted(0,-200,0))&&host::sameRect(moved[1].second,shifted(1,-200,0)),"The outputs were not read where they settled");
    for(size_t n=0;n<2;++n)require(host::sameRect(plan.outputs[n].capture.bounds,moved[n].second)&&host::sameRect(plan.outputs[n].capture.monitors.front().bounds,moved[n].second)&&plan.outputs[n].media.sourceWidth==usual.outputs[n].media.sourceWidth&&plan.outputs[n].media.width==usual.outputs[n].media.width,"A settled output was not captured where it is, or its announced track changed");
    require(waited>=100&&waited<4000,"The wait for the outputs was not reported");
@@ -680,7 +690,7 @@ void settlesOutputs(){
    std::lock_guard lock(fixture.mutex);require(fixture.made.size()==2&&host::sameRect(std::get<1>(fixture.made[0]),moved[0].second)&&host::sameRect(std::get<1>(fixture.made[1]),moved[1].second),"A settled stream captured the old places");}
   // One output settled at another size: scaled into its announced picture, without tiles; the other keeps them.
   {FollowFixture fixture;auto plan=fresh();auto smaller=usual.outputs[1].capture.bounds;smaller.right=smaller.left+800;smaller.bottom=smaller.top+450;fixture.move(2,smaller);
-   const auto moved=host::settleTrackSources(plan,now(fixture),mode(fixture),stop,&waited);require(moved.size()==1&&moved[0].first==plan.outputs[1].media.id&&host::sameRect(moved[0].second,smaller),"An output of another size was not taken");
+   host::LayoutKeep::Look look(none,host::LayoutPlace::start,{});const auto moved=host::settleTrackSources(plan,now(fixture),mode(fixture),stop,look,&waited);require(moved.size()==1&&moved[0].first==plan.outputs[1].media.id&&host::sameRect(moved[0].second,smaller),"An output of another size was not taken");
    uint64_t clock=0;host::TrackSourcePipeline source(plan,false,[&]{return clock;},now(fixture),[&](const auto& output){return std::make_unique<Still>(output,fixture);},mode(fixture));
    std::array<unsigned,2> made{},video{};
    for(unsigned n=0;n<240;++n){source.lossless(true);clock+=33333;for(auto& bytes:source.step()){wire::Packet packet;require(wire::parse(bytes.data(),bytes.size(),packet),"A settled stream emitted an invalid packet");(tiles::isTilePayload(packet.payload,packet.size)?made:video)[packet.track]++;}}
@@ -688,10 +698,158 @@ void settlesOutputs(){
   // An output that is gone ends the stream with what the first look found, once the time is over; a stop ends the wait at once.
   {FollowFixture fixture;auto plan=fresh();std::string first;{std::lock_guard lock(fixture.mutex);fixture.monitors.erase(fixture.monitors.begin()+2);}
    try{host::validateCaptureSelection(plan.outputs[1].capture,fixture.now());}catch(const std::exception& error){first=error.what();}
-   const auto ends=[&](std::chrono::milliseconds limit){const auto began=host::Clock::now();std::string said;try{host::settleTrackSources(plan,now(fixture),mode(fixture),stop,nullptr,limit);}catch(const std::exception& error){said=error.what();}
+   const auto ends=[&](std::chrono::milliseconds limit){const auto began=host::Clock::now();std::string said;host::LayoutKeep::Look look(none,host::LayoutPlace::start,{});try{host::settleTrackSources(plan,now(fixture),mode(fixture),stop,look,nullptr,limit);}catch(const std::exception& error){said=error.what();}
      require(!first.empty()&&said==first,"A missing output did not end the start with the first finding");return host::Clock::now()-began;};
    const auto took=ends(std::chrono::milliseconds(400));require(took>=std::chrono::milliseconds(250)&&took<std::chrono::seconds(3),"The wait for a missing output did not keep its time");
    stop=true;require(ends(std::chrono::seconds(30))<std::chrono::seconds(3),"A stop did not end the wait for the outputs");stop=false;}
+}
+// layout-keep-v1 (layout_keep.hpp) on independent outputs: Windows lays its displays out again under the stream. Its own layout is put
+// back, both outputs get a new capture, an IDR and their tiles again; a start puts it back before its first capture; under a
+// consent prompt it is put back once the desktop returned. Substituted monitors: no Windows display is read or changed.
+void keepsTheLayout(){
+  namespace tiles=multitap::lossless;
+  const auto plan=host::bindOwnedTrackSources(command(),display(),observed());
+  struct Keeper{
+    FollowFixture& fixture;const host::CaptureMonitor pc=fixture.now().front();std::vector<host::CaptureMonitor> layout=outputs(fixture.now());std::vector<uint32_t> records;unsigned asks=0,fails=0;
+    host::LayoutKeep keep{[this](const std::function<bool()>&){++asks;if(fails){--fails;return host::LayoutKept::failed;}std::lock_guard lock(fixture.mutex);fixture.monitors=layout;return host::LayoutKept::again;},[this](uint32_t value){records.push_back(value);}};
+    // While a stream runs its outputs are the only displays that are on; the fixture's first one is the PC's own.
+    explicit Keeper(FollowFixture& value):fixture(value){std::lock_guard lock(fixture.mutex);fixture.monitors=layout;}
+    static std::vector<host::CaptureMonitor> outputs(std::vector<host::CaptureMonitor> all){all.erase(all.begin());return all;}
+    // Windows switched both outputs off: only the PC's own display is left. Or it came on beside them.
+    void away(){std::lock_guard lock(fixture.mutex);fixture.monitors={pc};}
+    void comes(){std::lock_guard lock(fixture.mutex);fixture.monitors.push_back(pc);}
+  };
+  struct Seen{std::array<unsigned,2> adds{},drops{},keys{},video{};};
+  const auto read=[](std::vector<std::vector<uint8_t>> packets,Seen& seen){for(auto& bytes:packets){wire::Packet packet;require(wire::parse(bytes.data(),bytes.size(),packet),"A kept stream emitted an invalid packet");
+    if(tiles::isTilePayload(packet.payload,packet.size)){seen.drops[packet.track]+=tiles::read16(packet.payload+20);seen.adds[packet.track]+=tiles::read16(packet.payload+22);}else{++seen.video[packet.track];if(packet.flags&1)++seen.keys[packet.track];}}};
+  const auto count=[&](unsigned id){return unsigned(tiles::tileColumns(plan.outputs[id].media.width)*tiles::tileRows(plan.outputs[id].media.height));};
+  // A running stream. The first ask fails, the second one brings the layout back.
+  {FollowFixture fixture;Keeper keeper{fixture};uint64_t now=0;
+   host::TrackSourcePipeline source(plan,false,[&]{return now;},[&]{return fixture.now();},[&](const auto& output){return std::make_unique<Still>(output,fixture);},[&](const std::wstring& name){return fixture.mode(name);});
+   source.keepLayout(keeper.keep);
+   const auto run=[&](unsigned steps,Seen& seen,const std::function<bool()>& enough={}){for(unsigned n=0;n<steps&&(!enough||!enough());++n){source.lossless(true);now+=33333;read(source.step(),seen);}};
+   const auto made=[&]{std::lock_guard lock(fixture.mutex);return fixture.made.size();};
+   Seen first;run(240,first,[&]{return first.adds[0]>=count(0)&&first.adds[1]>=count(1);});require(first.adds[0]>=count(0)&&first.adds[1]>=count(1),"Fixture: the outputs did not reach lossless tiles");
+   keeper.fails=1;keeper.away();
+   Seen after;const auto until=host::Clock::now()+std::chrono::seconds(10);
+   while(made()<4&&host::Clock::now()<until){run(1,after);if(made()<4)std::this_thread::sleep_for(std::chrono::milliseconds(20));}
+   require(made()==4&&keeper.asks==2,"A stream whose displays Windows laid out again did not get its layout and its captures back");
+   {std::lock_guard lock(fixture.mutex);for(unsigned id=0;id<2;++id)require(std::get<0>(fixture.made[2+id])==id&&host::sameRect(std::get<1>(fixture.made[2+id]),plan.outputs[id].capture.bounds),"A capture was made again somewhere else");}
+   require(keeper.records.size()==1&&(keeper.records[0]&0xffff)==(host::layoutKeepRecord(host::LayoutKept::again,host::LayoutPlace::running,2,std::chrono::milliseconds(0))),"The put-back of a running stream was not written");
+   run(240,after,[&]{return after.adds[0]>=count(0)&&after.adds[1]>=count(1);});
+   for(unsigned id=0;id<2;++id)require(after.keys[id]==1&&after.drops[id]>=count(id)&&after.adds[id]>=count(id),"After the put-back an output did not go on with one IDR, its tiles dropped and made again");
+   // A game's mode (smaller, so the other output stays where it is) and back: no tiles meanwhile, and tiles again afterwards;
+   // the layout is not asked for.
+   const RECT game{-1600,300,-1088,588};fixture.move(0,game);
+   Seen scaled;while(made()<5&&host::Clock::now()<until+std::chrono::seconds(10)){run(1,scaled);std::this_thread::sleep_for(std::chrono::milliseconds(20));}
+   require(made()==5,"Fixture: the game's mode was not followed");scaled={};run(60,scaled);require(!scaled.adds[0]&&scaled.video[0],"An output at a game's size made tiles");
+   fixture.move(0,plan.outputs[0].capture.bounds);
+   Seen back;while(made()<6&&host::Clock::now()<until+std::chrono::seconds(20)){run(1,back);std::this_thread::sleep_for(std::chrono::milliseconds(20));}
+   run(240,back,[&]{return back.adds[0]>=count(0);});require(made()==6&&back.adds[0]>=count(0)&&keeper.asks==2,"An output back at its announced size made no tiles, or its layout was asked for");}
+  // The PC's display comes on beside the outputs: it goes off again, and neither output gets a new capture, an IDR or its tiles again.
+  // The second time Windows keeps it on: it is left on and not asked for again.
+  {FollowFixture fixture;Keeper keeper{fixture};uint64_t now=0;
+   host::TrackSourcePipeline source(plan,false,[&]{return now;},[&]{return fixture.now();},[&](const auto& output){return std::make_unique<Still>(output,fixture);},[&](const std::wstring& name){return fixture.mode(name);});
+   source.keepLayout(keeper.keep);
+   const auto run=[&](unsigned steps,Seen& seen,const std::function<bool()>& enough={}){for(unsigned n=0;n<steps&&(!enough||!enough());++n){source.lossless(true);now+=33333;read(source.step(),seen);}};
+   const auto made=[&]{std::lock_guard lock(fixture.mutex);return fixture.made.size();};
+   Seen first;run(240,first,[&]{return first.adds[0]>=count(0)&&first.adds[1]>=count(1);});require(first.adds[0]>=count(0)&&first.adds[1]>=count(1)&&!keeper.asks,"Fixture: the outputs did not reach lossless tiles");
+   const auto until=host::Clock::now()+std::chrono::seconds(20);Seen after;
+   const auto asked=[&](unsigned times){keeper.comes();while(keeper.asks<times&&host::Clock::now()<until){run(1,after);std::this_thread::sleep_for(std::chrono::milliseconds(20));}for(unsigned n=0;n<20;++n){run(1,after);std::this_thread::sleep_for(std::chrono::milliseconds(20));}};
+   asked(1);require(keeper.asks==1&&fixture.now().size()==2&&made()==2&&!after.keys[0]&&!after.keys[1]&&!after.drops[0]&&!after.drops[1],"A display beside the outputs did not go off, or the outputs were captured again for it");
+   require(keeper.records.size()==1&&(keeper.records[0]>>4&0xf)==(uint32_t(host::LayoutPlace::running)|8)&&host::layoutKeepRecordOk(keeper.records[0]),"The display beside was not written as one");
+   keeper.fails=1;asked(2);require(keeper.asks==2&&fixture.now().size()==3&&made()==2&&!after.keys[0]&&!after.keys[1]&&keeper.records.size()==2&&!host::layoutKeepRecordOk(keeper.records[1]),"A display that Windows keeps on was asked for again, or held the stream");}
+  // A start (settleTrackSources): the layout is put back before the first capture, and nothing moved.
+  {FollowFixture fixture;Keeper keeper{fixture};auto begun=plan;std::atomic<bool> stop=false;uint32_t waited=0;keeper.away();
+   {host::LayoutKeep::Look look(keeper.keep,host::LayoutPlace::start,{});const auto moved=host::settleTrackSources(begun,[&]{return fixture.now();},[&](const std::wstring& name){return fixture.mode(name);},stop,look,&waited);
+    require(moved.empty()&&keeper.asks==1&&waited,"A start did not get its layout back");}
+   require(keeper.records.size()==1&&(keeper.records[0]>>4&0xf)==uint32_t(host::LayoutPlace::start),"The put-back of a start was not written");}
+  // Under a consent prompt nothing can be put back; once the desktop returned it is, before the captures are made again.
+  {FollowFixture fixture;Keeper keeper{fixture};uint64_t now=0;std::atomic<bool> available=true;
+   host::TrackSourcePipeline source(plan,false,[&]{return now;},[&]{return fixture.now();},[&](const auto& output){return std::make_unique<Still>(output,fixture);},[&](const std::wstring& name){return fixture.mode(name);});
+   source.secureDesktop(host::TrackDesktop{[&]{return available.load();},[]{return true;}});source.keepLayout(keeper.keep);
+   Seen seen;const auto step=[&]{now+=33333;read(source.step(),seen);};
+   step();available=false;keeper.away();const auto until=host::Clock::now()+std::chrono::seconds(10);
+   while(!source.secureActive()&&host::Clock::now()<until){step();std::this_thread::sleep_for(std::chrono::milliseconds(20));}
+   require(source.secureActive()&&!keeper.asks,"The consent prompt did not show, or the layout was asked for under it");
+   available=true;while(source.secureActive()&&host::Clock::now()<until){step();std::this_thread::sleep_for(std::chrono::milliseconds(20));}
+   require(!source.secureActive()&&keeper.asks==1&&keeper.records.size()==1&&(keeper.records[0]>>4&0xf)==uint32_t(host::LayoutPlace::resumed),"The desktop returned and the layout was not put back once");
+   {std::lock_guard lock(fixture.mutex);require(fixture.made.size()==4,"The captures after the prompt were not made once each");}}
+}
+// A graphics driver reset under independent outputs (media.hpp withCaptureDevice). The captures and the GPU encoders are on a card,
+// here a number: a reset counts it up, and what was made before is gone. The stream goes on on the new device, and each encoder is
+// opened anew on its output's own thread. The CPU encoder stands behind the GPU interface: no device, driver or display is touched.
+struct Card {
+  FollowFixture outputs;std::atomic<uint32_t> device{1};
+  std::atomic<bool> resetInTiles{false};  // the next read of an output's tiles finds the driver reset
+  std::atomic<bool> prompt{false};        // a consent prompt shows: no capture, as Capture says it
+  std::atomic<int> starting{0};           // this many captures more find no card (its driver still starts)
+  std::mutex mutex;std::vector<std::tuple<size_t,uint64_t,std::thread::id>> opened;std::vector<std::pair<uint32_t,uint32_t>> records;
+};
+struct OnCard final:host::TrackCapture {
+  struct Tiles final:host::ComposedFrame {
+    OnCard& owner;host::ComposedFrame* picture=nullptr;
+    explicit Tiles(OnCard& value):owner(value){}
+    std::optional<std::vector<host::capture::PixelRect>> dirty()override{return picture->dirty();}
+    void visit(std::span<const host::capture::PixelRect> rects,const host::capture::ComposedVisitor& visitor)override{if(owner.card.resetInTiles.exchange(false))++owner.card.device;owner.there();picture->visit(rects,visitor);}
+  };
+  Card& card;Still still;const uint32_t device;Tiles tiles{*this};
+  OnCard(const host::OwnedTrackSource& source,Card& value):card(value),still(source,value.outputs),device(value.starting.fetch_sub(1)>0?0u:value.device.load()){}
+  void there(){if(deviceLost())throw std::runtime_error("Windows capture failed (0x887a0007)");}  // as Capture says it
+  uint32_t deviceLost()override{return device&&device!=card.device?0x887a0007u:0u;}
+  std::optional<uint64_t> adapterLuid()override{return device?std::optional<uint64_t>(100+device):std::nullopt;}
+  host::TrackCapturedFrame frame()override{if(card.prompt)throw std::runtime_error(host::secureDesktopUnavailable);there();const auto seen=still.frame();tiles.picture=still.composed();return seen;}
+  host::ComposedFrame* composed()override{return tiles.picture?&tiles:nullptr;}
+};
+struct CardEncoder final:host::EncoderImplementation {
+  host::Encoder cpu;Card& card;const uint32_t device;
+  CardEncoder(const wire::Track& track,int rate,Card& value):cpu(int(track.width),int(track.height),30,rate),card(value),device(value.device){}
+  void encode(const uint8_t* nv12,uint64_t pts,std::vector<host::Frame>& frames)override{if(device!=card.device)throw host::gpu::Failure(host::encoderGpuDeviceLost,"The card is gone");cpu.encode(nv12,pts,[&](host::Frame frame){frames.push_back(std::move(frame));});}
+  void finish(std::vector<host::Frame>& frames)override{cpu.finish([&](host::Frame frame){frames.push_back(std::move(frame));});}
+  bool setBitrate(int rate)override{return cpu.setBitrate(rate);}
+  int reportedBitrate()const override{return cpu.reportedBitrate();}
+  host::EncoderTuning reportedTuning()const override{return cpu.reportedTuning();}
+  void requestKeyFrame()override{cpu.requestKeyFrame();}
+  host::EncoderHardwareInfo hardwareInfo()const override{host::EncoderHardwareInfo info;info.initialized=info.hardwareVerified=true;info.vendorId=0x10de;info.adapterLuid=100+device;return info;}
+};
+void survivesADriverReset(){
+  namespace tiles=multitap::lossless;
+  const auto plan=host::bindOwnedTrackSources(command(),display(),observed());Card card;uint64_t now=0;
+  host::TrackSourcePipeline source(plan,false,[&]{return now;},[&]{return card.outputs.now();},[&](const auto& output){return std::make_unique<OnCard>(output,card);},[&](const std::wstring& name){return card.outputs.mode(name);},
+    [&](uint32_t stage,uint32_t error){std::lock_guard lock(card.mutex);card.records.emplace_back(stage,error);});
+  source.secureDesktop(host::TrackDesktop{[&]{return !card.prompt;},[]{return true;}});
+  for(size_t n=0;n<2;++n){const auto track=plan.outputs[n].media;
+    host::EncoderGpuTestAccess::install(host::TrackSourceTestAccess::encoder(source,n),std::make_unique<CardEncoder>(track,plan.outputs[n].bitrate,card),[&card,track,n](int rate,std::optional<uint64_t> adapter,ID3D11Device*){
+      std::lock_guard lock(card.mutex);card.opened.emplace_back(n,adapter.value_or(0),std::this_thread::get_id());return std::make_unique<CardEncoder>(track,rate,card);});}
+  struct Seen{std::array<unsigned,2> adds{},drops{},keys{},video{};};
+  const auto count=[&](unsigned id){return unsigned(tiles::tileColumns(plan.outputs[id].media.width)*tiles::tileRows(plan.outputs[id].media.height));};
+  const auto step=[&](Seen& seen){source.lossless(true);now+=33333;std::vector<std::vector<uint8_t>> packets;
+    try{packets=source.step();}catch(const std::exception&){require(false,"A driver reset ended the stream");}
+    for(auto& bytes:packets){wire::Packet packet;require(wire::parse(bytes.data(),bytes.size(),packet),"A stream after a driver reset emitted an invalid packet");
+      if(tiles::isTilePayload(packet.payload,packet.size)){seen.drops[packet.track]+=tiles::read16(packet.payload+20);seen.adds[packet.track]+=tiles::read16(packet.payload+22);}else{++seen.video[packet.track];if(packet.flags&1)++seen.keys[packet.track];}}};
+  const auto settle=[&](Seen& seen){for(unsigned n=0;n<240&&(seen.adds[0]<count(0)||seen.adds[1]<count(1));++n)step(seen);return seen.adds[0]>=count(0)&&seen.adds[1]>=count(1);};
+  const auto made=[&]{std::lock_guard lock(card.outputs.mutex);return card.outputs.made.size();};
+  const auto until=[&](Seen& seen,const std::function<bool()>& done){const auto end=host::Clock::now()+std::chrono::seconds(10);while(!done()&&host::Clock::now()<end){step(seen);if(!done())std::this_thread::sleep_for(std::chrono::milliseconds(20));}return done();};
+  // Every output is on the card as it is now, its encoder opened on its own thread, and `losses` device losses are written.
+  const auto onTheCard=[&](size_t opened,size_t losses){
+    std::lock_guard lock(card.mutex);bool ok=card.opened.size()==opened&&card.records.size()==losses;
+    for(size_t n=0;n<2;++n)ok&=host::TrackSourceTestAccess::encoder(source,n).backend()==host::EncoderBackend::nvenc;
+    for(const auto& record:card.records)ok&=record==std::pair<uint32_t,uint32_t>{host::captureDeviceLostStage,0x887a0007u};
+    for(size_t n=opened-2;ok&&n<opened;++n){const auto& [output,adapter,thread]=card.opened[n];ok=output==n%2&&adapter==100+card.device&&(output?thread==std::get<2>(card.outputs.made[1]):thread==std::this_thread::get_id());}
+    return ok;};
+  Seen first;require(settle(first)&&made()==2&&card.opened.empty(),"Fixture: the outputs did not reach lossless tiles on the card");
+  // The driver is reset while an output's tiles are read: the frame before it was good.
+  card.resetInTiles=true;Seen after;
+  require(until(after,[&]{return made()==4;})&&onTheCard(2,2),"After a driver reset the outputs are not on the new device, each with its encoder");
+  require(settle(after)&&after.keys[0]==1&&after.keys[1]>=1&&after.keys[1]<=2&&after.drops[0]>=count(0)&&after.drops[1]>=count(1),"After a driver reset an output did not go on with an IDR, its tiles dropped and made again");
+  // Noticed by the next frames, and the card is not back at once: a capture without it is not kept.
+  card.starting=3;++card.device;Seen again;
+  require(until(again,[&]{std::lock_guard lock(card.mutex);return card.opened.size()==4;})&&made()==4+3+2&&onTheCard(4,4),"A card whose driver still started was given up, or an output did not return to it");
+  require(settle(again)&&again.video[0]&&again.video[1],"The stream did not go on after the card was back");
+  // Under a consent prompt: the stills go on without the card, and the captures after it are on the new device.
+  card.prompt=true;Seen under;require(until(under,[&]{return source.secureActive();}),"Fixture: the consent prompt did not show");
+  ++card.device;step(under);step(under);card.prompt=false;
+  require(until(under,[&]{return !source.secureActive();})&&onTheCard(6,6),"A driver reset under a consent prompt left an encoder off the card");
 }
 // Informational: two 1920x1080 outputs with a full-frame moving texture through
 // the real encoders (x264 here, no GPU), stepped back to back. Public API only.
@@ -735,10 +893,10 @@ void exportPhases(const std::filesystem::path& directory,const std::array<Phase,
 int wmain(int argc,wchar_t** argv){
   try{host::Runtime runtime;
     if(argc==2&&std::wstring(argv[1])==L"--benchmark"){benchmark();return 0;}
-    if(argc==2&&std::wstring(argv[1])==L"--follow-only"){followsOutputs();settlesOutputs();std::cout<<"{\"kind\":\"track-follow\",\"checks\":"<<checks<<"}\n";return 0;}
+    if(argc==2&&std::wstring(argv[1])==L"--follow-only"){followsOutputs();settlesOutputs();keepsTheLayout();survivesADriverReset();std::cout<<"{\"kind\":\"track-follow\",\"checks\":"<<checks<<"}\n";return 0;}
     // The tunnel alone (loopback WinHTTP against the fake broker): no encoder, decoder or capture.
     if(argc==2&&std::wstring(argv[1])==L"--tunnel-only"){tunnelContracts();liveTunnelResume();return 0;}
-    contracts();relativeInput();tunnelContracts();liveTunnelResume();opusAndKeyFrames();retrySecondaryCapture();concurrentOutputs();cursorShownSize();cursorRecords();followsOutputs();settlesOutputs();restartsTiles();const std::array<Phase,2> phases{pipeline(1),pipeline(2)};
+    contracts();relativeInput();tunnelContracts();liveTunnelResume();opusAndKeyFrames();retrySecondaryCapture();concurrentOutputs();cursorShownSize();cursorRecords();followsOutputs();settlesOutputs();keepsTheLayout();survivesADriverReset();restartsTiles();const std::array<Phase,2> phases{pipeline(1),pipeline(2)};
     if(argc==3&&std::wstring(argv[1])==L"--fixture-output")exportPhases(argv[2],phases);else if(argc==3&&std::wstring(argv[1])==L"--broker")liveRejectedTunnel(argv[2]);else require(argc==1,"Unknown source QA arguments");
     std::cout<<"{\"checks\":"<<checks<<",\"actualSourceEncoders\":4,\"actualClientDecoders\":4,\"gpuPathIdenticalPixels\":true,\"nativeSourcePackets\":32,\"sourceCapture\":\"synthetic owned-output fixture\",\"inputInjection\":\"recorded callback only\",\"actualWindowsCapture\":false,\"actualPhysicalPresentation\":false,\"windowsDisplayChanges\":0}\n";return 0;
   }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}

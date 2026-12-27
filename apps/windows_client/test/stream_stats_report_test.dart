@@ -124,6 +124,32 @@ void main() {
     expect(window.take(31000000), isNull);
   });
 
+  test('A window tells the ceiling an automatic rate had; a fixed rate has none', () {
+    for (final automatic in [true, false]) {
+      final window = StreamStatsWindow(firstPeriod: const Duration(seconds: 2));
+      window.add(
+        sample(
+          30,
+          host: HostStreamTelemetry.parse({
+            'capturedFps': 30,
+            'encodedFps': 30,
+            'bitrateKbps': 5100,
+            'bitrateTarget': automatic ? 5200000 : 8000000,
+            'bitrateMode': automatic ? 'auto' : 'fixed',
+            if (automatic) 'bitrateMax': 8000000,
+          }),
+        ),
+        0,
+      );
+      final report = window.take(2000000)!;
+      expect(
+        (report['auto'], report['targetKbps'], report['ceilingKbps']),
+        automatic ? (true, 5200, 8000) : (false, 8000, null),
+      );
+      expect(report.keys.every(streamStatsFields.contains), isTrue);
+    }
+  });
+
   test('A window reports texture pacing and how the client renders', () {
     final window = StreamStatsWindow(firstPeriod: const Duration(seconds: 10));
     StreamStatsSample paced(

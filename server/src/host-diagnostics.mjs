@@ -36,7 +36,10 @@ export const displayStartFields = ['displaySdkMs', 'displaySettleMs', 'displayRo
 const logNumbers = new Set(['action', 'stage', 'runSeconds', 'monitors', 'width', 'height', 'error', 'expected', 'missing', 'missingOwned', 'fallback', 'stale', 'dropped', 'format', 'items', 'kib', 'cause', 'win32',
   'admitMs', 'workerMs', 'displayMs', ...displayStartFields, 'mediaMs', 'frameMs', ...mediaStartFields, 'uptimeMs', ...bootStageFields,
   // windows-stop-v1: hostAction 286 (apps/windows_host/src/windows_stop_record.hpp), the graphics card at the start after a stop.
-  'graphicsVendor', 'graphicsDevice', 'graphicsDriver']);
+  'graphicsVendor', 'graphicsDevice', 'graphicsDriver',
+  // live-report-v1: hostAction 303 (apps/windows_host/src/live_report.hpp), when Windows wrote a report about itself (UTC,
+  // seconds) and how long before the row that was.
+  'reportUtc', 'reportAgeSeconds']);
 const logBooleans = new Set(['ok', 'installed', 'started', 'active', 'owned', 'pending', 'recovery', 'reboot', 'remote', 'running', 'registered', 'online', 'changed', 'restartAttempted', 'consoleExpected', 'consoleActive', 'remapped']);
 const time = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 // Optional native profile-recovery explanation. Fixed

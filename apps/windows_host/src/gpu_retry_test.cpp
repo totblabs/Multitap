@@ -20,7 +20,7 @@ struct EncoderGpuTestAccess {
   static void install(Encoder& encoder, std::unique_ptr<EncoderImplementation> implementation) {
     encoder.impl_ = std::move(implementation); encoder.backend_ = EncoderBackend::nvenc; encoder.gpuFallback_ = encoderGpuNone;
   }
-  static void retry(Encoder& encoder, std::function<std::unique_ptr<EncoderImplementation>(int)> reopen, std::function<uint64_t()> clock) {
+  static void retry(Encoder& encoder, Encoder::GpuReopen reopen, std::function<uint64_t()> clock) {
     encoder.gpuReopen_ = std::move(reopen); encoder.gpuRetryClock_ = std::move(clock);
   }
 };
@@ -63,11 +63,12 @@ struct Stream {
   Encoder encoder{width, height, fps, bitrate, {}, EncoderBackend::x264};
   multitap::RemoteDecoder decoder;
   uint64_t now = 100 * second; int frame = 0; int opens = 0;
+  std::optional<uint64_t> adapter; ID3D11Device* device = nullptr;  // where the last open was asked for
   std::vector<uint64_t> encoded, decoded, keys; std::vector<Record> records;
   explicit Stream(std::unique_ptr<EncoderImplementation> first, std::function<std::unique_ptr<EncoderImplementation>(int)> reopen) {
     check(decoder.Initialize(width, height), "Initialize actual client software decoder");
     EncoderGpuTestAccess::install(encoder, std::move(first));
-    if (reopen) EncoderGpuTestAccess::retry(encoder, [this, reopen = std::move(reopen)](int rate) { ++opens; return reopen(rate); }, [this] { return now; });
+    if (reopen) EncoderGpuTestAccess::retry(encoder, [this, reopen = std::move(reopen)](int rate, std::optional<uint64_t> on, ID3D11Device* with) { ++opens; adapter = on; device = with; return reopen(rate); }, [this] { return now; });
     else EncoderGpuTestAccess::retry(encoder, {}, [this] { return now; });
     encoder.setGpuRetryObserver([this](uint32_t kind, uint32_t attempt, uint32_t code) { records.emplace_back(kind, attempt, code); });
   }
@@ -245,6 +246,72 @@ void bitrateMovesWhileOpening() {
   stream.finish();
 }
 
+// The graphics driver was reset under the stream, and the capture is on a new device: the encoder is on it with the next picture.
+void followsTheNewDevice() {
+  ID3D11Device* const renewed = reinterpret_cast<ID3D11Device*>(0x1000);  // only handed on by the injected factory
+  // The capture noticed first: the GPU encoder has not failed yet, but its device is gone.
+  {
+    Stream stream(std::make_unique<InjectedGpu>(bitrate), [](int rate) { return std::make_unique<InjectedGpu>(rate); });
+    stream.steps(3); require(stream.encoder.setBitrate(2500000), "Fixture: the target did not move");
+    stream.encoder.renewDevice(9, renewed);
+    require(stream.opens == 1 && stream.adapter == 9u && stream.device == renewed, "The GPU encoder was not opened on the capture's new device");
+    stream.step();
+    const auto state = stream.encoder.hardwareInfo();
+    require(stream.encoder.backend() == EncoderBackend::nvenc && state.gpuFallbackCode == encoderGpuNone && state.gpuFailure == EncoderGpuFailure{} && stream.encoder.reportedBitrate() == 2500000, "The stream is not on the GPU encoder at its target again");
+    require(stream.keys == (std::vector<uint64_t>{0, 3 * second / fps}), "The first picture after a driver reset was not the one IDR");
+    require(stream.records == (std::vector<Record>{{gpuRetryStarted, 1, encoderGpuDeviceLost}, {gpuRetryReturned, 1, encoderGpuNone}}), "The way back after a driver reset was not recorded");
+    stream.steps(10); stream.finish();
+  }
+  // The encoder failed first and the CPU took over: by itself it stays there, with the new device it goes back.
+  {
+    Stream stream(std::make_unique<InjectedGpu>(bitrate, 2, encoderGpuDeviceLost), [](int rate) { return std::make_unique<InjectedGpu>(rate); });
+    stream.steps(4); stream.now += 1000 * second; stream.steps(3);
+    require(stream.encoder.backend() == EncoderBackend::x264 && !stream.opens && stream.keys.size() == 2, "Fixture: not on the CPU after the lost device");
+    stream.encoder.renewDevice(9, nullptr); stream.step();
+    require(stream.opens == 1 && stream.encoder.backend() == EncoderBackend::nvenc && stream.keys.size() == 3 && stream.keys.back() == stream.encoded.back(), "The CPU encoder did not hand over to the GPU's on the new device");
+    stream.steps(3); stream.finish();
+  }
+  // The card does not take it: the CPU encoder goes on as it was. The next reset asks again.
+  {
+    bool there = false;
+    Stream stream(std::make_unique<InjectedGpu>(bitrate, 1, encoderGpuDeviceLost), [&there](int rate) -> std::unique_ptr<EncoderImplementation> { if (!there) throw gpu::Failure(encoderGpuDeviceLost, "injected admission fence"); return std::make_unique<InjectedGpu>(rate); });
+    stream.steps(3); const auto keys = stream.keys;
+    stream.encoder.renewDevice(9, renewed); stream.steps(3);
+    require(stream.opens == 1 && stream.encoder.backend() == EncoderBackend::x264 && stream.keys == keys, "A refused GPU encoder changed the stream");
+    require(stream.records == (std::vector<Record>{{gpuRetryStarted, 1, encoderGpuDeviceLost}, {gpuRetryOpenFailed, 1, encoderGpuDeviceLost}, {gpuRetryEnded, 1, encoderGpuDeviceLost}}), "A refused GPU encoder was not recorded");
+    there = true; stream.encoder.renewDevice(10, renewed); stream.step();
+    require(stream.opens == 2 && stream.adapter == 10u && stream.encoder.backend() == EncoderBackend::nvenc && stream.keys.size() == keys.size() + 1, "A second driver reset did not bring the GPU encoder back");
+    stream.finish();
+  }
+  // A driver that still starts: the later attempt opens on the adapter the capture is on now, with a device of its own.
+  {
+    int call = 0;
+    Stream stream(std::make_unique<InjectedGpu>(bitrate), [&call](int rate) -> std::unique_ptr<EncoderImplementation> { if (!call++) throw gpu::Failure(encoderGpuInitializationFailed, "injected busy open"); return std::make_unique<InjectedGpu>(rate); });
+    stream.steps(2); stream.encoder.renewDevice(9, renewed); stream.steps(3);
+    require(stream.opens == 1 && stream.encoder.backend() == EncoderBackend::x264 && stream.records.size() == 2, "A busy driver was not left to a later attempt");
+    stream.now += 60 * second;
+    require(stream.until([&] { return stream.encoder.backend() == EncoderBackend::nvenc; }) && stream.opens == 2 && stream.adapter == 9u && !stream.device, "The later attempt was not made on the capture's new adapter");
+    stream.finish();
+  }
+  // An attempt under way was made for the old device: it is waited for, dropped and made again.
+  {
+    int call = 0;
+    Stream stream(std::make_unique<InjectedGpu>(bitrate, 1), [&call](int rate) { if (!call++) Sleep(50); return std::make_unique<InjectedGpu>(rate); });
+    stream.steps(3); stream.now += 30 * second; stream.step();
+    require(stream.records.size() == 1 && stream.encoder.backend() == EncoderBackend::x264, "Fixture: the attempt did not begin");
+    stream.encoder.renewDevice(9, renewed); stream.step();
+    require(call == 2 && stream.adapter == 9u && stream.device == renewed && stream.encoder.backend() == EncoderBackend::nvenc && stream.records.back() == Record{gpuRetryReturned, 2, encoderGpuNone}, "The attempt of the old device was kept");
+    stream.finish();
+  }
+  // An encoder that never ran on a GPU has nothing to renew.
+  {
+    Stream stream(std::make_unique<InjectedGpu>(bitrate, 0), {});
+    stream.steps(3); const auto keys = stream.keys; stream.encoder.renewDevice(9, renewed); stream.steps(3);
+    require(stream.records.empty() && stream.keys == keys && stream.encoder.backend() == EncoderBackend::x264, "A CPU encoder was touched by a driver reset");
+    stream.finish();
+  }
+}
+
 // An Encoder that ends while its attempt is still opening joins it.
 void endsWhileOpening() {
   std::atomic<bool> returned{false};
@@ -261,7 +328,7 @@ void endsWhileOpening() {
 }
 int main() {
   const struct { const char* name; void (*run)(); } cases[] = {{"policy", policy}, {"timeout-then-back", timeoutThenBack}, {"failed-attempts-keep-cpu", failedAttemptsKeepCpu},
-    {"attempts-are-bounded", attemptsAreBounded}, {"lasting-failures-stay", lastingFailuresStay}, {"bitrate-moves-while-opening", bitrateMovesWhileOpening}, {"ends-while-opening", endsWhileOpening}};
+    {"attempts-are-bounded", attemptsAreBounded}, {"lasting-failures-stay", lastingFailuresStay}, {"bitrate-moves-while-opening", bitrateMovesWhileOpening}, {"follows-the-new-device", followsTheNewDevice}, {"ends-while-opening", endsWhileOpening}};
   unsigned passed = 0, failed = 0;
   try {
     host::Runtime runtime;

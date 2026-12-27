@@ -611,6 +611,7 @@ class DriveFilesTest {
         assertEquals("drive_read_only", code { files.create("b.txt", dir = false, truncate = false) })
         assertEquals("drive_read_only", code { files.rename("a.txt", "b.txt", replace = true) })
         assertEquals("drive_read_only", code { files.delete("a.txt") })
+        assertEquals("drive_read_only", code { files.deletable("a.txt") })
         assertEquals("drive_read_only", code { files.setSize("a.txt", 0) })
         assertEquals("drive_read_only", code { files.touch("a.txt") })
         files.flush("a.txt")
@@ -806,6 +807,28 @@ class DriveFilesTest {
         files.delete("full/a.txt")
         files.delete("full")
         assertEquals(listOf("kept.txt"), tree.names())
+    }
+
+    @Test fun deletableSaysWhatDeleteWouldAndDeletesNothing() {
+        val tree = FakeTree()
+        tree.put("full/a.txt", bytes("a"))
+        tree.put("empty")
+        tree.put("free.txt", bytes("f"))
+        tree.put("kept.txt", bytes("k")).deletable = false
+        val files = share(tree)
+        files.deletable("free.txt")
+        files.deletable("full/a.txt")
+        files.deletable("empty")
+        assertEquals("drive_not_empty", code { files.deletable("full") })
+        assertEquals("drive_denied", code { files.deletable("kept.txt") })
+        assertEquals("drive_denied", code { files.deletable("") })
+        assertEquals("drive_not_found", code { files.deletable("gone.txt") })
+        assertEquals(listOf("full", "empty", "free.txt", "kept.txt"), tree.names())
+        assertEquals(listOf("a.txt"), tree.names("full"))
+        assertArrayEquals(bytes("f"), files.read("free.txt", 0, 5))
+        files.delete("free.txt")
+        files.delete("empty")
+        assertEquals(listOf("full", "kept.txt"), tree.names())
     }
 
     @Test fun touchIsAcceptedAndChangesNothing() {

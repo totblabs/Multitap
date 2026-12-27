@@ -317,6 +317,39 @@ int main() {
   Expect("remove report.txt", [&] { files.Delete("s1", L"report.txt"); }, "ok");
   Expect("remove other.txt", [&] { files.Delete("s1", L"other.txt"); }, "ok");
 
+  // deletable: what a deletion would answer now, and nothing is deleted. A program here that has the file open and shares it
+  // for reading only (as Word does), one that runs it, and one that only reads it with everything shared.
+  {
+    const std::wstring held = share + L"\\dir2\\g.txt", image = share + L"\\run.exe"; wchar_t self[MAX_PATH]{};
+    Expect("deletable: a folder with something in it", [&] { files.Deletable("s1", L"dir2"); }, "drive_not_empty");
+    Expect("deletable: a file", [&] { files.Deletable("s1", L"dir2/g.txt"); }, "ok");
+    HANDLE open = CreateFileW(held.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(open != INVALID_HANDLE_VALUE, "fixture: a program has g.txt open");
+    Expect("deletable: a file a program has open", [&] { files.Deletable("s1", L"dir2/g.txt"); }, "drive_busy");
+    Expect("delete: a file a program has open", [&] { files.Delete("s1", L"dir2/g.txt"); }, "drive_busy");
+    CloseHandle(open);
+    open = CreateFileW(held.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Expect("deletable: a file open with everything shared", [&] { files.Deletable("s1", L"dir2/g.txt"); }, "ok");
+    CloseHandle(open);
+    GetModuleFileNameW(nullptr, self, MAX_PATH); Check(CopyFileW(self, image.c_str(), FALSE) != FALSE, "fixture run.exe");
+    open = CreateFileW(image.c_str(), GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE section = CreateFileMappingW(open, nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr); CloseHandle(open);
+    void* view = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : nullptr; Check(view != nullptr, "fixture: run.exe is mapped as a running program is");
+    Expect("deletable: a program that runs", [&] { files.Deletable("s1", L"run.exe"); }, "drive_denied");
+    Expect("delete: a program that runs", [&] { files.Delete("s1", L"run.exe"); }, "drive_denied");
+    if (view) UnmapViewOfFile(view);
+    if (section) CloseHandle(section);
+    Expect("deletable: the program ended", [&] { files.Deletable("s1", L"run.exe"); }, "ok");
+    Expect("delete run.exe", [&] { files.Delete("s1", L"run.exe"); }, "ok");
+    CreateDirectoryW((share + L"\\empty").c_str(), nullptr);
+    Expect("deletable: an empty folder", [&] { files.Deletable("s1", L"empty"); }, "ok");
+    Expect("deletable: missing", [&] { files.Deletable("s1", L"gone.txt"); }, "drive_not_found");
+    Expect("deletable: the root", [&] { files.Deletable("s1", L""); }, "drive_denied");
+    if (junction) Expect("deletable: through a link", [&] { files.Deletable("s1", L"link/secret.txt"); }, "drive_link_refused");
+    Check(ReadFileText(held) == "x" && GetFileAttributesW((share + L"\\empty").c_str()) != INVALID_FILE_ATTRIBUTES, "asking deleted nothing");
+    Expect("delete the empty folder", [&] { files.Delete("s1", L"empty"); }, "ok");
+  }
+
   // delete
   Expect("delete non-empty folder", [&] { files.Delete("s1", L"dir2"); }, "drive_not_empty");
   Expect("delete file", [&] { files.Delete("s1", L"dir2/g.txt"); }, "ok");
@@ -547,6 +580,7 @@ int main() {
   Expect("read-only create", [&] { files.Create("ro", L"x", true, false); }, "drive_read_only");
   Expect("read-only rename", [&] { files.Rename("ro", L"a.txt", L"b.txt", false); }, "drive_read_only");
   Expect("read-only delete", [&] { files.Delete("ro", L"a.txt"); }, "drive_read_only");
+  Expect("read-only deletable", [&] { files.Deletable("ro", L"a.txt"); }, "drive_read_only");
   Expect("read-only touch", [&] { files.Touch("ro", L"a.txt", 0); }, "drive_read_only");
   Expect("read-only setsize", [&] { files.SetSize("ro", L"a.txt", 1); }, "drive_read_only");
   Expect("read-only flush is a no-op", [&] { files.Flush("ro", L"a.txt"); }, "ok");

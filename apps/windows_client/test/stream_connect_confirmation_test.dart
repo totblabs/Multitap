@@ -1,4 +1,6 @@
 // PRIVATE universal-confirmation RED. Actual WorkspaceShell, fake boundaries.
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
@@ -32,7 +34,9 @@ class _Fixture {
   List<DesktopMachine> machines;
   String server = 'https://fixture.invalid', account = 'account-a';
   final changed = ValueNotifier(0);
-  int opens = 0, connects = 0;
+  int opens = 0, connects = 0, looks = 0;
+  /// Whether this desktop's window is open and connected (null: no runner).
+  Future<bool> Function()? stands;
   SessionDisplayMode? openedMode;
   final prepared = <String?>[];
   final refused = <(String, int)>[];
@@ -59,6 +63,10 @@ class _Fixture {
           localMonitors: 1, onConnect: connect,
           onOpenWindow: detached ? open : null,
           onPrepareWindow: (machine) => prepared.add(machine?.id),
+          onShowWindow: stands == null ? null : (machine) {
+            looks++;
+            return stands!();
+          },
           onConnectRefused: (id, reason) => refused.add((id, reason)),
           desktopChoice: choice,
         ),
@@ -125,6 +133,32 @@ void main() {
       } finally { await f.close(t); }
     });
   }
+
+  testWidgets('a desktop whose window is open and connected comes forward: nothing is asked and nothing is opened', (t) async {
+    final looked = Completer<bool>();
+    final f = _Fixture()..stands = () => looked.future;
+    final dialog = find.byKey(const Key('connect-confirm-dialog'));
+    try {
+      await f.mount(t);
+      await t.tap(find.byKey(const Key('open-qa')));
+      await t.pump(const Duration(milliseconds: 350));
+      // A second press while the runner looks does not look again.
+      await t.tap(find.byKey(const Key('open-qa')));
+      await t.pump(const Duration(milliseconds: 350));
+      expect((f.looks, f.opens, f.connects), (1, 0, 0));
+      looked.complete(true);
+      await t.pumpAndSettle();
+      expect(dialog, findsNothing);
+      expect((f.looks, f.opens, f.connects, f.prepared.length, f.refused.length), (1, 0, 0, 0, 0));
+      // Closed, or its connection over: the question as ever, and it opens.
+      f.stands = () async => false;
+      await t.tap(find.byKey(const Key('open-qa')));
+      await t.pump(const Duration(milliseconds: 350));
+      expect(dialog, findsOneWidget);
+      await acceptStreamConnect(t, 'qa');
+      expect((f.looks, f.opens, f.connects), (2, 1, 0));
+    } finally { await f.close(t); }
+  });
 
   testWidgets('a desktop that is not ready any more when the question is answered: said, and recorded', (t) async {
     final f = _Fixture();

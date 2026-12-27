@@ -111,6 +111,8 @@ void main() {
     _Fit('hostReceivesKoreanTextAs', 13, 296, sample: 'Documents'),
     _Fit('couldntSendInputWhileScreen', 13, 296, sample: 'Documents'),
     _Fit('desktopHasNoSoundDevice2', 12, 256, sample: 'Documents'),
+    // 절약's number, in 화질 and after '30 fps · ' in its dialog.
+    _Fit('autoBitrateMaxMbps', 12.5, 210, bold: true, sample: '8'),
     _Fit('couldntApplySharpSoShows', 13, 296, sample: 'Documents'),
     // clipboard-redial-v1: the two notices over the picture.
     _Fit('reconnectingClipboard', 13, 296),
@@ -147,6 +149,10 @@ void main() {
     _Fit('saveCantRead', 13, 296),
     _Fit('saveAfterSending', 13, 296),
     _Fit('dropAfterCopy', 13, 296),
+    // A local PC that is still on after 종료 or 다시 시작: three lines behind
+    // 자세히 (232 there, less that window's letter spacing).
+    _Fit('localPcStillOn', 13, 222),
+    _Fit('localPcHoldPowerButton', 13, 222),
     // This device refused a new picture size (two lines at most).
     _Fit('couldntPrepareNewScreenSize', 13, 296),
     _Fit('shareFolderDesktopAsDrive', 17, 240, bold: true, sample: 'Documents'),

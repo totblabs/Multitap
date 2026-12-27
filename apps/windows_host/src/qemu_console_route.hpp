@@ -74,7 +74,9 @@ inline constexpr uint64_t qemuConsoleParkMarginMillis = 5000;
 // hostAction 215: a console park. stage 1 parked (ok) or refused (error = why),
 // stage 2 ended. `cause`: 1 nobody signed in at the console, 2 locked,
 // 3 a standard user's session, 4 an administrator's session under a secure desktop.
-inline constexpr uint32_t qemuConsoleParkAction = 215;
+// Stages 3 and 4: the same park for a stream's layout that stayed behind at a locked
+// or signed-out console (service.hpp, leftLayout), begun or refused, and ended.
+inline constexpr uint32_t qemuConsoleParkAction = 215, qemuLayoutParkBegun = 3, qemuLayoutParkEnded = 4;
 enum class QemuConsoleParkRefusal : uint32_t { none = 0, displayBusy = 1, cancelled = 2 };
 inline uint32_t qemuConsoleParkCause(const QemuConsoleSessionFacts& facts) noexcept {
   return !facts.console ? 1u : !facts.unlocked ? 2u : !facts.elevated ? 3u : 4u;

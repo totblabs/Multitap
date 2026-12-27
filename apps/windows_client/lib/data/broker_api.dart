@@ -348,6 +348,7 @@ class BrokerException implements Exception {
     'shutdown_in_progress' => l10n.localPcAlreadyShuttingDown,
     'privilege_unavailable' => l10n.windowsDidntGivePermissionShut,
     'shutdown_failed' => l10n.windowsCouldntProcessRequestCheck,
+    'windows_still_on' => l10n.localPcStillOn,
     'host_no_response' => l10n.localPcDidntRespondCheck,
     // 절전하지 않기 (host-awake-v1).
     'pc_awake_unavailable' ||
@@ -1578,6 +1579,12 @@ class BrokerConnection {
     var options = data['options'] is Map<String, dynamic>
         ? StreamOptions.fromJson(data['options'] as Map<String, dynamic>)
         : requestedOptions ?? const StreamOptions();
+    // The answer has the rates that were asked for, not whose ceilings they
+    // were: without those the next connection of the same window would go up
+    // to the monitor's frame rate and the desktop's own bitrate.
+    if (requestedOptions != null) {
+      options = options.withCeilingsOf(requestedOptions);
+    }
     InitialViewportPreparation? initial;
     if (requestedInitialViewport != null) {
       try {

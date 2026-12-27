@@ -242,7 +242,7 @@ class Redirection {
       if (value.get("protocol").string() != protocol || limits.get("chunkBytes").number() != double(chunkBytes) || limits.get("maxInFlight").number() != double(maxInFlight)) { violation("drive_invalid_message"); return; }
       bool valid = false;
       // Held drives go on when the client has offered their folders again, not before.
-      { std::lock_guard lock(mutex_); if (!ready_ && !held_ && !closed_) (void)requests_->resume(); valid = !ready_ && value.get("sessionId").string() == sessionId_; ready_ = true; openEnabled_ = value.get("openProtocol").string() == openProtocol; if (const auto* flag = std::get_if<bool>(&value.get("notices").value)) notices_ = *flag; }
+      { std::lock_guard lock(mutex_); const auto* deletable = std::get_if<bool>(&value.get("deletable").value); requests_->deletable(deletable && *deletable); if (!ready_ && !held_ && !closed_) (void)requests_->resume(); valid = !ready_ && value.get("sessionId").string() == sessionId_; ready_ = true; openEnabled_ = value.get("openProtocol").string() == openProtocol; if (const auto* flag = std::get_if<bool>(&value.get("notices").value)) notices_ = *flag; }
       if (!valid) { violation("drive_invalid_message"); return; }
       try { const auto port = dav_->start(); std::lock_guard lock(mutex_); port_ = port; }
       catch (...) { violation("drive_server_failed"); return; }

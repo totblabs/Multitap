@@ -223,6 +223,10 @@ struct ClientDriveChannel::State {
       files.Delete(share, path);
       return V();
     }
+    if (method == "deletable") {
+      files.Deletable(share, path);
+      return V();
+    }
     if (method == "touch") {
       files.Touch(share, path, Integer(args, "modified"));
       return V();

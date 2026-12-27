@@ -411,7 +411,8 @@ Encoder::Encoder(int width, int height, int fps, int bitrate, EncoderTuning tuni
         impl_ = std::move(candidate); backend_ = active;
         // encoder_gpu_retry.hpp: the same selection again, on the encoder's own
         // device (the capture's device may be gone by then; pictures are read back).
-        gpuReopen_ = [width, height, fps = fps_, selection, captureAdapter](int rate) { return gpu::createEncoder(width, height, fps, rate, selection, captureAdapter, nullptr); };
+        gpuReopen_ = [width, height, fps = fps_, selection](int rate, std::optional<uint64_t> adapter, ID3D11Device* device) { return gpu::createEncoder(width, height, fps, rate, selection, adapter, device); };
+        captureAdapter_ = captureAdapter;
       }
       catch (const std::exception& error) {
         gpuFallback_ = gpu::failureCode(error); gpuFailure_ = gpu::failureInfo(error);
@@ -477,10 +478,10 @@ bool Encoder::returnToGpu(const uint8_t* nv12, uint64_t ptsUs) {
     // Opening can take long on a busy GPU: never on the encoding thread.
     gpuCandidateBitrate_ = bitrate_;
     try {
-      gpuCandidate_ = std::async(std::launch::async, [open = gpuReopen_, rate = bitrate_] {
+      gpuCandidate_ = std::async(std::launch::async, [open = gpuReopen_, rate = bitrate_, adapter = captureAdapter_] {
         // A Media Foundation backend (QSV) is created through COM.
         struct Apartment { HRESULT entered = CoInitializeEx(nullptr, COINIT_MULTITHREADED); ~Apartment() { if (SUCCEEDED(entered)) CoUninitialize(); } } apartment;
-        return open(rate);
+        return open(rate, adapter, nullptr);
       });
     }
     catch (...) { gpuCandidate_ = {}; gpuRetryFailed(gpuRetryOpenFailed, encoderGpuAllocationFailed); }
@@ -505,12 +506,27 @@ bool Encoder::returnToGpu(const uint8_t* nv12, uint64_t ptsUs) {
   catch (const std::exception& error) { failure = gpu::failureCode(error); }
   catch (...) { failure = encoderGpuSubmissionFailed; }
   if (failure) { frames.clear(); candidate.reset(); gpuRetryFailed(gpuRetryOutputFailed, failure ? failure : uint32_t(encoderGpuSubmissionFailed)); return false; }
-  impl_ = std::move(candidate); ++outputGeneration_;
+  pending_ = std::move(frames);
+  takeGpu(std::move(candidate));
+  return true;
+}
+void Encoder::takeGpu(std::unique_ptr<EncoderImplementation> opened) {
+  impl_ = std::move(opened); ++outputGeneration_;
   backend_ = gpu::backendForVendor(impl_->hardwareInfo().vendorId);
   gpuFallback_ = encoderGpuNone; gpuFailure_ = {};
-  pending_ = std::move(frames);
   notifyGpuRetry(gpuRetryReturned, encoderGpuNone);
-  return true;
+}
+void Encoder::renewDevice(std::optional<uint64_t> captureAdapter, ID3D11Device* captureDevice) {
+  if (!gpuReopen_) return;
+  // Whatever was on the old device is over, also an attempt under way there.
+  captureAdapter_ = captureAdapter; gpuCandidate_ = {};
+  if (hardwareEncoderBackend(backend_)) fallBackGpu(encoderGpuDeviceLost);
+  gpuRetry_.begin(); notifyGpuRetry(gpuRetryStarted, gpuFallback_);
+  std::unique_ptr<EncoderImplementation> opened; uint32_t failure = 0;
+  try { opened = gpuReopen_(bitrate_, captureAdapter, captureDevice); if (!opened || !opened->hardwareInfo().initialized) failure = encoderGpuInitializationFailed; }
+  catch (const std::exception& error) { failure = gpu::failureCode(error); }
+  catch (...) { failure = encoderGpuInitializationFailed; }
+  if (failure) { opened.reset(); gpuRetryFailed(gpuRetryOpenFailed, failure); } else takeGpu(std::move(opened));
 }
 void Encoder::fallBackGpu(uint32_t code, EncoderGpuFailure detail) {
   // This encoder emits one validated output per input. Failed GPU output is
@@ -714,6 +730,10 @@ std::optional<uint64_t> defaultCaptureAdapter(){
   return (uint64_t(uint32_t(description.AdapterLuid.HighPart))<<32)|description.AdapterLuid.LowPart;
 }
 bool captureDeviceRemoved(ID3D11Device* device){return !device||FAILED(device->GetDeviceRemovedReason());}
+void requireCaptureDevice(ID3D11Device* device){
+  const HRESULT reason=device?device->GetDeviceRemovedReason():S_OK;if(SUCCEEDED(reason))return;
+  std::ostringstream code;code<<"Windows capture failed (0x"<<std::hex<<uint32_t(reason)<<")";throw std::runtime_error(code.str());
+}
 // GraphicsCaptureSession::IsSupported() took 18 ms per call on a GPU-less VM
 // (MultitapHostConnectStartBenchmark media mode), and every capture
 // asked it: each stream start, resize restart and capture rebuild. A yes holds
@@ -1088,6 +1108,7 @@ bool Capture::holdFrames()noexcept{if(!modern_)return false;try{modern_->hold();
 std::optional<uint64_t> Capture::adapterLuid()const{return modern_?modern_->adapter:std::nullopt;}
 bool Capture::raiseGpuThreadPriority(){if(!modern_||modern_->warp)return false;Com<IDXGIDevice> dxgi;return SUCCEEDED(modern_->device.As(&dxgi))&&SUCCEEDED(dxgi->SetGPUThreadPriority(7));}
 ID3D11Device* Capture::gpuDevice()const{return modern_&&!modern_->warp?modern_->device.Get():nullptr;}
+uint32_t Capture::deviceLost()const{const HRESULT reason=modern_?modern_->device->GetDeviceRemovedReason():S_OK;return FAILED(reason)?uint32_t(reason):0;}
 std::shared_ptr<ID3D11Device> Capture::sharedDevice()const{
   if(!gpuDevice())return {};
   Com<ID3D11Device> keep=modern_->device;ID3D11Device* raw=keep.Get();
@@ -1113,7 +1134,7 @@ ID3D11Texture2D* Capture::gpuPicture()const{return gpuTick_&&modern_&&modern_->g
 EncoderPicture Capture::encoderPicture(){
   if(!gpuPicture())return EncoderPicture{nv12_.data(),nullptr,{}};
   // A CPU encoder (or a fallback) reads the GPU picture into the CPU buffer.
-  return EncoderPicture{nullptr,modern_->gpu->picture(),[this]()->const uint8_t*{modern_->gpu->read(nv12_);return nv12_.data();}};
+  return EncoderPicture{nullptr,modern_->gpu->picture(),[this]()->const uint8_t*{withCaptureDevice(modern_->device.Get(),[this]{modern_->gpu->read(nv12_);});return nv12_.data();}};
 }
 // One GPU tick: this tick's WGC frames go to the composer, the cursor sample is
 // read as on the CPU path and composed over the picture on the GPU. false: the
@@ -1157,6 +1178,9 @@ bool Capture::gpuFrame(Clock::time_point began){
 const std::vector<uint8_t>& Capture::frame() {
   const auto began = Clock::now();
   if (!interactiveDesktopAvailable()) throw std::runtime_error("Interactive desktop is locked, secure or unavailable");
+  return withCaptureDevice(modern_ ? modern_->device.Get() : nullptr, [&]() -> const std::vector<uint8_t>& { return readFrame(began); });
+}
+const std::vector<uint8_t>& Capture::readFrame(Clock::time_point began) {
   double directConvertMs = 0, readbackMs = 0;
   lastReadbackMs_.reset();
   gpuTick_ = gpuChanged_ = false;
@@ -1269,7 +1293,7 @@ int Capture::composedHeight() const { return composedAtSource() ? sourceHeight_ 
 void Capture::visitComposed(std::span<const capture::PixelRect> rects, const capture::ComposedVisitor& visitor) {
   if (!composedValid_ || !visitor) throw std::runtime_error("No composed capture frame");
   for (const auto& rect : rects) if (rect.empty() || rect.left < 0 || rect.top < 0 || rect.right > composedWidth() || rect.bottom > composedHeight()) throw std::runtime_error("Invalid composed capture rectangle");
-  if (direct_) { modern_->visitComposed(rects, visitor); return; }
+  if (direct_) { withCaptureDevice(modern_->device.Get(), [&] { modern_->visitComposed(rects, visitor); }); return; }
   if (composedAtSource()) { modern_->visitSourceComposed(rects, visitor); return; }
   // The DIB holds base + DrawIconEx cursor, exactly what bgraToNv12 converted.
   GdiFlush();
@@ -1366,10 +1390,14 @@ struct Loopback::Impl {
     close(); failedStep = AudioCaptureStep::none; failedResult = S_OK;
     if (audioProcessCaptureAsked(hooks != nullptr, processFailed, processRan)) {
       if (openProcess()) return true;
+      const auto step = failedStep; const HRESULT result = failedResult;
+      failedStep = AudioCaptureStep::none; failedResult = S_OK;
+      // Neither opens: Windows has no sound now, and the next open asks for both again.
+      if (!openEndpoint()) return false;
       // Not this time: the stream hears why (nothing is muted for it) and this open is the endpoint's.
       processFailed = true;
-      if (hooks->unavailable) { try { hooks->unavailable(failedStep, int32_t(failedResult)); } catch (...) {} }
-      failedStep = AudioCaptureStep::none; failedResult = S_OK;
+      if (hooks->unavailable) { try { hooks->unavailable(step, int32_t(result)); } catch (...) {} }
+      return true;
     }
     return openEndpoint();
   }
@@ -1448,9 +1476,8 @@ bool Loopback::available() const { return impl_->ready; }
 bool Loopback::processCapture() const { return impl_->ready && impl_->process; }
 uint32_t Loopback::failureRecord() const { return impl_->ready || impl_->failedStep == AudioCaptureStep::none ? 0 : audioCaptureFailed(impl_->failedStep, impl_->failedResult); }
 void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::function<void(std::vector<uint8_t>)>& output, AudioCaptureWindow* window, OpusAudioEncoder* opus, const std::function<void(uint32_t)>& record) {
-  if (!available()) return;
   Impl& impl = *impl_;
-  AudioCaptureRestart restart; AudioPtsClock pts;
+  AudioCaptureRestart restart; AudioCaptureUnopened unopened(failureRecord()); AudioPtsClock pts;
   const auto journal = [&](uint32_t value) { if (record && restart.record(Clock::now())) { try { record(value); } catch (...) {} } };
   // The default endpoint's changes for the life of this run (a missing watch only loses the prompt reopen).
   DefaultRenderWatch* watch = new DefaultRenderWatch();
@@ -1521,7 +1548,8 @@ void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::
     return withEvent && result == WAIT_OBJECT_0;
   };
 
-  (void)startCapture();
+  // Without a device (yet) it is opened again like one that went away.
+  if (impl.ready) (void)startCapture(); else restart.failed(Clock::now());
   while (!stop) {
     if (watch->changed.exchange(false)) {
       journal(audioCaptureDeviceChanged(impl.ready));
@@ -1530,8 +1558,9 @@ void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::
     if (!impl.ready) {
       const auto now = Clock::now();
       if (now < restart.due()) { wait(std::min<std::chrono::microseconds>(std::chrono::duration_cast<std::chrono::microseconds>(restart.due() - now) + std::chrono::microseconds(1), std::chrono::milliseconds(10)), false); continue; }
-      journal(audioCaptureRestarting(restart.attempt()));
-      if (!impl.open()) { journal(audioCaptureFailed(impl.failedStep, impl.failedResult)); restart.failed(Clock::now()); continue; }
+      if (unopened.attempt()) journal(audioCaptureRestarting(restart.attempt()));
+      if (!impl.open()) { if (unopened.failed(failureRecord())) journal(failureRecord()); restart.failed(Clock::now()); continue; }
+      unopened.opened();
       if (!startCapture()) continue;
     }
     const bool byEvent = wait(audioWakePeriod(eventsSeen >= audioEventsProven), true);

@@ -20,7 +20,9 @@
 #include "process_exit_record.hpp"
 #include "service_end.hpp"
 #include "windows_stop_record.hpp"
+#include "live_report.hpp"
 #include "worker_relay_diagnostic.hpp"
+#include "display_call_marks.hpp"
 #include "worker_session_end.hpp"
 #include "worker_service_binding.hpp"
 #include "connect_stages.hpp"
@@ -492,7 +494,7 @@ class ServiceBridge final : public AgentBridge {
   signin::native::Handle signinWorkerQuery(){std::lock_guard lock(signinWorkerMutex_);HANDLE copy=nullptr;if(!signinWorkerQuery_.value||!DuplicateHandle(GetCurrentProcess(),signinWorkerQuery_.value,GetCurrentProcess(),&copy,PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,0))return {};return signin::native::Handle(copy);}
   bool signinOriginalRestored(){try{std::lock_guard lifecycle(lifecycleMutex_);return workerQuiescentNow()&&v2Session_&&nativeDisplay_&&nativeDisplay_->streamStopClean(nativeStopInstance_)&&!displayV2FileStore(displayV2StatePath()).load();}catch(...){return false;}}
   void diagnosticActivityChanged(){invalidateDisplay();readinessChanged_=true;}
-  void closeSchedulingAndJoin() { stopMainAdapters();profileRecoveryClosing_=true;drives_.closeSchedulingAndJoin();look_.stop();stop();{std::lock_guard launch(profileRecoveryLaunchMutex_);if(profileRecoveryWorker_.joinable())profileRecoveryWorker_.join();}look_.stop(); if (probe_.joinable()) probe_.join(); ime_.stop(); dragFiles_.stop(); }
+  void closeSchedulingAndJoin() { stopMainAdapters();profileRecoveryClosing_=true;if(layoutPark_.exchange(false))nativeDisplay_->endConsolePark();drives_.closeSchedulingAndJoin();look_.stop();stop();print_.close();{std::lock_guard launch(profileRecoveryLaunchMutex_);if(profileRecoveryWorker_.joinable())profileRecoveryWorker_.join();}look_.stop(); if (probe_.joinable()) probe_.join(); ime_.stop(); dragFiles_.stop(); }
   ~ServiceBridge() override { closeSchedulingAndJoin(); }
   // Display manager v2: one protected state file; if it exists and no stream is
   // active, an interactive worker restores it once per (backed-off) attempt.
@@ -507,12 +509,14 @@ class ServiceBridge final : public AgentBridge {
   void recoverDisplayV2(){
     pollQemuConsoleCompletion();
     if(!v2Mode()){consoleRestorePending_=false;return;}
-    std::lock_guard lifecycle(lifecycleMutex_);std::lock_guard launch(profileRecoveryLaunchMutex_);
+    std::unique_lock lifecycle(lifecycleMutex_);std::unique_lock launch(profileRecoveryLaunchMutex_);
     if(privateDiagnosticBusy())return;
     // v2Rpc_ stays set until the stream thread has finished with its worker, which
     // restores the same state on stop; never run a second restore beside it.
     if(profileRecoveryClosing_||profileRecoveryRunning_||(!stopped_&&streaming_)||v2Rpc_||consoleRunning_||displayOperationRunning_||!qemuConsoleQuiescent())return;
     if(v2RecoveryRearm_.exchange(false))v2RecoveryNext_=0;
+    // Nobody is there to restore for: until then the displays of the machine itself (leftLayout).
+    if(const auto left=leftLayout();left!=LeftLayout::none){launch.unlock();lifecycle.unlock();if(left==LeftLayout::park)parkLeftLayout();return;}
     // Every return below without a recovery attempt ends the probe's wait: it
     // never waits longer than this one look.
     struct Looked{std::atomic<bool>& pending;bool launched=false;~Looked(){if(!launched)pending=false;}}looked{consoleRestorePending_};
@@ -524,8 +528,11 @@ class ServiceBridge final : public AgentBridge {
         if(moved.found)recordHostEvent("hostAction",{{"action",uint32_t(216)},{"ok",moved.archived},{"changed",moved.stateCreated}});
       }catch(...){ }
     }
-    if(!displayV2StatePresent())return;
-    const auto session=interactiveSession();if(!sameInteractiveConsole(session)||!sessionUnlocked(session))return;
+    if(!displayV2StateWaits()){streamLayout_=streamArrival_=false;return;}
+    const auto session=interactiveSession();if(!displayV2StateSession(session,true))return;
+#ifdef MULTITAP_SESSION_STOP_TEST
+    if(qemuAdmissionModel_){++v2RecoveryAdmissions_;return;}
+#endif
     // Any signed-in console user's worker restores it: an administrator's opens
     // the protected file itself, another user's asks this service for it
     // (display_v2_state_rpc.hpp). A standard user's worker that could not
@@ -676,7 +683,11 @@ class ServiceBridge final : public AgentBridge {
   // A worker's GPU path record whose capture is not on hardware (stage 43
   // reason 2, WARP): ask the SDK owner for its one re-arm. It decides and
   // waits for an idle display; this stream is not touched.
-  void observeGpuPath(uint32_t stage,uint32_t error)noexcept{try{if(nativeDisplay_&&streamObservationNoHardwareCapture(stage,error))(void)nativeDisplay_->requestRenderRearm();}catch(...){ }}
+  // And a monitor that somebody switched on during the stream: leftLayout() cannot read it in the saved state.
+  void observeStreamRecord(uint32_t stage,uint32_t error)noexcept{
+    if(stage==displayArrivedStage)streamArrival_=true;
+    try{if(nativeDisplay_&&streamObservationNoHardwareCapture(stage,error))(void)nativeDisplay_->requestRenderRearm();}catch(...){ }
+  }
   std::string diagnostics() override {
     const DWORD session=interactiveSession();const bool interactive=sessionUnlocked(session),console=sameInteractiveConsole(session);
     bool capture=false,observed=false;int64_t observationAge=-1;const auto display=displayCache_.snapshot(session,interactive,&capture,&observed,&observationAge);Json native,events,consoleRecovery,recovery;
@@ -944,6 +955,8 @@ class ServiceBridge final : public AgentBridge {
       // after a failure, pending = a state file remains for automatic recovery.
       if(v2Diagnostic)recordHostEvent("hostAction",{{"action",uint32_t(212)},{"ok",v2Diagnostic->ok},{"stage",v2Diagnostic->stage},{"error",v2Diagnostic->error},{"monitors",v2Diagnostic->foreignCount},
         {"active",v2Diagnostic->consoleIdentified},{"changed",v2Diagnostic->displaysReturned},{"recovery",v2Diagnostic->restored},{"pending",v2Diagnostic->stateKept}});
+      // Stage 412, as for a stream's change (202): how often Windows had laid its displays out again before the change was confirmed.
+      if(v2Diagnostic&&v2Diagnostic->looks)recordHostEvent("hostAction",{{"action",uint32_t(212)},{"stage",uint32_t(412)},{"error",v2Diagnostic->looks},{"ok",v2Diagnostic->ok}});
       recordHostEvent("displayConfigure",{{"ok",ok},{"action",uint32_t(operation->count)},{"monitors",diagnosticMonitors},{"stage",nativeStage},{"error",nativeError},{"recovery",diagnosticRecovery}});
       const auto response = "{\"type\":\"host.display.result\"," + displayOperationFields(operation->key) + ",\"ok\":" + (ok ? "true" : "false") + ",\"count\":" + std::to_string(operation->count) + (ok ? "" : ",\"reason\":" + jsonQuote(reason)) + ",\"capabilities\":" + caps + '}';
       try { send(true, {response.begin(), response.end()}); } catch (...) {}
@@ -1127,7 +1140,7 @@ class ServiceBridge final : public AgentBridge {
         if(consoleOperation_==operation)consoleRunning_=operation->hold.held();
       }
       // Parked for a console that is no longer coming: the outputs return at once.
-      if(!result.ok&&parked==NativeConsolePark::parked)nativeDisplay_->endConsolePark();
+      if(!result.ok&&parked==NativeConsolePark::parked&&!layoutPark_)nativeDisplay_->endConsolePark();
       recordHostEvent("hostAction",{{"action",qemuConsoleParkAction},{"stage",uint32_t(1)},{"ok",result.ok},{"cause",cause},{"error",uint32_t(refusal)},{"changed",result.attempted}});
       invalidateDisplay();activity.reset();readinessChanged_=true;
       try{send(true,{bytes.begin(),bytes.end()});}catch(...){ }
@@ -1245,7 +1258,7 @@ class ServiceBridge final : public AgentBridge {
     // client's "모든 모니터"), with or without a console proof. The host config
     // displayManager "v1" keeps the old transaction path for both.
     const bool v2=v2Mode()&&nativeDisplaySelected();
-    v2Session_=v2;sessionHadProfile_=v2&&wantsProfile;
+    v2Session_=v2;streamLayout_=streamLayout_||v2;sessionHadProfile_=v2&&wantsProfile;
     profileSession_=false;
     try{
       if(wantsProfile){(void)nativeStreamProfileRequest(request,initialGroup);if(!nativeDisplay_||!nativeDisplaySelected())throw std::runtime_error("native_stream_profile_pending");}
@@ -1342,7 +1355,7 @@ class ServiceBridge final : public AgentBridge {
             if(!text||bytes.size()>65536)break;auto value=JsonParser::parse(std::string(bytes.begin(),bytes.end()));
             consumeV2Trace(value);
             const auto sized=displayV2Packet(value,v2Rpc_.load(),session_);if(sized.handled){if(sized.response.empty()||!pipePacket(pipe,true,{sized.response.begin(),sized.response.end()},stopped_,writeMutex_,&resizeDeadline_))break;continue;}
-            if(value.get("type").string()=="worker.stream.failure"){const auto diagnostic=streamPreparationObservation(value,id_);if(diagnostic){preparationLog(streamObservationOk(diagnostic->first,diagnostic->second),200+diagnostic->first,diagnostic->second);observeGpuPath(diagnostic->first,diagnostic->second);}continue;}
+            if(value.get("type").string()=="worker.stream.failure"){const auto diagnostic=streamPreparationObservation(value,id_);if(diagnostic){preparationLog(streamObservationOk(diagnostic->first,diagnostic->second),200+diagnostic->first,diagnostic->second);observeStreamRecord(diagnostic->first,diagnostic->second);}continue;}
             if(trackSession){
               // Fixed codes only: hostAction 210 (as a single-output start),
               // 200 stage 100+v2 stage, and 214 for the restore of a failure.
@@ -1428,7 +1441,7 @@ class ServiceBridge final : public AgentBridge {
             if(!text||bytes.size()>65536)break;const auto value=JsonParser::parse(std::string(bytes.begin(),bytes.end()));
             const auto native=nativeTrackViewportPacket(value);if(native.handled){if(native.response.empty()||!pipePacket(pipe,true,{native.response.begin(),native.response.end()},stopped_,writeMutex_,&resizeDeadline_))break;continue;}
             // The worker's fixed failure code (stage 18 -> 218) precedes its result.
-            if(value.get("type").string()=="worker.stream.failure"){const auto diagnostic=streamPreparationObservation(value,id_);if(diagnostic){preparationLog(streamObservationOk(diagnostic->first,diagnostic->second),200+diagnostic->first,diagnostic->second);observeGpuPath(diagnostic->first,diagnostic->second);}continue;}
+            if(value.get("type").string()=="worker.stream.failure"){const auto diagnostic=streamPreparationObservation(value,id_);if(diagnostic){preparationLog(streamObservationOk(diagnostic->first,diagnostic->second),200+diagnostic->first,diagnostic->second);observeStreamRecord(diagnostic->first,diagnostic->second);}continue;}
             std::lock_guard lock(resizeMutex_);const bool eligible=!stopped_&&!stopping_&&pendingTrack_&&sameInteractiveConsole(session_)&&sessionUnlocked(session_)&&interactiveSession()==session_&&trackMedia_;
             if(!initialGroupCompletion_.acceptWorker(value,eligible,[&](const DisplayState& display){
               if(!nativeDisplay_||nativeDisplay_->hasStreamProfileReservation()||!initialProfileTrackLeaseMatches(nativeDisplayLeaseSnapshot(),display,*pendingTrack_,GetCurrentProcessId(),profileInstanceForInitial_))return false;
@@ -1629,7 +1642,7 @@ class ServiceBridge final : public AgentBridge {
               // System input: the worker's rectangle for the injector (worker.input.*), consumed whether or not one runs.
               if(systemInput->consume(value,id_)){systemInputAsked();return ControlAction::handled;}
               if(value.get("type").string()=="worker.session.stopped"){if(!stopFence_.acknowledge(value))return ControlAction::invalid;return ControlAction::ended;}if(value.get("type").string()=="clip.diag"){recordClipboardWorkerDiagnostic(value,id_);return ControlAction::handled;}if(value.get("type").string()=="clip.packet"){if(value.get("sessionId").string()==id_)clipboard_.send(jsonObject(value.get("payload")),clipboardGenerationNumber(value.get("generation").number()));return ControlAction::handled;}
-            if(value.get("type").string()=="worker.stream.failure"){const auto diagnostic=streamPreparationObservation(value,id_);if(!diagnostic)return ControlAction::invalid;preparationLog(streamObservationOk(diagnostic->first,diagnostic->second),200+diagnostic->first,diagnostic->second);observeGpuPath(diagnostic->first,diagnostic->second);return ControlAction::handled;}
+            if(value.get("type").string()=="worker.stream.failure"){const auto diagnostic=streamPreparationObservation(value,id_);if(!diagnostic)return ControlAction::invalid;preparationLog(streamObservationOk(diagnostic->first,diagnostic->second),200+diagnostic->first,diagnostic->second);observeStreamRecord(diagnostic->first,diagnostic->second);return ControlAction::handled;}
             if(value.get("type").string()=="stream.unavailable"&&value.get("sessionId").string()==id_)preparationLog(false,90,streamPreparationReasonCode(value.get("reason").string()));
             if(value.get("type").string()=="worker.profile.active"){
               if(!profileSession_||value.get("sessionId").string()!=id_)return ControlAction::invalid;
@@ -1835,8 +1848,10 @@ class ServiceBridge final : public AgentBridge {
     trackRate_.stop();pendingTrackRate_=false;
     {std::lock_guard lock(consoleMutex_);if(consoleOperation_){consoleOperation_->cancelled=true;consoleOperation_->hold.release();consoleOperation_->result.ok=false;consoleOperation_->result.reason="qemu_console_cancelled";}}if(consoleWorker_.joinable())consoleWorker_.join();consoleRunning_=!qemuConsoleQuiescent();
     {std::lock_guard lock(resizeMutex_);encoderDiagnosticEpoch_=0;pendingResize_.reset();pendingEncoderLimits_.reset();pendingTrack_.reset();currentTrack_.reset();initialCompletion_={};initialGroupCompletion_={};resizeVerified_=false;trackMedia_=trackMetadataReady_=trackResizeVerified_=initialTrack_=false;resizeDeadline_=0;}
-    {std::lock_guard lock(displayOperationMutex_);if(displayOperation_)displayOperation_->cancelled=true;}if(displayOperationWorker_.joinable())displayOperationWorker_.join();endChannelRedials();clipboard_.stop();dragFiles_.close();print_.stop();drives_.stop();usb_.stop();
+    {std::lock_guard lock(displayOperationMutex_);if(displayOperation_)displayOperation_->cancelled=true;}if(displayOperationWorker_.joinable())displayOperationWorker_.join();
+    // The worker first: it gives the original displays back, and that never waits for a printer or a drive to go.
     if(!stopped_){const auto command="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';(void)pipe_.use([&](HANDLE pipe){(void)workerCommand(pipe,command);});}
+    endChannelRedials();clipboard_.stop();dragFiles_.close();print_.stop();drives_.stop();usb_.stop();
     // No pipe-reader mutex is held here. Keep reads alive until the capture has
     // stopped and the worker has durably restored its exact profile, or timed out.
     if(worker_.joinable()&&!stopped_)stopFence_.wait(std::chrono::seconds(15));
@@ -2137,7 +2152,7 @@ class ServiceBridge final : public AgentBridge {
     if(type=="stream.resize.failed"&&!failure)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(430)},{"error",uint32_t(value.get("reason").string()=="unsupported_display_mode"?4:1)},{"ok",false},{"width",uint32_t(pendingResize_->width)},{"height",uint32_t(pendingResize_->height)}});
     pendingResize_.reset();pendingEncoderLimits_.reset();resizeVerified_=false;resizeDeadline_=0;lastVideo=Clock::now();return failure;
   }
-  Credentials credentials_; Send send_; std::string id_; std::atomic<DWORD> session_{0xffffffff}; std::atomic<bool> stopped_{true}; WorkerPipeUse pipe_; std::thread worker_; std::mutex writeMutex_; ClipboardChannel clipboard_;PrintRedirection print_;UsbRedirection usb_; std::atomic<bool> streaming_{false};std::recursive_mutex lifecycleMutex_;
+  Credentials credentials_; Send send_; std::string id_; std::atomic<DWORD> session_{0xffffffff}; std::atomic<bool> stopped_{true}; WorkerPipeUse pipe_; std::thread worker_; std::mutex writeMutex_; ClipboardChannel clipboard_;SessionPrinter print_;UsbRedirection usb_; std::atomic<bool> streaming_{false};std::recursive_mutex lifecycleMutex_;
   // drive-v1 (docs/drive-redirection.md): its own relay channel, loopback
   // WebDAV endpoint and drive letters, beside (never inside) the worker pipe.
   drive::Redirection drives_{std::make_unique<drive::ChannelLink>(), std::make_unique<drive::WindowsMounter>(), std::chrono::seconds(65), std::make_unique<drive::fs::WinFspMounter>()};
@@ -2245,6 +2260,51 @@ class ServiceBridge final : public AgentBridge {
     else if(available&&secureDesktopSeen_.exchange(false))v2RecoveryRearm_=true;
   }
   bool v2Mode(){return nativeDisplay_&&nativeDisplay_->displayManagerV2();}
+  // A stream that ends because Windows was locked, or because its user signed out, leaves its layout behind: its worker may
+  // change no display there, and the recovery waits for somebody to be back. That layout is our output alone, so a PC's own
+  // monitor stayed dark at the very lock screen the person is sent to. Until somebody is there the outputs are taken away as
+  // they are for a Console (NativeDisplayService::parkForConsole), and Windows shows the lock screen on the displays it has
+  // left. Then they come back first, and the recovery after them, in the next passes.
+  // Only a layout that a stream of this service run left and that has another display to show: one that was on before the stream,
+  // or one that somebody switched on while it ran, which only the stream's worker knows (streamArrival_) or a restore that could
+  // not run has noted. After a start of Windows or of this service, what is on is what Windows chose without our outputs. Not for
+  // an identified Proxmox console: nobody sits before it, and opening the Console takes the outputs away itself.
+  // Under lifecycleMutex_ with nothing running. wait: nothing to do in this pass; park: parkLeftLayout, without the lock.
+  enum class LeftLayout{none,wait,park};
+  static constexpr uint64_t layoutParkMillis=qemuConsoleHoldMillis+qemuConsoleParkMarginMillis;  // renewed in every pass
+  bool streamLayout_=false;std::atomic<bool> streamArrival_{false},layoutPark_{false};uint32_t layoutParkCause_=0;
+  std::optional<NativeConsolePark> layoutParkSaid_;  // the last answer, one record each; none once somebody is there
+  LeftLayout leftLayout(){
+    if(!streamLayout_)return LeftLayout::none;
+    const DWORD session=interactiveSession();
+    if(displayV2StateSession(session,true)){
+      layoutParkSaid_.reset();if(!layoutPark_.exchange(false))return LeftLayout::none;
+      nativeDisplay_->endConsolePark();recordHostEvent("hostAction",{{"action",qemuConsoleParkAction},{"stage",qemuLayoutParkEnded},{"ok",true}});
+      readinessChanged_=true;return LeftLayout::wait;
+    }
+    if(layoutPark_&&nativeDisplay_->renewConsolePark(layoutParkMillis))return LeftLayout::wait;
+    layoutPark_=false;
+    // Failed: the outputs' own recovery follows, and nothing more is tried before somebody is there.
+    if(layoutParkSaid_==NativeConsolePark::failed)return LeftLayout::none;
+    try{
+      const auto bytes=displayV2StateStore().load();if(!bytes)return LeftLayout::none;
+      const auto state=parseDisplayV2State(*bytes);if(state.console)return LeftLayout::none;
+      if(!streamArrival_&&state.came.paths.empty()&&displayV2Foreign(state.ccd,state.owned,std::nullopt).empty())return LeftLayout::none;
+    }catch(...){return LeftLayout::none;}
+    layoutParkCause_=displayV2StateSession(session,false)?2:1;return LeftLayout::park;
+  }
+  // On the service's loop, like tick()'s own stops and starts of the outputs, and without lifecycleMutex_, which the
+  // connection's thread takes. A Console asked for meanwhile waits on its own thread and then finds the outputs gone.
+  void parkLeftLayout(){
+    const auto parked=nativeDisplay_->parkForConsole(layoutParkMillis);const bool ok=parked==NativeConsolePark::parked;
+    // The display probe looks again once the recovery has.
+    if(ok){layoutPark_=true;consoleRestorePending_=true;}
+    // Refused: the outputs are busy with a change, asked again in the next pass.
+    if(layoutParkSaid_!=parked)recordHostEvent("hostAction",{{"action",qemuConsoleParkAction},{"stage",qemuLayoutParkBegun},{"ok",ok},{"cause",layoutParkCause_},
+      {"error",uint32_t(ok?QemuConsoleParkRefusal::none:QemuConsoleParkRefusal::displayBusy)},{"changed",parked!=NativeConsolePark::refused}});
+    layoutParkSaid_=parked;
+    if(parked!=NativeConsolePark::refused)invalidateDisplay();
+  }
   // What a v2 resize or start needed (fixed counts, display_v2_tracks.hpp): hostAction
   // 202 stage 410 = session packets kept while an RPC waited (each one used to
   // fail the resize), 411 = SDK size calls asked again, 412 = capture
@@ -2275,6 +2335,12 @@ class ServiceBridge final : public AgentBridge {
     std::lock_guard lock(displayV2StateMutex_);
     return dispatchDisplayV2State(value,service);
   }
+  bool displayV2StateWaits(){
+#ifdef MULTITAP_SESSION_STOP_TEST
+    if(displayV2StateStoreFixture_)return displayV2StateStoreFixture_().load().has_value();
+#endif
+    return displayV2StatePresent();
+  }
   DisplayV2Store displayV2StateStore(){
 #ifdef MULTITAP_SESSION_STOP_TEST
     if(displayV2StateStoreFixture_)return displayV2StateStoreFixture_();
@@ -2304,10 +2370,12 @@ class ServiceBridge final : public AgentBridge {
   static std::wstring displayV2ArchiveStamp(){SYSTEMTIME now{};GetSystemTime(&now);wchar_t text[40]{};swprintf_s(text,L"%04u%02u%02u-%02u%02u%02u-",now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond);return std::wstring(text)+randomName().substr(0,8);}
   void performDisplayV2Recovery(DWORD session)noexcept{
     struct Changed{ServiceBridge* bridge;~Changed(){bridge->invalidateDisplay();}}changed{this};
-    double outcome=-1,stage=0,error=0;Json detail;
+    // `silent`: why there is no answer: 1 the helper process never reached its pipe (Windows' display part may stand still: every program
+    // that shows something waits for it before its first line runs), 2 it did and gave none.
+    double outcome=-1,stage=0,error=0;uint32_t silent=1;Json detail;
     try{
       std::atomic<bool> cancelled{false};std::mutex writing;bool exited=false;
-      UserWorker child(session,cancelled,&exited);
+      UserWorker child(session,cancelled,&exited);silent=2;
       const std::atomic<int64_t> deadline{streamMonotonicMillis()+30000};
       // About two minutes of attempts: a saved adapter that stayed gone is not coming back.
       const std::string command=v2RecoveryAttempts_.load()>=6+v2RecoveryIneligible_.load()?"{\"type\":\"worker.v2.restore\",\"discardStale\":true}":"{\"type\":\"worker.v2.restore\"}";
@@ -2316,17 +2384,17 @@ class ServiceBridge final : public AgentBridge {
         while(!profileRecoveryClosing_&&readPipePacket(child.pipe.value,text,bytes,cancelled,std::chrono::seconds(20),&deadline)){
           if(!text||bytes.size()>65536)break;const auto value=JsonParser::parse(std::string(bytes.begin(),bytes.end()));
           const auto sized=displayV2Packet(value,true,session);if(sized.handled){if(sized.response.empty()||!pipePacket(child.pipe.value,true,{sized.response.begin(),sized.response.end()},cancelled,writing,&deadline))break;continue;}
-          if(value.get("type").string()=="worker.v2.restored"){outcome=value.get("outcome").number(-1);stage=value.get("stage").number();error=value.get("error").number();detail=value;}
+          if(value.get("type").string()=="worker.v2.restored"){silent=0;outcome=value.get("outcome").number(-1);stage=value.get("stage").number();error=value.get("error").number();detail=value;}
           break;
         }
       }
     }catch(...){ }
     const bool ok=outcome==0||outcome==1||outcome==2;
     const auto count=[&](const char* key){const auto v=detail.get(key).number();return nativeDisplayInteger(v,0,64)?uint32_t(v):uint32_t(0);};
-    recordHostEvent("hostAction",{{"action",uint32_t(214)},{"ok",ok},{"stage",nativeDisplayInteger(stage,0,255)?uint32_t(stage):uint32_t(0)},{"error",nativeDisplayInteger(error,0,UINT32_MAX)?uint32_t(error):uint32_t(0)},{"changed",outcome==2},
+    recordHostEvent("hostAction",{{"action",uint32_t(214)},{"ok",ok},{"stage",nativeDisplayInteger(stage,0,255)?uint32_t(stage):uint32_t(0)},{"error",nativeDisplayInteger(error,0,UINT32_MAX)?uint32_t(error):uint32_t(0)},{"changed",outcome==2},{"cause",silent},
       {"expected",count("expected")},{"missing",count("missing")},{"missingOwned",count("missingOwned")},{"fallback",count("fallback")},
       {"consoleExpected",detail.get("consoleExpected").boolean()},{"consoleActive",detail.get("consoleActive").boolean()},
-      {"stale",count("stale")},{"remapped",detail.get("remapped").boolean()}});
+      {"stale",count("stale")},{"remapped",detail.get("remapped").boolean()},{"items",count("items")}});
     // An attempt refused before it looked (stage 1: a UAC prompt on the secure desktop, a lock in between) says
     // nothing about the saved adapters, so it does not count toward giving them up (discardStale). Otherwise
     // about two minutes under a prompt would be enough for that.
@@ -2382,7 +2450,7 @@ class ServiceBridge final : public AgentBridge {
     bool parked=false;};
   std::mutex consoleMutex_;std::shared_ptr<ConsoleOperation> consoleOperation_;std::thread consoleWorker_;std::atomic<bool> consoleRunning_{false};
 #ifdef MULTITAP_SESSION_STOP_TEST
-  bool qemuAdmissionModel_=false;unsigned qemuProbeAdmissions_=0,qemuStreamAdmissions_=0;
+  bool qemuAdmissionModel_=false;unsigned qemuProbeAdmissions_=0,qemuStreamAdmissions_=0,v2RecoveryAdmissions_=0;
   // The Windows session a console request finds, and this machine's identity, without a real session.
   std::function<QemuConsoleSessionFacts()> qemuFactsFixture_;std::function<std::string()> qemuMachineFixture_;
   std::function<void()> diagnosticProbeInterleave_;
@@ -2404,7 +2472,8 @@ class ServiceBridge final : public AgentBridge {
     if(operation->parked){
       // Console park: the SDK owner starts again at its next tick, and its new
       // lease is activated by the ordinary display probe like after a service start.
-      if(nativeDisplay_)nativeDisplay_->endConsolePark();
+      // Not while a stream's layout waits for somebody (leftLayout), which ends it then.
+      if(nativeDisplay_&&!layoutPark_)nativeDisplay_->endConsolePark();
       recordHostEvent("hostAction",{{"action",qemuConsoleParkAction},{"stage",uint32_t(2)},{"ok",true}});
       std::lock_guard lock(consoleMutex_);
       if(consoleOperation_==operation&&!operation->hold.held()&&operation->quiet){operation->rearmChecked=true;consoleRunning_=false;}
@@ -2913,6 +2982,10 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   WinHandle boundService=acceptWorkerServiceBinding(JsonParser::parse(std::string(bindingBytes.begin(),bindingBytes.end())),peer,bindingNonce);
   const auto bindingAck=workerServiceBindingAck(nativeStreamProcessIdentity(boundService.value),bindingNonce);
   if(!pipePacket(pipe.value,true,{bindingAck.begin(),bindingAck.end()},stopped,writeMutex))throw std::runtime_error("Worker service binding reply failed");
+  // display-watch-v1 (display_call_watch.hpp): which call of Windows' display part this worker stands in. Its records go out at the end of
+  // a stream too, when `stopped` is set already. Declared before everything that calls Windows through it, and gone before the pipe is.
+  const std::atomic<bool> watchStopped{false};
+  DisplayCallWatch displayCalls([&](const std::string& session,uint32_t record){const auto packet=streamPreparationPacket(session,displayCallStage,record);(void)pipePacket(pipe.value,true,{packet.begin(),packet.end()},watchStopped,writeMutex,nullptr,std::chrono::seconds(2));});
   // The flag that abandons a diagnostic write: this worker's stop, except for the session's last records (the tail
   // below). Declared before `worker`, whose own end may still write one.
   std::atomic<std::atomic<bool>*> diagnosticStop{&stopped};
@@ -2928,6 +3001,8 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   const auto diagnosticSession=std::make_shared<std::string>();
   const auto preparationFailure=[&,diagnosticSession](uint32_t stage,uint32_t error){try{const auto packet=streamPreparationPacket(*diagnosticSession,stage,error);(void)pipePacket(pipe.value,true,{packet.begin(),packet.end()},*diagnosticStop.load(),writeMutex);}catch(...){ }};
   worker.captureDiagnostic(preparationFailure);
+  const auto noteSession=[&,diagnosticSession](const std::string& id){*diagnosticSession=id;displayCalls.session(id);};
+  const auto endCapture=[&]{displayCalls.in(DisplayCall::captureEnd,[&]{worker.suspendStreaming();});};
   // speaker-mute-v1 (speaker_mute.hpp): endpoints an earlier worker of this user left muted (it crashed, was ended, the
   // PC lost power) get their sound back at every worker start, a stream's or a probe's. Without a record nothing is
   // touched. What was restored is journalled with the probe's reply, or with this worker's stream.
@@ -2940,6 +3015,12 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   // own stop flag so stop/failure restoration can still reach the service.
   std::unique_ptr<DisplaySessionV2> displayV2;std::optional<Json> v2Prepared;bool displayV2Tracks=false;std::optional<DisplayV2SnapshotEvidence> v2TraceSnapshot;
   std::atomic<bool> v2RpcStopped{false};DWORD v2RpcTimeout=15000;
+  // layout-keep-v1 (layout_keep.hpp): a capture thread puts the stream's layout back where Windows changed it. That thread
+  // has ended before anything here touches `displayV2` (every start, resize and restore calls suspendStreaming first).
+  worker.keepLayout([&](const std::function<bool()>& stop){
+    if(!displayV2||!displayV2->active())return LayoutKept::none;
+    return displayV2->reapply(GetTickCount64()+uint64_t(layoutKeepLimit.count()),[&]{return stopped.load()||(stop&&stop());});
+  });
   const auto withV2Trace=[&](std::string response,uint32_t phase,const std::optional<DisplayV2RestoreResult>& result=std::nullopt)noexcept{
     try{
       if(!displayV2||initialSession.empty())return response;
@@ -2958,7 +3039,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   // display-scale-v1 (display_scale.hpp): the granted session's Windows scale
   // on its one owned output (each owned output: trackScale below), restored
   // when this worker's session ends.
-  DisplayScaleKeeper displayScale(nativeDisplayScaleAccess());
+  DisplayScaleKeeper displayScale(watchedScaleAccess(nativeDisplayScaleAccess(),displayCalls));
   const auto publishScale=[&](std::optional<DisplayScaleResult> result){
     if(!result||streamSession.empty())return;
     try{const auto packet=displayScaleAppliedPacket(streamSession,*result);(void)pipePacket(pipe.value,true,{packet.begin(),packet.end()},stopped,writeMutex);}catch(...){ }
@@ -2967,7 +3048,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   // owned output at every start/restart; without it they are never scaled and
   // a leftover record of a monitor they stream (a crashed earlier session's)
   // is put back at their start. [start] grants it (the broker's session.start).
-  DisplayScaleOutputs trackScale(nativeDisplayScaleAccess());
+  DisplayScaleOutputs trackScale(watchedScaleAccess(nativeDisplayScaleAccess(),displayCalls));
   const auto publishTrackScale=[&](const std::optional<DisplayScaleOutputResults>& result){
     if(!result||streamSession.empty())return;
     try{const auto packet=displayScaleOutputsAppliedPacket(streamSession,*result);(void)pipePacket(pipe.value,true,{packet.begin(),packet.end()},stopped,writeMutex);}catch(...){ }
@@ -3047,9 +3128,10 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     // restored, but only once the native provider has actually replaced it.
     if(nativeDisplayConfirmed())access.retired=legacyRetiredResolver(nativeConsoleAdapterIdentity,legacyOwnerInstanceFromRegistry);
     access.hidden=[](LUID){return true;};
+    access.arrived=[preparationFailure](uint32_t displays){preparationFailure(displayArrivedStage,displays);};
     access.store=administrator?displayV2FileStore(displayV2StatePath()):displayV2PipeStore(write,read,v2Interleave,[&]{return v2RpcTimeout;},[]{return utf8(randomName());});
     access.eligible=[ownSession]{return sameInteractiveConsole(ownSession)&&sessionUnlocked(ownSession)&&interactiveDesktopAvailable()&&workerDisplayAuthority();};
-    return access;
+    return watchedDisplayAccess(std::move(access),displayCalls);
   };
   // The service publishes its lease before answering; Windows may need a
   // moment before GDI/CCD report the new owned primary source. Bounded wait
@@ -3058,27 +3140,29 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   // a v2 start/resize answer without it advertises "no clipboard" to the
   // broker for the whole session.
   const auto withClipboard=[](DisplayState display){display.clipboardSupported=clipboardRuntimeReady();return display;};
-  const auto displayV2Capture=[withClipboard](Json& command,DWORD width,DWORD height)->std::optional<DisplayState>{
-    const auto until=GetTickCount64()+2500;
+  // layout-keep-v1: neither wait below goes on once Windows has laid the displays out again (LayoutGone): the change is planned again.
+  const auto layoutStands=[&displayV2]{return displayV2?displayV2->layoutStands():std::nullopt;};
+  const auto displayV2Capture=[withClipboard,layoutStands,&displayCalls](Json& command,DWORD width,DWORD height)->std::optional<DisplayState>{
+    const auto until=GetTickCount64()+2500;LayoutGone gone(layoutStands);
     for(;;){
       try{
-        const auto display=nativeDisplayStatus();
+        const auto display=displayCalls.in(DisplayCall::monitors,[]{return nativeDisplayStatus();});
         if(bindDisplayV2SingleCapture(command,display,width,height,currentCaptureMonitors()))return withClipboard(display);
       }catch(...){ }
-      if(GetTickCount64()>=until)return {};Sleep(displayV2StreamPollMs);
+      if(GetTickCount64()>=until||gone())return {};Sleep(displayV2StreamPollMs);
     }
   };
   // Independent outputs: the same bounded wait until GDI/CCD list exactly the
   // requested owned outputs at their sizes and places ("0" primary at the
   // origin) and each one can be captured alone; then bind the track sources.
-  const auto displayV2TrackCapture=[withClipboard](const Json& command,const NativeTrackResize& request,std::optional<TrackSourcePlan>& source)->std::optional<DisplayState>{
-    const auto until=GetTickCount64()+2500;
+  const auto displayV2TrackCapture=[withClipboard,layoutStands,&displayCalls](const Json& command,const NativeTrackResize& request,std::optional<TrackSourcePlan>& source)->std::optional<DisplayState>{
+    const auto until=GetTickCount64()+2500;LayoutGone gone(layoutStands);
     for(;;){
       try{
-        const auto display=nativeDisplayStatus();
+        const auto display=displayCalls.in(DisplayCall::monitors,[]{return nativeDisplayStatus();});
         if(initialProfileTrackDisplayMatches(display,request,true)){source=bindOwnedTrackSources(command,display,currentCaptureMonitors());return withClipboard(display);}
       }catch(...){source.reset();}
-      if(GetTickCount64()>=until)return {};Sleep(50);
+      if(GetTickCount64()>=until||gone())return {};Sleep(50);
     }
   };
 #ifdef MULTITAP_NATIVE_DISPLAY
@@ -3094,7 +3178,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       if(binding->first.empty()){binding->first=value.get("deviceInstanceId").string();binding->second=uint32_t(value.get("generation").number());}return value;
     };
     access.topology=windowsNativeTopologyAccess([]{return true;});access.scope=[](const NativeTopologyBaseline& baseline){return captureNativeRecoveryScope(baseline);};
-    access.machineUuid=host::machineUuid;access.resolver=nativeConsoleAdapterIdentity;access.stopCapture=[&]{worker.suspendStreaming();};
+    access.machineUuid=host::machineUuid;access.resolver=nativeConsoleAdapterIdentity;access.stopCapture=[&]{endCapture();};
     access.loginScope=nativeCurrentRecoveryScope;
     access.selectedInstance=[]{return nativeDisplayConfig().get("deviceInstanceId").string();};
     access.unchangedViewport=[&,ownSession](const NativeStreamProfileRecord& profile,const NativeStreamCancelRequest& request,const NativeStreamProfileEvidence& proof)->std::optional<NativeStreamViewportCancelEvidence>{
@@ -3226,7 +3310,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       const auto source=command.get("sourceCommand");
       std::optional<StreamResize> request;std::optional<NativeConsoleModelProof> proof;int64_t remaining=0;
       try{
-        initialSession=source.get("sessionId").string();*diagnosticSession=initialSession;
+        initialSession=source.get("sessionId").string();noteSession(initialSession);
         if(source.get("type").string()!="session.start"||source.get("mode").string()!="stream"||source.get("mediaProtocol").string()=="tracks-v1"||hasInitialProfileTracks(source))break;
         if(hasInitialViewport(source)){request=initialViewportRequest(source,true);if(!request)break;}
         if(!std::holds_alternative<std::nullptr_t>(source.get("consoleProfile").value))proof=nativeStreamProfileRequest(source);
@@ -3238,7 +3322,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
         DWORD width=0,height=0;
         if(request){width=DWORD(request->width);height=DWORD(request->height);}
         else{const auto targets=nativeDisplayTargets(nativeDisplayLeaseSnapshot());width=targets.front().width;height=targets.front().height;}
-        worker.suspendStreaming();v2RpcTimeout=15000;
+        endCapture();v2RpcTimeout=15000;
         // media_warmup.hpp: the capture device, Windows Graphics Capture and the
         // loopback endpoint warm up beside the display change (nothing captured).
         worker.warmMedia(source.get("audio").boolean(true));
@@ -3271,7 +3355,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       const auto source=command.get("sourceCommand");
       std::optional<NativeTrackResize> request;std::optional<NativeConsoleModelProof> proof;int64_t remaining=0;
       try{
-        initialSession=source.get("sessionId").string();*diagnosticSession=initialSession;
+        initialSession=source.get("sessionId").string();noteSession(initialSession);
         if(source.get("type").string()!="session.start"||source.get("mode").string()!="stream"||source.get("mediaProtocol").string()!="tracks-v1")break;
         if(hasInitialProfileTracks(source)){request=initialProfileTrackRequest(source);if(!request||!initialProfileTracksEnabled(nativeDisplayConfig(),nativeDisplaySelected()))break;proof=nativeStreamProfileRequest(source,true);}
         else{if(!std::holds_alternative<std::nullptr_t>(source.get("consoleProfile").value))break;request=nativeInitialTrackViewport(source);}
@@ -3280,7 +3364,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       profileRequired=proof.has_value();
       DisplayV2Result result;DisplayState display;bool ok=false;
       try{
-        worker.suspendStreaming();v2RpcTimeout=15000;
+        endCapture();v2RpcTimeout=15000;
         displayV2=std::make_unique<DisplaySessionV2>(displayV2Access(proof),DWORD(std::clamp(source.get("fps").number(60),60.0,240.0)));displayV2Tracks=true;
         const auto outputs=displayV2TrackOutputs(*request);
         std::optional<TrackSourcePlan> bound;std::optional<DisplayState> observed;
@@ -3337,7 +3421,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       const auto response="{\"type\":\"worker.v2.restored\",\"outcome\":"+std::to_string(int(outcome.outcome))+",\"stage\":"+std::to_string(outcome.stage)+",\"error\":"+std::to_string(outcome.error)+
         ",\"expected\":"+std::to_string(outcome.expected)+",\"missing\":"+std::to_string(outcome.missing)+",\"missingOwned\":"+std::to_string(outcome.missingOwned)+",\"fallback\":"+std::to_string(outcome.fallback)+
         ",\"consoleExpected\":"+(outcome.consoleExpected?"true":"false")+",\"consoleActive\":"+(outcome.consoleActive?"true":"false")+
-        ",\"stale\":"+std::to_string(outcome.stale)+",\"remapped\":"+(outcome.remapped?"true":"false")+'}';
+        ",\"stale\":"+std::to_string(outcome.stale)+",\"remapped\":"+(outcome.remapped?"true":"false")+",\"items\":"+std::to_string(outcome.arrived)+'}';
       (void)pipePacket(pipe.value,true,{response.begin(),response.end()},stopped,writeMutex);break;
     }
     if(command.get("type").string()=="worker.initial.tracks.prepare"){
@@ -3345,7 +3429,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
 #ifdef MULTITAP_NATIVE_DISPLAY
       try{
         nativeStreamJournalFields(command,3);const auto source=command.get("sourceCommand");const auto parsed=initialProfileTrackRequest(source);
-        if(!parsed||!initialProfileTracksEnabled(nativeDisplayConfig(),nativeDisplaySelected()))break;const auto request=*parsed;initialSession=request.sessionId;*diagnosticSession=initialSession;
+        if(!parsed||!initialProfileTracksEnabled(nativeDisplayConfig(),nativeDisplaySelected()))break;const auto request=*parsed;initialSession=request.sessionId;noteSession(initialSession);
         StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&]{return stopped.load();};
         const auto interleave=[&](const Json& value){const auto type=value.get("type").string();if(type=="input.reset"){worker.localControl(jsonObject(value));return true;}if((type=="session.stop"||type=="session.ended")&&value.get("sessionId").string()==initialSession){stopped=true;return false;}return backlog.defer(value);};
         auto access=nativeWorkerTrackAccess(pipe.value,request,stopped,writeMutex,budget,interleave);const auto eligible=access.eligible;
@@ -3363,7 +3447,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     if(command.get("type").string()=="worker.initial.prepare"){
       if(!streamSession.empty()||streamProfile||initialAttempted||cleanupOnly)break;initialAttempted=true;
 #ifdef MULTITAP_NATIVE_DISPLAY
-      const auto source=command.get("sourceCommand");const auto parsed=initialViewportRequest(source,true);if(!parsed||!nativeDisplaySelected())break;const auto request=*parsed;initialSession=request.sessionId;*diagnosticSession=initialSession;
+      const auto source=command.get("sourceCommand");const auto parsed=initialViewportRequest(source,true);if(!parsed||!nativeDisplaySelected())break;const auto request=*parsed;initialSession=request.sessionId;noteSession(initialSession);
       StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&]{return stopped.load();};DWORD ownSession=UINT32_MAX;if(!ProcessIdToSessionId(GetCurrentProcessId(),&ownSession))break;
       WorkerViewportAccess access{[&](DWORD timeout){budget.remaining(timeout);return nativeDisplayStatus();},currentCaptureMonitors,[ownSession]{return sameInteractiveConsole(ownSession)&&sessionUnlocked(ownSession)&&interactiveDesktopAvailable();},elevated,applyViewport};
       const auto interleave=[&](const Json& value){const auto type=value.get("type").string();if(type=="input.reset"){worker.localControl(jsonObject(value));return true;}if((type=="session.stop"||type=="session.ended")&&value.get("sessionId").string()==initialSession){stopped=true;return false;}return backlog.defer(value);};
@@ -3395,7 +3479,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
         int64_t remaining=0;try{remaining=workerResizeDeadline(command,streamMonotonicMillis())-streamMonotonicMillis();}catch(...){remaining=0;}
         // resize_stages.hpp: where this resize spends its time (diagnostics).
         ResizeStages stages;const auto resizeBegan=std::chrono::steady_clock::now();std::chrono::steady_clock::duration confirming{};
-        worker.suspendStreaming();v2RpcTimeout=15000;const auto deferredBefore=backlog.deferred;
+        endCapture();v2RpcTimeout=15000;const auto deferredBefore=backlog.deferred;
         const auto suspended=std::chrono::steady_clock::now();stages.suspendMs=resizeStageMs(resizeBegan,suspended);
         DisplayV2Result result;DisplayState display;Json next;bool ok=false;
         try{
@@ -3441,7 +3525,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       if(streamProfile&&!streamProfile->reserveViewport(request)){const auto failed="{\"type\":\"stream.resize.failed\","+streamResizeFields(request)+",\"reason\":\"unsupported_display_mode\",\"unchanged\":true}";if(!pipePacket(pipe.value,true,{failed.begin(),failed.end()},stopped,writeMutex))break;continue;}
       if(streamResizeAcceptAsked(command)&&!reply(streamResizeAccepted(request)))break;
       StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&stopped]{return stopped.load();};profileCancelDeadline=budget.deadline;ProfileCancelDeadlineReset cancelDeadlineReset{profileCancelDeadline};
-      worker.suspendStreaming();
+      endCapture();
       DWORD ownSession=0xffffffff;ProcessIdToSessionId(GetCurrentProcessId(),&ownSession);
       WorkerViewportAccess access{[&stopped](DWORD timeout){return workerViewportProbe(timeout,[&stopped]{return stopped.load();});},currentCaptureMonitors,[ownSession]{return sameInteractiveConsole(ownSession)&&sessionUnlocked(ownSession)&&interactiveDesktopAvailable();},elevated,applyViewport};
       WorkerViewportResult result;bool driverChangePossible=true;
@@ -3491,7 +3575,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       if(displayV2){if(!v2Prepared||!initialViewportJsonEqual(*v2Prepared,command)||(command.get("mediaProtocol").string()=="tracks-v1")!=displayV2Tracks){preparationFailure(13,0);break;}v2Prepared.reset();}
       else if(initialAttempted){if(!initialPrepared||!(initialGroupPrepared?initialProfileTrackPhase2Matches(*initialPrepared,command):initialViewportPhase2Matches(*initialPrepared,command))){preparationFailure(13,0);break;}initialPrepared.reset();}
       else if(hasInitialViewport(command)||hasInitialProfileTracks(command)||(command.get("resizeProtocol").string()=="epoch-v1"&&command.get("epoch").number()==1))break;
-      streamSession=command.get("sessionId").string();*diagnosticSession=streamSession;worker.speakerMuteRecovered(std::exchange(speakerRecovered,{}));profileRequired=!std::holds_alternative<std::nullptr_t>(command.get("consoleProfile").value);
+      streamSession=command.get("sessionId").string();noteSession(streamSession);displayCalls.phase(DisplayPhase::running);worker.speakerMuteRecovered(std::exchange(speakerRecovered,{}));profileRequired=!std::holds_alternative<std::nullptr_t>(command.get("consoleProfile").value);
       const auto unavailable=[&]{const std::string error="{\"type\":\"stream.unavailable\",\"sessionId\":"+jsonQuote(streamSession)+",\"reason\":\"virtual_display_required\"}";pipePacket(pipe.value,true,{error.begin(),error.end()},stopped,writeMutex);};
       if(profileRequired&&!displayV2){
 #ifdef MULTITAP_NATIVE_DISPLAY
@@ -3525,7 +3609,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
           continue;
         }
         try{
-          const auto request=nativeInitialTrackViewport(command);StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&stopped]{return stopped.load();};profileCancelDeadline=budget.deadline;ProfileCancelDeadlineReset cancelDeadlineReset{profileCancelDeadline};worker.suspendStreaming();
+          const auto request=nativeInitialTrackViewport(command);StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&stopped]{return stopped.load();};profileCancelDeadline=budget.deadline;ProfileCancelDeadlineReset cancelDeadlineReset{profileCancelDeadline};endCapture();
           clipboardSession=request.sessionId;clipboard=makeClipboard();
           NativeWorkerTrackResult result;std::optional<TrackSourcePlan> source;
 #ifdef MULTITAP_NATIVE_DISPLAY
@@ -3562,7 +3646,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
         // restored and the stream ended.
         const auto request=nativeTrackResizeRequest(command);
         int64_t remaining=0;try{remaining=workerResizeDeadline(command,streamMonotonicMillis())-streamMonotonicMillis();}catch(...){remaining=0;}
-        worker.suspendStreaming();v2RpcTimeout=15000;const auto deferredBefore=backlog.deferred;
+        endCapture();v2RpcTimeout=15000;const auto deferredBefore=backlog.deferred;
         DisplayV2Result result;DisplayState display;Json next;std::optional<TrackSourcePlan> source;bool ok=false;std::optional<NativeTrackResize> restored;
         try{
           const auto current=nativeInitialTrackViewport(streamCommand);
@@ -3596,7 +3680,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       if(streamProfile){
         const auto request=nativeTrackResizeRequest(command);StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&]{return stopped.load();};profileCancelDeadline=budget.deadline;ProfileCancelDeadlineReset cancelDeadlineReset{profileCancelDeadline};
         DWORD ownSession=UINT32_MAX;ProcessIdToSessionId(GetCurrentProcessId(),&ownSession);
-        ProfileTrackResizeAccess access;access.eligible=[&]{return !stopped&&sameInteractiveConsole(ownSession)&&sessionUnlocked(ownSession)&&interactiveDesktopAvailable()&&elevated();};access.reserve=[&](const auto& value){return streamProfile->reserveTracks(value);};access.stop=[&]{worker.suspendStreaming();};access.complete=[&](const auto& value,bool applied){return streamProfile->completeTracks(value,applied);};access.probe=[]{return workerDisplayProbe();};access.observed=currentCaptureMonitors;
+        ProfileTrackResizeAccess access;access.eligible=[&]{return !stopped&&sameInteractiveConsole(ownSession)&&sessionUnlocked(ownSession)&&interactiveDesktopAvailable()&&elevated();};access.reserve=[&](const auto& value){return streamProfile->reserveTracks(value);};access.stop=[&]{endCapture();};access.complete=[&](const auto& value,bool applied){return streamProfile->completeTracks(value,applied);};access.probe=[]{return workerDisplayProbe();};access.observed=currentCaptureMonitors;
         access.apply=[&]{
           const auto interleave=[&](const Json& value){const auto type=value.get("type").string();if(type=="clip.packet"){if(clipboard&&value.get("sessionId").string()==clipboardSession)clipboard->message(value.get("payload"),clipboardGenerationNumber(value.get("generation").number()));return true;}if(type=="input.reset"){worker.localControl(jsonObject(value));return true;}if(type=="session.stop"||type=="session.ended"){stopped=true;return false;}return backlog.defer(value);};
           auto native=nativeWorkerTrackAccess(pipe.value,request,stopped,writeMutex,budget,interleave);
@@ -3615,7 +3699,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
         const auto failed=nativeTrackResizeFailure(request,result.reason);if(!pipePacket(pipe.value,true,{failed.begin(),failed.end()},stopped,writeMutex))break;break;
       }
       if(streamCommand.get("mediaProtocol").string()=="tracks-v1"&&command.get("sessionId").string()==streamCommand.get("sessionId").string()){
-        const auto request=nativeTrackResizeRequest(command);StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&stopped]{return stopped.load();};profileCancelDeadline=budget.deadline;ProfileCancelDeadlineReset cancelDeadlineReset{profileCancelDeadline};worker.suspendStreaming();
+        const auto request=nativeTrackResizeRequest(command);StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&stopped]{return stopped.load();};profileCancelDeadline=budget.deadline;ProfileCancelDeadlineReset cancelDeadlineReset{profileCancelDeadline};endCapture();
         DWORD ownSession=0xffffffff;ProcessIdToSessionId(GetCurrentProcessId(),&ownSession);const auto eligible=[&]{return !stopped&&sameInteractiveConsole(ownSession)&&sessionUnlocked(ownSession)&&interactiveDesktopAvailable()&&elevated();};
         NativeWorkerTrackResult result;std::optional<TrackSourcePlan> source;
 #ifdef MULTITAP_NATIVE_DISPLAY
@@ -3644,7 +3728,9 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   // speaker_mute.hpp: the session is over, so the PC's speakers get their sound back before the stop is reported.
   // Its records go out like the stop packet below, also when a stop seen during an RPC already set `stopped`.
   // The scale's thread settles first: its own record reads diagnosticStop too.
-  clipboard.reset();worker.suspendStreaming();scaling.settle();{std::atomic<bool> speakerStopped{false};diagnosticStop=&speakerStopped;worker.speakerMuteEnd();diagnosticStop=&stopped;}try{(void)displayScale.restore();}catch(...){ }try{(void)trackScale.restore();}catch(...){ }bool restored=cleanupHandled?cleanupResult:(streamProfile?streamProfile->finish():!profileRequired);
+  displayCalls.phase(DisplayPhase::ending);
+  displayCalls.in(DisplayCall::clipboardEnd,[&]{clipboard.reset();});endCapture();displayCalls.in(DisplayCall::scaleThread,[&]{scaling.settle();});{std::atomic<bool> speakerStopped{false};diagnosticStop=&speakerStopped;displayCalls.in(DisplayCall::speakers,[&]{worker.speakerMuteEnd();});diagnosticStop=&stopped;}
+  try{(void)displayScale.restore();}catch(...){ }try{(void)trackScale.restore();}catch(...){ }bool restored=cleanupHandled?cleanupResult:(streamProfile?streamProfile->finish():!profileRequired);
   // v2 stop/failure: restore the saved configuration (idempotent; no state
   // file means nothing to do). A failure leaves the file for the service's
   // automatic recovery; it never blocks a later stream.
@@ -3730,6 +3816,8 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     const uint64_t utc=serviceRunUtcNow(),bootUtc=utc-std::min<uint64_t>(utc,GetTickCount64()*10000),ran=runMarker->previous()->runSeconds;
     windowsStop=std::make_unique<WindowsStopReporter>(bootUtc,[bootUtc]{return readWindowsStopEvents(bootUtc);},[ran](const WindowsStopReason& reason){
       emitWindowsStop(reason,ran,readGraphicsCard(),[](auto values){recordHostEvent("hostAction",values);});});}catch(...){ }
+  // hostAction 303 (live_report.hpp): what Windows noted about itself while it ran on, on a thread of its own as well.
+  std::unique_ptr<LiveReportReporter> liveReports;if(!qaService)try{liveReports=std::make_unique<LiveReportReporter>();}catch(...){ }
   struct RunMarkerRelease{~RunMarkerRelease(){if(serviceRunMarker.exchange(nullptr))SetUnhandledExceptionFilter(serviceRunPreviousFilter());}}runMarkerRelease;
   // Host config `displayManager`: "v2" (default) or "v1". Read once per service
   // lifetime so the SDK owner and the bridge always agree.
@@ -3888,7 +3976,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();if(runMarker)runMarker->stopped();recordHostEvent("serviceState",{{"running",0},{"pending",0}});(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
+    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();liveReports.reset();if(runMarker)runMarker->stopped();recordHostEvent("serviceState",{{"running",0},{"pending",0}});(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
   } catch (...) {
     nativeDisplay.setRenderRearmIdle({});
     physicalWorkers.closeAdmission();serviceStopRequested=true;SetEvent(serviceStopEvent);
@@ -3897,7 +3985,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
+    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();liveReports.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
   CloseHandle(serviceStopEvent); CloseHandle(serviceChangeEvent); serviceStopEvent = serviceChangeEvent = nullptr;
 }
 inline int runService(const std::wstring& name, bool qa) { if (name.empty() || name.size() > 64 || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::wstring::npos) throw std::runtime_error("Invalid host service name"); serviceName = name; qaService = qa; SERVICE_TABLE_ENTRYW table[] = {{serviceName.data(), serviceMain}, {nullptr, nullptr}}; winCheck(StartServiceCtrlDispatcherW(table), "Start Windows service dispatcher"); serviceEnd.process(serviceEndWaitMs); }

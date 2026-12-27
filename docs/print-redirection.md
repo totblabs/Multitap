@@ -73,6 +73,14 @@ Host settings → 장치 → 프린터 shows the same state and can start a stop
 spooler (인쇄 스풀러 시작). A spooler set to Disabled is often deliberate
 hardening and is never changed.
 
+Windows gives a call to the spooler no time limit, so a spooler that hangs holds
+whoever asks it. Nothing the desktop needs waits for it: the Host asks beside its
+capability report, which goes out with what was last known (and with neither
+field while nothing is known yet), and the end of a stream first tells the
+worker to give the original displays back, then waits 5 s at most for the
+printer to go. A printer that is still there goes when the spooler goes on,
+before the next stream's printer comes, or at the next start of the Host.
+
 ## Diagnostics
 
 * Host: `hostAction 242` with a fixed `stage`
@@ -82,7 +90,10 @@ hardening and is never changed.
   default is not our queue any more, 12 the record was unusable), 30 failed,
   31 recovered after a crash. Stage 32 is a
   printer that went on after a lost channel (`expected`: documents sent again),
-  33 a held printer whose time was over (`expected`: documents dropped). For stage 30
+  33 a held printer whose time was over (`expected`: documents dropped), 34 a
+  printer that waits for its user to sign in, 35 a spooler that does not answer
+  (`error` 1: the capability report's question, and with `ok` its answer after
+  `expected` seconds; 2: the printer of a stream that ended). For stage 30
   `error` is the reason (`print_default.hpp`, `DefaultFailure`: 1 no Windows
   session, 2 helper did not answer, 3 record unreadable, 4 record not writable,
   5 Windows refused SetDefaultPrinter, 6 Windows refused the restore,
@@ -103,6 +114,7 @@ hardening and is never changed.
 | A document above 256 MiB | Read to its end (so the VM queue completes) and declined | `문서가 너무 커서(256MB 초과) 받을 수 없어요.` |
 | The Host's temporary storage is full or unusable | Read to its end and declined | `VM에 문서를 보관할 공간이 없어 받지 못했어요.` |
 | Spooler stopped, PDF driver or TCP port monitor missing | `print-v1` is not advertised (nothing is installed or started); the reason is said once | `이 VM에서는 PC로 인쇄할 수 없어요 · …` |
+| The spooler hangs (it runs but does not answer) | The desktop stays reachable and streams begin and end as usual; there is no printer, and one that was there goes when the spooler goes on or is started again | none · stage 35 |
 | Another printer already has the name | Kept, never touched | `VM에 같은 이름의 다른 프린터가 있어 만들지 않았어요. …` |
 | The Host or session ends with a document in the spooler | The printer is removed (its documents purged); crash leftovers (printers on `Multitap_Print_<n>` ports, unused ports, stale document files) are removed at the next service start; the user's default is restored then or at the next connection | stages 2, 9, 28, 31 |
 | The user signs out, or Windows restarts, during the session | The printer waits paused and empty until they sign in; then their default returns and the printer goes | stages 34, 31, 9 |

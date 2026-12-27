@@ -146,10 +146,12 @@ class DriveSession extends ChangeNotifier {
     url,
     token,
     maxPayloadLength: 288 * 1024,
-    // This client understands drive.notice (an older one would close the pair).
+    // This client understands drive.notice and answers `deletable` (an older
+    // one would close the pair).
     headers: const {
       'X-Multitap-Drive-Notices': '1',
       'X-Multitap-Drive-Open': 'drive.open-v1',
+      'X-Multitap-Drive-Deletable': '1',
     },
   );
   static final _random = Random.secure();
@@ -160,7 +162,8 @@ class DriveSession extends ChangeNotifier {
   final DriveMemory? memory;
 
   /// The "fs" revision of drive-v1 was negotiated for this session: the Host
-  /// may also send `setsize` and `flush`. Without it they are unknown ops.
+  /// may also send `setsize`, `flush` and `deletable`. Without it they are
+  /// unknown ops.
   final bool fs;
 
   /// The broker origin and VM the remembered folders belong to.
@@ -606,6 +609,7 @@ class DriveSession extends ChangeNotifier {
     'touch': ['modified'],
     'setsize': ['size'],
     'flush': <String>[],
+    'deletable': <String>[],
   };
 
   /// The share a request may use, or the fixed refusal.
@@ -656,7 +660,7 @@ class DriveSession extends ChangeNotifier {
     if (!_integer(id, 1, 0xffffffff) ||
         op is! String ||
         !_requestFields.containsKey(op) ||
-        (!fs && (op == 'setsize' || op == 'flush'))) {
+        (!fs && (op == 'setsize' || op == 'flush' || op == 'deletable'))) {
       throw const FormatException();
     }
     final requestId = id as int;
@@ -690,7 +694,7 @@ class DriveSession extends ChangeNotifier {
                 value['to'] != '' &&
                 driveSafePath(value['to']) &&
                 value['to'] != path,
-          'delete' => path != '',
+          'delete' || 'deletable' => path != '',
           'touch' => path != '' && _integer(value['modified'], 0, driveMaxTime),
           'setsize' => path != '' && _integer(value['size'], 0, driveMaxSize),
           _ => true,
@@ -795,6 +799,9 @@ class DriveSession extends ChangeNotifier {
       case 'flush':
         await files.flush(share, relative);
         _ok(requestId);
+      case 'deletable':
+        await files.deletable(share, relative);
+        if (_allowReadReply(requestId, target, root)) _ok(requestId);
     }
   });
 

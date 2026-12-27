@@ -3,6 +3,7 @@
 // Receiver as the client. Loopback only: this says nothing about a real network, a
 // NAT, the actual relay or the actual client.
 #include "agent.hpp"
+#include "wake_counter.hpp"
 #include <iostream>
 #include <exception>
 #include <map>
@@ -54,11 +55,14 @@ class FakeRelay {
   ~FakeRelay(){stop_=true;thread_.join();}
   // From the relay's own address, so the leg takes it as forwarded.
   void toHost(std::span<const uint8_t> bytes){std::lock_guard lock(mutex_);if(hostAt_)socket_.send(bytes,*hostAt_);}
+  // What the Host's leg sent, as it arrived here: when, and how large (a TAIL is under 100 bytes).
+  struct Arrival{uint64_t atUs=0;size_t size=0;};
+  std::vector<Arrival> takeArrivals(){std::lock_guard lock(mutex_);return std::exchange(arrivals_,{});}
   void evidence(std::ostream& out)const{out<<"{\"intentionalDrops\":"<<dropped.load()<<",\"forwardAttempts\":"<<forwarded.load()<<",\"socket\":";socket_.evidence(out);out<<'}';}
  private:
   void run(){
     while(!stop_){
-      sockaddr_in from{};const auto bytes=socket_.receive(&from);if(!bytes||bytes->size()<9)continue;
+      sockaddr_in from{};const auto bytes=socket_.receive(&from);if(!bytes||bytes->size()<9)continue;const auto at=udpProbeNowUs();
       std::lock_guard lock(mutex_);
       if((*bytes)[0]==udpTypeBind){
         if(std::equal(bytes->begin(),bytes->end(),host_.bind.begin(),host_.bind.end())){hostAt_=from;socket_.send(host_.ack,from);}
@@ -68,11 +72,12 @@ class FakeRelay {
       if((*bytes)[0]!=udpTypeData||!hostAt_||!clientAt_||severed)continue;
       const bool fromHost=sameAddress(from,*hostAt_)&&std::equal(host_.id.begin(),host_.id.end(),bytes->begin()+1),fromClient=sameAddress(from,*clientAt_)&&std::equal(client_.id.begin(),client_.id.end(),bytes->begin()+1);
       if(!fromHost&&!fromClient)continue;
+      if(fromHost&&arrivals_.size()<4096)arrivals_.push_back({at,bytes->size()});
       if(const auto every=dropEvery.load();fromHost&&every&&bytes->size()>100&&++seen_%every==0){++dropped;continue;}
       ++forwarded;socket_.send(*bytes,fromHost?*clientAt_:*hostAt_);
     }
   }
-  Socket socket_;UdpLegDatagrams host_,client_;std::mutex mutex_;std::optional<sockaddr_in> hostAt_,clientAt_;std::thread thread_;std::atomic<bool> stop_{false};uint64_t seen_=0;
+  Socket socket_;UdpLegDatagrams host_,client_;std::mutex mutex_;std::optional<sockaddr_in> hostAt_,clientAt_;std::thread thread_;std::atomic<bool> stop_{false};uint64_t seen_=0;std::vector<Arrival> arrivals_;
 };
 // The client: the shared core behind its own socket, on its own thread once keyed.
 class Client {
@@ -143,7 +148,7 @@ class Client {
   std::mutex controlMutex_;std::array<ControlEvidence,256> controls_{};size_t controlKept_=0;uint64_t controlAttempts_=0;
 };
 struct Bridge final:AgentBridge {
-  Send output;std::atomic<int> keyFrames{0},stops{0},rate{0};
+  Send output;std::atomic<int> keyFrames{0},stops{0},rate{0};std::atomic<DWORD> firstAsker{0};  // the thread of the first keyFrame: the leg's own, once the proof arms the switch
   std::mutex inputMutex;std::vector<Json> input;
   void start(const Json&,Send send)override{output=std::move(send);}
   void control(const Json& value)override{std::lock_guard lock(inputMutex);input.push_back(value);}
@@ -152,7 +157,7 @@ struct Bridge final:AgentBridge {
   std::string capabilities()override{return "{\"service\":true}";}
   void displayControl(const Json&,Send)override{}
   void bitrate(const std::string&,int value)override{rate=value;std::lock_guard lock(rateMutex);++rateChanges;if(ratesKept<rates.size())rates[ratesKept++]={udpProbeNowUs(),value};}
-  void keyFrame()override{++keyFrames;}
+  void keyFrame()override{DWORD none=0;firstAsker.compare_exchange_strong(none,GetCurrentThreadId());++keyFrames;}
   void evidence(std::ostream& out,uint64_t beganUs){std::lock_guard lock(rateMutex);out<<"{\"latestTarget\":"<<rate.load()<<",\"changes\":"<<rateChanges<<",\"notRetained\":"<<(rateChanges-ratesKept)<<",\"history\":[";for(size_t n=0;n<ratesKept;++n){if(n)out<<',';out<<'['<<(int64_t(rates[n].atUs)-int64_t(beganUs))<<','<<rates[n].value<<']';}out<<"],\"columns\":[\"relativeUs\",\"targetBps\"],\"syntheticBytesIgnoreTarget\":true}";}
   struct RateEvidence{uint64_t atUs=0;int value=0;};std::mutex rateMutex;std::array<RateEvidence,128> rates{};size_t ratesKept=0;uint64_t rateChanges=0;
 };
@@ -283,6 +288,46 @@ void replacedLeg(){
   const int keys=scene.bridge.keyFrames;const auto old=scene.agent.publicationTestUdpLeg();scene.grant();require(old->waitClosed(2000)&&scene.bridge.keyFrames==keys+1,"A replaced leg forced no IDR");
   const auto next=media(1,false,3000,3000);scene.bridge.output(false,next);const auto wire=scene.drain();require(wire.size()==1&&wire[0].bytes==next,"Media stayed with the replaced leg");++passed;
 }
+// A still screen on UDP: the client reports every 100 ms, the Host sends its TAIL every 200 ms, and nothing else happens. What the leg's
+// thread costs then, and that a frame and its TAILs, 5 and 20 ms behind it, go out after such a rest as soon as they ever did.
+void stillStream(){
+  Winsock winsock;Scene scene;scene.info();scene.grant();scene.bridge.output(false,media(1,true,1000,3000));scene.drain();scene.armed();
+  uint64_t pts=2000;scene.bridge.output(false,media(1,true,pts,3000));require(scene.drain().empty()&&waitUntil([&]{return scene.client.videoCount()==1;},1000),"The key frame did not take UDP");
+  const DWORD id=scene.bridge.firstAsker;const std::unique_ptr<void,decltype(&CloseHandle)> leg(OpenThread(THREAD_QUERY_LIMITED_INFORMATION,FALSE,id),&CloseHandle);require(bool(leg),"The leg's thread is unknown");
+  const auto switches=[&]{for(const auto& thread:wake::sampleProcess(GetCurrentProcessId()).threads)if(thread.tid==id)return thread.switches;throw std::runtime_error("The leg's thread is gone");};
+  // Wake-ups a second, and the share of one core in per cent (cycles: thread times follow the 15.6 ms tick).
+  const auto cost=[&](const std::function<void()>& meanwhile){
+    ULONG64 cycles=0,after=0;const auto woken=switches();const auto from=udpProbeNowUs();const auto ticks=__rdtsc();QueryThreadCycleTime(leg.get(),&cycles);meanwhile();
+    QueryThreadCycleTime(leg.get(),&after);const auto spent=__rdtsc()-ticks;return std::pair{double(switches()-woken)*1e6/double(udpProbeNowUs()-from),100*double(after-cycles)/double(spent)};};
+  const auto median=[](std::vector<double> all){require(!all.empty(),"Nothing was measured");std::sort(all.begin(),all.end());return all[all.size()/2];};
+  const auto worst=[](const std::vector<double>& all){return *std::max_element(all.begin(),all.end());};
+  Sleep(300);scene.relay.takeArrivals();
+  const double before=scene.stat("udpDatagrams");const auto still=cost([]{Sleep(4000);});const double sent=scene.stat("udpDatagrams")-before;const auto tails=scene.relay.takeArrivals();std::vector<double> spacing;
+  for(size_t n=1;n<tails.size();++n){require(tails[n].size<100,"Fixture: something moved on a still screen");spacing.push_back(double(tails[n].atUs-tails[n-1].atUs)/1000);}
+  std::vector<double> out,first,second;
+  for(int n=0;n<40;++n){
+    Sleep(DWORD(120+n*37%100));scene.relay.takeArrivals();pts+=16667;const size_t shown=scene.client.videoCount();const auto at=udpProbeNowUs();scene.bridge.output(false,media(1,false,pts,3000));
+    if(!waitUntil([&]{return scene.client.videoCount()>shown;},1000))throw std::runtime_error("Frame "+std::to_string(n)+" after a rest did not arrive: "+std::to_string(scene.drain().size())+" on WebSocket, UDP path "+std::to_string(int(scene.stat("udpPath"))));
+    Sleep(45);uint64_t begun=0,ended=0,tail=0;
+    for(const auto& each:scene.relay.takeArrivals()){
+      if(each.size>100){if(!begun)begun=each.atUs;ended=each.atUs;}
+      else if(ended&&!tail&&each.atUs-ended>=4000){tail=each.atUs;first.push_back(double(tail-ended)/1000);}
+      else if(tail&&each.atUs-tail>=15000){second.push_back(double(each.atUs-tail)/1000);break;}
+    }
+    require(begun!=0,"Fixture: the relay did not see the frame that arrived");out.push_back(double(begun-at)/1000);
+  }
+  // Sound on a still picture, then pictures: what a moving stream costs the same thread.
+  const auto every=[&](int count,int milliseconds,const std::function<void()>& send){FramePacer pacer;auto next=std::chrono::steady_clock::now();for(int n=0;n<count;++n){send();next+=std::chrono::milliseconds(milliseconds);pacer.wait(next);}};
+  const auto sound=cost([&]{every(200,10,[&]{pts+=10000;scene.bridge.output(false,media(2,false,pts,160));});});
+  const auto moving=cost([&]{every(120,16,[&]{pts+=16667;scene.bridge.output(false,media(1,false,pts,30000));});});
+  std::cout<<"{\"kind\":\"udp-still-stream\",\"wakesPerSecond\":"<<still.first<<",\"corePercent\":"<<still.second<<",\"tailsSentArrived\":["<<sent<<','<<tails.size()<<"],\"tailSpacingMs\":["<<median(spacing)<<','<<worst(spacing)<<"],\"frameOutMs\":["<<median(out)<<','<<worst(out)
+    <<"],\"firstTailMs\":["<<median(first)<<','<<worst(first)<<"],\"secondTailMs\":["<<median(second)<<','<<worst(second)<<"],\"soundWakesPerSecond\":"<<sound.first<<",\"soundCorePercent\":"<<sound.second
+    <<",\"movingWakesPerSecond\":"<<moving.first<<",\"movingCorePercent\":"<<moving.second<<"}\n"<<std::flush;
+  require(scene.stat("udpPath")==1&&scene.stat("udpFallbacks")==0,"The stream left UDP");
+  require(spacing.size()>=15&&median(spacing)>=199&&median(spacing)<=215,"The TAIL of a still screen is not sent every 200 ms");
+  require(median(out)<=5&&first.size()>=30&&median(first)<=10&&second.size()>=30&&median(second)>=19&&median(second)<=26,"What follows a rest goes out late");
+  require(still.first<300,"The leg's thread does not rest on a still screen");++passed;
+}
 void eligibility(){
   Winsock winsock;
   // Manual bitrate, all monitors and tracks never exchange keys.
@@ -367,7 +412,7 @@ int main(){
   try{
     // hostAction 271's fields, on the Host's own list (the Broker's is host-diagnostics.mjs).
     require(hostLogEvent("hostAction")&&hostLogField("action")&&hostLogField("stage")&&hostLogField("error")&&hostLogField("ok")&&!hostLogBoolean("stage")&&!hostLogBoolean("error"),"hostAction 271 would lose a field");
-    for(const auto& scenario:{directInputCopiesStayOwned,noExchangeIsByteIdentical,hostOnlyAnswers,eligibility,lateLeg,replacedLeg,mediaMoves})scenario();
+    for(const auto& scenario:{directInputCopiesStayOwned,noExchangeIsByteIdentical,hostOnlyAnswers,eligibility,lateLeg,replacedLeg,mediaMoves,stillStream})scenario();
     std::cout<<"{\"kind\":\"udp-media-loopback\",\"passed\":"<<passed<<",\"network\":\"127.0.0.1 only\"}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media loopback check failed: "<<error.what()<<"\n";return 1;}
 }

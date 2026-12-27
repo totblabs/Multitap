@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { auditEntry, hostEntries } from '../admin/js/timeline.js';
+import { date } from '../admin/js/dom.js';
 
 test('Encoder usage history names actual vendors without promoting initialization or CPU fallback to GPU', () => {
   const values = [
@@ -144,4 +145,21 @@ test('An unexpected stop of Windows says why, how long it ran and with which gra
   assert.deepEqual(entry('pve-184:60:silent::4098:1:153941').detail.at(-1), '그래픽카드 AMD', 'the short driver number is NVIDIA\'s own');
   const [row] = hostEntries([{ desktopId: 'pve-184', diagnostics: { version: '1.1.86', events: [{ time: '2026-12-19T00:00:00.000Z', event: 'hostAction', values: { action: 286, stage: 1, cause: 1, win32: 0x50, runSeconds: 900, graphicsVendor: 4318, graphicsDriver: 153941, ok: false } }] } }]);
   assert.match(row.title, /Windows가 정상 종료 없이 꺼짐/); assert.deepEqual(row.detail, known.detail);
+});
+
+test('A report Windows wrote about itself says what it noted, what that usually has to do with, and when', () => {
+  const shown = values => hostEntries([{ desktopId: 'pve-184', diagnostics: { version: '1.1.108', events: [{ time: '2026-12-27T02:00:00.000Z', event: 'hostAction', values: { action: 303, stage: 1, ok: false, reportUtc: 1798335067, ...values } }] } }])[0];
+  const made = date(1798335067000), detail = values => shown(values).detail;
+  const engine = shown({ cause: 1, win32: 0x141, reportAgeSeconds: 1733, started: false });
+  assert.match(engine.title, /Windows가 문제를 기록함/); assert.equal(engine.failure, true); assert.equal(engine.desktopId, 'pve-184');
+  assert.deepEqual(engine.detail, ['그래픽 엔진이 제때 대답하지 않아 Windows가 초기화함 (0x141)', '대개 그래픽 드라이버와 관련 있음', `${made}에 기록, 그 뒤로 Windows를 다시 시작하지 않음`]);
+  assert.deepEqual(detail({ cause: 2, win32: 0x1cc, reportAgeSeconds: 1733, started: true }), ['Windows 커널이 잠금 하나를 너무 오래 기다림 (0x1CC)', '대개 드라이버와 관련 있음', `${made}에 기록, 그 뒤에 Windows가 다시 켜짐`]);
+  // A Host's first look tells reports of up to 30 days ago: they stand in the log, and are no failure of today.
+  assert.deepEqual([3600, 86400, 86401, 20 * 86400, undefined].map(reportAgeSeconds => shown({ cause: 1, win32: 0x141, ...(reportAgeSeconds === undefined ? {} : { reportAgeSeconds, started: true }) }).failure), [true, true, false, false, true]);
+  // The Host leaves both out when the report lies ahead of the desktop's clock.
+  assert.deepEqual(detail({ cause: 1, win32: 0x117 }), ['그래픽 드라이버가 제때 대답하지 않아 Windows가 초기화함 (0x117)', `${made}에 기록, 그 뒤에 데스크톱의 시계가 바뀜`]);
+  // A code without words is shown as it is, with Windows' own name of the kind, and nothing is said about it.
+  assert.deepEqual(detail({ cause: 1, win32: 0x1b0, reportAgeSeconds: 5, started: false }).slice(0, -1), ['Windows가 남긴 코드 0x1B0 (WATCHDOG)']);
+  assert.deepEqual(detail({ cause: 0, win32: 0x1b0, reportAgeSeconds: 5, started: false }).slice(0, -1), ['Windows가 남긴 코드 0x1B0']);
+  assert.deepEqual(detail({ cause: 99, win32: 0x1b0, reportAgeSeconds: 5, started: false }).slice(0, -1), ['Windows가 남긴 코드 0x1B0'], 'a kind of a newer Host');
 });

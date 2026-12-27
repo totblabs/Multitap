@@ -34,11 +34,11 @@ enum class Kind : uint8_t { call = 1, result = 2, control = 3 };
 struct Frame { Kind kind = Kind::control; uint32_t id = 0; std::string header; std::vector<uint8_t> data; };
 
 inline const char* opName(Op op) {
-  static const char* names[] = {"stat", "list", "read", "write", "create", "rename", "delete", "touch", "setsize", "flush"};
+  static const char* names[] = {"stat", "list", "read", "write", "create", "rename", "delete", "touch", "setsize", "flush", "deletable"};
   return names[int(op)];
 }
 inline std::optional<Op> opFromName(const std::string& name) {
-  for (int i = 0; i <= int(Op::flush); ++i) if (name == opName(Op(i))) return Op(i);
+  for (int i = 0; i <= int(Op::deletable); ++i) if (name == opName(Op(i))) return Op(i);
   return std::nullopt;
 }
 
@@ -142,7 +142,7 @@ inline bool callParse(const Frame& frame, Call& call) {
     case Op::rename: {
       const auto* replace = std::get_if<bool>(&json.get("replace").value); call.to = json.get("to").string();
       if (call.path.empty() || call.to.empty() || call.to == call.path || !replace || !safePath(call.to)) return false; call.replace = *replace; break; }
-    case Op::remove: if (call.path.empty()) return false; break;
+    case Op::remove: case Op::deletable: if (call.path.empty()) return false; break;
     case Op::touch: if (call.path.empty() || !numberIn(json.get("modified"), 253402300799999.0, n)) return false; call.modified = int64_t(n); break;
     case Op::setsize: if (call.path.empty() || !numberIn(json.get("size"), 9007199254740991.0, n)) return false; call.size = uint64_t(n); break;
     case Op::flush: break;

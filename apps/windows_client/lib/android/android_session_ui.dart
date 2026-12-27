@@ -36,7 +36,7 @@ TextStyle _text(
   fontFeatures: const [FontFeature.tabularFigures()],
 );
 
-/// Windows modifier keys the key row can hold for the next key.
+/// Windows modifier keys the key row can hold for the next key or press.
 enum AndroidModifier {
   ctrl('Ctrl', 0xa2),
   alt('Alt', 0xa4),
@@ -51,11 +51,13 @@ enum AndroidModifier {
 /// The row of PC keys above the phone keyboard (ToTBDesk's accessory row,
 /// WINDOWS-INPUT-2.3.0): Ctrl, Alt and Shift stay at the left when space allows
 /// (on a narrow screen they join the scrolling keys). A tap holds
-/// one for the next key, a long press keeps it until tapped again; held
+/// one for the next key, tap, drag or scroll, a long press keeps it until
+/// tapped again; held
 /// keys are lit, kept ones filled), then a scrolling strip of Esc, Tab,
 /// arrows, Win, 한/영 and editing keys, and Fn switching the strip to F1–F12
 /// and the navigation keys. Arrows and Delete repeat while held. Every key
-/// is an ordinary down/up pair; nothing stays pressed on the remote.
+/// is an ordinary down/up pair, a held one around what it goes with; nothing
+/// stays pressed on the remote after it.
 /// Ctrl+Alt+Del is not sent; its key explains why ([onSecure]).
 /// Usable by any remote view: it only reports keys.
 class AndroidKeyRow extends StatefulWidget {
@@ -700,11 +702,8 @@ class _AndroidStreamSettingsPanelState
                 label: mode.label,
                 tooltip: mode.detail,
                 selected: preset == mode,
-                onPressed: () => _set(
-                  fps: mode.options.fps,
-                  bitrate: mode.options.automaticBitrate
-                      ? automatic
-                      : mode.options.bitrate ~/ 1000000,
+                onPressed: () => setState(
+                  () => _choice = AndroidStreamQuality.of(mode.options),
                 ),
               ),
           ],
@@ -724,7 +723,7 @@ class _AndroidStreamSettingsPanelState
         ),
         AndroidPanelChoices(
           label: l10n.videoBitrateMbps,
-          note: AndroidStreamQuality.bitrateLabel(_choice.bitrate),
+          note: _choice.bitrateText(widget.maxBitrate),
           minWidth: 64,
           items: [
             for (final value in AndroidStreamQuality.bitrates)

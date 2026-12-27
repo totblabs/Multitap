@@ -250,6 +250,11 @@ class Encoder {
     if (impl_->recover(lastGoodPts)) return true;
     impl_->widenReferences(); return false;
   }
+  // The graphics driver was reset or replaced under the stream, and the capture is on a new device: the GPU encoder this
+  // instance began with is opened again on that adapter and device (null: a device of its own), at once and on this
+  // thread, for the picture stands still anyway. Its first frame is an IDR. Where it does not open, the CPU encoder goes
+  // on (encoder_gpu_retry.hpp). An encoder that never ran on a GPU stays as it is.
+  void renewDevice(std::optional<uint64_t> captureAdapter, ID3D11Device* captureDevice);
   // The actual current backend (never automatic). hardwareInfo separately
   // distinguishes successful initialization from validated encoded output.
   EncoderBackend backend() const { return backend_; }
@@ -274,6 +279,7 @@ class Encoder {
   // True: this picture was coded by the reopened GPU encoder, which is now the
   // running one, and its output waits in pending_. False: nothing changed.
   bool returnToGpu(const uint8_t* nv12, uint64_t ptsUs);
+  void takeGpu(std::unique_ptr<EncoderImplementation> opened);
   void gpuRetryFailed(uint32_t kind, uint32_t code);
   void notifyGpuRetry(uint32_t kind, uint32_t code) noexcept;
   uint64_t gpuRetryNow() const;
@@ -290,16 +296,19 @@ class Encoder {
   EncoderGpuFailure gpuFailure_;
   std::vector<Frame> pending_;
   OutputObserver outputObserver_;
-  // GPU->x264->MFT within this instance; the only way back is the bounded
-  // GPU retry below, each time with a new implementation.
+  // GPU->x264->MFT within this instance; the only ways back are the bounded
+  // GPU retry below and renewDevice, each time with a new implementation.
   uint32_t outputGeneration_=1,observedOutputGeneration_=0;
   // encoder_gpu_retry.hpp. Opens the configured GPU encoder again at a bitrate
-  // (empty: this encoder never ran on a GPU, or was given one explicitly by a
-  // test); the clock (empty: steady_clock, microseconds); the attempt being
-  // opened off the encoding thread, and the bitrate it was opened with. The
-  // future is the last member: it is joined before anything it could use.
-  using GpuReopen = std::function<std::unique_ptr<EncoderImplementation>(int bitrate)>;
+  // for a capture on this adapter, on its device or (null) on its own (empty:
+  // this encoder never ran on a GPU, or was given one explicitly by a test);
+  // the capture's adapter now; the clock (empty: steady_clock, microseconds);
+  // the attempt being opened off the encoding thread, and the bitrate it was
+  // opened with. The future is the last member: it is joined before anything
+  // it could use.
+  using GpuReopen = std::function<std::unique_ptr<EncoderImplementation>(int bitrate, std::optional<uint64_t> captureAdapter, ID3D11Device* captureDevice)>;
   GpuReopen gpuReopen_;
+  std::optional<uint64_t> captureAdapter_;
   std::function<uint64_t()> gpuRetryClock_;
   GpuRetrySchedule gpuRetry_;
   GpuRetryObserver gpuRetryObserver_;
@@ -409,6 +418,8 @@ class Capture {
   // on WARP and GDI): gpuDevice() to compare, sharedDevice() to keep it.
   ID3D11Device* gpuDevice() const;
   std::shared_ptr<ID3D11Device> sharedDevice() const;
+  // Why the device this capture reads on is gone (GetDeviceRemovedReason), or 0; always 0 on GDI, which has none.
+  uint32_t deviceLost() const;
   // Arms the GPU path for an encoder whose textureDevice() is `encoderDevice`.
   // Returns the fixed record (gpu_capture.hpp), or nullopt for a CPU encoder
   // (`hardwareEncoder` false: nothing is armed, the CPU path is unchanged).
@@ -425,6 +436,7 @@ class Capture {
   // The record of a GPU path the last frame() gave up (gpu_capture.hpp), once.
   std::optional<uint32_t> takeGpuFailure() { return std::exchange(gpuFailure_, std::nullopt); }
  private:
+  const std::vector<uint8_t>& readFrame(Clock::time_point began);
   bool gpuFrame(Clock::time_point began);
   bool gpuWanted_ = false, gpuTick_ = false, gpuChanged_ = false;
   std::optional<uint32_t> gpuFailure_;
@@ -499,6 +511,15 @@ std::optional<uint64_t> captureDeviceGpuAdapter(ID3D11Device* device);
 void shareCaptureDevice(ID3D11Device* device);
 // A removed device (TDR, driver update) is never handed on.
 bool captureDeviceRemoved(ID3D11Device* device);
+// Throws for a removed device, in the words of a WGC failure: the stream follows its output onto a new device then
+// (capture_follow.hpp captureMayFollow) instead of ending. Null (a GDI capture, which has none) passes.
+void requireCaptureDevice(ID3D11Device* device);
+// One use of a capture's device. Whatever it fails with once the device is gone is said as above. Asked before the use
+// too: after a driver reset Windows may hand over no frame any more, and then nothing would fail at all.
+template<class F> decltype(auto) withCaptureDevice(ID3D11Device* device, F&& use) {
+  requireCaptureDevice(device);
+  try { return use(); } catch (const std::exception&) { requireCaptureDevice(device); throw; }
+}
 // Loads Windows Graphics Capture and its D3D interop for this process. Nothing
 // is captured: no monitor item, frame pool or capture session is created.
 // Like a Capture, it needs a process whose multithreaded apartment outlives
@@ -545,10 +566,11 @@ class Loopback {
   bool available() const;
   // Whether the open capture is the process-loopback one.
   bool processCapture() const;
-  // Why the endpoint did not open (an audio_capture_control.hpp failed record), 0 when it did.
+  // Why the endpoint did not open (an audio_capture_control.hpp failed record), 0 when it did. The one of the
+  // first open is the owner's to journal: run() does not say it again.
   uint32_t failureRecord() const;
-  // Until `stop`: a capture that fails or whose default render endpoint changes is opened again
-  // (audio_capture_control.hpp), so the audio never ends for good before the stream does.
+  // Until `stop`: a capture that has not opened, that fails or whose default render endpoint changes is opened
+  // again (audio_capture_control.hpp), so the audio never ends for good before the stream does.
   // `window` (optional): each packet's capture -> handed-on time (audio_stats.hpp).
   // `opus` (optional, audio-opus-v1): packets are 10 ms Opus frames instead of PCM.
   // `record` (optional): each fixed audio_capture_control.hpp record (started, failed, restarting, device changed).

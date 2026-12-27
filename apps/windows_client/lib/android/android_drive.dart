@@ -259,6 +259,9 @@ class AndroidDriveFileSystem implements DriveFileSystem {
   @override
   Future<void> delete(String share, String path) => _files.delete(share, path);
   @override
+  Future<void> deletable(String share, String path) =>
+      _files.deletable(share, path);
+  @override
   Future<void> touch(String share, String path, int modified) =>
       _files.touch(share, path, modified);
 }

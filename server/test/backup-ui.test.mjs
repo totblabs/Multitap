@@ -215,6 +215,24 @@ test('a restore that was rolled back says so in a notice and leaves the page as 
   assert.equal(document.querySelector('#modal-error').textContent, '내 계정 비밀번호가 맞지 않아요.'); assert.equal(g.content.querySelector('.backup-progress'), null);
 });
 
+test('why the helper of a Docker server did not restore is said in words, with what became of the data', async t => {
+  const said = [
+    ['failed', 'restore_backup_failed', '지금 데이터를 백업하지 못해 복원하지 않았어요.\n서버 디스크에 남은 공간을 확인해 주세요.\n아무것도 바뀌지 않았어요.'],
+    ['failed', 'restore_stop_failed', '서버를 멈추지 못해 복원하지 않았어요.\n아무것도 바뀌지 않았어요.'],
+    ['failed', 'restore_helper_unavailable', '서버의 복원 도구가 응답하지 않아 복원하지 않았어요.\n서버에서 sudo multitap status를 실행해 확인해 주세요.\n아무것도 바뀌지 않았어요.'],
+    ['rolled_back', 'restore_interrupted', '복원이 중간에 끊겼어요.\n원래 상태로 되돌렸어요.'],
+    ['recovery_required', 'restore_recovery_required', '원래 상태로 되돌리지 못했어요.\n서버 운영자가 서버에서 상태를 확인해야 해요.'],
+  ];
+  for (const [state, errorCode, text] of said) {
+    const s = server(), f = await open(t, 'docker-' + errorCode, s), restore = () => f.panel('backup-restore');
+    f.pick(restore()); await f.check(restore(), s.passphrase);
+    f.click(restore(), '이 백업으로 복원'); f.type(f.field('password'), 'account-password'); await f.submitModal();
+    s.restore = { state, operationId: s.restore.operationId, errorCode, busy: false };
+    await f.wait(1150); await f.settle();
+    assert.equal(f.noticeText(), text, errorCode); assert.equal(f.content.querySelector('.backup-progress'), null, errorCode);
+  }
+});
+
 test('a server without the updater can make and check files but not restore from the console', async t => {
   const s = server({ supported: false }), f = await open(t, 'unsupported', s), restore = () => f.panel('backup-restore');
   assert.match(restore().textContent, /이 설치 방식에서는 관리자 페이지에서 복원할 수 없어요\. 파일 확인까지는 할 수 있어요\./);
@@ -236,12 +254,14 @@ test('after a restore the page shows what happened: the Proxmox check and the ac
   const rows = () => Object.fromEntries([...panel().querySelectorAll('.facts > div')].map(row => [row.querySelector('dt').textContent, row.querySelector('dd').textContent]));
   assert.match(rows()['복원한 때'], /chief 계정이 복원했어요/); assert.match(rows()['쓴 백업'], /https:\/\/old\.fixture\.example · 버전 1\.0\.43/);
   assert.equal(rows()['Proxmox 연결'], '연결하지 못했어요'); assert.equal(rows()['서버 접속 설정'], '지금 설정을 그대로 썼어요');
-  for (const [state, text] of [['requested', '백업의 설정을 적용했어요서버 접속 설정에서 결과 보기'], ['same', '백업과 같아서 그대로예요'], ['pending', '적용을 준비하고 있어요']]) {
-    s.last = { ...last, proxmox: { state: 'ok' }, access: { state } };
+  for (const [state, text, errorCode] of [['requested', '백업의 설정을 적용했어요서버 접속 설정에서 결과 보기'], ['same', '백업과 같아서 그대로예요'], ['pending', '적용을 준비하고 있어요'],
+    // Why not: in the words of the access page's own test.
+    ['failed', '적용하지 못해 지금 설정을 그대로 써요다른 곳이 답하고 있어요. 이 서버로 넘기는지 확인하세요.', 'server_access_address_other_server'], ['failed', '적용하지 못해 지금 설정을 그대로 써요', 'server_access_busy']]) {
+    s.last = { ...last, proxmox: { state: 'ok' }, access: { state, ...(errorCode ? { errorCode } : {}) } };
     document.querySelector('#refresh').dispatchEvent(new f.window.Event('click')); await f.settle(); f.navigate('overview'); f.navigate('backup'); await f.settle();
     await f.wait(20); await f.settle();
     if (rows()['서버 접속 설정'] !== text) { await f.wait(4100); f.navigate('overview'); f.navigate('backup'); await f.settle(); await f.settle(); }
-    assert.equal(rows()['서버 접속 설정'], text, state); assert.equal(rows()['Proxmox 연결'], '정상이에요'); assert.equal(panel().querySelector('.inline-alert'), null);
+    assert.equal(rows()['서버 접속 설정'], text, state + (errorCode ?? '')); assert.equal(rows()['Proxmox 연결'], '정상이에요'); assert.equal(panel().querySelector('.inline-alert'), null);
   }
 });
 
@@ -302,7 +322,9 @@ test('every code this feature can answer has words, and none of them is long', (
     'backup_upload_incomplete', 'backup_inspection_required', 'restore_unavailable', 'restore_busy', 'restore_recovery_required', 'restore_other_recovery_required', 'restore_confirmation_required', 'restore_result_unknown', 'restore_operation_reused', 'restore_command_invalid',
     'restore_fence_invalid', 'current_password_required', 'current_password_incorrect', 'mfa_code_required', 'mfa_invalid_code'];
   for (const code of codes) { assert.match(messages[code] ?? '', /[가-힣].*요\.$/s, code); assert.ok(messages[code].split('\n').length <= 3, code); }
-  for (const code of ['restore_idle_timeout', 'restore_fence_lost', 'restore_activity_changed', 'restore_connections_busy', 'restore_disk_space', 'restore_staging_changed', 'restore_staging_invalid', 'restore_staged_database_invalid', 'restore_installation_changed', 'restore_health_failed', 'restore_interrupted', 'restore_recovery_required'])
+  for (const code of ['restore_idle_timeout', 'restore_fence_lost', 'restore_activity_changed', 'restore_connections_busy', 'restore_disk_space', 'restore_staging_changed', 'restore_staging_invalid', 'restore_staged_database_invalid', 'restore_installation_changed', 'restore_health_failed', 'restore_interrupted', 'restore_recovery_required',
+    // A Docker server's helper has these as well (server/src/docker-restore.mjs, deploy/docker/multitap).
+    'restore_backup_failed', 'restore_stop_failed', 'restore_helper_unavailable'])
     assert.match(restoreErrors[code] ?? '', /요\.$/, code);
   for (const code of ['restore_host_updates_busy', 'restore_desktop_settings_busy', 'restore_power_busy', 'restore_activity_unverified']) assert.match(blockerText[code] ?? '', /[가-힣]/, code);
   assert.equal(eventNames.backup_restore_connections_ended, '복원으로 연결 종료');

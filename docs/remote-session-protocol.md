@@ -234,12 +234,20 @@ outputs, never the Proxmox console or another product's display; `width` and
 {"type":"stream.info","codec":"h264","width":1920,"height":1080,"sourceWidth":1920,"sourceHeight":1080,"fpsTarget":60,"audio":{"sampleRate":48000,"channels":2,"format":"s16le","available":true}}
 ```
 
+`audio.available` is false when Windows had no sound device as the stream
+began; the client says so. The Host keeps looking for one, and the sound of a
+device that comes during the stream is sent all the same.
+
 Source and encoded geometry are separate. Input coordinates are normalised to
 the selected source rectangle, including negative origins and the `all`
 composite. A Host that cannot stream sends
 `stream.unavailable {sessionId, reason}` (`no_interactive_session`,
 `virtual_display_required`, `worker_failed`, `capture_failed`,
 `encoder_failed`, `host_maintenance`) and keeps its channel.
+An app that has shown a picture of the session answers `capture_failed` and
+`encoder_failed` (the desktop's graphics driver was reset or replaced) with
+one new connection of its own, at most once a minute; before a first picture
+it shows the reason.
 A Host whose streaming process stops without having been asked to says so
 too (`worker_failed`), also while a resize is pending: the Broker does not
 wait out that resize, and also when a client's control on independent outputs
@@ -621,7 +629,10 @@ requested relative placement through one common translation, track bitrates
 add up to the total within the budget, and at most one owned output is
 primary (a preserved console output may be the Windows primary). New topology
 metadata resets every decoder and key-frame state; identical metadata is
-idempotent.
+idempotent. `audio.available` is true for every stream that asked for sound and
+whose capture runs, also while Windows has no sound device: the relay and the
+client take no audio message of a stream whose metadata says false, and a device
+may come during the stream.
 
 **Media and readiness.** Each video track starts with a key frame carrying
 SPS, PPS and IDR NAL units; per-track and audio PTS increase; old topology or
@@ -717,6 +728,22 @@ A leg whose key never went out has nothing to keep, and where the network
 before let no UDP through it is over: the client starts a new one with the
 second grant, which binds a leg that never was as the first would have.
 
+A leg asks for only a few seconds, and what kept it from the other one may be
+over a moment later. So while no `udp.key` of the client has passed, the
+broker grants both legs anew (udp-again-v1), with new leg `id`s and new
+tickets: first when the tickets before are over (30 s), then after twice as
+long each time, without an end. Where no UDP passes that is ten grants in
+eight hours, each two messages and at most some 25 datagrams of 41 bytes a
+side. Nothing is granted while a side is away, and a resume starts the wait
+anew. A restart of the server carries over whether a key had passed. Where no
+key can come there is one grant only: at a fixed bitrate, and on a desktop
+without `MULTITAP_UDP_MEDIA`. The relay forgets the legs before: the Host
+starts a new leg with every grant, and the client with one for another leg
+`id`, whatever its own had sent. A client that ignores a second grant stays on
+WSS as it was. `udpProbe` in the stream statistics tells how it went: a
+session with 4 (no answer from the relay) or 5 (none from the Host) and then 1
+got its UDP from a later grant.
+
 Sound on UDP is not asked for again. Where `stream.info` says the sound is
 Opus, the Host sends each sound message (one datagram) again, unchanged and
 under its own message ID, right before each of the next two. A client plays
@@ -770,6 +797,8 @@ A Host leaves UDP for WebSocket when no newer video was made whole for a
 second (hostAction 271 stage 2, `error` 3; `cause` 1 no report came, 2 reports
 came but what was sent did not arrive, 3 it arrived but no picture was made
 whole, and then the Host first asks for a key frame on UDP twice, stage 3).
+It tries UDP again after 30 s, and after each further departure twice as long,
+five minutes at most; ten minutes on UDP bring that back to 30 s.
 A pause of the client's network is not that. The client reports on UDP every
 100 ms, and with `stream.feedback` every 100 ms while media arrives: once both
 are unheard for 0.3 s the Host takes no such verdict. When a UDP report is
@@ -821,12 +850,14 @@ that did not send what it was given points at that PC's sending side, and
 hundreds of megabits that are not this stream's at a full link.
 
 The Host's UDP leg sends from its own thread, every millisecond or so while
-media is on UDP. Two sends 0.5 s or more apart are recorded as stage 3 `error`
-10 (host-held-v1), at most one row every 10 s: `cause` holds the gap in
-milliseconds in its low 16 bits (65535 at most) and above them how much of it
-the thread did not spend waiting for its timer, its socket or new media. All
-of the gap: the leg was held inside its own work. None of it: its thread was
-not woken.
+media is on UDP. With nothing to send it sleeps, 5 ms at a time at most and
+never past its next TAIL or verdict; new media, a datagram and a change of
+the path wake it at once. Two rounds 0.5 s or more apart are recorded as
+stage 3 `error` 10 (host-held-v1), at most one row every 10 s: `cause` holds
+the gap in milliseconds in its low 16 bits (65535 at most) and above them how
+much of it the thread did not spend waiting for its timer, its socket or new
+media. All of the gap: the leg was held inside its own work. None of it: its
+thread was not woken.
 
 ### Direct UDP (udp-direct-v1)
 
@@ -1344,7 +1375,7 @@ for it nor see it.
   packets also while nothing plays; silence leaves for 200 ms and then pauses,
   so a silent PC sends no sound packets. Where process loopback does not open,
   nothing is muted and the capture is the endpoint's loopback as without the
-  marker.
+  marker. Where neither opens (no sound device yet), both are tried again.
 - Mute: only while the session's running capture is the process-loopback one,
   the worker sets the mute of the default render endpoint
   (`IAudioEndpointVolume::SetMute`; the volume level is never changed). An
@@ -2557,7 +2588,10 @@ closed relay ends the transfer with `clipboard_cancelled` /
   rechecks the expected clipboard sequence before every retry so that a new
   user copy made meanwhile is kept. A Host worker whose interactive desktop
   check fails reports `no_interactive_session` with the cause
-  `clipboard_desktop_unavailable`.
+  `clipboard_desktop_unavailable`. A UAC prompt or Ctrl+Alt+Del only covers the
+  desktop: what the PC pastes (`clipboard.pull`, `clipboard.manifest`) was
+  copied before it and goes on. The lock screen and another person's session end
+  that too.
 
 Names, paths, text, process names and exception text never appear in any
 record.
@@ -2635,10 +2669,12 @@ removes its printer; the stream continues.
 **Negotiation.** The Host advertises `printProtocol:'print-v1'` only when
 Windows already has everything (the Spooler service runs, the in-box
 "Microsoft Print To PDF" driver and the in-box "Standard TCP/IP Port" monitor
-are present; checked at most once a minute); otherwise it may report
+are present; asked aside from the report, which says what was last known);
+otherwise it may report
 `printUnavailableReason` (`print_spooler_unavailable`,
 `print_driver_unavailable`), shown to clients whose assignment allows printers
-so that they can say why there is no printer. A client sends
+so that they can say why there is no printer. A Host whose spooler has never
+answered reports neither. A client sends
 `printProtocol:'print-v1'` for a stream (malformed: 400
 `invalid_print_protocol`). The broker grants it when the Host advertises it and
 the assignment allows printers: the response carries `printProtocol` and
@@ -2798,6 +2834,13 @@ reliable input. Reconfiguration retires both pairs and grants fresh keys under
 a larger generation. Unsupported epochs above 65535 remain on WSS. The Host
 receives scoped `udp.tracks.lease` about once a second and stops direct traffic
 and input after two seconds without a current authorized lease.
+
+While no `udp.tracks.key` of the client has passed for an arrangement, the
+Broker grants both pairs anew under a larger generation, at the times of an
+ordinary stream (udp-again-v1: after 30 s, then after twice as long each time).
+The key of one output ends that, because a further grant would take the leg
+that works from it: the other output then stays on WSS until the next
+arrangement or resume.
 
 Input has one session-wide sequence and deduplicator across outputs and
 regrants. Authoritative WSS copies of `input.direct` continue during UDP

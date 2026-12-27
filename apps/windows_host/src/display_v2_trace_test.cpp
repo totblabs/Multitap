@@ -52,6 +52,19 @@ void baselineCases(){
     require(displayV2TraceBytes(session,end).size()<4096,"Private trace packet exceeded its fixed bound");
   }
 }
+// A monitor that somebody switched on during the stream comes back with the original: the record says how many did.
+void arrivalCase(){
+  World w;Memory m;DisplaySessionV2 display(worldAccess(w,m,false));
+  require(display.start(session,1280,720,false,deadline(w)).ok,"Arrival fixture could not start");const auto p=prepared(display);
+  w.displays.push_back({extraAdapter,0,extraTarget,false,true,1280,0,800,600,75,1,DISPLAYCONFIG_ROTATION_IDENTITY,800,600});
+  const auto outcome=display.restore();require(outcome.outcome==DisplayV2Outcome::restored&&outcome.arrived==1,"Arrival fixture did not bring the new monitor back");
+  const auto end=JsonParser::parse(displayV2TraceBytes(session,stopped(display,p.snapshot,outcome)));const auto count=journal.size();
+  DisplayV2TraceCollector collector;require(collector.accept(end,session,emit),"A restore with a new monitor was rejected");
+  const auto row=std::find_if(journal.begin()+std::ptrdiff_t(count),journal.end(),[](const Json& item){return item.get("values").get("stage").number()==3;});
+  require(row!=journal.end()&&row->get("values").get("items").number()==1,"The record does not say that a monitor came during the stream");
+  auto bad=end;std::get<Json::Object>(std::get<Json::Object>(bad.value).at("restore").value)["arrived"].value=65.0;
+  DisplayV2TraceCollector other;require(!other.accept(bad,session,emit),"An impossible number of new monitors was accepted");
+}
 void failureCases(){
   World w;Memory m;DisplaySessionV2 display(worldAccess(w,m));
   require(display.start(session,1280,720,true,deadline(w)).ok,"Failure trace fixture could not start");
@@ -175,7 +188,7 @@ int main(int argc,char** argv){try{
     }
     std::cout<<"],\"hardWallClockBoundClaimed\":false}\n";return all?0:1;
   }
-  baselineCases();failureCases();parserCases();envelopeCases();postReadCases();const auto delivered=reports();
+  baselineCases();arrivalCase();failureCases();parserCases();envelopeCases();postReadCases();const auto delivered=reports();
   Json rows;rows.value=journal;
   if(argc==2&&std::string(argv[1])=="--fixture")std::cout<<"{\"kind\":\"display-v2-trace-native-fixture\",\"checks\":"<<checks<<",\"osDisplayChanges\":0,\"journal\":"<<jsonObject(rows)<<",\"reports\":"<<jsonObject(delivered)<<"}\n";
   else std::cout<<"Display v2 trace checks passed: "<<checks<<" (in-memory CCD/SDK; no OS changes)\n";

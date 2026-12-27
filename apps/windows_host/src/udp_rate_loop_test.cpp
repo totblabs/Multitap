@@ -423,10 +423,11 @@ Result simulate(const Scenario& s, uint64_t seed) {
       }
       if (c.feedback) {
         const uint32_t arrived = c.received - received, given = c.lost - lost; received = c.received; lost = c.lost; r.gaps += given;
-        // As UdpMediaPath: the wire bytes sent since the last report, and the same mean size for what arrived.
+        // As UdpMediaPath: the wire bytes sent since the last report, and the same mean size for what arrived. Up to
+        // udpReadLateUs + udpRestUs late is a resting thread's own pace (unreadUs); here every one of them rests.
         const uint64_t sentWire = sender.stats().wireBytes - wireAt, sentCount = sender.stats().datagrams - datagramsAt; wireAt = sender.stats().wireBytes; datagramsAt = sender.stats().datagrams;
         if (sentCount) meanDatagram = double(sentWire) / double(sentCount);
-        if (onUdp) { (void)controller.udpFeedback(now, c.rttUs, arrived, given, s.arrival ? uint64_t(double(arrived) * meanDatagram) : 0, s.arrival ? sentWire : 0, s.officeRule && lateUs > 3000 ? lateUs : 0); sender.setTarget(controller.target(), now); if (s.officeRule) sender.setPace(controller.pace(now)); }
+        if (onUdp) { (void)controller.udpFeedback(now, c.rttUs, arrived, given, s.arrival ? uint64_t(double(arrived) * meanDatagram) : 0, s.arrival ? sentWire : 0, s.officeRule && lateUs > 8000 ? lateUs : 0); sender.setTarget(controller.target(), now); if (s.officeRule) sender.setPace(controller.pace(now)); }
       }
       if (c.keyFrame && onUdp && c.epoch == epoch && now - keyFrameAt >= keyframeIntervalUs / 2) { keyFrameAt = now; ++r.clientKeys; forceIdr = true; }
       if (c.loss && c.lastGood && onUdp && c.epoch == epoch && now - lossAt >= 30000) { lossAt = now; sender.recovering(now); answerLoss = true; answerLastGood = c.lastGood; }
@@ -708,8 +709,34 @@ void lateRuns() {
 }
 }
 
+// The client's saver choice: 30 fps and an automatic rate that starts at its ceiling of 8 Mbps. It must never pass that ceiling,
+// follow a line that carries less without leaving UDP, and be back at 8 once the line carries it again.
+void saverRuns() {
+  struct Case { const char* name; int width, height; std::function<double(uint64_t)> capacity; };
+  const auto steady = [](double mbps) { return [mbps](uint64_t) { return mbps * 1e6; }; };
+  const std::vector<Case> cases{
+    {"saver, 100 Mbps", 1920, 1080, steady(100)},
+    {"saver, 100 Mbps, 4K", 3840, 2160, steady(100)},
+    {"saver, 5 Mbps", 1920, 1080, steady(5)},
+    {"saver, 60-4-60 Mbps", 1920, 1080, [](uint64_t at) { return at >= 40 * second && at < 80 * second ? 4e6 : 60e6; }},
+  };
+  for (size_t n = 0; n < cases.size(); ++n) for (int seed = 0; seed < 5; ++seed) {
+    const auto& c = cases[n];
+    Scenario s; s.name = c.name; s.width = c.width; s.height = c.height; s.fps = 30; s.start = s.maximum = 8000000; s.durationUs = 120 * second; s.rttUs = 40 * ms; s.queueUs = 100 * ms;
+    s.silentRetries = 2; s.keyOnProof = true; s.audioUs = 10 * ms; s.capacity = c.capacity;
+    const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919); print(s, r, 30 * second, 120 * second);
+    require(*std::max_element(r.targetMbps.begin(), r.targetMbps.end()) <= 8, s.name + ": the rate went over its ceiling");
+    require(r.fallbacks == 0, s.name + ": the stream left UDP");
+    require(r.delivered >= 0.95 * r.generated && double(r.longestStallUs) / 1e6 <= 2, s.name + ": the picture did not keep up");
+    if (n <= 1) require(r.lowest(0, 120 * second) >= 7.9 && r.stalls == 0, s.name + ": a wide line did not simply carry the ceiling");
+    if (n == 2) require(r.mean(r.targetMbps, 30 * second, 120 * second) >= 3.5 && r.mean(r.targetMbps, 30 * second, 120 * second) <= 5, s.name + ": 5 Mbps were not used, or not followed");
+    if (n == 3) require(r.mean(r.targetMbps, 50 * second, 80 * second) <= 4 && r.lowest(100 * second, 120 * second) >= 7.9, s.name + ": a line that narrowed was not followed, or its rate not taken again within 20 s");
+  }
+}
+
 int main(int argc, char** argv) {
   try {
+    if (argc == 2 && std::string(argv[1]) == "--saver") { saverRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--quality") { qualityRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--quality-startup") { qualityRuns(true); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--office") { officeRuns(); return 0; }
@@ -937,6 +964,7 @@ int main(int argc, char** argv) {
       }
     }
     lateRuns();
+    saverRuns();
     // A path that stalls 80 ms every 2.111 s for a minute (field 2026-11-26/27: flows through one Proxmox host's
     // physical card, in episodes of minutes; the card holds what it cannot send, up to its ring).
     {

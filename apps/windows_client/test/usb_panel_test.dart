@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,7 +9,16 @@ import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/ui/usb_panel.dart';
 
 import 'usb_redirection_test.dart'
-    show started, shared, stick, FakeBackend, FakeSocket;
+    show
+        started,
+        shared,
+        stick,
+        securityKey,
+        usb3Stick,
+        usb3UasOnly,
+        vector,
+        FakeBackend,
+        FakeSocket;
 import 'helpers/pump_work.dart';
 
 // The USB panel: what a person sees and can do. The session, relay and
@@ -1014,31 +1022,87 @@ void main() {
   );
 
   testWidgets(
-    'A SuperSpeed device has its own line that names the USB 2.0 port',
+    'A USB 3 device is a row like any other; one without a high speed form has a line that names the USB 2.0 port',
     (tester) async {
       late UsbSession usb;
       await tester.runAsync(() async {
-        final fast = Uint8List.fromList(stick().descriptors)..[7] = 9;
         final result = await started(
           devices: [
-            stick(),
-            UsbLocalDevice(
-              id: 'fast',
-              name: 'USB 3 stick',
-              descriptors: fast,
-              speed: 'super',
-            ),
+            for (final (id, bytes) in [
+              ('drive', usb3Stick),
+              ('uas', usb3UasOnly),
+            ])
+              UsbLocalDevice(
+                id: id,
+                name: 'USB 3 $id',
+                descriptors: UsbDescriptors.atHighSpeed(bytes),
+                speed: 'high',
+              ),
           ],
         );
         usb = result.$1;
       });
       await tester.pumpWidget(host(usb));
       await tester.pump();
+      expect(find.text('USB 3 drive'), findsOneWidget);
+      expect(find.byKey(const ValueKey('usb-share-drive')), findsOneWidget);
+      expect(find.text('USB 3 uas'), findsNothing);
       expect(
         tester.widget<Text>(find.byKey(const Key('usb-superspeed'))).data,
         'USB 3.0 포트에 꽂은 USB 3.0 장치 1개는 연결할 수 없어요. USB 2.0 포트에 꽂아 주세요.',
       );
       expect(find.byKey(const Key('usb-unreadable')), findsNothing);
+      await tester.runAsync(usb.close);
+    },
+  );
+
+  // As it is delivered a security key is a keyboard too, and was only counted
+  // among the devices the PC needs, under 기타. A plain keyboard still is.
+  testWidgets(
+    'A security key that is a keyboard as well is named, with what makes it one the desktop can have',
+    (tester) async {
+      late UsbSession usb;
+      late FakeBackend backend;
+      UsbLocalDevice key({required bool otp}) => UsbLocalDevice(
+        id: 'key',
+        name: 'Key 5',
+        descriptors: securityKey(otp: otp),
+        speed: 'full',
+        kind: otp ? UsbKind.input : UsbKind.token,
+        neededByPc: otp,
+      );
+      await tester.runAsync(() async {
+        final result = await started(
+          devices: [
+            stick(),
+            key(otp: true),
+            UsbLocalDevice(
+              id: 'keyboard',
+              name: 'Keyboard',
+              descriptors: vector('boot keyboard'),
+              speed: 'low',
+            ),
+          ],
+        );
+        usb = result.$1;
+        backend = result.$3;
+      });
+      await tester.pumpWidget(host(usb));
+      await tester.pump();
+      expect(
+        find.text(
+          'Key 5: 키보드로도 동작해서 연결할 수 없어요. 보안 키라면 제조사 프로그램에서 키보드 기능(OTP)을 꺼 주세요.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('usb-share-key')), findsNothing);
+      expect(usb.hiddenNeeded, 1, reason: 'the keyboard; the key is not counted as well');
+      // It did what the line says.
+      backend.devices = [stick(), key(otp: false)];
+      await tester.runAsync(usb.refresh);
+      await tester.pump();
+      expect(find.textContaining('키보드로도 동작해서'), findsNothing);
+      expect(find.byKey(const ValueKey('usb-share-key')), findsOneWidget);
       await tester.runAsync(usb.close);
     },
   );

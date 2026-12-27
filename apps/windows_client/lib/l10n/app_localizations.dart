@@ -2451,7 +2451,7 @@ abstract class AppLocalizations {
   /// No description provided for @pressedCombinesNextKey.
   ///
   /// In ko, this message translates to:
-  /// **'{mLabel} 눌림 · 다음 키와 함께'**
+  /// **'{mLabel} 눌림 · 다음 키, 클릭, 스크롤과 함께'**
   String pressedCombinesNextKey(Object mLabel);
 
   /// No description provided for @longPressLock.
@@ -4061,6 +4061,18 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'Windows가 요청을 처리하지 못했어요. 로컬 PC에서 직접 확인하세요.'**
   String get windowsCouldntProcessRequestCheck;
+
+  /// No description provided for @localPcStillOn.
+  ///
+  /// In ko, this message translates to:
+  /// **'요청을 받고도 로컬 PC가 꺼지지 않았어요.\n본체 화면에 저장을 묻는 창이 있나 보세요.'**
+  String get localPcStillOn;
+
+  /// No description provided for @localPcHoldPowerButton.
+  ///
+  /// In ko, this message translates to:
+  /// **'반응이 없으면 본체 전원을 길게 누르세요.'**
+  String get localPcHoldPowerButton;
 
   /// No description provided for @localPcDidntRespondCheck.
   ///
@@ -8490,7 +8502,7 @@ abstract class AppLocalizations {
   /// No description provided for @n30Fps8MbpsUses.
   ///
   /// In ko, this message translates to:
-  /// **'30 fps · 8 Mbps · 데이터 사용량과 처리 부담을 줄여요'**
+  /// **'30 fps · 최대 8 Mbps · 데이터 사용량과 처리 부담을 줄여요'**
   String get n30Fps8MbpsUses;
 
   /// No description provided for @restartNeeded.
@@ -18725,6 +18737,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'USB 3.0 포트에 꽂은 USB 3.0 장치 {count}개는 연결할 수 없어요. USB 2.0 포트에 꽂아 주세요.'**
   String usbSuperSpeedDevices(Object count);
+
+  /// No description provided for @usbKeyIsKeyboard.
+  ///
+  /// In ko, this message translates to:
+  /// **'{name}: 키보드로도 동작해서 연결할 수 없어요. 보안 키라면 제조사 프로그램에서 키보드 기능(OTP)을 꺼 주세요.'**
+  String usbKeyIsKeyboard(Object name);
 
   /// No description provided for @returnPc.
   ///

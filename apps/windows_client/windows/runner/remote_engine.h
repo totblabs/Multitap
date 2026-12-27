@@ -42,6 +42,12 @@ class RemoteEngine {
     bool allow_software_render = false, warp_render = false;
     // decoder-prestart-v1: see RemoteDecoder::Options::prestart.
     std::shared_ptr<DecoderPrestart> prestart;
+    // The most a tile packet's new tiles wait for the picture they belong to
+    // (the Host sends a tick's tiles right before its video), in ms. Shown with
+    // that picture they cost no publication of their own; only tiles without
+    // one appear alone. Negative: one picture time of `fps`. 0: at once unless
+    // the video is queued already, as before (tests compare).
+    int tile_hold_ms = -1;
   };
   explicit RemoteEngine(flutter::TextureRegistrar* registrar, Options options = {}) : registrar_(registrar), options_(std::move(options)) {}
   ~RemoteEngine() { Stop(); }
@@ -271,9 +277,9 @@ class RemoteEngine {
   static std::shared_ptr<DecodedFrame> TakeWaiting(Frames& frames, std::chrono::steady_clock::time_point taken, bool& remark);
   static std::shared_ptr<DecodedFrame> TakeForFlutter(const std::shared_ptr<Frames>& frames, const std::shared_ptr<Signal>& signal, std::chrono::steady_clock::time_point& taken);
   // Worker thread only: frame publication, and a tiles-v1 packet (decoded into
-  // the compositor, republished over a copy of the newest frame). A tile
-  // packet directly followed by its tick's video packet is not republished:
-  // that decoded frame composes every present tile.
+  // the compositor). Its tick's decoded frame composes every present tile; tiles
+  // it did not come for (Options::tile_hold_ms) are republished over a copy of
+  // the newest frame.
   void Publish(DecodedFrame&& frame, bool replaceable = false);
   // Hidden windows: a decoded picture kept unconverted, and the newest one shown again.
   void NoteDeferred(uint64_t pts);
@@ -321,6 +327,9 @@ class RemoteEngine {
   // Notification includes shared-frame publication and Flutter's availability
   // call. These lifetime counters reset on Start; none measures presentation.
   double decode_total_ms_ = 0, decode_max_ms_ = 0;
+  // decode_total_ms_ and what the lossless tiles over the pictures cost, with the
+  // wait for the GPU that belongs to it: the worker's whole time on video packets.
+  double decode_busy_ms_ = 0;
   double texture_notify_total_ms_ = 0, texture_notify_max_ms_ = 0;
   // Hardware decode / GPU conversion (guarded by mutex_, written by the worker).
   bool hardware_decode_ = false, decoder_prestarted_ = false;

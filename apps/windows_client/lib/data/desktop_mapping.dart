@@ -4,15 +4,17 @@ import '../models/desktop_machine.dart';
 import 'broker_api.dart';
 
 /// [canForceStop] replaces the listing's stop permission while this client's
-/// own power request runs (the listing was read before it).
+/// own power request runs (the listing was read before it), and [ownTask]
+/// the task the listing tells of.
 DesktopMachine machineFromBroker(
   BrokerDesktop desktop, {
   bool powerPending = false,
   bool displayPending = false,
   bool? canForceStop,
+  BrokerPowerTask? ownTask,
 }) {
   final stopped = desktop.power.state == 'stopped' && !desktop.power.stale;
-  final task = desktop.powerTask;
+  final task = ownTask ?? desktop.powerTask;
   final approved = desktop.kind != 'pc' || desktop.localPcApproved;
   return DesktopMachine(
     id: desktop.id,

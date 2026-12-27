@@ -295,6 +295,78 @@ void main() {
     );
   });
 
+  test('HTTP: 절약 is automatic up to 8 Mbps on an adaptive desktop, also when '
+      'its window connects again, and a fixed 8 Mbps elsewhere', () async {
+    const fixed = <String, Object>{
+      'maxWidth': 3840,
+      'maxHeight': 2160,
+      'fps': 30,
+      'bitrate': 8000000,
+      'audio': true,
+      'monitor': '0',
+    };
+    const automatic = {...fixed, 'bitrateMode': 'auto'};
+    // Two connections of one window: the second asks for what the first one
+    // had (RemoteView keeps the connection's options).
+    Future<(List<Map>, BrokerConnection)> run(
+      Map<String, Object> caps,
+      List<(int, Map<String, dynamic>)> replies,
+    ) async {
+      final client = ApiClient()
+        ..responses.add((
+          200,
+          {
+            'desktops': [_desktop(caps)],
+          },
+        ))
+        ..responses.addAll(replies);
+      final api = HttpBrokerApi(origin: Uri.parse(_origin), client: client);
+      await api.desktops('fixture');
+      final first = await api.connect(
+        'fixture',
+        'pve-149',
+        options: StreamPreset.saver.options,
+      );
+      await api.connect('fixture', 'pve-149', options: first.options);
+      return (
+        [
+          for (final request in client.requests.skip(1))
+            (jsonDecode(request.body.toString()) as Map)['options'] as Map,
+        ],
+        first,
+      );
+    }
+
+    final adaptive = await run(_adaptiveCaps, [
+      (200, _connected(automatic, granted: true)),
+      (200, _connected(automatic, granted: true)),
+    ]);
+    expect(adaptive.$1, [automatic, automatic]);
+    expect(adaptive.$2.bitrateAdaptive, isTrue);
+
+    // A released Host: the request 절약 has always made there.
+    final released = await run(
+      {'service': true, 'streaming': true},
+      [(200, _connected(fixed)), (200, _connected(fixed))],
+    );
+    expect(released.$1, [fixed, fixed]);
+    expect(released.$2.bitrateAdaptive, isFalse);
+
+    // It took the desktop over after the list was read: 8 Mbps as well, not
+    // the 20 that an automatic rate without a ceiling falls back to.
+    final stale = await run(_adaptiveCaps, [
+      (
+        409,
+        {
+          'error': {'code': 'stream_bitrate_unavailable'},
+        },
+      ),
+      (200, _connected(fixed)),
+      (200, _connected(fixed)),
+    ]);
+    expect(stale.$1, [automatic, fixed, fixed]);
+  });
+
   test(
     'A negotiated session reports video arrivals every 100 ms; others never do',
     () async {

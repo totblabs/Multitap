@@ -447,11 +447,12 @@ class UdpMediaLegTest {
             } finally { leg.stop(); leg.join(2000) }
         }
         FakeHost().use { host ->
-            // Media, idle screen: FEEDBACK every 100 ms and the Host's TAIL every 100 ms.
+            // Media, idle screen: FEEDBACK and the Host's TAIL every 100 ms, ABILITIES every second, and the PINGs and
+            // PONGs of the burst, still under way: 31, and no wake-up beside those.
             Session(host).use { session ->
                 val before = session.leg.passes(); Thread.sleep(1000); val idle = session.leg.passes() - before
                 summary["mediaIdlePassesPerSecond"] = idle
-                check(idle <= 75, "Media idle: $idle loop passes in an idle second")
+                check(idle <= 40, "Media idle: $idle loop passes in an idle second")
             }
         }
     }
@@ -523,7 +524,8 @@ class UdpMediaLegTest {
         run {
             val release = AtomicBoolean(false)
             val leg = UdpMediaLeg(grantFor(9), UdpPathGate(), TEST_LEG, 0, lookup = { while (!release.get()) Thread.sleep(5); null })
-            Thread.sleep(30)
+            // The leg's self check comes first, and the crypto's first run alone can take half a second on a busy PC.
+            waitFor(5000, "The loop") { leg.passes() > 0 }
             ends(leg, "Teardown over a stuck lookup")
             release.set(true)
         }
@@ -645,7 +647,7 @@ class UdpMediaLegTest {
     }
 
     @Test fun waitUntilTheNextDeadline() {
-        val cap = UdpMediaLeg.MEDIA_WAIT_MS
+        val cap = UdpMediaLeg.DIRECT_WAIT_MS
         assertEquals(UdpMediaLeg.MIN_WAIT_MS, udpWaitMs(-5000, cap))
         assertEquals(UdpMediaLeg.MIN_WAIT_MS, udpWaitMs(0, cap))
         assertEquals(UdpMediaLeg.MIN_WAIT_MS, udpWaitMs(500, cap))
@@ -653,7 +655,8 @@ class UdpMediaLegTest {
         assertEquals(cap, udpWaitMs(19001, cap))
         assertEquals(cap, udpWaitMs(5000000, cap))
         assertEquals(UdpMediaLeg.IDLE_WAIT_MS, udpWaitMs(Long.MAX_VALUE - 1, UdpMediaLeg.IDLE_WAIT_MS))
-        assertTrue(UdpMediaLeg.IDLE_WAIT_MS >= 100 && UdpMediaLeg.MEDIA_WAIT_MS in 10..20)
+        assertTrue("An idle leg with media waits for its FEEDBACK", UdpMediaLeg.IDLE_WAIT_MS * 1000 > Udp.FEEDBACK_INTERVAL_US)
+        assertTrue(UdpMediaLeg.DIRECT_WAIT_MS in 10..20)
     }
 
     @Test fun overLoopback() {

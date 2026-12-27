@@ -64,7 +64,8 @@ bool _rateEnabled(WidgetTester tester, int rate) => tester
     .enabled;
 
 class _Broker extends fixture.FakeBroker {
-  _Broker() : super([preparation.desktop()]);
+  _Broker({int? maxBitrate})
+    : super([preparation.desktop(maxBitrate: maxBitrate)]);
   final requests = <StreamOptions>[];
 
   @override
@@ -342,7 +343,7 @@ void main() {
     });
 
     testWidgets(
-      '절약 asks for 30 fps at a fixed 8 Mbps; 작업 brings back the default',
+      '절약 asks for 30 fps and at most 8 Mbps; 작업 brings back the default',
       (tester) async {
         final results = await open(tester);
         await tester.tap(find.byKey(const Key('stream-preset-saver')));
@@ -350,12 +351,20 @@ void main() {
         expect(_plain(tester, 'stream-preset-label'), '화질 모드  절약');
         expect(_windowsMode(tester), 'saver');
         expect(_windowsFps(tester), {30});
-        expect(_plain(tester, 'stream-bitrate-label'), '영상 전송률  8 Mbps');
+        expect(_plain(tester, 'stream-bitrate-label'), '영상 전송률  자동');
+        expect(
+          _plain(tester, 'stream-current-summary'),
+          '30 fps · 자동 전송률 · 최대 8 Mbps',
+        );
+        expect(
+          find.text('연결 상태에 맞춰 전송률을 조절해요. 최대 8 Mbps'),
+          findsOneWidget,
+        );
         await apply(tester);
         final saver = results.single!;
         expect(saver.fps, 30);
-        expect(saver.bitrateMode, StreamBitrateMode.fixed);
-        expect(saver.bitrate, 8000000);
+        final asked = saver.negotiated(100000000);
+        expect((asked.automaticBitrate, asked.bitrate), (true, 8000000));
         expect(saver.audio, isTrue, reason: 'a mode leaves sound as it was');
 
         final again = await open(tester, initial: saver);
@@ -368,6 +377,34 @@ void main() {
         expect(again.single!.automaticBitrate, isTrue);
       },
     );
+
+    testWidgets('From 절약 another frame rate keeps the 8 Mbps, 직접 설정 starts '
+        'there, and 자동 goes up to the desktop\'s own again', (tester) async {
+      Future<StreamOptions> after(List<Finder> presses) async {
+        final results = await open(tester, initial: StreamPreset.saver.options);
+        expect(_windowsMode(tester), 'saver');
+        for (final press in presses) {
+          await tester.tap(press);
+          await tester.pump();
+          expect(_plain(tester, 'stream-preset-label'), '화질 모드  사용자 설정');
+        }
+        await apply(tester);
+        return results.single!.negotiated(100000000);
+      }
+
+      final faster = await after([find.byKey(const Key('stream-rate-60'))]);
+      expect(
+        (faster.fps, faster.automaticBitrate, faster.bitrate),
+        (60, true, 8000000),
+      );
+      final manual = await after([find.text('직접 설정')]);
+      expect((manual.automaticBitrate, manual.bitrate), (false, 8000000));
+      final automatic = await after([find.text('직접 설정'), find.text('자동 (권장)')]);
+      expect(
+        (automatic.fps, automatic.automaticBitrate, automatic.bitrate),
+        (30, true, 100000000),
+      );
+    });
 
     testWidgets('Changing one setting reads 사용자 설정; sound is always on', (
       tester,
@@ -399,9 +436,10 @@ void main() {
       await tester.tap(find.byKey(const Key('stream-preset-saver')));
       await tester.pump();
       expect(_plain(tester, 'stream-bitrate-label'), '영상 전송률  8 Mbps');
+      expect(_plain(tester, 'stream-current-summary'), '30 fps · 8 Mbps');
       await apply(tester);
       expect(results.single!.fps, 30);
-      expect(results.single!.bitrate, 8000000);
+      expect(results.single!.negotiated(null).bitrate, 8000000);
     });
   });
 
@@ -429,6 +467,7 @@ void main() {
     Future<(fixture.MemoryStore, _Broker)> signIn(
       WidgetTester tester, {
       String? savedQuality,
+      int? maxBitrate,
     }) async {
       tester.view.devicePixelRatio = 3;
       tester.view.physicalSize = const Size(1080, 2400);
@@ -438,7 +477,7 @@ void main() {
         username: 'tester',
         prefs: {'launcher.view': 'cards', 'stream.quality': ?savedQuality},
       )..install();
-      final broker = _Broker();
+      final broker = _Broker(maxBitrate: maxBitrate);
       await tester.pumpWidget(AndroidVdiApp(apiFactory: (_) => broker));
       await tester.pumpAndSettle();
       await tester.enterText(
@@ -476,6 +515,19 @@ void main() {
       await tester.pump();
     }
 
+    // 연결 of the dialog: what the broker is asked for.
+    Future<StreamOptions> connect(WidgetTester tester, _Broker broker) async {
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AndroidStreamDialog),
+          matching: find.widgetWithText(FilledButton, '연결'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await acceptStreamConnect(tester, 'pve-149');
+      return broker.requests.single;
+    }
+
     testWidgets(
       'Fresh: 작업 is chosen; 절약 sends 30 fps at 8 Mbps and is remembered',
       (tester) async {
@@ -491,18 +543,10 @@ void main() {
         expect(chip(tester, 'preset-saver'), isTrue);
         expect(chip(tester, 'fps-30'), isTrue);
         expect(chip(tester, 'bitrate-8'), isTrue);
-        await tester.tap(
-          find.descendant(
-            of: find.byType(AndroidStreamDialog),
-            matching: find.widgetWithText(FilledButton, '연결'),
-          ),
-        );
-        await tester.pumpAndSettle();
-        await acceptStreamConnect(tester, 'pve-149');
-        final sent = broker.requests.single;
+        expect(_plain(tester, 'android-c-stream-summary'), '30 fps · 8 Mbps');
+        final sent = await connect(tester, broker);
         expect(sent.fps, 30);
-        expect(sent.bitrate, 8000000);
-        expect(sent.bitrateMode, StreamBitrateMode.fixed);
+        expect(sent.negotiated(null).bitrate, 8000000);
         expect(sent.audio, isTrue, reason: 'a mode leaves sound as it was');
         expect(
           store.prefs['stream.quality'],
@@ -511,15 +555,30 @@ void main() {
       },
     );
 
-    testWidgets('A remembered 절약 opens as 절약', (tester) async {
-      await signIn(
+    // The saved form is the one an earlier version wrote for its fixed 8 Mbps.
+    testWidgets('A remembered 절약 opens as 절약, automatic up to 8 Mbps where '
+        'the desktop is', (tester) async {
+      const saved = '{"fps":30,"bitrate":8,"audio":true}';
+      final (store, broker) = await signIn(
         tester,
-        savedQuality: '{"fps":30,"bitrate":8,"audio":false}',
+        savedQuality: saved,
+        maxBitrate: 100000000,
       );
       await openDialog(tester);
       expect(find.text('화질 모드 · 절약'), findsOneWidget);
       expect(chip(tester, 'preset-saver'), isTrue);
       expect(chip(tester, 'preset-work'), isFalse);
+      expect(chip(tester, 'bitrate-8'), isTrue);
+      expect(
+        _plain(tester, 'android-c-stream-summary'),
+        '30 fps · 자동 전송률 · 최대 8 Mbps',
+      );
+      final asked = (await connect(tester, broker)).negotiated(100000000);
+      expect(
+        (asked.fps, asked.automaticBitrate, asked.bitrate),
+        (30, true, 8000000),
+      );
+      expect(store.prefs['stream.quality'], saved);
     });
 
     testWidgets('Changing one setting reads 사용자 설정 until it matches a mode', (

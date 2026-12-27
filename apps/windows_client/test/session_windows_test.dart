@@ -2,6 +2,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
@@ -47,14 +48,16 @@ class PendingApi extends Fake implements BrokerApi {
   }
 }
 
-SessionWindowLaunch launch() => SessionWindowLaunch(
+SessionWindowLaunch launch({
+  StreamOptions options = const StreamOptions(),
+}) => SessionWindowLaunch(
   origin: Uri.parse('https://fixture.example'),
   token: 'fixture-ephemeral-token',
   expiresAt: DateTime.now().add(const Duration(hours: 1)),
   desktopId: 'pve-149',
   name: 'TESTER',
   mode: SessionDisplayMode.windowed,
-  options: const StreamOptions(),
+  options: options,
 );
 
 Future<void> frames(WidgetTester t) async {
@@ -117,6 +120,44 @@ void main() {
       );
     },
   );
+
+  testWidgets('a window comes forward only when the runner says that it stands', (t) async {
+    const channel = MethodChannel('multitap/session-windows');
+    final messenger = t.binding.defaultBinaryMessenger;
+    final origin = Uri.parse('https://fixture.example');
+    final asked = <Object?>[];
+    Object? answer = true;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      asked.add('${call.method} ${call.arguments}');
+      if (answer case final PlatformException refused) throw refused;
+      return answer;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    expect(await SessionWindows.front(origin, 'pve-149'), isTrue);
+    expect(asked, ['front {key: https://fixture.example|pve-149}']);
+    for (final none in [false, null, PlatformException(code: 'invalid_arguments')]) {
+      answer = none;
+      expect(await SessionWindows.front(origin, 'pve-149'), isFalse);
+    }
+  });
+
+  test('절약 keeps its 8 Mbps in the window it opens', () {
+    final map = launch(options: StreamPreset.saver.options).toMap();
+    final options = SessionWindowLaunch.fromMap(map).options;
+    expect(StreamPreset.of(options, 100000000), StreamPreset.saver);
+    expect(options.negotiated(100000000).bitrate, 8000000);
+    // A ceiling the wire could not carry is no ceiling.
+    for (final bad in [null, '8000000', 0, 3999999, 100000001]) {
+      expect(
+        SessionWindowLaunch.fromMap({
+          ...map,
+          'bitrateCap': bad,
+        }).options.negotiated(100000000).bitrate,
+        100000000,
+        reason: '$bad',
+      );
+    }
+  });
 
   testWidgets('Streaming opens a child and keeps the workspace visible', (
     t,

@@ -186,6 +186,13 @@ int main() {
     require(!quarantine.acquire(), "No new NVENC state can accumulate after quarantine");
     require(quarantine.retain() && quarantine.live == 0 && quarantine.retained == 2, "The other already-admitted dual state can also be safely retained");
     require(!quarantine.retain() && !quarantine.release() && !quarantine.acquire(), "Duplicate retirement cannot grow process retention");
+    quarantine.reopen();
+    require(!quarantine.fenced && quarantine.acquire() && quarantine.live == 1, "A driver reset that ended the device of every retained session admits one on a new device");
+    require(quarantine.retain() && quarantine.fenced && quarantine.retentionLimit == 1 && !quarantine.acquire(), "An incomplete teardown after a driver reset did not fence anew");
+    NvencProcessAdmission beside;
+    require(beside.acquire() && beside.acquire() && beside.retain(), "Fixture: one of two sessions was retained");
+    beside.reopen();
+    require(beside.live == 1 && beside.acquire() && beside.release() && beside.release() && !beside.live, "A session still open was forgotten with the fence");
     std::vector<int> order;
     const auto freeResources = [&]() -> NvencNativeResult { order.push_back(2); return {true, 17}; };
     const auto destroy = [&]() -> NvencNativeResult { order.push_back(3); return {true, 17}; };

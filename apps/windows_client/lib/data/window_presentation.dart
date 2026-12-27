@@ -141,6 +141,19 @@ class WindowPresentation extends ChangeNotifier {
     }
   }
 
+  /// This window's connection is over and only the user starts it again: from
+  /// the launcher that is a connection to ask about ([SessionWindows.front]).
+  Future<void> over(bool value) async {
+    if (_disposed || _active != _lease) return;
+    try {
+      await _channel.invokeMethod<void>('over', value);
+    } on MissingPluginException {
+      // A preview has no native window.
+    } on PlatformException {
+      // Closed already.
+    }
+  }
+
   /// Goes to [nextDesktop]'s window.
   Future<void> goToNextDesktop() async {
     if (_disposed || _active != _lease) return;

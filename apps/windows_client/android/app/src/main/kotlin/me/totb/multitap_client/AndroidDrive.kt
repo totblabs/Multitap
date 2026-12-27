@@ -469,6 +469,7 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
             "create" -> { share.create(relative, call.argument<Boolean>("dir") == true, call.argument<Boolean>("truncate") == true); null }
             "rename" -> { share.rename(relative, call.argument<String>("to") ?: throw DriveFailure("drive_invalid_path"), call.argument<Boolean>("replace") == true); null }
             "delete" -> { share.delete(relative); null }
+            "deletable" -> { share.deletable(relative); null }
             "touch" -> { share.touch(relative); null }
             else -> throw DriveFailure("drive_unavailable")
         }

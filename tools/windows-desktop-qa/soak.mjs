@@ -2,14 +2,14 @@
 // and new connections, in an order drawn from a seed. Every action must give pictures again in its time; a stream that
 // ends by itself, a picture that stands still and a process that keeps growing (samples.csv of run.ps1) are faults.
 // With names of actions ("again", "size,drag") only these are drawn: many more of a thing that goes wrong rarely.
-// "count", "soon", "twice", "two", "welcome" and "states" are drawn only when they are named. "first" beside the names ends
+// "count", "soon", "twice", "two", "welcome" and "states" are drawn only when they are named, "laid" also by itself from Host 1.1.108 on. "first" beside the names ends
 // the run at its first failure: the Host keeps its last rows only, and these are then the ones of that failure.
 //   node soak.mjs <origin> <control> <out folder> <minutes> [seed] [names]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { act, connect, connectBoth, desktop, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
+import { act, connect, connectBoth, desktop, displays, keepsLayout, layout, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
 
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
 let random = seed >>> 0; const roll = n => { random = (Math.imul(random, 1664525) + 1013904223) >>> 0; return Math.floor(random / 2 ** 32 * n); };
@@ -26,6 +26,13 @@ const actions = {
   // Somebody drags the window's edge: several sizes before the first one is done.
   drag: [1, async () => { for (let n = 0; n < 6; n++) { stream.send({ type: 'stream.resize', requestId: `drag-${n}-${Math.round(now())}`, monitor: '0', width: 1000 + n * 64, height: 700 + n * 36, fps: 60 }); await sleep(90); } return { ...await stream.size(1440, 900) }; }],
   cut: [3, async () => ({ ms: await stream.cut() })],
+  // Windows lays its displays out anew by itself (from Host 1.1.108 on); one time in three a new size comes at that moment, one time in three the end.
+  laid: [keepsLayout() ? 1 : 0, async () => {
+    const how = ['extend', 'internal', 'external', 'clone'][roll(4)], then = roll(3), waitMs = roll(8) * 100, [w, h] = sizes[roll(sizes.length)].map(even);
+    if (then === 0) return { how, ...await stream.laidOut(how) };
+    if (then === 1) { let sized; await layout(how, row => { if (row.event === 'set') sized = sleep(waitMs).then(() => stream.size(w, h)).then(value => ({ value }), error => ({ error })); }, 6000); const { value, error } = await sized; if (error) throw Error(`${how}, ${w}x${h} ${waitMs} ms after it: ${error.message}`); await stream.click(); return { how, waitMs, w, h, ...value }; }
+    try { const value = await stream.endLaidOut(how, waitMs, own); stream = await start(); return { how, waitMs, ...value, firstPictureMs: stream.firstPictureMs }; } catch (error) { throw Error(`${how}, the end ${waitMs} ms after it: ${error.message}`); }
+  }],
   cutTwice: [1, async () => { await stream.cut(); return { ms: await stream.cut() }; }],
   away: [1, async () => ({ ms: await stream.cut(3000 + roll(9000)) })],
   cutHost: [2, async () => ({ ms: await stream.cutHost() })],
@@ -124,7 +131,7 @@ function stacks() {
   appendFileSync(join(out, 'slow.jsonl'), JSON.stringify({ at, slow, missed, tookMs: Date.now() - Date.parse(at) }) + '\n');
 }
 
-console.log(`soak: ${minutes} minutes, seed ${seed}${only.length ? `, only ${only}` : ''}`); await signIn(); stream = await start();
+console.log(`soak: ${minutes} minutes, seed ${seed}${only.length ? `, only ${only}` : ''}`); await signIn(); await oneDisplay(); const own = keepsLayout() ? await displays() : null; stream = await start();
 let nextLine = now() + 600_000, nextInput = now() + 600_000;
 while (now() < end) {
   const name = draw[roll(draw.length)], at = now(), row = { at: new Date().toISOString(), name, ok: true };

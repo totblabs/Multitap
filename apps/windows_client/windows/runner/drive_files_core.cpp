@@ -728,7 +728,11 @@ void Files::Rename(const std::string& share, const std::wstring& path, const std
   if (status < 0) FailError(toError(status));
 }
 
-void Files::Delete(const std::string& share, const std::wstring& path) {
+void Files::Delete(const std::string& share, const std::wstring& path) { Remove(share, path, false); }
+
+void Files::Deletable(const std::string& share, const std::wstring& path) { Remove(share, path, true); }
+
+void Files::Remove(const std::string& share, const std::wstring& path, bool only_ask) {
   const auto root = RootOf(share);
   if (root.readOnly) Fail("drive_read_only");
   const auto segments = Segments(path);
@@ -743,6 +747,10 @@ void Files::Delete(const std::string& share, const std::wstring& path) {
   FILE_DISPOSITION_INFO disposition{};
   disposition.DeleteFile = TRUE;
   RequireCurrent(share, root);
+  if (!SetFileInformationByHandle(handle.value, FileDispositionInfo, &disposition, sizeof(disposition))) FailLast();
+  if (!only_ask) return;
+  // Windows deletes it when this handle closes: not any more.
+  disposition.DeleteFile = FALSE;
   if (!SetFileInformationByHandle(handle.value, FileDispositionInfo, &disposition, sizeof(disposition))) FailLast();
 }
 

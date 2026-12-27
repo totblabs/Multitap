@@ -259,9 +259,10 @@ std::string lossless(const Recording& recording, const multitap::RemoteEngine::O
   for (size_t i = 1; i + 1 < stream.size() && !triple; ++i) if (!stream[i - 1].tile && adds(stream[i]) && !stream[i + 1].tile) triple = i;
   require(triple > 0, "The recorded stream has no tile packet between two video packets");
   // A later video, tile, video sequence fed one at a time without Flutter
-  // taking a frame: the tile packet is republished (its video is not queued
-  // yet) and replaces the waiting video frame it copied; the next video frame
-  // then replaces that republish. Nothing queues behind a superseded frame.
+  // taking a frame: the tile packet is republished once its video has not come
+  // within the hold (Options::tile_hold_ms) and replaces the waiting video frame
+  // it copied; the next video frame then replaces that republish. Nothing
+  // queues behind a superseded frame.
   size_t lone = 0;
   // (At least one ordinary packet after the held triple drains its waiting frame.)
   for (size_t i = triple + 4; i + 1 < stream.size() && !lone; ++i) if (!stream[i - 1].tile && adds(stream[i]) && !stream[i + 1].tile) lone = i;
@@ -272,9 +273,9 @@ std::string lossless(const Recording& recording, const multitap::RemoteEngine::O
   int64_t decoded = 0, pushed = 0;
   const auto push = [&](const std::vector<uint8_t>& bytes) { const bool accepted = engine.Push(bytes); if (accepted) ++pushed; return accepted; };
   // Settled = every pushed packet accounted for: decodeCalls counts a video
-  // packet after its publication/republish, losslessPackets a tile packet after
-  // its republish or deferral. An empty queue (and a fixed 20 ms) preceded that
-  // accounting on a loaded machine, so exact counts below could be read early.
+  // packet after its publication, losslessPackets a tile packet once it is
+  // taken. An empty queue (and a fixed 20 ms) preceded that accounting on a
+  // loaded machine, so exact counts below could be read early.
   const auto settle = [&] {
     const auto until = std::chrono::steady_clock::now() + 60s;
     for (;;) {
@@ -284,6 +285,11 @@ std::string lossless(const Recording& recording, const multitap::RemoteEngine::O
       if (std::chrono::steady_clock::now() >= until) throw std::runtime_error("Engine did not finish its queued packets");
       std::this_thread::sleep_for(1ms);
     }
+  };
+  // Tiles that wait for a picture which does not come are shown by themselves.
+  const auto alone = [&](int64_t republishes) {
+    const auto until = std::chrono::steady_clock::now() + 60s;
+    while (integer(engine.Stats(), "losslessRepublishes") < republishes && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
   };
   int64_t replacedSkips = -1;
   for (size_t i = 0; i < stream.size(); ++i) {
@@ -303,16 +309,17 @@ std::string lossless(const Recording& recording, const multitap::RemoteEngine::O
       i += 2; continue;
     }
     if (i == lone - 1) {
-      const auto start = engine.Stats();
+      // (From this video on no earlier tiles wait: its picture showed them.)
       require(push(stream[i].bytes), "Queue rejected video"); settle();
-      require(push(stream[i + 1].bytes), "Queue rejected tile"); settle();
+      const auto start = engine.Stats();
+      require(push(stream[i + 1].bytes), "Queue rejected tile"); settle(); alone(integer(start, "losslessRepublishes") + 1);
       const auto republished = engine.Stats();
       require(integer(republished, "losslessRepublishes") == integer(start, "losslessRepublishes") + 1, "A tile packet alone was not republished");
       require(integer(republished, "skippedDecodedFrames") == integer(start, "skippedDecodedFrames") + 1, "The republish did not replace the waiting frame it copied");
       require(push(stream[i + 2].bytes), "Queue rejected video"); settle();
       const auto replaced = engine.Stats();
       replacedSkips = integer(replaced, "skippedDecodedFrames") - integer(start, "skippedDecodedFrames");
-      require(replacedSkips == 2 && integer(replaced, "decodedFrames") == integer(start, "decodedFrames") + 3, "The untaken republish was not replaced by the video frame");
+      require(replacedSkips == 2 && integer(replaced, "decodedFrames") == integer(start, "decodedFrames") + 2, "The untaken republish was not replaced by the video frame");
       require(integer(replaced, "textureQueued") == integer(start, "textureQueued"), "A superseded frame was queued in front of a newer one");
       const auto taken = integer(replaced, "textureFrames");
       flutter.take();
@@ -327,7 +334,9 @@ std::string lossless(const Recording& recording, const multitap::RemoteEngine::O
     flutter.take();
   }
   settle();
-  const auto shown = flutter.take();
+  auto shown = flutter.take();
+  // (Tiles the stream ends with have no picture to wait for.)
+  for (const auto until = std::chrono::steady_clock::now() + 5s; !exact(frame, shown) && std::chrono::steady_clock::now() < until; std::this_thread::sleep_for(1ms)) shown = flutter.take();
   const auto stats = engine.Stats();
   decoded = integer(stats, "decodedFrames");
   require(exact(frame, shown), "The shown frame is not pixel-exact after deferred/replaced republishes");

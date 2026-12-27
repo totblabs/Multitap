@@ -11,6 +11,9 @@ int main(){using namespace host;try{
   for(const auto [stage,error]:{std::pair<uint32_t,uint32_t>{43,1},{43,3},{43,5},{43,0x200},{42,2},{41,2},{243,2},{3,2}})require(!streamObservationNoHardwareCapture(stage,error));++cases;
   // 55 and 56 tell what took the worker's time; the stream goes on, so neither may read as a failure.
   require(streamObservationOk(displayScaleSlowStage,3800)&&streamObservationOk(slowCommandStage,(3u<<24)|2838u)&&!streamObservationOk(57,0)&&!streamObservationOk(58,0)&&streamObservationOk(59,0)&&streamObservationOk(59,8000));++cases;
+  // 60: the stream's layout was asked for. Put back, or right already, is an observation; a refusal or a failure is not.
+  {const auto wrote=[](LayoutKept last){return layoutKeepRecord(last,LayoutPlace::running,2,std::chrono::milliseconds(340));};
+   require(streamObservationOk(60,wrote(LayoutKept::again))&&streamObservationOk(60,wrote(LayoutKept::right))&&!streamObservationOk(60,wrote(LayoutKept::refused))&&!streamObservationOk(60,wrote(LayoutKept::failed)));++cases;}
   require(streamCaptureFailureCode("No initial virtual display frame")==1&&streamCaptureFailureCode("PRIVATE_SENTINEL")==0&&streamPreparationReasonCode("worker_failed")==1&&streamPreparationReasonCode("capture_failed")==2&&streamPreparationReasonCode("PRIVATE_SENTINEL")==0);++cases;
   require(streamCaptureFailureCode("Invalid stream epoch")==25&&streamCaptureFailureCode("capture_failed")==26&&streamCaptureFailureCode("capture_backend_changed")==31);++cases;
   require(streamPreparationPacket(session,7,streamCaptureFailureCode("PRIVATE_SENTINEL")).find("PRIVATE_SENTINEL")==std::string::npos);++cases;

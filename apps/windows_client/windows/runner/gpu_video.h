@@ -89,6 +89,8 @@ class Device : public std::enable_shared_from_this<Device> {
   // sequence of calls that depends on pipeline state (Converter::Pass).
   ComPtr<ID3D11Multithread> multithread;
   AdapterInfo info;
+  // The card was reset, or its driver replaced: this device is of no more use, whoever still holds it.
+  bool Gone() const { return !device || FAILED(device->GetDeviceRemovedReason()); }
   uint32_t TextureDimensionLimit()const{
     if(!device)return 0;const auto level=device->GetFeatureLevel();
     // D3D11/10 specification limits of the ACTUAL created device, not a
@@ -130,7 +132,7 @@ class Device : public std::enable_shared_from_this<Device> {
     // A metadata query owns an isolated temporary device/context. It never
     // holds the real engine's cache mutex through a slow vendor call.
     if(cacheDevice)lock.lock();
-    if (cacheDevice&&adapter) if (const auto found = cache.find(key); found != cache.end()) if (auto held = found->second.lock()) return held;
+    if (cacheDevice&&adapter) if (const auto found = cache.find(key); found != cache.end()) if (auto held = found->second.lock(); held && !held->Gone()) return held;
     auto value = std::make_shared<Device>();
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     const D3D_DRIVER_TYPE type = adapter ? D3D_DRIVER_TYPE_UNKNOWN : (warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE);
@@ -322,6 +324,9 @@ inline ComPtr<ID3DBlob> CompileShader(const char* entry, const char* profile) {
 class Converter {
  public:
   explicit Converter(std::shared_ptr<Device> device) : device_(std::move(device)) {}
+  ~Converter() { if (reached_) CloseHandle(reached_); }
+  Converter(const Converter&) = delete;
+  Converter& operator=(const Converter&) = delete;
   const std::shared_ptr<Device>& device() const { return device_; }
   double last_ms() const { return last_ms_; }
   // Of last_ms, the part spent waiting for the GPU to finish (Finish).
@@ -349,17 +354,7 @@ class Converter {
     if (!ticket || !fence_) return S_OK;
     ++waits_;
     const PartScope part(parts_, PartClock::gpu);
-    const auto result = video::waitForGpuCompletion(std::chrono::seconds(2),
-      [] { return std::chrono::steady_clock::now(); },
-      [] {},
-      [&](video::GpuCompletionPollMode) {
-        const UINT64 seen = fence_->GetCompletedValue();
-        return seen == UINT64_MAX ? video::GpuCompletionState::failed : seen >= ticket ? video::GpuCompletionState::ready : video::GpuCompletionState::pending;
-      },
-      [] { SwitchToThread(); });
-    if (result == video::GpuCompletionResult::ready) return S_OK;
-    if (result == video::GpuCompletionResult::failed) return DXGI_ERROR_DEVICE_REMOVED;
-    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    return Await(ticket);
   }
 
   // `nv12` is a decoder output (or any NV12 texture) of this converter's
@@ -461,6 +456,11 @@ class Converter {
     const PartScope part(parts_, PartClock::gpu);
     const auto finish_began = std::chrono::steady_clock::now();
     const auto timed = [&](HRESULT value) { finish_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - finish_began).count(); return value; };
+    if (EnsureFence() && SUCCEEDED(fence_context_->Signal(fence_.Get(), ++fence_value_))) {
+      device_->context->Flush();
+      return timed(Await(fence_value_));
+    }
+    // A device without fences is asked until it has finished.
     if (!query_) {
       D3D11_QUERY_DESC desc{}; desc.Query = D3D11_QUERY_EVENT;
       HRESULT hr = device_->device->CreateQuery(&desc, &query_);
@@ -536,6 +536,27 @@ class Converter {
         FAILED(device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) { fence_.Reset(); fence_context_.Reset(); fence_refused_ = true; return false; }
     return true;
   }
+  // Until the GPU reaches a value of the fence. The thread sleeps meanwhile: asking again and again took a
+  // processor for as long as the GPU worked, with a tile on the screen for every picture.
+  HRESULT Await(uint64_t value) {
+    if (!reached_) reached_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    bool asked = false, told = false;
+    const auto result = video::waitForGpuCompletion(std::chrono::seconds(2),
+      [] { return std::chrono::steady_clock::now(); },
+      [] {},
+      [&](video::GpuCompletionPollMode) {
+        const UINT64 seen = fence_->GetCompletedValue();
+        return seen == UINT64_MAX ? video::GpuCompletionState::failed : seen >= value ? video::GpuCompletionState::ready : video::GpuCompletionState::pending;
+      },
+      [&] {
+        if (!asked) { asked = true; told = reached_ && SUCCEEDED(fence_->SetEventOnCompletion(value, reached_)); }
+        // (An end to every sleep: the budget and a lost device are looked at in between.)
+        if (told) WaitForSingleObject(reached_, 100); else SwitchToThread();
+      });
+    if (result == video::GpuCompletionResult::ready) return S_OK;
+    if (result == video::GpuCompletionResult::failed) return DXGI_ERROR_DEVICE_REMOVED;
+    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+  }
   // The end of a deferred conversion: a fence value the GPU reaches after everything
   // submitted so far, and the flush that sends it. No wait.
   HRESULT Submit() {
@@ -594,6 +615,7 @@ class Converter {
   ComPtr<ID3D11Fence> fence_;
   ComPtr<ID3D11DeviceContext4> fence_context_;
   uint64_t fence_value_ = 0, ticket_ = 0;
+  HANDLE reached_ = nullptr;  // Await: the fence reached the value waited for
   bool deferred_ = false, fence_refused_ = false;
   PartClock* parts_ = nullptr;
   uint64_t waits_ = 0;

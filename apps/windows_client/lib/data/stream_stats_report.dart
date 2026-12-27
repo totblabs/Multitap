@@ -49,6 +49,9 @@ const streamStatsFields = <String>{
   'receiveKbps',
   'bitrateKbps',
   'targetKbps',
+  // The most an automatic rate may take: the desktop's own ceiling, or the
+  // user's (8000 in 절약). Absent at a fixed rate; older brokers drop it.
+  'ceilingKbps',
   'auto',
   'networkDelayMs',
   'rttMs',
@@ -136,8 +139,9 @@ const streamStatsFields = <String>{
   'frameSpanMaxUs',
   // direct-present-v1: pictures handed straight to Windows in this window
   // (of those textureFps10 counts), the times that began, the times Flutter
-  // did not draw in time at the end of it; and why this window gave it up: the
-  // Windows code and the step (windows/runner/direct_picture.h).
+  // did not draw in time at the end of it; and, after a failure and until it
+  // began again, the Windows code and the step (windows/runner/
+  // direct_picture.h; until app 1.1.103 the first failure was for good).
   'directFrames',
   'directEntered',
   'directLate',
@@ -904,6 +908,9 @@ class StreamStatsWindow {
       'targetKbps': host?.bitrateTarget == null
           ? null
           : _bounded(host!.bitrateTarget! / 1000),
+      'ceilingKbps': host?.bitrateMax == null
+          ? null
+          : _bounded(host!.bitrateMax! / 1000),
       'auto': host?.automaticBitrate,
       'networkDelayMs': _delay.scaled(1),
       'rttMs': _rtt.scaled(1),

@@ -63,7 +63,7 @@ if (-not $SkipTests) {
     'MultitapHostSecureDesktopScopeTest','MultitapHostSecureDesktopBridgeTest',
     # Printing: queue lifecycle with a substituted spooler (a queue that cannot be deleted is quarantined), listener.
     'MultitapHostPrintRedirectionTest',
-    'MultitapHostResumeTest','MultitapHostChannelRedialTest','MultitapHostClipboardReconnectTest','MultitapHostHeldRecordTest','MultitapHostWorkerCommandsTest','MultitapHostClipboardFilesTest','MultitapHostCursorTest','MultitapHostCursorShownSizeTest','MultitapHostStandardUserAccessTest','MultitapHostQemuConsoleTest',
+    'MultitapHostResumeTest','MultitapHostChannelRedialTest','MultitapHostClipboardReconnectTest','MultitapHostHeldRecordTest','MultitapHostDisplayCallWatchTest','MultitapHostWorkerCommandsTest','MultitapHostClipboardFilesTest','MultitapHostCursorTest','MultitapHostCursorShownSizeTest','MultitapHostStandardUserAccessTest','MultitapHostQemuConsoleTest',
     # The Console's 한/영: what the session's IME reading means, the wire, when the user's helper runs.
     'MultitapHostImeStateTest',
     # The stream's sound capture: opened again after any error or default device change, its journal record,
@@ -95,6 +95,9 @@ if (-not $SkipTests) {
     'MultitapHostStillRepaintTest',
     # Why Windows stopped without shutting down, from its own log (the rule, the record in a report, the wait).
     'MultitapHostWindowsStopTest',
+    # What Windows noted about itself while it ran on (each report told once, whatever fails). Started as an administrator
+    # it writes and reads a real private file and shows the reports of this PC.
+    'MultitapHostLiveReportTest',
     # The highest frame rate the Host says its encoder takes: kept during a stream and across a service start (pure rules).
     'MultitapHostRefreshCeilingTest',
     # ... and the file a service start takes it from. Started as an administrator it writes and reads real private

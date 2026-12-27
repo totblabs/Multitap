@@ -1065,10 +1065,6 @@ void main() {
           expect(leg.rebound.single.$2, base64.decode(ticket));
           expect(leg.rebound.single.$3, leg.started.single.$1.relays);
           expect(leg.reboundGrants.single.ticket, everyElement(0));
-          // Not this leg's: nothing is proven with it.
-          final other = base64.encode(List.filled(8, 9));
-          await control({...again(), 'id': other});
-          expect(leg.rebound, hasLength(1));
           // A leg that cannot: as before.
           leg.failing = 'rebind';
           await control(again());
@@ -1079,6 +1075,39 @@ void main() {
           expect(leg.stops, 1);
         });
       }
+
+      // udp-again-v1: while no key has reached the Broker it grants both legs
+      // anew. This one's went out while the Host was away and was dropped there;
+      // the relay does not know the leg any more.
+      test('a grant for another leg replaces the one whose key was lost', () async {
+        final session = await granted(true);
+        final before = legs.single;
+        expect(keysSent(), hasLength(1));
+        final id = base64.encode(List.filled(8, 9));
+        final ticket = base64.encode(List.filled(32, 9));
+        await control({..._event(), 'keys': true, 'id': id, 'ticket': ticket});
+        expect(legs, hasLength(2));
+        expect(before.stops, 1);
+        expect(before.rebound, isEmpty, reason: 'the ticket is not its own');
+        final leg = legs.last;
+        expect(leg.started.single.$1.id, base64.decode(id));
+        expect(leg.tickets.single, base64.decode(ticket));
+        // An answer to the first key would not fit this leg's.
+        await control(hostKey);
+        expect(leg.keys, isEmpty);
+        final key = Uint8List.fromList(List.filled(32, 7));
+        leg.reading = UdpLegReading(publicKey: key);
+        for (var i = 0; i < 20 && keysSent().length < 2; i++) {
+          await reading();
+        }
+        expect(keysSent().last['publicKey'], base64.encode(key));
+        await control(hostKey);
+        expect(leg.keys, hasLength(1));
+        expect(before.keys, isEmpty);
+        expectUntouched(session);
+        await finish(session);
+        expect(leg.stops, 1);
+      });
 
       // The Host answers one key only: its answer to the first one may come
       // after the resume, before the next reading sends the key again.

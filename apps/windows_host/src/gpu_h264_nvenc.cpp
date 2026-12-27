@@ -145,6 +145,11 @@ struct State : Resources {
   std::unique_ptr<RetainedResources> retention = std::make_unique<RetainedResources>();
   State() {
     auto& process = processQuarantine(); std::lock_guard lock(process.mutex);
+    // A driver reset (or update) ends all work of a device, so a session kept because its close did not complete stands in
+    // the way only while its own device is there. What it holds stays held.
+    bool working = false;
+    for (const auto* held = process.first; held; held = held->next) working |= held->value.device && SUCCEEDED(held->value.device->GetDeviceRemovedReason());
+    if (!working) process.admission.reopen();
     if (!process.admission.acquire()) throw Failure(encoderGpuDeviceLost,
       "NVENC admission fenced after incomplete teardown", failureDetail(EncoderGpuFailureSite::nvencEndOfStream, process.lastNativeStatus));
   }

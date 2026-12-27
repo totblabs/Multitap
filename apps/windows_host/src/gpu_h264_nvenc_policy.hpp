@@ -43,6 +43,7 @@ NvencOutputLockResult nvencLockOutputBounded(NvencOutputDeadline deadline,
 // Called under the production process-quarantine lock. Existing dual encoders
 // may both be admitted. The first incomplete teardown fences all new admission;
 // only those already live can subsequently require process-lifetime retention.
+// A driver reset that took the device of every retained session ends the fence.
 struct NvencProcessAdmission {
   size_t live = 0, retained = 0, retentionLimit = 0;
   bool fenced = false;
@@ -57,6 +58,8 @@ struct NvencProcessAdmission {
     --live; ++retained;
     return retained <= retentionLimit;
   }
+  // No retained session has a working device any more (a driver reset): the next incomplete teardown fences anew.
+  void reopen() noexcept { fenced = false; retained = retentionLimit = 0; }
 };
 // A session that never had a picture has nothing to drain: it is closed without
 // an end of stream, whose refusal or delay would fence NVENC for this process.

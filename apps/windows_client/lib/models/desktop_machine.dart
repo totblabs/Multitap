@@ -274,10 +274,19 @@ class DesktopMachine {
   String get restartAction =>
       windowsNotResponding && powerCanCycle ? 'power-cycle' : 'reboot';
 
+  /// This account's 종료 or 다시 시작 that Windows took and that the server
+  /// follows until the PC has turned off. Another may be asked meanwhile:
+  /// whoever sees that a 다시 시작 hangs can try 종료. A server that follows
+  /// none never tells of one as running.
+  bool get pcPowerFollowed =>
+      kind == MachineKind.pc &&
+      powerTaskStatus == 'running' &&
+      (powerAction == 'shutdown' || powerAction == 'reboot');
+
   /// Why this client refuses a PC power [action] before sending it (null:
   /// send it); [pending] is this client's own request still running.
   String? pcPowerRefusal(String action, {bool pending = false}) =>
-      pending || powerBusy
+      (pending || powerBusy) && !pcPowerFollowed
       ? 'power_in_progress'
       : !pcPower.supported ||
             !const {'start', 'shutdown', 'reboot'}.contains(action)
@@ -292,7 +301,7 @@ class DesktopMachine {
   /// 종료 and 다시 시작 only while it is online.
   bool _pcCan(String action) =>
       pcPower.actions.contains(action) &&
-      !powerBusy &&
+      (!powerBusy || pcPowerFollowed) &&
       !display.busy &&
       (action == 'start' ? hostOnline != true : hostOnline == true);
 

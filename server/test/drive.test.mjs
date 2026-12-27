@@ -74,9 +74,9 @@ async function fixture(t, relayOptions = {}) {
     return { response, controller, start, sessionId: response.body.sessionId };
   }
   // A granted stream with both drive sockets attached and ready.
-  async function pair(hostSocket, { shares, notices = false, driveFs = false } = {}) {
+  async function pair(hostSocket, { shares, notices = false, driveFs = false, deletable = false } = {}) {
     const session = await stream(hostSocket, { driveProtocol: 'drive-v1', ...(driveFs ? { driveFs: true } : {}) });
-    const client = await socket(local(session.response.body.driveWebSocketUrl), 'Bearer ' + alice, notices ? { 'X-Multitap-Drive-Notices': '1' } : {});
+    const client = await socket(local(session.response.body.driveWebSocketUrl), 'Bearer ' + alice, { ...(notices ? { 'X-Multitap-Drive-Notices': '1' } : {}), ...(deletable ? { 'X-Multitap-Drive-Deletable': '1' } : {}) });
     const hostDrive = await socket(local(session.start.driveUrl), 'Host ' + hostToken);
     const ready = [await client.take(value => value.type === 'drive.ready'), await hostDrive.take(value => value.type === 'drive.ready')];
     if (shares) { client.json({ type: 'drive.shares', shares }); await hostDrive.take(value => value.type === 'drive.shares'); }
@@ -548,6 +548,33 @@ test('setsize and flush are relayed only on an fs pair and are strictly validate
     h.close();
   }
   host.close();
+});
+
+test('deletable, "would the PC delete this now?", is asked only where drive.ready told the Host that the client answers it', async t => {
+  const f = await fixture(t);
+  const host = await f.host(fsHost); f.allow();
+  const shares = [{ id: 'a1', name: 'Docs', readOnly: false }, { id: 'b2', name: 'Ro', readOnly: true }];
+  const p = await f.pair(host, { shares, driveFs: true, deletable: true });
+  assert.equal(p.ready[1].deletable, true);
+  assert.equal(Object.hasOwn(p.ready[0], 'deletable'), false, 'the app reads its drive.ready exactly');
+  for (const [id, answer] of [[1, { ok: false, error: 'drive_busy' }], [2, { ok: true }]]) {
+    const value = { type: 'drive.request', id, op: 'deletable', share: 'a1', path: 'open.docx' };
+    p.hostDrive.json(value); assert.deepEqual(await p.client.take(item => item.id === id), value);
+    p.client.json({ type: 'drive.response', id, ...answer });
+    assert.deepEqual(await p.hostDrive.take(item => item.id === id), { type: 'drive.response', id, ...answer });
+  }
+  p.hostDrive.json({ type: 'drive.request', id: 3, op: 'deletable', share: 'b2', path: 'x' });
+  assert.deepEqual(await p.hostDrive.take(item => item.id === 3), { type: 'drive.response', id: 3, ok: false, error: 'drive_read_only' });
+  host.close();
+  // An app that did not say so, a WebDAV session, the share's root and a field too many: an invalid message, as ever.
+  for (const [offered, request] of [[{ driveFs: true }, { path: 'x' }], [{ deletable: true }, { path: 'x' }], [{ driveFs: true, deletable: true }, { path: '' }], [{ driveFs: true, deletable: true }, { path: 'x', dir: false }]]) {
+    const g = await fixture(t); const h = await g.host(fsHost); g.allow();
+    const q = await g.pair(h, { shares, ...offered });
+    assert.equal(q.ready[1].deletable, offered.driveFs && offered.deletable ? true : undefined, JSON.stringify(offered));
+    q.hostDrive.json({ type: 'drive.request', id: 1, op: 'deletable', share: 'a1', ...request });
+    assert.equal((await q.client.take(driveError)).reason, 'drive_invalid_message', JSON.stringify([offered, request]));
+    h.close();
+  }
 });
 
 test('Without a negotiated driveFs the new ops are invalid messages (released peers and WebDAV sessions)', async t => {

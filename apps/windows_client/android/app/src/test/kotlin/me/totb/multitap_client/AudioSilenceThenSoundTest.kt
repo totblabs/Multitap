@@ -18,17 +18,18 @@ import kotlin.math.sin
  * stamps every frame from its own wall clock, so the first frame of the video
  * comes with a PTS seconds to minutes after the last one (or after the
  * stream's start). Here the production playout (AudioJitterBuffer with
- * AudioJitterConfig.ANDROID, AudioFeed every 5 ms) runs that against the
- * mixer paths a phone can give the track, including the one AudioPlayoutTest
- * has no model of: Android 12 or later with the start threshold applied but
- * the fast path refused (a normal mixer that reads 20 ms periods and leaves a
- * partial period in the track when the sound stops).
+ * AudioJitterConfig.ANDROID, AudioFeed's looks when AudioPace has them) runs
+ * that against the mixer paths a phone can give the track, including the one
+ * AudioPlayoutTest has no model of: Android 12 or later with the start
+ * threshold applied but the fast path refused (a normal mixer that reads 20 ms
+ * periods and leaves a partial period in the track when the sound stops).
  *
  * The simulated mixer is AudioPlayoutTest's, with two platform behaviours
  * that differ between devices made switchable: whether a normal-path period
  * the track could not fill counts in its own underrun count, and whether its
  * play head keeps moving while the track is dry (the read position counting
- * the silence it was given). Either way the sound must come back.
+ * the silence it was given). Either way the sound must come back, and in the
+ * silence itself nothing is to be looked at: that wakes the phone.
  */
 class AudioSilenceThenSoundTest {
     private class Track(
@@ -70,6 +71,7 @@ class AudioSilenceThenSoundTest {
             if (startIsBuffer) startLevel = buffer
             return buffer
         }
+        override fun fineReads() = fast
 
         fun mix(nowUs: Long) {
             if (disabled) return
@@ -88,44 +90,59 @@ class AudioSilenceThenSoundTest {
         val playout = AudioJitterBuffer(AudioJitterConfig.ANDROID)
         val feed = AudioFeed(playout, 9600)
         var now = 0L
-        private val arrivals = ArrayList<LongArray>()
+        val looks = AudioLooks()
+        /** When (µs) the track was given sound. */
+        val writes = ArrayList<Long>()
+        val arrivals = ArrayList<LongArray>()   // (at µs, pts µs)
         private var next = 0
         private val bytes = ByteArray(1920)
 
         init {
             playout.clear(); feed.newStream()
             val buffer = track.bufferSize(if (follows) playout.target else track.capacity)
-            feed.track(follows, buffer, track.capacity, if (follows) buffer else track.startLevel, fineReads = track.fast)
+            feed.track(follows, buffer, track.capacity, if (follows) buffer else track.startLevel)
             for (j in 0 until 480) { val v = (8000 * sin(2 * PI * j / 48)).roundToInt(); PcmFade.put(bytes, j * 4, v); PcmFade.put(bytes, j * 4 + 2, v) }
         }
 
-        /** The Host's sends: its loop wakes every 15.625 ms and sends each 10 ms frame of sound; none while [silent]. */
-        fun host(untilUs: Long, silent: (Long) -> Boolean) {
+        /**
+         * The Host's sends: its loop wakes every 15.625 ms and sends each 10 ms frame of sound; none while [silent].
+         * [delayUs] is each frame's way here (one stream: in order).
+         */
+        fun host(untilUs: Long, delayUs: (Long) -> Long = { 0 }, silent: (Long) -> Boolean) {
             var sent = 0L
             var k = 1L
+            var last = 0L
             while (true) {
                 val wake = (k * 15_625.0).roundToLong()
                 if (wake > untilUs) break
                 val complete = floor(wake / 10_000.0).toLong()
-                while (sent < complete) { if (!silent(sent)) arrivals.add(longArrayOf(wake, sent * 10_000)); sent++ }
+                while (sent < complete) {
+                    if (!silent(sent)) { last = max(last, wake + delayUs(sent)); arrivals.add(longArrayOf(last, sent * 10_000)) }
+                    sent++
+                }
                 k++
             }
         }
 
         fun run(untilUs: Long) {
             var nextMix = now + track.periodUs
-            var nextTick = now + 2_300
             while (true) {
                 val arrival = if (next < arrivals.size) arrivals[next][0] else Long.MAX_VALUE
-                val t = min(arrival, min(nextMix, nextTick))
+                val t = min(arrival, min(nextMix, looks.next))
                 if (t > untilUs) break
                 now = t
                 if (nextMix == t) { track.mix(now); nextMix += track.periodUs }
                 while (next < arrivals.size && arrivals[next][0] <= now) {
                     assertTrue(synchronized(playout) { playout.push(arrivals[next][1], bytes, 0, bytes.size, now) })
+                    looks.pushed(now)
                     next++
                 }
-                if (nextTick == t) { assertEquals(0, feed.tick(track, now * 1000)); nextTick += 5_000 }
+                if (looks.next == now) {
+                    val before = feed.written
+                    assertEquals(0, feed.tick(track, now * 1000))
+                    if (feed.written > before) writes.add(now)
+                    looks.looked(now, feed.restNanos(now * 1000))
+                }
             }
         }
 
@@ -190,12 +207,13 @@ class AudioSilenceThenSoundTest {
             override fun underruns() = 0L
             override fun write(buffer: ByteArray, offset: Int, bytes: Int) = 0
             override fun bufferSize(frames: Int) = frames
+            override fun fineReads() = true
         }
         for (follows in listOf(false, true)) {
             val playout = AudioJitterBuffer(AudioJitterConfig.ANDROID)
             val feed = AudioFeed(playout, 9600)
             playout.clear(); feed.newStream()
-            feed.track(follows, if (follows) playout.target else 9600, 9600, if (follows) playout.target else 1440, fineReads = true)
+            feed.track(follows, if (follows) playout.target else 9600, 9600, if (follows) playout.target else 1440)
             val watch = AudioStartWatch()
             val levelOnly = AudioStartWatch()
             var levelOnlyStuck = false
@@ -225,5 +243,99 @@ class AudioSilenceThenSoundTest {
             rig.host(90 * second, silent = { n -> n < 6000 && n % 300 >= 6 })
             assertPlays("$name, normal underruns counted $counts", rig, 61 * second, 89 * second)
         }
+    }
+
+    @Test fun nothingIsLookedAtWhileTheDesktopIsSilent() {
+        for (counts in listOf(true, false)) for (head in listOf(false, true)) for ((name, make) in paths(counts, head)) {
+            val about = "$name, normal underruns counted $counts, head counts silence $head"
+            val silent = make()
+            silent.run(60 * second)
+            assertEquals("$about: looks in a minute without any sound yet", 1, silent.looks.count)
+            // 10 s of sound, two seconds to come to rest, then a silent minute.
+            val rig = make()
+            rig.host(11 * second, silent = { n -> n >= 1000 })
+            rig.run(12 * second)
+            val before = rig.looks.count
+            rig.run(72 * second)
+            assertEquals("$about: looks in a minute after a sound", 0, rig.looks.count - before)
+        }
+    }
+
+    /**
+     * Two of the same: looked at every 5 ms until [soundEndsUs], and the first one after that too, whatever plays, as the
+     * app did before; the second then rests as the app does now. Both have run until [untilUs].
+     */
+    private fun steadyAndResting(make: () -> Rig, soundEndsUs: Long, untilUs: Long, sounds: Rig.() -> Unit): List<Rig> = listOf(true, false).map { steady ->
+        make().apply { sounds(); looks.steady = true; run(soundEndsUs); looks.steady = steady; run(untilUs) }
+    }
+
+    @Test fun theFirstSoundAfterSilenceIsWrittenByThePushThatStartsIt() {
+        for (counts in listOf(true, false)) for (head in listOf(false, true)) for ((name, make) in paths(counts, head)) {
+            for (pauseMs in longArrayOf(1_500, 60_000)) for (phase in 0L until 5_000L step 1_000L) {
+                val backAt = 500 + pauseMs / 10
+                val end = 7 * second + pauseMs * 1000
+                val (steady, rests) = steadyAndResting(make, 5 * second, end) {
+                    host(end, delayUs = { phase }, silent = { n -> n in 500 until backAt })
+                }
+                val about = "$name, normal underruns counted $counts, head counts silence $head, pause $pauseMs ms, phase $phase µs"
+                val soundAt = rests.arrivals.first { it[1] >= backAt * 10_000 }[0]
+                val before = steady.writes.first { it >= soundAt } - soundAt
+                val now = rests.writes.first { it >= soundAt } - soundAt
+                assertTrue("$about: written $now µs after the first packet, $before µs with a look every 5 ms", now <= before)
+                assertTrue("$about: written $now µs after the first packet, no packet came then", rests.arrivals.any { it[0] == soundAt + now })
+            }
+        }
+    }
+
+    @Test fun aTargetThatGrewShrinksInSilenceAsItAlwaysDid() {
+        // 100 ms holes in the network let the target grow. On the normal path the buffer plays on in silence (the track
+        // keeps a partial period) and its target goes down every 10 s, so the next sound starts with less of it.
+        for ((name, make) in paths()) {
+            val (steady, rests) = steadyAndResting(make, 10 * second, 12 * second) {
+                host(11 * second, delayUs = { n -> if (n % 200 in 100 until 110) (110 - n % 200) * 10_000 else 0 }, silent = { n -> n >= 1000 })
+            }
+            assertTrue("$name: the target grew (${rests.playout.target / 48} ms)", rests.playout.target > AudioJitterBuffer.ms(60))
+            val looks = rests.looks.count
+            for (at in longArrayOf(25, 55, 312)) {
+                steady.run(at * second); rests.run(at * second)
+                assertEquals("$name: the target at $at s (ms)", steady.playout.target / 48, rests.playout.target / 48)
+            }
+            assertTrue("$name: ${rests.looks.count - looks} looks in five silent minutes", rests.looks.count - looks <= 32)
+        }
+    }
+
+    @Test fun aNewTrackIsLookedAtWithoutAnotherPush() {
+        // The platform lost the track while the thread rested, and enough sound had come for the one made now.
+        val rig = paths()[0].second()
+        rig.run(second)
+        val packet = ByteArray(1920)
+        for (n in 0 until 4) rig.playout.push(n * 10_000L, packet, 0, packet.size, second)
+        assertEquals("resting as of the last look", Long.MAX_VALUE, rig.feed.restNanos(second * 1000))
+        rig.feed.track(follows = false, bufferFrames = 9600, capacityFrames = 9600, startLevel = 1440)
+        assertEquals("the new one is not looked at yet", 0L, rig.feed.restNanos(second * 1000))
+        assertEquals(0, rig.feed.tick(rig.track, second * 1000))
+        assertEquals("what waited is written", AudioJitterBuffer.ms(40).toLong(), rig.feed.trackWritten)
+    }
+}
+
+/**
+ * When the audio thread looks at its track, on a test's clock (µs), as AudioPace has it: 5 ms after the look before, or
+ * after AudioFeed.restNanos unless a push comes first.
+ */
+internal class AudioLooks {
+    /** Every 5 ms whatever plays, as before the thread rested. */
+    var steady = false
+    var next = 2_300L
+        private set
+    var count = 0
+        private set
+    private var resting = false
+
+    fun pushed(now: Long) { if (resting) next = now }
+
+    fun looked(now: Long, restNanos: Long) {
+        count++
+        resting = restNanos > 0 && !steady
+        next = if (!resting) now + 5_000 else if (restNanos == Long.MAX_VALUE) restNanos else now + restNanos / 1000
     }
 }

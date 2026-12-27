@@ -10,7 +10,7 @@
 // health check itself and the container's own limits.
 // Needs bash (Git Bash on Windows); the tests skip without it.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { temporaryDirectory } from './backup-fixture.mjs';
@@ -53,10 +53,17 @@ esac
   gzip: '#!/usr/bin/env bash\n[ -z "${FAKE_NO_GZIP:-}" ] || exit 1\ncommand -p gzip "$@"\n',
   chown: '#!/usr/bin/env bash\nexit 0\n',
   sleep: '#!/usr/bin/env bash\nexit 0\n',
+  // What has reached the disk is not tested here: only that it was asked for, and when.
+  sync: '#!/usr/bin/env bash\nprintf \'sync%s\\n\' "${*:+ $*}" >> "$FAKE_ROOT/calls"\n',
   // The broker's account does not exist here, and Windows folders take no Unix modes: owner, group
   // and mode are dropped (what they would be is not tested here).
   install: '#!/usr/bin/env bash\ndir=no; paths=(); skip=no\nfor a in "$@"; do if [ $skip = yes ]; then skip=no; continue; fi; case "$a" in -o|-g|-m) skip=yes ;; -d) dir=yes ;; *) paths+=("$a") ;; esac; done\nif [ $dir = yes ]; then mkdir -p "${paths[@]}"; else cp "${paths[0]}" "${paths[1]}"; fi\n',
 };
+
+// As in a folder with a default ACL (/opt has one on GitHub's machines): umask counts for nothing there.
+export const noUmask = { 'BASH_FUNC_umask%%': '() { :; }' };
+// The modes of files, where there are any (Windows has none).
+export const modes = process.platform === 'win32' ? () => null : (directory, ...names) => names.map(name => (statSync(join(directory, name)).mode & 0o777).toString(8));
 
 // `env` is the install's .env; `version` the release it runs.
 export function commandMachine(t, { version, env = [], prefix = 'multitap-docker-command-' }) {

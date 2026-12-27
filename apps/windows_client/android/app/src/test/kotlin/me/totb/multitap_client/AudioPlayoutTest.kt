@@ -15,10 +15,10 @@ import kotlin.math.roundToLong
 import kotlin.math.sin
 
 /**
- * The Android playout as it runs (AudioJitterConfig.ANDROID, AudioFeed every
- * 5 ms) against a simulated AudioTrack and the Host's real send cadence: what
- * the owner hears as gaps, crackle and silence, in numbers. No device, no
- * AudioTrack, no network.
+ * The Android playout as it runs (AudioJitterConfig.ANDROID, AudioFeed's
+ * looks when AudioPace has them) against a simulated AudioTrack and the Host's
+ * real send cadence: what the owner hears as gaps, crackle and silence, in
+ * numbers. No device, no AudioTrack, no network.
  *
  * The simulated track (AOSP AudioFlinger as far as it matters here; what is
  * not certain is said in AndroidAudioJitter.kt): a mixer reads [quantum]
@@ -37,9 +37,9 @@ class AudioPlayoutTest {
     private class FakeTrack(
         var buffer: Int,
         val capacity: Int = 9600,
-        val quantum: Int = 48,
-        val periodUs: Long = 1000,
-        val fast: Boolean = true,
+        var quantum: Int = 48,
+        var periodUs: Long = 1000,
+        var fast: Boolean = true,
         var startLevel: Int = 1440,
         val startIsBuffer: Boolean = false,
         val retries: Int = 50,
@@ -79,6 +79,14 @@ class AudioPlayoutTest {
             if (startIsBuffer) startLevel = buffer
             return buffer
         }
+        override fun fineReads() = fast
+
+        /** The platform makes the track anew on another output: what it held is lost, and it fills again. */
+        fun moved(quantum: Int, periodUs: Long, fast: Boolean) {
+            this.quantum = quantum; this.periodUs = periodUs; this.fast = fast
+            readAt = (readAt + queued) % capacity; played += queued; queued = 0
+            filling = true; dry = 0; inUnderrun = false
+        }
 
         fun mix(nowUs: Long) {
             if (filling) {
@@ -110,6 +118,7 @@ class AudioPlayoutTest {
         var now = 0L
         private val arrivals = ArrayList<LongArray>()   // (at µs, pts µs, packet number)
         private var next = 0
+        private val looks = AudioLooks()
         /** (µs, level ms) after each look while sound plays. */
         val levels = ArrayList<DoubleArray>()
         var firstSound = -1L
@@ -120,7 +129,7 @@ class AudioPlayoutTest {
         init {
             playout.clear(); feed.newStream()
             val buffer = track.bufferSize(if (follows) playout.target else track.capacity)
-            feed.track(follows, buffer, track.capacity, if (follows) buffer else track.startLevel, fineReads = track.fast)
+            feed.track(follows, buffer, track.capacity, if (follows) buffer else track.startLevel)
         }
 
         /**
@@ -147,10 +156,9 @@ class AudioPlayoutTest {
 
         fun run(untilUs: Long, onTick: (Rig) -> Unit = {}) {
             var nextMix = now + track.periodUs
-            var nextTick = now + 2_300
             while (true) {
                 val arrival = if (next < arrivals.size) arrivals[next][0] else Long.MAX_VALUE
-                val t = min(arrival, min(nextMix, nextTick))
+                val t = min(arrival, min(nextMix, looks.next))
                 if (t > untilUs) break
                 now = t
                 if (nextMix == t) { track.mix(now); nextMix += track.periodUs }
@@ -162,14 +170,15 @@ class AudioPlayoutTest {
                     }
                     if (firstArrival < 0) firstArrival = now
                     assertTrue(synchronized(playout) { playout.push(arrivals[next][1], bytes, 0, bytes.size, now) })
+                    looks.pushed(now)
                     next++
                 }
-                if (nextTick == t) {
+                if (looks.next == now) {
                     assertEquals(0, feed.tick(track, now * 1000))
                     maxPending = max(maxPending, feed.pending)
                     if (feed.playing) { levels.add(doubleArrayOf(now.toDouble(), playout.level / 48.0)); if (firstSound < 0) firstSound = now }
                     onTick(this)
-                    nextTick += 5_000
+                    looks.looked(now, feed.restNanos(now * 1000))
                 }
             }
         }
@@ -372,6 +381,27 @@ class AudioPlayoutTest {
             assertTrue("$quantumMs ms periods: sound started", rig.firstSound > 0 && rig.track.played > 48L * 50_000)
             assertEquals("$quantumMs ms periods: gaps in the last 40 s (at ${rig.track.events.map { it / 1000 }} ms; underruns ${c.underruns}, track ${c.trackUnderruns}, target ${rig.playout.target / 48})", 0, rig.eventsAfter(20 * SECOND))
         }
+    }
+
+    @Test fun aTrackMovedToAnotherPathIsTreatedAsOneOfThatPath() {
+        // Bluetooth headphones are put on in mid-stream: the fast track goes on as one whose mixer reads 20 ms at once.
+        // With packets up to 20 ms late its level then dips under the starving band now and then, with no gap: a tail
+        // there is a blip in the sound, and lets the target grow for nothing.
+        val rig = Rig(fastTrack(), follows = false)
+        val random = Random(7)
+        val delays = LongArray(18_000) { (random.nextDouble() * 20_000).toLong() }
+        rig.host(200 * SECOND, delayUs = { n -> if (n < delays.size) delays[n.toInt()] else if (n in 19_000L until 19_010L) (19_010 - n) * 10_000 else 0 })
+        rig.run(10 * SECOND)
+        rig.track.moved(quantum = 960, periodUs = 20_000, fast = false)
+        rig.run(180 * SECOND)
+        val c = rig.playout.counters
+        assertEquals("tails on the slower path (target ${rig.playout.target / 48} ms)", 0L, c.tails)
+        assertEquals("gaps once the sound is back there", 0, rig.eventsAfter(12 * SECOND))
+        assertEquals("target there", AudioJitterBuffer.ms(40), rig.playout.target)
+        // The headphones are taken off: the fast path again, and a hole in the network fades out as before.
+        rig.track.moved(quantum = 48, periodUs = 1000, fast = true)
+        rig.run(200 * SECOND)
+        assertEquals("the hole's tail", 1L, c.tails)
     }
 
     @Test fun aRoundedBufferIsTheTarget() {

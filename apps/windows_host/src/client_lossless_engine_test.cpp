@@ -134,11 +134,10 @@ std::string run(int videoWidth, int videoHeight, int sourceWidth, int sourceHeig
       " pushed=" + std::to_string(pushed) + " republishes=" + std::to_string(integer(stats, "losslessRepublishes")) +
       " deferred=" + std::to_string(integer(stats, "losslessDeferred")) +
       " poisoned=" + (std::get<bool>(stats.at(V("losslessPoisoned"))) ? "true" : "false");
-  // Tiles republish at once only when no video packet is already queued
-  // behind them (remote_engine.cpp: republish = !video_next); otherwise the
-  // next video frame carries them. Which one happens is engine-thread timing
-  // (a loaded release machine deferred all 9 of 9), so either counts; the
-  // pixel-exact checks above prove the tiles reached the texture.
+  // Tiles wait for the next video frame (remote_engine.cpp: tile_hold_ms) and
+  // are republished only when none comes in time. Which one happens is a matter
+  // of timing, so either counts; the pixel-exact checks above prove the tiles
+  // reached the texture.
   require(integer(stats, "losslessPackets") == int64_t(tilePackets) && integer(stats, "losslessRepublishes") + integer(stats, "losslessDeferred") > 0 && !std::get<bool>(stats.at(V("losslessPoisoned"))), accounting.c_str());
   require(std::get<bool>(stats.at(V("losslessScaledSource"))) == (videoWidth != sourceWidth), "Engine scaled-source state");
   require(integer(stats, "error") == 0, "Engine failed");

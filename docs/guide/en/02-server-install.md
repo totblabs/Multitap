@@ -413,15 +413,16 @@ Desktop VMs can be backed up the same way. A Multitap backup file does not conta
 Restoring replaces the current data with the backup's, and everyone connected is disconnected.
 After the restore, sign in with an admin account and password from the backup.
 The server keeps the state from before the restore, and goes back to it if the restarted server is not healthy.
+On a server installed with this chapter's install command, the data from before the restore stays as `/opt/multitap/backups/…-before-restore.tar.gz`.
 
 - The current Server access settings stay. The backup's addresses apply only when you turn on **Also restore Server access**.
 - Registered Hosts reconnect by themselves if the server address is the same. If the address changed, change it on each Host.
 - A newly installed server can start with **Restore from backup** on the first admin account screen. It needs the setup code (`sudo multitap code`).
+- If the restore page shows a command instead of the button, run `sudo multitap status` once on the **Linux server**. From then on you can restore on the page.
 
-**Restoring on a Docker install**
+**Restoring with a command on the server**
 
-On a server installed with this chapter's install command, the admin console checks the file and the server restores it with a command.
-The console's restore page shows this command too.
+If you cannot open the admin console, a server installed with this chapter's install command can restore the same file with a command.
 
 1. Copy the backup file to the server. For example: `scp multitap-backup-20261110-0730.mtbk root@<server IP>:/root/`
 2. Run this on the **Linux server**.

@@ -8,6 +8,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:multitap_client/data/broker_transport.dart';
 import 'package:multitap_client/data/drive_files.dart';
 import 'package:multitap_client/data/drive_memory.dart';
 import 'package:multitap_client/data/drive_rules.dart';
@@ -245,6 +246,9 @@ class FakeFiles implements DriveFileSystem {
   Future<void> delete(String share, String path) =>
       _check('delete $share $path');
   @override
+  Future<void> deletable(String share, String path) =>
+      _check('deletable $share $path');
+  @override
   Future<void> touch(String share, String path, int modified) =>
       _check('touch $share $path $modified');
 }
@@ -417,6 +421,101 @@ void main() {
     expect(drive.closed, isTrue);
     expect(drive.error, 'drive_invalid_message');
     expect(files.calls, isEmpty);
+  });
+
+  test('deletable says what a deletion would, and deletes nothing', () async {
+    fs = true;
+    final drive = await sharing();
+    final share = idOf(drive);
+    request(1, 'deletable', share, 'docs/open.docx');
+    await flush();
+    expect(socket.response(1), {
+      'type': 'drive.response',
+      'id': 1,
+      'ok': true,
+    });
+    files.failure = const DriveFileException('drive_busy');
+    request(2, 'deletable', share, 'docs/open.docx');
+    await flush();
+    expect(socket.response(2)['error'], 'drive_busy');
+    // The share's root and a field too many never reach the files.
+    request(3, 'deletable', share, '');
+    request(4, 'deletable', share, 'a', {'dir': false});
+    await flush();
+    for (final id in [3, 4]) {
+      expect(socket.response(id)['error'], 'drive_invalid_path', reason: '$id');
+    }
+    expect(files.calls, [
+      'deletable $share docs/open.docx',
+      'deletable $share docs/open.docx',
+    ]);
+    expect(drive.closed, isFalse);
+    files.failure = null;
+    await drive.setReadOnly(share, true);
+    request(5, 'deletable', share, 'a');
+    await flush();
+    expect(socket.response(5)['error'], 'drive_read_only');
+    expect(files.calls, hasLength(2));
+  });
+
+  test('without the fs revision deletable is an unknown op', () async {
+    final drive = await sharing();
+    request(1, 'deletable', idOf(drive), 'a');
+    await flush();
+    expect(drive.closed, isTrue);
+    expect(files.calls, isEmpty);
+  });
+
+  // The relay offers the Host what this app says of itself in its upgrade, and
+  // nothing else: without this header no deletion is ever asked about.
+  test('a real dial says that this app answers deletable', () async {
+    BrokerTransport.clear();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final origin = Uri.parse('http://127.0.0.1:${server.port}');
+    final approval = BrokerTransport.approve(origin, origin.origin);
+    final seen = Completer<Map<String, String?>>();
+    server.listen((request) async {
+      if (request.uri.path == '/healthz') {
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          '{"service":"multitap-broker","status":"ok",'
+          '"authentication":"id-password","media":"relay-v1",'
+          '"version":"1.0.9","transport":{"protocol":"broker-transport-v1",'
+          '"publicOrigin":"${origin.origin}","scheme":"http",'
+          '"allowInsecureHttp":true,"directTls":false}}',
+        );
+        await request.response.close();
+        return;
+      }
+      seen.complete({
+        for (final name in ['notices', 'open', 'deletable'])
+          name: request.headers.value('x-multitap-drive-$name'),
+      });
+      (await WebSocketTransformer.upgrade(request)).listen((_) {});
+    });
+    final drive = DriveSession(
+      url: origin.replace(
+        scheme: 'ws',
+        path: '/api/v1/sessions/$sessionId/drive',
+      ),
+      token: 'fixture-only-token',
+      sessionId: sessionId,
+      files: files,
+      fs: true,
+      log: log,
+    );
+    addTearDown(() async {
+      drive.dispose();
+      approval.release();
+      BrokerTransport.clear();
+      await server.close(force: true);
+    });
+    await drive.start();
+    expect(await seen.future.timeout(const Duration(seconds: 5)), {
+      'notices': '1',
+      'open': 'drive.open-v1',
+      'deletable': '1',
+    });
   });
 
   test(

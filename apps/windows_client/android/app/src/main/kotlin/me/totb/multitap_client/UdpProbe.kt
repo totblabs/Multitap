@@ -201,7 +201,8 @@ internal class UdpRebind(val bind: ByteArray, private val ack: ByteArray, privat
     /** The name gave no answer for this long: the address used so far is asked too. */
     fun unresolved(now: Long) = now - nowUs >= LOOKUP_US
     fun over(now: Long) = now - nowUs >= BUDGET_US
-    fun nextUs() = timerAt
+    /** When the leg next has something to do for this at [now]: a proof to send, or [unresolved] to act on. */
+    fun nextUs(now: Long) = if (unresolved(now)) timerAt else minOf(timerAt, nowUs + LOOKUP_US)
     fun answers(data: ByteArray, size: Int): Boolean {
         if (size != ack.size) return false
         var difference = 0

@@ -1666,6 +1666,7 @@ class RemoteSession extends ChangeNotifier {
       !SessionFailure.blocksAutomaticReconnect(diagnosticCode) &&
       (endedByHostLoss ||
           decoderLost ||
+          desktopPictureLost ||
           SessionFailure.transientTransportEnd(diagnosticCode));
 
   /// This device's video decoder stopped after it had shown the stream: its
@@ -1674,6 +1675,15 @@ class RemoteSession extends ChangeNotifier {
   /// stream itself may be what the decoder cannot take: that stays an end.
   bool get decoderLost =>
       _closed && _hasPresentedFrame && diagnosticCode == 'decoder_failed';
+
+  /// The same at the other end: the desktop's capture or encoder stopped after
+  /// it had sent pictures (its graphics driver was reset or replaced). A new
+  /// connection starts both anew. Without a first picture the desktop may not
+  /// be able to show its screen at all: that stays an end.
+  bool get desktopPictureLost =>
+      _closed &&
+      _hasPresentedFrame &&
+      const {'capture_failed', 'encoder_failed'}.contains(diagnosticCode);
   bool get resizing =>
       _resize != null || _outputChange != null || _capacityPending;
   bool get canResizeTracks => connection.profileTracks && _tracks != null;
@@ -3908,17 +3918,21 @@ class RemoteSession extends ChangeNotifier {
 
   /// udp-media-v1: a leg beside the stream, started and never awaited. A
   /// malformed grant, or one this session did not ask for, changes nothing. The
-  /// Broker grants once per session, and once more after each resume
-  /// (udp-rebind-v1): the leg goes on with it where the connection is now. One
-  /// whose key never went out has nothing to go on with, and where the network
-  /// before let no UDP through it is over: a new one asks from here.
+  /// Broker grants a leg once more after each resume (udp-rebind-v1): it goes on
+  /// with that where the connection is now. One whose key never went out has
+  /// nothing to go on with, and where the network before let no UDP through it
+  /// is over: a new one asks from here. So does one for another leg
+  /// (udp-again-v1): the Broker gives that while no key has reached it, and the
+  /// relay does not know the leg before any more.
   void _startUdp(Map<String, dynamic> event) {
     if (!connection.udpMedia || _tracks != null || _closed) return;
     try {
       final grant = UdpGrant.parse(event);
       if (grant == null) return;
       final current = _udp;
-      if (current?.keyOffered ?? false) return current!.rebind(grant);
+      if (current != null && current.keyOffered && current.owns(grant)) {
+        return current.rebind(grant);
+      }
       current?.close();
       final udp = _udp = UdpMedia(
         grant,
@@ -4416,9 +4430,12 @@ class RemoteSession extends ChangeNotifier {
             !resizing &&
             !_pictureChanging &&
             elapsed > 0) {
-          // Utilisation (wall time with a frame inside the decoder) when the
-          // engine reports it (Android); otherwise the summed decode latency
-          // (Windows decodes one frame at a time, so the sum is the busy time).
+          // The time the decoder was at work: on Android with a frame inside
+          // it, on Windows the decoding thread's whole time on pictures, with
+          // the lossless tiles over them and every wait for the graphics card
+          // (of two monitors the busier one's). The summed decode latency
+          // leaves the last two out; it counts only for an engine that does
+          // not report the other.
           final busyTotal = metricNumber(stats['decodeBusyMs'], 1e12);
           final report = decoderReport(
             decodeMs: busyTotal != null

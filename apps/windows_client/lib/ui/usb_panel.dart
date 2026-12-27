@@ -450,14 +450,26 @@ class _UsbPanelState extends State<UsbPanel> {
                   style: uiText(size: 13, color: p.muted),
                 ),
               ),
-            // Readable, but refused at SuperSpeed: replugging the same way
-            // would not help, a USB 2.0 port does.
+            // At SuperSpeed and without a high speed form (a drive that knows
+            // UAS alone): replugging the same way would not help, a USB 2.0
+            // port does.
             if (usb.superSpeed > 0)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                 child: KeepAllText(
                   key: const Key('usb-superspeed'),
                   l10n.usbSuperSpeedDevices(usb.superSpeed),
+                  style: uiText(size: 13, color: p.muted),
+                ),
+              ),
+            // A keyboard is never offered; a security key that is one can stop
+            // being one.
+            for (final (index, name) in usb.keyboardKeys.indexed)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: KeepAllText(
+                  key: ValueKey('usb-keyboard-key-$index'),
+                  l10n.usbKeyIsKeyboard(name),
                   style: uiText(size: 13, color: p.muted),
                 ),
               ),

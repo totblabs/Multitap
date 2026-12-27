@@ -476,6 +476,12 @@ void callSites() {
   require(count(agent, "Loopback loopback(speakerMute?&speaker:nullptr)") == 1 && count(agent, "Loopback loopback(speakerMute ? &speaker : nullptr)") == 1 && count(agent, "Loopback loopback;") == 0, "a stream's capture is made without the session's hooks");
   // The capture says which loopback started, and only an opened process-loopback client is one.
   require(count(media, "impl.hooks->started(impl.process)") == 1 && count(media, "process = true; ready = true; return true;") == 1 && count(media, "PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE") == 1, "the capture no longer says which loopback runs");
+  // Process loopback counts as missing only where the endpoint opens: a PC without any sound device when the stream begins is still
+  // muted once it has one.
+  require(count(media, "if (!openEndpoint()) return false;") == 1 && media.find("if (!openEndpoint()) return false;") < media.find("processFailed = true;"), "a PC without a sound device at the start is not muted later");
+  // The sound thread of one output looks for a device that comes later as well (audio_capture_control_test.cpp runs the capture,
+  // track_agent_test.cpp the stream of two outputs).
+  require(count(agent, "audioCaptureRecord(loopback.failureRecord()); while (!audioGo && !streamStop_)") == 1 && count(agent, "announce(); announced = true; audioGo = true;") == 1, "a stream that began without a sound device stays silent");
   // The endpoint is only ever muted or unmuted: no volume level call exists.
   require(count(native, "->SetMute(") == 1 && native.find("SetMasterVolume") == none && native.find("SetChannelVolume") == none && native.find("VolumeStep") == none, "the volume level is touched");
   // The Host advertises it; the service journals stage 49 and a probe's restored leftovers.
@@ -484,7 +490,7 @@ void callSites() {
   // The worker: an earlier worker's leftovers are restored at its start, before any command; its session's
   // end restores before the stop is reported (and after the scale thread, whose records use the same stop flag).
   const auto worker = service.find("inline int interactiveWorker("), recover = service.find("speakerRecovered=speakerMuteRecover();", worker), loop = service.find("\"worker.probe\"", recover);
-  const auto tail = service.find("worker.suspendStreaming();scaling.settle();{std::atomic<bool> speakerStopped{false};diagnosticStop=&speakerStopped;worker.speakerMuteEnd();", loop), reported = service.find("nativeStreamStoppedPacket(streamSession", tail);
+  const auto tail = service.find("endCapture();displayCalls.in(DisplayCall::scaleThread,[&]{scaling.settle();});{std::atomic<bool> speakerStopped{false};diagnosticStop=&speakerStopped;displayCalls.in(DisplayCall::speakers,[&]{worker.speakerMuteEnd();});", loop), reported = service.find("nativeStreamStoppedPacket(streamSession", tail);
   require(worker != none && recover != none && loop != none && tail != none && reported != none, "the worker no longer restores at its start and at its session's end, before it reports the stop");
   // The destructor may let go of other things first (late-answer-v1); it still stops and then restores, last.
   const auto destructor = agent.find("~Agent() {"), restores = agent.find("stop(); speakerMute_.end(); }", destructor);

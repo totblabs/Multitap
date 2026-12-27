@@ -20,8 +20,8 @@ measurements behind them, and the build and licence obligations.
   `{"videoEncoder":"mft"}` selects the MFT; `auto`, `gpu`, `nvenc`, `amf` or
   `qsv` try a hardware encoder first (optionally pinned with `gpuAdapter`);
   anything else, or no file, means x264. Host settings write this file.
-- Fallback inside one encoder instance goes GPU → x264 → MFT. The only way
-  back is the bounded GPU retry (`encoder_gpu_retry.hpp`): after a hardware
+- Fallback inside one encoder instance goes GPU → x264 → MFT. By itself it
+  comes back only through the bounded GPU retry (`encoder_gpu_retry.hpp`): after a hardware
   encoder missed its output deadline (code 41, typically an overloaded VM),
   the same GPU selection is opened again 30 s later, off the encoding thread
   and on the encoder's own device, then after 60 s and 120 s more (three
@@ -42,6 +42,16 @@ measurements behind them, and the build and licence obligations.
   client decoder continues inside the epoch (one extra IDR, every frame
   decoded). Caller exceptions are never mistaken for encoder failures: outputs
   are buffered until the backend call returned.
+- A reset or an update of the graphics driver takes the capture's device with
+  the encoder's. The stream does not end: the capture is made again on the new
+  device (as for a changed display mode, `capture_follow.hpp`; it waits up to
+  8 s for a card whose driver still starts), and the GPU encoder this instance
+  began with is opened anew beside it at once (`Encoder::renewDevice`), also
+  where it had already failed and x264 had taken over. Where it does not open,
+  x264 goes on. An NVENC session that could not be closed keeps new ones out
+  only while its own device is there. Records: hostAction 200 stage 261, error =
+  Windows' reason (`GetDeviceRemovedReason`), and for one output the steps of
+  stage 245 (kind 1 with code 43 or 41, then 2 or 3).
 - The fixed code (`EncoderFallback`: 1 parameters, 2 open, 3 encode, 4 output
   contract, 5 oversize, 6 memory, 7 unknown) reaches the service as a stream
   failure with stage 40, and the Host's automatic diagnostics deliver it to the

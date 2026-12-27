@@ -1,10 +1,14 @@
 #pragma once
 #include "capture_selection.hpp"
+#include "layout_keep.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 namespace host {
 // An application changed the display mode of the stream's own virtual output
@@ -19,7 +23,8 @@ namespace host {
 // lays the picture out at that size. The followed output is scaled into the
 // unchanged picture, input maps onto the output's new rectangle, and cursor
 // positions are scaled into the announced size (cursor::logicalPosition).
-// Nothing here changes a display: the mode stays whatever the application set.
+// Nothing here changes a display: the mode stays whatever the application set. Windows laying its displays out again by
+// itself is no such change: there the stream's own layout is put back first (layout_keep.hpp, ownedOutputsPlace).
 inline constexpr std::chrono::milliseconds captureFollowSettle{8000};  // the output must settle within this, or the stream fails as before
 inline constexpr std::chrono::milliseconds captureFollowGap{1000};     // at most one capture rebuild per second (a game may flip modes)
 inline constexpr std::chrono::milliseconds captureFollowStep{100};     // between two observations of the output
@@ -36,6 +41,36 @@ inline std::optional<RECT> followedOwnedOutput(const CaptureMonitor& selected, c
   CaptureSelection next; next.bounds = found->bounds; next.monitors.push_back({selected.name, selected.identity, found->bounds, found->primary});
   try { validateCaptureSelection(next, observed); } catch (...) { return std::nullopt; }
   return found->bounds;
+}
+// The display adapter of a monitor: the identity up to its registry key, which counts the adapter's own outputs.
+inline std::wstring_view captureAdapter(const CaptureMonitor& monitor) { return std::wstring_view(monitor.identity).substr(0, monitor.identity.find(L'|')); }
+// layout-keep-v1 (layout_keep.hpp): where the stream's outputs are. Their place is taken when one of them is not among the
+// monitors, when none of them is the primary any more (which of two is, the person may choose), or when a display the
+// stream did not select lies over one. An application's own mode change leaves every output in its place, at another size.
+// `beside`: another display is on, not one more output of the stream's own adapter.
+inline OwnedPlace ownedOutputsPlace(const std::vector<CaptureMonitor>& selected, const std::vector<CaptureMonitor>& observed) {
+  const auto same = [](const CaptureMonitor& a, const CaptureMonitor& b) { return a.name == b.name && a.identity == b.identity; };
+  const auto chosen = [&](const CaptureMonitor& monitor) { return std::any_of(selected.begin(), selected.end(), [&](const auto& own) { return same(monitor, own); }); };
+  bool origin = false, primary = false;
+  for (const auto& own : selected) {
+    const auto found = std::find_if(observed.begin(), observed.end(), [&](const auto& monitor) { return same(monitor, own); });
+    if (found == observed.end()) return OwnedPlace::taken;
+    origin = origin || (!own.bounds.left && !own.bounds.top); primary = primary || found->primary;
+    for (const auto& monitor : observed) if (intersects(monitor.bounds, found->bounds) && !chosen(monitor)) return OwnedPlace::taken;
+  }
+  if (origin && !primary) return OwnedPlace::taken;
+  for (const auto& monitor : observed)
+    if (!chosen(monitor) && std::none_of(selected.begin(), selected.end(), [&](const auto& own) { return captureAdapter(own) == captureAdapter(monitor); })) return OwnedPlace::beside;
+  return OwnedPlace::held;
+}
+// What a topology check says of a display beside the stream's outputs; it has the layout put back and never ends a stream.
+inline constexpr const char* displayBesideCapture = "Another display is on beside the stream's outputs";
+// What a capture says when it may work again on the same output: a WGC error (its item closes while Windows changes a mode), its
+// device gone with a driver reset (media.hpp requireCaptureDevice says it in the same words), or no
+// picture of the display within a second (a graphics driver still busy with the change). Until Host 1.1.107 the last two
+// ended the stream, also right after a resize.
+inline bool captureMayFollow(std::string_view what) {
+  return what.rfind("Windows capture failed (0x", 0) == 0 || what == "No initial virtual display frame";
 }
 // The worker's notice when its capture ends with an error. Before its first
 // stream.info a resize restart (and an initial viewport start) reports the
@@ -74,6 +109,10 @@ inline uint32_t captureTopologyObservation(const CaptureMonitor& selected, const
   }
   return value;
 }
+// Fixed record when a capture finds its graphics device gone: hostAction 200 stage 261 (worker stage 61), error = Windows' reason
+// (DXGI_ERROR_DEVICE_REMOVED 0x887a0005, _HUNG 0x887a0006, _RESET 0x887a0007, _DRIVER_INTERNAL_ERROR 0x887a0020). The stream
+// goes on on a new device, with its encoder opened anew (media.hpp withCaptureDevice, Encoder::renewDevice).
+inline constexpr uint32_t captureDeviceLostStage = 61;
 // The display mode's rectangle of a GDI device (ENUM_CURRENT_SETTINGS).
 inline std::optional<RECT> currentDisplayModeRect(const std::wstring& device) {
   if (device.empty()) return std::nullopt;
@@ -104,5 +143,23 @@ inline std::optional<RECT> settledOwnedOutput(const std::function<std::optional<
   const auto settled = settledOwnedOutputs([&]() -> std::optional<std::vector<RECT>> { const auto rect = observe(); if (!rect) return std::nullopt; return std::vector<RECT>{*rect}; }, wait, now, deadline, stop, step);
   if (!settled) return std::nullopt;
   return settled->front();
+}
+// Where a stream of one output that is just starting (a connection, or the restart after a resize) captures: the place its command
+// says, or, when Windows laid the displays out again since that was confirmed, the same place once the layout is back
+// (`look`), or where the output settles, which the running stream then follows. Independent outputs have settleTrackSources
+// (track_source.hpp). nullopt: the stream stops. Throws what the first look found when the output does not settle.
+inline std::optional<RECT> settleCaptureStart(const CaptureSelection& selected, const std::function<std::vector<CaptureMonitor>()>& observed, const std::function<std::optional<RECT>()>& mode,
+                                              LayoutKeep::Look& look, const std::atomic<bool>& stop, std::chrono::milliseconds limit = captureFollowSettle) {
+  using Clock = std::chrono::steady_clock;
+  std::string reason;
+  try { validateCaptureSelection(selected, observed()); return selected.bounds; } catch (const std::exception& error) { reason = error.what(); }
+  if (selected.monitors.size() != 1) throw std::runtime_error(reason);
+  const auto settled = settledOwnedOutput([&]() -> std::optional<RECT> {
+      try { const auto monitors = observed(); if (look.hold(ownedOutputsPlace(selected.monitors, monitors))) return std::nullopt; return followedOwnedOutput(selected.monitors.front(), monitors, mode()); }
+      catch (...) { return std::nullopt; }
+    }, [](std::chrono::milliseconds step) { std::this_thread::sleep_for(step); }, [&] { return Clock::now() - look.asked(); }, Clock::now() + limit, stop);
+  if (stop.load()) return std::nullopt;
+  if (!settled) throw std::runtime_error(reason);
+  return settled;
 }
 }

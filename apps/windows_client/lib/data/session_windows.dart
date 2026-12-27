@@ -82,6 +82,8 @@ class SessionWindowLaunch {
     'options': options.toJson(),
     // The frame rate ceiling the user chose is not part of the request (StreamOptions.rateCap).
     if (options.rateCap > 0) 'rateCap': options.rateCap,
+    // Nor is the bitrate ceiling (StreamOptions.bitrateCap).
+    if (options.bitrateCap > 0) 'bitrateCap': options.bitrateCap,
     'thumbnailKey': ?thumbnailKey,
     'thumbnailEpoch': ?thumbnailEpoch,
     'guideAccountKey': ?guideAccountKey,
@@ -162,8 +164,15 @@ class SessionWindowLaunch {
       localPcApproved: value['localPcApproved'] == true,
       mode: mode,
       options: () {
+        final most = value['bitrateCap'];
         final options = StreamOptions.fromJson(
           Map<String, dynamic>.from(value['options'] as Map),
+        ).withBitrateCap(
+          most is int &&
+                  most >= StreamOptions.minimumBitrate &&
+                  most <= StreamOptions.adaptiveMaximumBitrate
+              ? most
+              : 0,
         );
         final cap = value['rateCap'];
         return cap is int && streamRateCaps.contains(cap) && options.fps != 30
@@ -429,6 +438,21 @@ class SessionWindows {
     return asked.whenComplete(() {
       if (identical(_preparing, asked)) _preparing = null;
     });
+  }
+
+  /// Brings the window of [desktopId] forward if it is open and its connection
+  /// stands. False: there is none like that, and connecting asks as ever.
+  static Future<bool> front(Uri origin, String desktopId) async {
+    try {
+      return await channel.invokeMethod<bool>('front', {
+            'key': keyOf(origin, desktopId),
+          }) ==
+          true;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
   }
 
   static Future<void>? _preparing;

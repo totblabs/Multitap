@@ -183,6 +183,7 @@ class ShareFs {
     // Shared by case-insensitive aliases of this path in this share. Lifetime
     // follows open descriptors, so the coordination table cannot grow per name.
     std::shared_ptr<MutationGate> mutationGate = std::make_shared<MutationGate>();
+    std::atomic<bool> agreed{false};  // the PC said that it would delete this (canDelete)
     std::mutex mutex;
   };
 
@@ -254,7 +255,10 @@ class ShareFs {
     if (flags & FspCleanupDelete) {
       if (readOnly_) return;
       Call c; c.op = Op::remove; c.share = options_.shareId; c.path = file->path;
-      (void)call(std::move(c)); clearCaches(); forgetNames(file->path);
+      // Nobody hears this answer. Where the PC has agreed to the deletion the program goes on without it, so that being asked first
+      // costs a deletion of many files no time. What has to do with the name waits for it (settled).
+      if (file->agreed) removeBehind(std::move(c)); else (void)call(std::move(c));
+      clearCaches(); forgetNames(file->path);
     }
     // Every write was answered by the PC before the program heard of it, so a
     // closed file is whole there. As on a local disk, only a program that asks
@@ -420,12 +424,18 @@ class ShareFs {
     if (!NT_SUCCESS(status)) return status;
     std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS;
   }
+  // A program is told here whether its deletion works, and nowhere else: Cleanup, which deletes, has no answer to give. So the PC is
+  // asked now, where a program may have the file open. What is gone there already is deleted.
   NTSTATUS canDelete(File* file, PWSTR) {
     std::shared_lock namespaceLock(namespaceMutex_);
     if (revoked_) return STATUS_NETWORK_NAME_DELETED;
     if (file->invalid) return STATUS_FILE_DELETED;
     if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
     if (file->path.empty()) return STATUS_ACCESS_DENIED;
+    Call ask; ask.op = Op::deletable; ask.share = options_.shareId; ask.path = file->path;
+    const Result answer = call(std::move(ask)); file->agreed = answer.ok();
+    if (answer.error != "drive_unsupported") return answer.error == "drive_not_found" ? STATUS_SUCCESS : statusFor(answer.error, true);
+    // An older app cannot say: only a folder's listing tells whether it is empty.
     if (!file->dir) return STATUS_SUCCESS;
     Call c; c.op = Op::list; c.share = options_.shareId; c.path = file->path; c.cursor = 0;
     const Result r = call(std::move(c)); if (!r.ok()) return statusFor(r.error, true);
@@ -657,7 +667,29 @@ class ShareFs {
 
   // ---- backend access ----
   Call statCall(const std::string& path) const { Call c; c.op = Op::stat; c.share = options_.shareId; c.path = path; return c; }
-  std::future<Result> submit(Call c) { return backend_.submit(std::move(c)); }
+  std::future<Result> submit(Call c) {
+    // A read is of an open file, and its open has waited.
+    if (c.op != Op::read && !settled(c)) return readyResult("drive_timeout");
+    return backend_.submit(std::move(c));
+  }
+  // Deletions on their way that no program waits for: never more than the relay carries at once.
+  std::mutex removalsMutex_; std::list<std::pair<std::string, std::shared_future<Result>>> removals_;
+  void removeBehind(Call c) {
+    const std::string path = c.path; const std::shared_future<Result> sent = submit(std::move(c)).share(); std::shared_future<Result> oldest;
+    { std::lock_guard lock(removalsMutex_); removals_.emplace_back(path, sent); if (removals_.size() > maxInFlight) oldest = removals_.front().second; }
+    if (oldest.valid()) (void)wait(oldest);
+  }
+  // The service works on several calls at once and keeps no order. What asks for a deleted name, for a folder above it or for
+  // something in it goes out when that deletion is over, so a listing does not show it and its folder is empty. What makes a name
+  // waits for every one, since a file can go by two (8.3): it must not take the new file. False: the PC was not done in time.
+  bool settled(const Call& c) {
+    const bool every = c.path.empty() || c.op == Op::create || c.op == Op::rename; std::vector<std::shared_future<Result>> before;
+    { std::lock_guard lock(removalsMutex_);
+      removals_.remove_if([](const auto& one) { return one.second.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+      for (const auto& [path, done] : removals_) if (every || remapPath(path, c.path, c.path) || remapPath(c.path, path, path)) before.push_back(done); }
+    for (const auto& one : before) if (one.wait_for(options_.callTimeout) != std::future_status::ready) return false;
+    return true;
+  }
   template <class F> Result waitOn(F& future) {
     if (future.wait_for(options_.callTimeout) != std::future_status::ready) { Result r; r.error = "drive_timeout"; return r; }
     return future.get();

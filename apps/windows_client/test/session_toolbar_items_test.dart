@@ -868,7 +868,7 @@ void main() {
   );
 
   testWidgets(
-    'Quality modes on top of the panel: the session reads 작업; 절약 reconnects at 30 fps and 8 Mbps',
+    'Quality modes on top of the panel: the session reads 작업; 절약 reconnects at 30 fps and at most 8 Mbps',
     (tester) async {
       final view = _View();
       await view.mount(tester);
@@ -908,8 +908,9 @@ void main() {
         await tester.pumpAndSettle();
         final sent = view.reconnects.single;
         expect(sent.fps, 30);
-        expect(sent.bitrate, 8000000);
-        expect(sent.automaticBitrate, isFalse);
+        final asked = sent.negotiated(100000000);
+        expect((asked.automaticBitrate, asked.bitrate), (true, 8000000));
+        expect(sent.negotiated(null).bitrate, 8000000);
       } finally {
         await view.close(tester);
       }
@@ -1754,6 +1755,31 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.byType(SessionStatsDialog), findsNothing);
+    } finally {
+      await view.close(tester);
+    }
+  });
+
+  testWidgets('절약으로 다시 연결 in the 연결 panel asks for 30 fps and at most '
+      '8 Mbps', (tester) async {
+    final view = _View();
+    await view.mount(tester);
+    try {
+      view.session.rttMs = 142;
+      view.session.notifyListeners();
+      await tester.pump();
+      await tester.pump(SessionToolbar.poorHold);
+      await tester.pump();
+      await view.open(tester);
+      await tester.tap(find.byKey(const Key('session-quality')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('quality-saver')));
+      await tester.pumpAndSettle();
+      final asked = view.reconnects.single.negotiated(100000000);
+      expect(
+        (asked.fps, asked.automaticBitrate, asked.bitrate),
+        (30, true, 8000000),
+      );
     } finally {
       await view.close(tester);
     }

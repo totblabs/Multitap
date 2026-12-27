@@ -54,6 +54,11 @@ void main() {
       expect(limited.rateCap, cap);
       expect(limited.rateChoice, cap);
     }
+    // And 절약's 8 Mbps.
+    final saver = layout
+        .options(StreamPreset.saver.options)
+        .negotiated(100000000, independentOutputs: true, adaptiveOutputs: true);
+    expect((saver.automaticBitrate, saver.bitrate), (true, 8000000));
   });
   test('mixed DPI physical monitors retain independent requested pixels and relative placement', () {
     final layout = LocalDisplayLayout.fromMap(physicalLayout());

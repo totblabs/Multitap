@@ -618,5 +618,13 @@ event-loop jitter.
 | client choice \ Host | without `bitrate-adaptive-v1` | with `bitrate-adaptive-v1` |
 |---|---|---|
 | 자동 (default) | fixed 20 Mbps | auto, start 20 Mbps, ceiling `maxBitrate` |
+| 절약 | fixed 8 Mbps | auto, start and ceiling 8 Mbps |
 | 직접 설정 | fixed 4–20 Mbps | fixed 4 Mbps–`maxBitrate` |
-| two independent outputs | fixed ≤ 20 Mbps | fixed ≤ `maxBitrate` (자동 → fixed 20 Mbps); with `bitrate-adaptive-tracks-v1`: auto, start 20 Mbps, ceiling `maxBitrate` |
+| two independent outputs | fixed ≤ 20 Mbps | fixed ≤ `maxBitrate` (자동 → fixed 20 Mbps, 절약 → 8); with `bitrate-adaptive-tracks-v1`: auto, start 20 Mbps, ceiling `maxBitrate` (절약: both 8 Mbps) |
+
+절약 is the automatic rate under a ceiling of the user's
+(`StreamOptions.bitrateCap`, sent as `bitrate`), not a fixed 8 Mbps: it is
+the choice for a slow line, and a fixed rate does not follow a line that
+carries less, nor does one picture at a fixed rate run over UDP (two outputs
+do). Where the frame rate's floor is higher than 8 Mbps (4K), the rate stays
+at 8.

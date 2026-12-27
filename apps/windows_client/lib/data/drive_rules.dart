@@ -72,6 +72,8 @@ const driveModifyingOps = {
   'touch',
   'write',
   'setsize',
+  // Changes nothing, but asks whether a deletion would.
+  'deletable',
 };
 
 bool _wellFormed(String text) {

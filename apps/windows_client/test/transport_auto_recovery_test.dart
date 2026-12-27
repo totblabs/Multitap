@@ -308,6 +308,48 @@ void main() {
     );
   }
 
+  // The desktop's side says that it has no more pictures: its graphics driver
+  // was reset, its capture or its encoder ended.
+  for (final (reason, shown, again) in [
+    ('capture_failed', true, true),
+    ('encoder_failed', true, true),
+    ('capture_failed', false, false),
+    ('encoder_failed', false, false),
+    ('worker_failed', true, false),
+  ]) {
+    testWidgets(
+      '$reason ${shown ? 'after' : 'before'} the first picture ${again ? 'is answered by a new connection' : 'stays an end'}',
+      (t) async {
+        final socket = SessionSocket(), media = RecoveryMedia();
+        final current = session(socket, media);
+        if (shown) {
+          await connected(t, current, socket);
+        } else {
+          unawaited(current.start());
+          await t.pump();
+          socket.incoming.add(jsonEncode(info));
+          await t.pump();
+        }
+        socket.incoming.add(
+          jsonEncode({
+            'type': 'stream.unavailable',
+            'sessionId': current.connection.sessionId,
+            'reason': reason,
+          }),
+        );
+        await t.pump();
+        await t.pump();
+        expect(current.closed, isTrue);
+        expect(current.diagnosticCode, reason);
+        expect(current.hasPresentedFrame, shown);
+        expect(current.canAutomaticallyReconnect, again);
+        expect(current.decoderLost, isFalse);
+        expect(current.endedByHostLoss, isFalse);
+        await media.events.close();
+      },
+    );
+  }
+
   testWidgets(
     'Observed network loss is retryable without a Host-loss claim; an explicit stop is not',
     (t) async {
@@ -331,9 +373,13 @@ void main() {
     },
   );
 
-  for (final networkError in [false, true]) {
+  for (final (cause, code) in [
+    ('bare EOF', 'relay_closed'),
+    ('socket error', 'network_error'),
+    ('failed capture', 'capture_failed'),
+  ]) {
     testWidgets(
-      'Windows ${networkError ? 'socket error' : 'bare EOF'} reconnects once with an exact old release and no Host claim',
+      'Windows $cause reconnects once with an exact old release and no Host claim',
       (t) async {
         t.view.physicalSize = const Size(800, 600);
         t.view.devicePixelRatio = 1;
@@ -382,22 +428,32 @@ void main() {
         await t.pump();
         await t.pump();
         try {
-          await first.initialFrame(t);
-          if (networkError) {
-            first.socket.incoming.addError(
-              const SocketException('PRIVATE_TEXT'),
-            );
-          } else {
-            unawaited(first.socket.incoming.close());
+          void end(ViewFixture fixture) {
+            switch (cause) {
+              case 'socket error':
+                fixture.socket.incoming.addError(
+                  const SocketException('PRIVATE_TEXT'),
+                );
+              case 'failed capture':
+                fixture.socket.incoming.add(
+                  jsonEncode({
+                    'type': 'stream.unavailable',
+                    'sessionId': fixture.session.connection.sessionId,
+                    'reason': code,
+                  }),
+                );
+              default:
+                unawaited(fixture.socket.incoming.close());
+            }
           }
+
+          await first.initialFrame(t);
+          end(first);
           for (var pass = 0; pass < 12 && reconnects == 0; pass++) {
             await t.pump(const Duration(milliseconds: 100));
           }
           expect(first.session.endedByHostLoss, isFalse);
-          expect(
-            first.session.diagnosticCode,
-            networkError ? 'network_error' : 'relay_closed',
-          );
+          expect(first.session.diagnosticCode, code);
           expect(reconnects, 1);
           await t.pump();
           expect(find.text('연결이 끊겨 다시 연결하고 있어요'), findsOneWidget);
@@ -405,9 +461,10 @@ void main() {
           final second = fixtures.last;
           await t.pump();
           await second.initialFrame(t);
-          unawaited(second.socket.incoming.close());
+          end(second);
           await t.pump(const Duration(seconds: 2));
           await t.pump();
+          expect(second.session.diagnosticCode, code);
           expect(
             reconnects,
             1,

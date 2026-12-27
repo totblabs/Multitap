@@ -88,7 +88,10 @@ enum class PrintStage : uint32_t {
   resultPrinted = 21, resultSaved = 22, resultCancelled = 23, resultFailed = 24, channelClosed = 25, readFailed = 26,
   defaultClaimed = 27, defaultRestored = 28, defaultKept = 29, defaultFailed = 30, defaultRecovered = 31,
   heldResumed = 32, heldOver = 33,  // print-hold-v1: `expected` documents sent again; documents dropped
-  queueWaits = 34 };                // the printer waits for its user to sign in
+  queueWaits = 34,                  // the printer waits for its user to sign in
+  // The spooler does not answer. `error` 1: the capability report's question (ok: it did after all, `expected` seconds
+  // after it was asked); 2: the printer of a stream that ended, which goes when the spooler goes on.
+  spoolerSilent = 35 };
 // cause: the Windows error behind a failure, when known (default-printer steps).
 inline void recordPrintEvent(PrintStage stage, bool ok, uint32_t error = 0, uint32_t count = 0, uint32_t cause = 0) noexcept {
   if (cause) recordHostEvent("hostAction", {{"action", 242}, {"stage", int64_t(stage)}, {"ok", ok ? 1 : 0}, {"error", int64_t(error)}, {"expected", int64_t(count)}, {"cause", int64_t(cause)}});
@@ -514,6 +517,13 @@ inline std::atomic<bool>& printRedirectionRecheck() { static std::atomic<bool> v
 // process it found keeps running (a handle checked without waiting), at most
 // ten minutes while printing is offered (a removed driver or port monitor);
 // one minute while it is not, or when the spooler cannot be watched.
+// The spooler is asked on a thread of its own: its calls have no limit, and one
+// that hangs holds whoever asks it. The report is built on the only thread that
+// sends on the Host's channel. Held there, no report went out while the channel
+// itself looked alive, and the Broker refused every connection to the desktop.
+// A report waits `answerWait` at most for a question it has just asked (an
+// ordinary spooler answers in milliseconds); otherwise it says what was last
+// known, and nothing about printing as long as nothing is known.
 struct PrintCheckAccess {
   std::function<DWORD()> spooler;        // the running spooler's PID, 0 when it is not running
   std::function<HANDLE(DWORD)> watch;    // signalled when that process ends; nullptr when it cannot be opened
@@ -522,29 +532,59 @@ struct PrintCheckAccess {
 class PrintAvailability {
  public:
   static constexpr uint64_t offeredMaxAgeMs = 600000, unofferedMaxAgeMs = 60000;
+  static constexpr std::chrono::milliseconds answerWait{1000};
+  // As printUnavailableReason; nullptr: not known yet.
   const char* reason(uint64_t now, const PrintCheckAccess& access, bool recheck) {
-    std::lock_guard lock(mutex_);
-    const bool ended = spooler_.value && WaitForSingleObject(spooler_.value, 0) != WAIT_TIMEOUT;
-    const uint64_t maxAge = !*reason_ && spooler_.value ? offeredMaxAgeMs : unofferedMaxAgeMs;
-    if (!recheck && !ended && checked_ && now >= at_ && now - at_ < maxAge) return reason_;
-    checked_ = true; at_ = now;
-    const DWORD pid = access.spooler(); spooler_ = WinHandle(pid ? access.watch(pid) : nullptr);
-    reason_ = printUnavailableReason(pid != 0, pid && access.driver(), pid && access.monitor());
-    return reason_;
+    State& state = *state_; std::unique_lock lock(state.mutex);
+    state.recheck = state.recheck || recheck;
+    const bool ended = state.spooler.value && WaitForSingleObject(state.spooler.value, 0) != WAIT_TIMEOUT;
+    const uint64_t maxAge = state.reason && !*state.reason && state.spooler.value ? offeredMaxAgeMs : unofferedMaxAgeMs;
+    if (!state.asking && (state.recheck || ended || !state.checked || now < state.at || now - state.at >= maxAge)) {
+      std::thread([shared = state_, access] { ask(*shared, access); }).detach();
+      state.asking = state.checked = true; state.recheck = false; state.at = now; state.until = std::chrono::steady_clock::now() + answerWait;
+    }
+    const bool answered = state.answered.wait_until(lock, state.until, [&] { return !state.asking; });
+    const bool silent = !answered && !std::exchange(state.silent, true); const char* known = state.reason;
+    lock.unlock();
+    if (silent) recordPrintEvent(PrintStage::spoolerSilent, false, 1);
+    return known;
   }
  private:
-  std::mutex mutex_; WinHandle spooler_; bool checked_ = false; uint64_t at_ = 0; const char* reason_ = "print_spooler_unavailable";
+  // Shared with the thread that asks: it may still wait when the last report has gone out.
+  struct State {
+    std::mutex mutex; std::condition_variable answered; WinHandle spooler; std::chrono::steady_clock::time_point until{};
+    bool asking = false, checked = false, recheck = false, silent = false; uint64_t at = 0; const char* reason = nullptr;
+  };
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+  static void ask(State& state, const PrintCheckAccess& access) noexcept {
+    const auto began = std::chrono::steady_clock::now(); const char* reason = nullptr; WinHandle spooler; bool silent = false;
+    try {
+      const DWORD pid = access.spooler(); spooler = WinHandle(pid ? access.watch(pid) : nullptr);
+      reason = printUnavailableReason(pid != 0, pid && access.driver(), pid && access.monitor());
+      // Its process ended under the question (a spooler that hung is ended and started again): that is no answer about
+      // the one that runs now.
+      if (spooler.value && WaitForSingleObject(spooler.value, 0) != WAIT_TIMEOUT) reason = nullptr;
+    } catch (...) { reason = nullptr; }
+    {
+      std::lock_guard lock(state.mutex);
+      if (reason) { state.reason = reason; state.spooler = std::move(spooler); } else state.checked = false;  // the next report asks again
+      state.asking = false; silent = std::exchange(state.silent, false);
+    }
+    state.answered.notify_all();
+    if (silent) recordPrintEvent(PrintStage::spoolerSilent, true, 1, uint32_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - began).count()));
+  }
 };
 inline const char* printRedirectionState() {
   static PrintAvailability availability;
   static const PrintCheckAccess access{printSpoolerProcessId, [](DWORD pid) { return OpenProcess(SYNCHRONIZE, FALSE, pid); }, printDriverInstalled, printMonitorInstalled};
   return availability.reason(GetTickCount64(), access, printRedirectionRecheck().exchange(false));
 }
-inline bool printRedirectionAvailable() { return !*printRedirectionState(); }
-inline std::string printCapabilityFields() {
-  const char* reason = printRedirectionState();
+inline bool printRedirectionAvailable() { const char* reason = printRedirectionState(); return reason && !*reason; }
+inline std::string printCapabilityFields(const char* reason) {
+  if (!reason) return {};
   return *reason ? std::string(",\"printUnavailableReason\":\"") + reason + '"' : std::string(",\"printProtocol\":\"") + printProtocolName + '"';
 }
+inline std::string printCapabilityFields() { return printCapabilityFields(printRedirectionState()); }
 
 // The session's Windows user (the identity allowed to print to the queue).
 inline std::optional<std::wstring> printSessionUserSid(DWORD session) {
@@ -1091,6 +1131,9 @@ class PrintRedirection {
     channel_.stop();
     if (controller_.joinable()) controller_.join();
   }
+  // Nobody waits for this printer any longer (SessionPrinter::close). A leave to start a helper while the service ends,
+  // kept by a printer that waits for the spooler, would hold the service's end.
+  void abandon() { std::lock_guard lock(mutex_); owner_.reset(); }
   bool active() const { return !stopped_; }
   // channel-resume-v1 (channel_redial.hpp): a fresh pair for the same session after the channel ended for a
   // transport reason. A printer that is held goes on with its documents. Without a hold (its time is over) the
@@ -1124,6 +1167,7 @@ class PrintRedirection {
   // held_: the printer waits for the session's next channel. timedOut_: the PC took nothing for a minute; its
   // document is not sent to it once more.
   bool finalError_ = false, timedOut_ = false, held_ = false;
+  std::shared_ptr<const service_workers::DriveCleanupPermit> owner_;
   std::atomic<bool> closed_{false}, stopped_{true};
   bool attach() {
     { std::lock_guard lock(mutex_); if (!held_ || stopped_) return false; held_ = closed_ = finalError_ = timedOut_ = false; inbox_.clear(); }
@@ -1165,7 +1209,7 @@ class PrintRedirection {
     std::unique_ptr<PrintJobStore> store;
     PrintSessionCore::Hooks hooks;
     // Taken now: the default printer is given back also when this ends because the service does.
-    const auto owner = []() -> std::optional<service_workers::DriveCleanupPermit> { try { return service_workers::admitCurrentDriveCleanupOwner(); } catch (...) { return std::nullopt; } }();
+    try { if (auto permit = service_workers::admitCurrentDriveCleanupOwner()) { auto owner = std::make_shared<const service_workers::DriveCleanupPermit>(std::move(*permit)); std::lock_guard lock(mutex_); owner_ = std::move(owner); } } catch (...) { }
     hooks.install = [&]() -> PrintSetup {
       std::lock_guard turn(printQueueTurn().lock);
       const auto sid = options_.userSid ? options_.userSid(windowsSession_) : std::nullopt;
@@ -1194,8 +1238,9 @@ class PrintRedirection {
     // recovery cannot invent ownership, and the user's later default is kept.
     hooks.remove = [&] {
       std::lock_guard turn(printQueueTurn().lock);
-      const auto released = options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "release", owner ? &*owner : nullptr) : 0;
-      defaultResult(released);
+      auto owner = [this] { std::lock_guard lock(mutex_); return owner_; }();
+      const auto released = options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "release", owner.get()) : 0;
+      owner.reset(); defaultResult(released);
       const bool left = keeper.remove(printDefaultLater(released, printDefaultDetail().reason));
       printQueueTurn().live = false;
       if (left) printLeftoversDue() = true;
@@ -1256,7 +1301,7 @@ class PrintRedirection {
     core.closed();
     listener_.stop();
     channel_.stop();
-    { std::lock_guard lock(mutex_); if (!own) carried_ += arrivals_.size(); arrivals_.clear(); skips_.clear(); inbox_.clear(); }
+    { std::lock_guard lock(mutex_); if (!own) carried_ += arrivals_.size(); arrivals_.clear(); skips_.clear(); inbox_.clear(); owner_.reset(); }
     store.reset();
     // An end of its own (not stop()) is reported once everything is let go: a refused dial, a violation or a
     // reason of the pair's own is final.
@@ -1264,6 +1309,75 @@ class PrintRedirection {
     bool transient = false;
     if (!own && !over && !stopped_) { std::lock_guard lock(mutex_); hook = ended_; transient = !violated && !channel_.refused() && !finalError_; }
     if (hook) hook(transient);
+  }
+};
+
+// The printer of the service bridge's streams. PrintRedirection waits for its controller, and that for the Print Spooler,
+// without a limit: a spooler that hangs holds it until it goes on or its process ends. The bridge calls from the thread that
+// keeps the Host's channel and from the stream's relay, which must go on. So the calls run on a thread of their own, one after
+// the other: a start and a fresh pair return at once, and an end waits for the printer to be gone, `endWait` at most. A
+// printer that is still there then goes when the spooler lets it, before the next stream's printer comes.
+class SessionPrinter {
+ public:
+  static constexpr std::chrono::milliseconds endWait{5000};
+  explicit SessionPrinter(std::shared_ptr<PrintRedirection> printer = std::make_shared<PrintRedirection>(), std::chrono::milliseconds wait = endWait)
+      : wait_(wait), work_(std::make_shared<Work>()) { work_->printer = std::move(printer); }
+  ~SessionPrinter() { close(); }
+  SessionPrinter(const SessionPrinter&) = delete; SessionPrinter& operator=(const SessionPrinter&) = delete;
+  void start(const Credentials& credentials, const std::string& sessionId, const std::string& url, DWORD windowsSession) {
+    begin([=](PrintRedirection& printer) { printer.start(credentials, sessionId, url, windowsSession); });
+  }
+  void redial() { begin([](PrintRedirection& printer) { printer.redial(); }); }
+  void onEnded(std::function<void(bool transient)> hook) {
+    const bool redials = bool(hook);
+    { std::lock_guard lock(hook_->mutex); hook_->call = std::move(hook); }
+    if (!redials) { work_->printer->onEnded({}); return; }
+    work_->printer->onEnded([to = hook_](bool transient) { std::lock_guard lock(to->mutex); if (to->call) to->call(transient); });
+  }
+  void stop() {
+    Work& work = *work_; std::unique_lock lock(work.mutex);
+    if (!thread_.joinable()) return;  // no stream has had a printer
+    work.next = {};                   // what has not begun yet belongs to the stream that ends
+    if (!work.ending) { work.ending = true; work.until = std::chrono::steady_clock::now() + wait_; work.changed.notify_all(); }
+    if (work.changed.wait_until(lock, work.until, [&] { return !work.ending; }) || std::exchange(work.silent, true)) return;
+    lock.unlock(); recordPrintEvent(PrintStage::spoolerSilent, false, 2);
+  }
+  // The bridge goes: its hook is not called any more when this returns. A printer the spooler still holds is left to its
+  // thread, which owns all it uses; what the service's end cuts off goes at its next start (PrintLeftoverSweep).
+  void close() {
+    { std::lock_guard lock(hook_->mutex); hook_->call = {}; }
+    stop();
+    bool held;
+    { std::lock_guard lock(work_->mutex); work_->closing = true; held = work_->ending; }
+    work_->changed.notify_all();
+    if (!thread_.joinable()) return;
+    if (held) { work_->printer->abandon(); thread_.detach(); } else thread_.join();
+  }
+ private:
+  friend struct PrintEndOrderTestAccess;
+  using Step = std::function<void(PrintRedirection&)>;
+  struct Hook { std::mutex mutex; std::function<void(bool)> call; };
+  struct Work {
+    std::shared_ptr<PrintRedirection> printer; std::mutex mutex; std::condition_variable changed; std::chrono::steady_clock::time_point until{};
+    Step next; bool ending = false, silent = false, closing = false;
+  };
+  const std::chrono::milliseconds wait_; std::shared_ptr<Work> work_; std::shared_ptr<Hook> hook_ = std::make_shared<Hook>(); std::thread thread_;
+  void begin(Step step) {
+    { std::lock_guard lock(work_->mutex); if (work_->closing) return; if (!thread_.joinable()) thread_ = std::thread([work = work_] { run(*work); }); work_->next = std::move(step); }
+    work_->changed.notify_all();
+  }
+  static void run(Work& work) {
+    std::unique_lock lock(work.mutex);
+    for (;;) {
+      work.changed.wait(lock, [&] { return work.ending || work.next || work.closing; });
+      const bool end = work.ending; Step step;
+      if (!end) { if (!work.next) return; step = std::exchange(work.next, {}); }
+      lock.unlock();
+      try { if (end) work.printer->stop(); else step(*work.printer); } catch (...) { recordPrintEvent(PrintStage::channelClosed, false); }
+      step = {};  // the session's credentials
+      lock.lock();
+      if (end) { work.ending = work.silent = false; work.changed.notify_all(); }
+    }
   }
 };
 
@@ -1331,33 +1445,40 @@ inline constexpr unsigned printLeftoverLooks = 10;
 inline DWORD printLeftoverRest(PrintLeftovers seen, bool spooler, unsigned looks) noexcept {
   return seen != PrintLeftovers::again ? INFINITE : spooler ? (looks < printLeftoverLooks ? 15000 : 60000) : looks < 45 ? 2000 : 60000;
 }
+inline PrintLeftoverAccess nativePrintLeftoverAccess(const std::function<bool(DWORD)>& wait) {
+  PrintLeftoverAccess access;
+  access.spooler = nativePrintSpoolerAccess(); access.wait = wait; access.user = [wait] { return printConsoleUser(wait); };
+  access.recover = [](DWORD session) { return runPrintDefault(session, "recover"); };
+  access.documents = [] { return PrintJobStore::sweep(printJobDirectory()); };
+  return access;
+}
 // At the service start, and whenever a user signs in or a session left its printer for later.
 class PrintLeftoverSweep {
  public:
-  ~PrintLeftoverSweep() { if (thread_.joinable()) thread_.join(); }
-  void start(HANDLE stopEvent) {
+  using Access = std::function<PrintLeftoverAccess(const std::function<bool(DWORD)>& wait)>;
+  // The service ends. A look the spooler holds is left to its thread, which owns all it uses.
+  ~PrintLeftoverSweep() {
+    if (!thread_.joinable()) return;
+    if (WaitForSingleObject(thread_.native_handle(), DWORD(SessionPrinter::endWait.count())) == WAIT_OBJECT_0) thread_.join(); else thread_.detach();
+  }
+  void start(HANDLE stopEvent, Access access = nativePrintLeftoverAccess) {
     HANDLE copy = nullptr;
     if (!stopEvent || !DuplicateHandle(GetCurrentProcess(), stopEvent, GetCurrentProcess(), &copy, SYNCHRONIZE, FALSE, 0)) return;
-    stop_ = WinHandle(copy);
-    thread_ = std::thread([this] { run(); });
+    thread_ = std::thread([stop = std::make_shared<WinHandle>(copy), access = std::move(access)] { run(stop, access); });
   }
  private:
-  WinHandle stop_; std::thread thread_;
-  void run() noexcept {
-    const auto wait = [this](DWORD ms) { return WaitForSingleObject(stop_.value, ms) == WAIT_OBJECT_0; };
+  std::thread thread_;
+  static void run(const std::shared_ptr<WinHandle>& stop, const Access& make) noexcept {
+    const auto wait = [stop](DWORD ms) { return WaitForSingleObject(stop->value, ms) == WAIT_OBJECT_0; };
     PrintLeftoverAccess access;
-    try {
-      access.spooler = nativePrintSpoolerAccess(); access.wait = wait; access.user = [wait] { return printConsoleUser(wait); };
-      access.recover = [](DWORD session) { return runPrintDefault(session, "recover"); };
-      access.documents = [] { return PrintJobStore::sweep(printJobDirectory()); };
-    } catch (...) { return; }
-    HANDLE events[]{stop_.value, printLeftoversEvent()};
+    try { access = make(wait); } catch (...) { return; }
+    HANDLE events[]{stop->value, printLeftoversEvent()};
     if (!events[1]) return;
     unsigned looks = 0; bool ran = false;
     for (bool start = true;;) {
       DWORD rest = INFINITE;
       if (printLeftoversDue().exchange(false)) {
-        auto seen = PrintLeftovers::again; const bool spooler = printSpoolerProcessId() != 0;
+        auto seen = PrintLeftovers::again; const bool spooler = access.spooler.spoolerRunning();
         if (spooler != ran) { looks = 0; ran = spooler; }
         if (spooler) {
           seen = settlePrintLeftovers(access, start, looks < printLeftoverLooks);

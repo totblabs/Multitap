@@ -56,6 +56,7 @@ BrokerDesktop desktop({
   bool scaled = false,
   bool profileTracks = false,
   bool hostConnected = true,
+  int? maxBitrate,
 }) => BrokerDesktop(
   id: 'pve-149',
   name: 'TESTER',
@@ -71,6 +72,7 @@ BrokerDesktop desktop({
   viewportEncoderLimits: encoderLimits,
   displayScale: scaled,
   profileTracks: profileTracks,
+  maxBitrate: maxBitrate,
   sessionCleanup: cleanup
       ? SessionCleanupState(
           pending: true,
@@ -307,6 +309,12 @@ void main() {
     final sized = androidViewportOptions(const Size(2400, 1080), automatic);
     expect(sized.automaticBitrate, true);
     expect(sized.toJson()['bitrateMode'], 'auto');
+    // 절약 keeps its ceiling beside it.
+    final saver = androidViewportOptions(
+      const Size(2400, 1080),
+      StreamPreset.saver.options,
+    ).negotiated(100000000);
+    expect((saver.automaticBitrate, saver.bitrate), (true, 8000000));
     // A fixed choice stays fixed.
     final fixed = androidViewportOptions(
       const Size(2400, 1080),
@@ -817,6 +825,18 @@ void main() {
         options.bitrateMode,
       ],
     );
+    // 절약 keeps its ceiling in the wider box.
+    await AndroidStreamPreparation(api: api, authorized: () => true).connect(
+      'token',
+      'pve-149',
+      androidViewportOptions(
+        const Size(2560, 1440),
+        StreamPreset.saver.options,
+      ),
+    );
+    final saver = api.requested!.negotiated(100000000);
+    expect(saver.maxHeight, 2160);
+    expect((saver.automaticBitrate, saver.bitrate), (true, 8000000));
   });
 
   test(

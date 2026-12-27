@@ -133,15 +133,16 @@ Including this server's CT or VM in a Proxmox backup job is the complete backup:
 
 ### Restore from a backup
 
-On a server installed with the install command, `multitap restore` puts a backup back. Run it on the **Linux server**.
+A `.mtbk` backup file from the admin console is put back in the admin console ([chapter 2: backup and restore](02-server-install.md#backup-and-restore--server-data-in-one-file)).
+`multitap restore` puts back a copy made by `multitap backup` or `multitap update`. Run it on the **Linux server**.
 
 ```sh
 sudo multitap restore /opt/multitap/backups/multitap-data-(version)-(date).tar.gz
 ```
 
-With a copy made by `multitap backup` or `multitap update`, the whole data volume goes back to that time.
+The whole data volume goes back to the time the copy was made.
 A copy made by `multitap update` (`…-before-update.tar.gz`) is for going back on that same server. To move to another server, use a `multitap backup` copy or a backup file from the admin console.
-A `.mtbk` backup file from the admin console is put back with the same command; it then asks for the backup password ([chapter 2: backup and restore](02-server-install.md#backup-and-restore--server-data-in-one-file)).
+If you cannot open the admin console, the same command also puts a `.mtbk` backup file back; it then asks for the backup password.
 
 1. It checks the file and shows when it was made, the server version and the numbers of accounts, desktops and assignments. Nothing changes yet.
 2. Answer `y` to **Restore? [y/N]**. Enter alone cancels.

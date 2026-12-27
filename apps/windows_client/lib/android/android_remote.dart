@@ -81,9 +81,16 @@ import '../l10n/l10n.dart';
 /// touch-input-v1 (each contact goes out as its own one-contact frame; the
 /// Host keeps the others where they were).
 class _SessionTouchContacts implements AndroidTouchContacts {
-  _SessionTouchContacts(this.session, this.counters);
+  _SessionTouchContacts(
+    this.session,
+    this.counters, {
+    required this.beforeDown,
+  });
   final RemoteSession session;
   final AndroidInputCounters counters;
+
+  /// The key row's keys go down before the contact they go with.
+  final VoidCallback beforeDown;
 
   /// Granted, and input is captured now (touch frames are only accepted
   /// then): otherwise this gesture is mouse emulation, which captures.
@@ -92,7 +99,10 @@ class _SessionTouchContacts implements AndroidTouchContacts {
 
   @override
   void contact(int id, Offset point, AndroidContactPhase phase) {
-    if (phase == AndroidContactPhase.down) counters.touches++;
+    if (phase == AndroidContactPhase.down) {
+      counters.touches++;
+      beforeDown();
+    }
     session.sendTouch([
       RemoteTouchContact(
         id: id & touchInputMaxId,
@@ -461,7 +471,11 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       return widget.touchContacts?.call(session) ??
           (identical(_sessionContacts?.session, session)
               ? _sessionContacts
-              : _sessionContacts = _SessionTouchContacts(session, _counters));
+              : _sessionContacts = _SessionTouchContacts(
+                  session,
+                  _counters,
+                  beforeDown: () => _deliver(_holdKeys(press: true)),
+                ));
     },
   );
   _SessionTouchContacts? _sessionContacts;
@@ -699,6 +713,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted && _inFront) _settleViewport();
           });
+          _sendAhead();
         }
       case AppLifecycleState.detached:
         break;
@@ -1069,6 +1084,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
               bitrate: viewportOptions.bitrate,
               audio: viewportOptions.audio,
               bitrateMode: viewportOptions.bitrateMode,
+              bitrateCap: viewportOptions.bitrateCap,
               monitor: 'all',
             );
       asked = true;
@@ -1148,10 +1164,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       // and the moves before it, as typing on the phone keyboard does.
       _unbindPointerOrdering?.call();
       _unbindPointerOrdering = session.bindPointerOrdering(
-        beforeKey: () {
-          _touch.flushPendingClick();
-          _moves.flush();
-        },
+        beforeKey: _endPointing,
         discard: _moves.discard,
       );
       session.addListener(_changed);
@@ -1331,6 +1344,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           session.closed ||
           session.resizing) {
         _hardwareMouse.reset();
+        _forgetKeys();
       }
       // Capture ended elsewhere (focus loss, a resize): the host already
       // released everything; forget a gesture in progress.
@@ -1469,7 +1483,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   Timer? _preparationTimer;
   bool _reconnecting = false;
   DateTime? _reconnectSince;
-  final _decoderLostClock = Stopwatch();
+  final _pictureLostClock = Stopwatch();
 
   /// The quiet reconnect waits for the return to the app ([_pauseReconnect]).
   bool _reconnectPaused = false;
@@ -1539,18 +1553,20 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     // reconnect (as on Windows); any other end keeps its own rule.
     final updating =
         session.diagnosticCode == 'host_update' && session.canRetry;
-    // One that stops again within a minute is not tried a third time.
-    final decoderAgain =
-        session.decoderLost &&
-        _decoderLostClock.isRunning &&
-        _decoderLostClock.elapsed < const Duration(minutes: 1);
-    if (session.decoderLost) {
-      _decoderLostClock
+    // A picture that stops again within a minute is not tried a third time,
+    // whichever end lost it.
+    final pictureLost = session.decoderLost || session.desktopPictureLost;
+    final lostAgain =
+        pictureLost &&
+        _pictureLostClock.isRunning &&
+        _pictureLostClock.elapsed < const Duration(minutes: 1);
+    if (pictureLost) {
+      _pictureLostClock
         ..reset()
         ..start();
     }
     final transient =
-        ((session.canAutomaticallyReconnect && !decoderAgain) ||
+        ((session.canAutomaticallyReconnect && !lostAgain) ||
             preparing ||
             restarting ||
             updating) &&
@@ -1770,6 +1786,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _penPointerEpoch++;
     _moves.discard();
     _hardwareMouse.reset();
+    _dropAhead();
+    _forgetKeys();
     if (_latched.isNotEmpty || _locked.isNotEmpty) {
       _latched.clear();
       _locked.clear();
@@ -1891,11 +1909,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           }
           if (!session.captured) {
             // A past claim may have failed while this release was queued.
-            // Do not try to acquire input just to lift an unsent button.
-            if (pointerBatch &&
-                events.every(
-                  (e) => e['event'] == 'button' && e['down'] == false,
-                )) {
+            // Do not try to acquire input just to lift an unsent button or
+            // the key that went with it.
+            if (events.isNotEmpty && events.every((e) => e['down'] == false)) {
               return;
             }
             await session.capture(true);
@@ -1905,6 +1921,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
               _penPointerEpoch++;
               _moves.discard();
               _hardwareMouse.reset();
+              _forgetKeys();
               _touch.reset();
               _pen.reset();
             }
@@ -1974,7 +1991,99 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       if (event['down'] == true) _flushPending();
       _typing.commitRemote();
     }
-    _deliver([event]);
+    _deliverPointer([event]);
+  }
+
+  // --- the key row's keys on the picture -----------------------------------
+
+  /// The key row's keys that are down on the desktop with the press or the
+  /// scroll going on.
+  final _held = <AndroidModifier>{};
+
+  /// A wheel and a flick have no end of their own: a scroll is over once no
+  /// step of it has come for this long.
+  static const _scrollRest = Duration(milliseconds: 500);
+  Timer? _scrolled;
+
+  /// A press on the picture or a scroll is still going on.
+  bool get _pointing =>
+      _inputQueue.sentButtons.isNotEmpty ||
+      _scrolled != null ||
+      _touch.active ||
+      _trackpad.panning ||
+      _hardwareMouse.pressed ||
+      _pen.contacting;
+
+  /// Buttons and wheel steps on the picture. Ctrl, Alt and Shift of the key
+  /// row go with them as a keyboard's do: down before a tap, a drag or a
+  /// scroll, up after it.
+  void _deliverPointer(
+    List<Map<String, dynamic>> events, {
+    VoidCallback? onDiscarded,
+  }) {
+    final press = events.any((e) => e['down'] == true);
+    final wheel = events.any((e) => e['event'] == 'wheel');
+    _deliver([
+      if (press || wheel) ..._holdKeys(press: press),
+      ...events,
+    ], onDiscarded: onDiscarded);
+    if (wheel && _held.isNotEmpty) {
+      _scrolled?.cancel();
+      _scrolled = Timer(_scrollRest, () {
+        _scrolled = null;
+        _letKeysGo();
+      });
+    }
+    if (events.any((e) => e['down'] == false)) _letKeysGo();
+  }
+
+  /// Puts the lit keys of the key row down, those that are not yet.
+  List<Map<String, dynamic>> _holdKeys({required bool press}) {
+    // A press after a scroll is not part of it.
+    if (press) _endScroll();
+    return [
+      for (final m in AndroidModifier.values)
+        if ((_latched.contains(m) || _locked.contains(m)) && _held.add(m))
+          _keyEvent(m.vk, true),
+    ];
+  }
+
+  /// Lets them go once the press or the scroll they went with is over.
+  void _letKeysGo() {
+    if (_held.isEmpty || _pointing) return;
+    _liftKeys();
+  }
+
+  void _endScroll() {
+    if (_scrolled == null) return;
+    _scrolled!.cancel();
+    _scrolled = null;
+    _liftKeys();
+  }
+
+  void _liftKeys() {
+    final held = _held.toList();
+    if (held.isEmpty) return;
+    _held.clear();
+    // One pressed once has done what it was pressed for.
+    if (held.any(_latched.contains)) setState(() => _latched.removeAll(held));
+    _deliver([for (final m in held.reversed) _keyEvent(m.vk, false)]);
+  }
+
+  /// The desktop let everything go, or never had it.
+  void _forgetKeys() {
+    _scrolled?.cancel();
+    _scrolled = null;
+    _held.clear();
+  }
+
+  /// What was done on the picture goes before what follows it (a key, the key
+  /// row): the click of a tap that may still become a double tap, the moves
+  /// gathered so far, and the end of a scroll.
+  void _endPointing() {
+    _touch.flushPendingClick();
+    _moves.flush();
+    _endScroll();
   }
 
   /// This window's input counts for the diagnostics row, with how the
@@ -2046,25 +2155,28 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   // --- keys ----------------------------------------------------------------
 
+  static Map<String, dynamic> _keyEvent(int vk, bool down) => {
+    'type': 'input',
+    'event': 'key',
+    'vk': vk,
+    'scan': 0,
+    'extended': androidExtendedKeys.contains(vk),
+    'down': down,
+  };
+
   List<Map<String, dynamic>> _keyEvents(AndroidKeyStroke stroke) {
     final modifiers = <int>[
       for (final m in AndroidModifier.values)
         if (_latched.contains(m) || _locked.contains(m)) m.vk,
     ];
     if (stroke.shift && !modifiers.contains(0xa0)) modifiers.add(0xa0);
-    Map<String, dynamic> key(int vk, bool down) => {
-      'type': 'input',
-      'event': 'key',
-      'vk': vk,
-      'scan': 0,
-      'extended': androidExtendedKeys.contains(vk),
-      'down': down,
-    };
+    // Those a press holds are down already and stay down until it is over.
+    modifiers.removeWhere((vk) => _held.any((m) => m.vk == vk));
     return [
-      for (final vk in modifiers) key(vk, true),
-      {...key(stroke.vk, true), 'extended': stroke.extended},
-      {...key(stroke.vk, false), 'extended': stroke.extended},
-      for (final vk in modifiers.reversed) key(vk, false),
+      for (final vk in modifiers) _keyEvent(vk, true),
+      {..._keyEvent(stroke.vk, true), 'extended': stroke.extended},
+      {..._keyEvent(stroke.vk, false), 'extended': stroke.extended},
+      for (final vk in modifiers.reversed) _keyEvent(vk, false),
     ];
   }
 
@@ -2074,8 +2186,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   void _sendTyped(List<Object> actions, {VoidCallback? onDiscarded}) {
     if (actions.isEmpty) return;
     // A tap's click still waiting out the double-tap window lands first.
-    _touch.flushPendingClick();
-    _moves.flush();
+    _endPointing();
     final shortcut = _shortcutHeld;
     final events = <Map<String, dynamic>>[];
     for (final action in actions) {
@@ -2144,10 +2255,14 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   );
 
   void _modifier(AndroidModifier modifier, {required bool lock}) {
+    final lit = _latched.contains(modifier) || _locked.contains(modifier);
+    // It is for what comes next: a tap or a scroll made before it goes with
+    // the keys as they were, and a page still gliding stands still.
+    _touch.stopFling();
+    _endPointing();
     final composing = _field.value.composing;
     if (_shortcutModifiers.contains(modifier) &&
-        !_latched.contains(modifier) &&
-        !_locked.contains(modifier) &&
+        !lit &&
         composing.isValid &&
         !composing.isCollapsed) {
       // The syllable the phone keyboard composes is already on the remote:
@@ -2159,8 +2274,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       if (lock) {
         _latched.remove(modifier);
         if (!_locked.remove(modifier)) _locked.add(modifier);
-      } else if (_locked.remove(modifier) || _latched.remove(modifier)) {
+      } else if (lit) {
         // Tapped again: released.
+        _latched.remove(modifier);
+        _locked.remove(modifier);
       } else {
         _latched.add(modifier);
       }
@@ -2209,8 +2326,11 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
     final owner = _session;
     final typingEpoch = _typingEpoch;
-    final shortcut = _shortcutHeld;
     final update = _typing.update(_field.value);
+    // A tap or a scroll just made uses up its Ctrl: what is typed after it is
+    // text again.
+    if (update.actions.isNotEmpty) _endPointing();
+    final shortcut = _shortcutHeld;
     if (!_typing.text) {
       _counters.textKeyChars += update.strokes
           .where((s) => s != AndroidKeyStroke.backspace)
@@ -2387,17 +2507,85 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
   }
 
+  // --- a contact that comes before the focus -------------------------------
+
+  /// In split screen, in a pop-up window and in DeX the first touch or click
+  /// after another window arrives before the focus it brings: Android sends the
+  /// Down first. What began on the picture in between waits here, event by
+  /// event, until the app is in front.
+  final _ahead = <PointerEvent>[];
+
+  /// The picture as it was shown when the first of them began.
+  AndroidPictureView? _aheadView;
+
+  /// A press that takes effect later than this comes as a surprise.
+  static const _aheadLimit = Duration(seconds: 1);
+  Timer? _aheadTimer;
+
+  /// Whether [event] waits for the app to be in front.
+  bool _keepAhead(PointerEvent event) {
+    if (event is PointerDownEvent &&
+        _view!.normalize(event.localPosition) != null) {
+      _aheadView ??= _view;
+      _aheadTimer ??= Timer(_aheadLimit, _dropAhead);
+    } else if (!_ahead.any((e) => e.pointer == event.pointer)) {
+      return false;
+    }
+    if (event is PointerCancelEvent) {
+      // Android made a gesture of its own of it.
+      _ahead.removeWhere((e) => e.pointer == event.pointer);
+      if (_ahead.isEmpty) _dropAhead();
+    } else {
+      _ahead.add(event);
+    }
+    return true;
+  }
+
+  /// In front: what began just before goes on as if it had begun now, a
+  /// stroke with every point of it.
+  void _sendAhead() {
+    final events = _ahead.toList(), view = _aheadView;
+    _dropAhead();
+    if (events.isEmpty || view != _view) return;
+    for (final event in events) {
+      _pointer(event);
+      _moves.flush();
+    }
+    // A pen that was lifted may have left as well: its next sample tells.
+    if (!_pen.contacting) _pen.release();
+  }
+
+  void _dropAhead() {
+    _aheadTimer?.cancel();
+    _aheadTimer = null;
+    _aheadView = null;
+    _ahead.clear();
+  }
+
   void _pointer(PointerEvent event) {
+    _route(event);
+    // The last finger may have left with it.
+    _letKeysGo();
+  }
+
+  void _route(PointerEvent event) {
     final session = _session;
-    if (session == null ||
-        _view == null ||
-        session.closed ||
-        !session.frameReady ||
-        !_inFront ||
-        _closing ||
-        _allowPop ||
-        session.resizing ||
-        _menuOpen) {
+    final shown =
+        session != null &&
+        _view != null &&
+        !session.closed &&
+        session.frameReady &&
+        !_closing &&
+        !_allowPop &&
+        !session.resizing &&
+        !_menuOpen;
+    if (!shown || !_inFront) {
+      if (!shown) {
+        // A press must not wait on without the release dropped here.
+        _dropAhead();
+      } else if (_keepAhead(event)) {
+        return;
+      }
       _trackpad.reset();
       _pen.reset();
       if (event is PointerHoverEvent) _pen.observeBlockedHover(event);
@@ -2533,7 +2721,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         return;
       }
       final step = switch (event) {
-        PointerScrollEvent e => _trackpad.scroll(e),
+        PointerScrollEvent e => _trackpad.scroll(
+          e,
+          notch: _density?.wheel ?? AndroidScreenDensity.androidWheel,
+        ),
         PointerPanZoomUpdateEvent e => _trackpad.update(e),
         _ => null,
       };
@@ -2567,7 +2758,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _typing.commitRemote();
     _counters.mouseButtons += changes.length;
     _moves.flush();
-    _deliver(changes);
+    _deliverPointer(changes);
   }
 
   /// A mouse's side Back or Forward (MainActivity sends them only while the
@@ -2598,7 +2789,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _typing.commitRemote();
     _counters.mouseButtons++;
     _moves.flush();
-    _deliver(
+    _deliverPointer(
       [
         {
           'type': 'input',
@@ -2733,7 +2924,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   /// A mouse press on the picture with 마우스 잠금 on hands the mouse to the
   /// VM and is used up, its release with it: no click lands beside the
-  /// hand-over. A finger or a pen never hands it over.
+  /// hand-over. A finger or a pen never hands it over, nor does a touchpad:
+  /// locked, it could move nothing there (AndroidGameMouse.kt).
   bool _gameMouseClick(PointerEvent event) {
     if (event.pointer == _gameMousePress) {
       if (event is PointerUpEvent || event is PointerCancelEvent) {
@@ -2745,6 +2937,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     if (_relativeMouse.capturing) return true;
     if (event is! PointerDownEvent ||
         event.kind != PointerDeviceKind.mouse ||
+        AndroidApplication.touchpad ||
         !_gameMouse ||
         !_mousePresent ||
         !_gameMouseOffered) {
@@ -4492,6 +4685,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         fps: saver.fps,
         bitrate: saver.bitrate,
         bitrateMode: saver.bitrateMode,
+        bitrateCap: saver.bitrateCap,
         audio: _options.audio,
         monitor: _options.monitor,
       ),
@@ -4919,7 +5113,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _step(30, ok: active, reason: source * 10 + (_loading ? 1 : 2));
     var approved = !active && next == null;
     if (!approved) {
-      final prints = session?.printer?.waiting ?? 0;
+      final prints = session?.printer?.unprinted ?? 0;
       _menuOpen = true;
       approved = next == null
           ? await confirmDisconnect(
@@ -5134,6 +5328,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _clearNotice(rebuild: false);
     _backgroundKeeper.stop();
     _actions?.invalidate();
+    _forgetKeys();
+    _dropAhead();
     _resizeTimer?.cancel();
     _resumeViewportTimer?.cancel();
     _serverRestartRetry?.cancel();

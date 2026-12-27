@@ -457,6 +457,9 @@ class UdpMedia {
 
   /// The Host may hold this leg's one key: only this leg goes on with it.
   bool get keyOffered => _keyOffered;
+
+  /// [grant] is for this leg, not for one that takes its place.
+  bool owns(UdpGrant grant) => listEquals(grant.id, _grant.id);
   Uint8List? _publicKey;
   int _generation = 0;
 
@@ -524,7 +527,7 @@ class UdpMedia {
   /// knows: the leg proves the one it has now. Its keys stay.
   void rebind(UdpGrant grant) {
     void wipe() => grant.ticket.fillRange(0, grant.ticket.length, 0);
-    if (_closed || !listEquals(grant.id, _grant.id)) return wipe();
+    if (_closed || !owns(grant)) return wipe();
     _call(() async {
       try {
         await _leg.rebind(grant, sessionId);

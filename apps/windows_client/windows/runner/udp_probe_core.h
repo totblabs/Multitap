@@ -39,6 +39,8 @@ class Probe {
   // measures the path and nothing waits for it. Where only one or two come back, its end decides.
   bool passed() const { return report_.code == probeReachable || (!report_.code && rttsMs_.size() >= passedPongs); }
   size_t chosen() const { return size_t(report_.relay); }
+  // When tick has something to do next.
+  uint64_t dueUs() const { return stage_ == Stage::binding ? std::min(timerAt_, deadlineAt_) : timerAt_; }
 
   // A relay's name resolved: it takes its turn, at once if this is its turn.
   void resolved(size_t relay) {

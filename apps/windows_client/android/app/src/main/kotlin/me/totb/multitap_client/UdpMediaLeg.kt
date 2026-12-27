@@ -427,15 +427,18 @@ internal class UdpMediaLeg(
         output.control.clear()
     }
 
-    // Until the next deadline of the probe or the receiver, at most the cap: no fixed
-    // 2 ms polling while probing, on keepalives or on an idle screen.
+    // Until the next deadline of the probe or the receiver: no polling while probing, on
+    // keepalives or on an idle screen, where each wake-up wakes the phone. A datagram or
+    // another thread's news (wake) ends the wait, and what WSS announced is read before
+    // every datagram and timer it changes (sync).
     private fun waitMs(probe: UdpProbe): Long {
         if (handoff.holding) return MIN_WAIT_MS
         val receiver = receiver
+        val now = steadyUs()
         var next = probe.nextUs()
-        rebind?.let { next = minOf(next, it.nextUs()) }
+        rebind?.let { next = minOf(next, it.nextUs(now)) }
         if (receiver != null) next = minOf(next, receiver.nextTickUs())
-        return udpWaitMs(next - steadyUs(), if (receiver != null) MEDIA_WAIT_MS else IDLE_WAIT_MS)
+        return udpWaitMs(next - now, if (receiver != null && grant.direct) DIRECT_WAIT_MS else IDLE_WAIT_MS)
     }
 
     private fun publish(probe: UdpProbe) {
@@ -445,10 +448,11 @@ internal class UdpMediaLeg(
     }
 
     companion object {
-        // A timer's resolution, the longest wait with media (WSS cues are read on waking), and without.
+        // A timer's resolution, the longest wait, and the longest one with media where a direct path is allowed
+        // (UdpDirect's timers are not among the deadlines).
         const val MIN_WAIT_MS = 2L
-        const val MEDIA_WAIT_MS = 20L
         const val IDLE_WAIT_MS = 250L
+        const val DIRECT_WAIT_MS = 20L
         private const val RECEIVE_BUFFER = 2 * 1024 * 1024
         private const val RECEIVE_BURST = 256  // datagrams per pass, so timers keep running
         private const val MAX_ARRIVALS = 256 * 3

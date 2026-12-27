@@ -164,6 +164,7 @@ inline bool displayV2CountAuthorized(int requested,int operationCount,bool appli
 struct DisplayV2CountDiagnostic {
   bool ok=false;uint32_t stage=0,error=0,foreignCount=0;
   bool consoleIdentified=false,displaysReturned=false,restored=false,stateKept=false;
+  uint32_t looks=0;  // capture checks that failed and had the change settled again (DisplaySessionV2::confirmCount)
 };
 // The last look of the capture check after a count change that never saw the
 // new outputs (stage 7, "display_v2_capture_unavailable"). Until Host 1.1.99
@@ -212,20 +213,20 @@ inline DisplayV2CountDiagnostic displayV2CountDiagnostic(const DisplayV2Result& 
   if(!result.ok&&value.stage==displayV2Stage::verify&&result.reason=="display_v2_capture_unavailable"&&captureLook)value.error=captureLook;
   value.foreignCount=std::min<uint32_t>(result.foreignBefore,64);value.consoleIdentified=result.consoleIdentified;value.displaysReturned=result.displaysReturned;
   value.restored=result.restore&&(result.restore->outcome==DisplayV2Outcome::restored||result.restore->outcome==DisplayV2Outcome::consoleOnly);
-  value.stateKept=result.stateKept;return value;
+  value.stateKept=result.stateKept;value.looks=std::min<uint32_t>(result.confirmRetries,64);return value;
 }
 inline std::string displayV2CountDiagnosticFields(const DisplayV2CountDiagnostic& value){
   const auto flag=[](bool b){return b?"true":"false";};
-  return ",\"v2\":{\"foreignCount\":"+std::to_string(value.foreignCount)+",\"consoleIdentified\":"+flag(value.consoleIdentified)+",\"displaysReturned\":"+flag(value.displaysReturned)+",\"restored\":"+flag(value.restored)+",\"stateKept\":"+flag(value.stateKept)+'}';
+  return ",\"v2\":{\"foreignCount\":"+std::to_string(value.foreignCount)+",\"consoleIdentified\":"+flag(value.consoleIdentified)+",\"displaysReturned\":"+flag(value.displaysReturned)+",\"restored\":"+flag(value.restored)+",\"stateKept\":"+flag(value.stateKept)+",\"looks\":"+std::to_string(value.looks)+'}';
 }
 inline std::optional<DisplayV2CountDiagnostic> parseDisplayV2CountDiagnostic(const Json& response){
   const auto& v2=response.get("v2");const auto* fields=std::get_if<Json::Object>(&v2.value);
-  if(!fields||fields->size()!=5||!std::holds_alternative<bool>(response.get("ok").value))return {};
+  if(!fields||fields->size()!=6||!std::holds_alternative<bool>(response.get("ok").value))return {};
   DisplayV2CountDiagnostic value;value.ok=response.get("ok").boolean();
-  const auto stage=response.get("nativeStage").number(-1),error=response.get("nativeError").number(-1),count=v2.get("foreignCount").number(-1);
-  if(!nativeDisplayInteger(stage,0,displayV2Stage::internal)||!nativeDisplayInteger(error,0,UINT32_MAX)||!nativeDisplayInteger(count,0,64)||(value.ok&&(stage||error)))return {};
+  const auto stage=response.get("nativeStage").number(-1),error=response.get("nativeError").number(-1),count=v2.get("foreignCount").number(-1),looks=v2.get("looks").number(-1);
+  if(!nativeDisplayInteger(stage,0,displayV2Stage::internal)||!nativeDisplayInteger(error,0,UINT32_MAX)||!nativeDisplayInteger(count,0,64)||!nativeDisplayInteger(looks,0,64)||(value.ok&&(stage||error)))return {};
   for(const auto* name:{"consoleIdentified","displaysReturned","restored","stateKept"})if(!std::holds_alternative<bool>(v2.get(name).value))return {};
-  value.stage=uint32_t(stage);value.error=uint32_t(error);value.foreignCount=uint32_t(count);
+  value.stage=uint32_t(stage);value.error=uint32_t(error);value.foreignCount=uint32_t(count);value.looks=uint32_t(looks);
   value.consoleIdentified=v2.get("consoleIdentified").boolean();value.displaysReturned=v2.get("displaysReturned").boolean();value.restored=v2.get("restored").boolean();value.stateKept=v2.get("stateKept").boolean();
   return value;
 }

@@ -40,6 +40,14 @@ void asyncFailures(){
     const auto error=failure(*watch,state);require(error==(kind==3?"enumeration_fixture_failed":"Selected virtual monitor changed; reconnect the session"),"Async identity/loss/geometry/query failure did not propagate unchanged");
   }
 }
+// layout-keep-v1: the fixture's other display is on beside the output. The check at the beginning never says so (a stream goes on
+// with it), and the later ones only when the outputs are to be alone.
+void displayBeside(){
+  {Observed state;auto watch=watchTrackSourceTopology(plan(),[&]{return state.read();});for(int n=0;n<2;++n){state.change([](Observed&){});state.awaitChange();}watch->verify();require(true,"A display beside the output was reported to a stream that keeps no layout");}
+  {Observed state;auto watch=watchTrackSourceTopology(plan(),[&]{return state.read();},true);require(state.mainCalls==1&&failure(*watch,state)==displayBesideCapture,"A display beside the output was not reported, or ended the start");}
+  {Observed state;const auto other=state.value.back();state.value.pop_back();auto watch=watchTrackSourceTopology(plan(),[&]{return state.read();},true);for(int n=0;n<2;++n){state.change([](Observed&){});state.awaitChange();}watch->verify();
+    state.change([&](Observed& s){s.value.push_back(other);});state.awaitChange();require(failure(*watch,state)==displayBesideCapture,"A display that came on beside the output was not reported");}
+}
 void destructionJoins(){
   const auto owner=std::this_thread::get_id();std::promise<void> entered,release;auto allowed=release.get_future().share();std::atomic<bool> announced=false;
   auto watch=watchTrackSourceTopology(plan(),[&]{if(std::this_thread::get_id()!=owner){if(!announced.exchange(true))entered.set_value();if(allowed.wait_for(std::chrono::seconds(2))!=std::future_status::ready)throw std::runtime_error("bounded_fixture_wait");}return monitors();});
@@ -51,4 +59,4 @@ void destructionJoins(){
   const bool waited=joined.wait_for(std::chrono::milliseconds(10))==std::future_status::timeout;release.set_value();require(waited,"Destructor returned while callback still owned its captures");require(joined.wait_for(std::chrono::seconds(2))==std::future_status::ready,"Destructor failed to join a released callback");joined.get();
 }
 }
-int main(){try{initialValidation();hotPath();asyncFailures();destructionJoins();std::cout<<"{\"pureChecks\":"<<checks<<",\"hotVerifications\":10000,\"synchronousQueries\":1,\"asyncFailureCases\":4,\"joinVerified\":true,\"desktopQueries\":0,\"productExecutions\":0,\"network\":0}\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{initialValidation();hotPath();asyncFailures();displayBeside();destructionJoins();std::cout<<"{\"pureChecks\":"<<checks<<",\"hotVerifications\":10000,\"synchronousQueries\":1,\"asyncFailureCases\":4,\"joinVerified\":true,\"desktopQueries\":0,\"productExecutions\":0,\"network\":0}\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

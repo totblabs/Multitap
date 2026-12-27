@@ -165,6 +165,21 @@ int countCases(){
     const auto result=session.count("c",2,true,deadline(w));
     require(!result.ok&&result.stage==displayV2Stage::verify&&result.reason=="display_v2_capture_unavailable"&&seen==2&&!w.hasSecond()&&!m.bytes,"Unusable owned outputs were kept");
     requireOriginal(w,false,"Unusable owned outputs did not restore the original");++passed;}
+  // The first count change on a new installation (GitHub 52022670949, Host 1.1.107): the displays had settled, and Windows laid them
+  // out once more by itself before the capture was looked at. The look waited 2.5 s for one that was gone and the change was taken
+  // back. It is settled and looked at again; one that never comes is still taken back, after three looks.
+  {World w;Memory m;auto a=access(w,m);int looks=0;
+    a.usable=[&](std::span<const NativeDisplayTarget> targets){if(!looks++){w.second().active=false;w.owned().x=1024;auto& c=w.console();c.active=true;c.x=c.y=0;w.clock+=2500;return false;}return targets.size()==2&&w.owned().active&&!w.owned().x&&w.second().active;};
+    DisplaySessionV2 session(std::move(a));const auto result=session.count("c",2,true,deadline(w));
+    require(result.ok&&looks==2&&result.confirmRetries==1&&!result.stateKept&&!m.bytes&&w.counts==1,"A count change that Windows disturbed once was taken back");
+    requireCount(w,2,"The second look kept a wrong topology");const auto value=displayV2CountDiagnostic(result);require(value.ok&&value.looks==1,"The second look is not told");++passed;}
+  {World w;Memory m;auto a=access(w,m);int looks=0;a.usable=[&](std::span<const NativeDisplayTarget>){++looks;w.clock+=2500;return false;};DisplaySessionV2 session(std::move(a));
+    const auto result=session.count("c",2,true,deadline(w));
+    require(!result.ok&&looks==int(displayV2ConfirmRounds)&&result.stage==displayV2Stage::verify&&result.reason=="display_v2_capture_unavailable"&&!w.hasSecond()&&w.counts==2&&!m.bytes,"A count change that never works was kept, or looked at without an end");
+    requireOriginal(w,false,"The count that never works did not restore the original");++passed;}
+  // The desktop is locked after the first look: no more looks.
+  {World w;Memory m;auto a=access(w,m);int looks=0;a.usable=[&](std::span<const NativeDisplayTarget>){++looks;w.eligible=false;return false;};DisplaySessionV2 session(std::move(a));
+    require(!session.count("c",2,true,deadline(w)).ok&&looks==1&&!w.hasSecond()&&m.bytes,"A locked desktop's count was looked at again, or its original was dropped");++passed;}
   // An older unrestored original (a stream whose restore failed) stays the
   // original; the ordinary recovery later restores it and keeps the count.
   {World w;Memory m;
@@ -311,7 +326,12 @@ int countRpcCases(){
     const auto value=displayV2CountDiagnostic(result);
     const auto packet=JsonParser::parse(R"({"type":"worker.display.result","ok":false,"nativeStage":)"+std::to_string(value.stage)+",\"nativeError\":"+std::to_string(value.error)+displayV2CountDiagnosticFields(value)+'}');
     const auto parsed=parseDisplayV2CountDiagnostic(packet);
-    require(parsed&&!parsed->ok&&parsed->stage==8&&parsed->error==1&&parsed->foreignCount==1&&parsed->displaysReturned&&parsed->restored&&!parsed->stateKept&&!parsed->consoleIdentified,"Count diagnostic did not round-trip");
+    require(parsed&&!parsed->ok&&parsed->stage==8&&parsed->error==1&&parsed->foreignCount==1&&parsed->displaysReturned&&parsed->restored&&!parsed->stateKept&&!parsed->consoleIdentified&&!parsed->looks,"Count diagnostic did not round-trip");
+    {DisplayV2Result again;again.ok=true;again.confirmRetries=70;const auto told=displayV2CountDiagnostic(again);
+      const auto line=JsonParser::parse(R"({"type":"worker.display.result","ok":true,"nativeStage":0,"nativeError":0)"+displayV2CountDiagnosticFields(told)+'}');
+      const auto seen=parseDisplayV2CountDiagnostic(line);require(told.looks==64&&seen&&seen->ok&&seen->looks==64,"The looks of a count change did not round-trip");
+      auto none=line;std::get<Json::Object>(std::get<Json::Object>(none.value)["v2"].value).erase("looks");require(!parseDisplayV2CountDiagnostic(none),"A result without its looks was accepted");
+      auto many=line;std::get<Json::Object>(std::get<Json::Object>(many.value)["v2"].value)["looks"].value=65.0;require(!parseDisplayV2CountDiagnostic(many),"Looks out of range were accepted");}
     auto bad=packet;std::get<Json::Object>(bad.value)["ok"].value=true;require(!parseDisplayV2CountDiagnostic(bad),"An ok result with a failure stage was accepted");
     auto extra=packet;std::get<Json::Object>(std::get<Json::Object>(extra.value)["v2"].value)["text"].value=std::string("free text");require(!parseDisplayV2CountDiagnostic(extra),"Free text in the count diagnostic was accepted");++passed;}
   // A failed capture check says what it last saw; a layout that did not
@@ -370,6 +390,19 @@ int restCountCases(){
     unchanged(w,"2->1 at rest switched the owned output on or moved a display");
     passed+=2;
   }
+  // As GitHub showed it: at rest the outputs stay off, and right after the displays had settled Windows switched one on beside the
+  // others. The look at the capture finds that, and the count is settled once more instead of being taken back.
+  for(const size_t wanted:{size_t(1),size_t(2)}){
+    World w(true);Memory m;rest(w);if(wanted==1)require(w.setCount(2).has_value(),"Fixture count 2 failed");
+    auto a=access(w,m);int looks=0;const auto counts=w.counts;
+    a.usable=[&](std::span<const NativeDisplayTarget> targets){if(!looks++){auto& o=w.owned();o.active=true;o.x=1024;o.y=0;o.width=o.dbWidth;o.height=o.dbHeight;w.clock+=2500;return false;}return targets.size()==wanted&&!w.owned().active&&(!w.hasSecond()||!w.second().active);};
+    DisplaySessionV2 session(std::move(a));const auto result=session.count("rest-again",wanted,true,deadline(w));
+    require(result.ok&&looks==2&&result.confirmRetries==1&&!result.stateKept&&!m.bytes&&w.counts==counts+1&&w.hasSecond()==(wanted==2),"A count at rest that Windows disturbed once was taken back");
+    unchanged(w,"The second look at rest left an owned output on or moved a display");++passed;
+  }
+  {World w(true);Memory m;rest(w);auto a=access(w,m);int looks=0;a.usable=[&](std::span<const NativeDisplayTarget>){++looks;w.clock+=2500;return false;};DisplaySessionV2 session(std::move(a));
+    const auto result=session.count("rest-never",2,true,deadline(w));
+    require(!result.ok&&looks==int(displayV2ConfirmRounds)&&result.reason=="display_v2_capture_unavailable"&&!w.hasSecond()&&!m.bytes,"A count at rest that never works was kept, or looked at without an end");unchanged(w,"The count at rest that never works did not put everything back");++passed;}
   // The usual count (an owned output on) still re-lays: output 0 primary.
   {World w(true);Memory m;auto& e=w.extra();e.active=true;e.x=-800;DisplaySessionV2 session(access(w,m));
     const auto up=session.count("on-up",2,true,deadline(w));require(up.ok&&w.owned().active&&w.owned().x==0&&w.second().active,"A count with the outputs on did not switch them on as before");++passed;}

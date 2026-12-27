@@ -3,8 +3,8 @@
 // The channel "multitap/gamepad": Dart sends "start" and "stop" (polling) and "rumble" {slot, low, high}; this side
 // sends "state" {slot, buttons, lt, rt, lx, ly, rx, ry} on every change and "removed" {slot}. A small thread polls
 // the connected slots every 4 ms on a high-resolution timer (an absent slot once a second: XInput is slow to answer
-// for one) and posts to the window's thread, which tells Dart. XInput is loaded at run time (xinput1_4, else
-// xinput9_1_0), so nothing is linked. ASCII only.
+// for one) and posts to the window's thread, which tells Dart. While no pad is there it wakes once a second only.
+// XInput is loaded at run time (xinput1_4, else xinput9_1_0), so nothing is linked. ASCII only.
 #include <windows.h>
 #include <xinput.h>
 
@@ -34,6 +34,7 @@ constexpr UINT kGamepadMessage = WM_APP + 189;
 class GamepadInput {
  public:
   using V = flutter::EncodableValue;
+  using GetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
   GamepadInput(flutter::BinaryMessenger* messenger, HWND window) : window_(window) {
     module_ = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module_) module_ = LoadLibraryExW(L"xinput9_1_0.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -79,8 +80,10 @@ class GamepadInput {
     return true;
   }
 
+  // Tests only: the pads come from here.
+  void PadsForTests(GetState get) { get_ = get; }
+
  private:
-  using GetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
   using SetState = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
   struct Slot { bool connected = false, dirty = false, removed = false; DWORD packet = 0; XINPUT_GAMEPAD pad{}; };
 
@@ -148,19 +151,22 @@ class GamepadInput {
   void Poll() {
     std::array<std::chrono::steady_clock::time_point, XUSER_MAX_COUNT> absentCheck{};
     const HANDLE handles[2] = {stop_, timer_};
+    bool often = true;  // the timer Start set
     while (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
       const auto now = std::chrono::steady_clock::now();
-      bool changed = false;
+      bool changed = false, any = false;
       for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
         bool connected;
         { std::lock_guard lock(mutex_); connected = slots_[i].connected; }
-        if (!connected && now - absentCheck[i] < std::chrono::seconds(1)) continue;
+        // (With no pad at all the timer itself goes once a second.)
+        if (!connected && often && now - absentCheck[i] < std::chrono::seconds(1)) continue;
         if (!connected) absentCheck[i] = now;
         XINPUT_STATE state{};
         const bool present = get_(i, &state) == ERROR_SUCCESS;
         std::lock_guard lock(mutex_);
         auto& slot = slots_[i];
         if (!present) { if (slot.connected) { slot = Slot{}; slot.removed = true; changed = true; } continue; }
+        any = true;
         if (!slot.connected || state.dwPacketNumber != slot.packet || std::memcmp(&state.Gamepad, &slot.pad, sizeof(slot.pad)) != 0) {
           slot.connected = true; slot.packet = state.dwPacketNumber; slot.pad = state.Gamepad; slot.dirty = true; slot.removed = false; changed = true;
         }
@@ -168,6 +174,10 @@ class GamepadInput {
       if (changed) {
         std::lock_guard lock(mutex_);
         if (!posted_) { posted_ = true; PostMessageW(window_, kGamepadMessage, 0, 0); }
+      }
+      if (any != often) {  // the first pad came, or the last one went
+        often = any; const LONG ms = any ? 4 : 1000; LARGE_INTEGER due; due.QuadPart = -10000LL * ms;
+        SetWaitableTimerEx(timer_, &due, ms, nullptr, nullptr, nullptr, 0);
       }
     }
   }

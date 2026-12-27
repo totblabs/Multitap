@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show OffsetLayer;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/appearance_settings.dart';
@@ -25,7 +26,7 @@ import 'viewport_session_test.dart' show ResizeMedia, startInfo;
 class DirectMedia extends ResizeMedia implements DirectPictureMedia {
   final said = <String>[];
   final grips = <DirectGripImage?>[];
-  bool can = true;
+  bool can = true, gripFails = false;
   @override
   Future<bool> direct(int texture, DirectPlace place, DirectGripImage? grip) async {
     said.add('direct $texture ${place.left},${place.top} ${place.width}x${place.height}');
@@ -36,6 +37,7 @@ class DirectMedia extends ResizeMedia implements DirectPictureMedia {
   @override
   Future<void> directGrip(DirectGripImage? grip) async {
     said.add('grip');
+    if (gripFails) throw PlatformException(code: 'grip');
     grips.add(grip);
   }
 
@@ -43,20 +45,30 @@ class DirectMedia extends ResizeMedia implements DirectPictureMedia {
   Future<void> directLeave() async => said.add('leave');
 }
 
-/// The settle time, the handle's image (made outside the fake clock) and the call.
+/// The settle time, the toolbar's image (made outside the fake clock) and the call.
 Future<void> settle(WidgetTester tester) async {
   await tester.pump(const Duration(milliseconds: 260));
+  await pictured(tester);
+}
+
+/// The toolbar's image and its call.
+Future<void> pictured(WidgetTester tester) async {
   await tester.runAsync(
     () => Future<void>.delayed(const Duration(milliseconds: 80)),
   );
   await tester.pump();
 }
 
-({Rect rect, Object? grip, Rect gripRect})? drawn(int texture) {
+({Rect rect, Object? grip, Offset gripAt, Rect gripRect})? drawn(int texture) {
   final view = uncoveredPicture(DirectPictureRoot.layer!, texture);
   return view == null
       ? null
-      : (rect: view.rect, grip: view.grip, gripRect: view.gripRect);
+      : (
+          rect: view.rect,
+          grip: view.grip,
+          gripAt: view.gripAt,
+          gripRect: view.gripRect,
+        );
 }
 
 void main() {
@@ -132,7 +144,8 @@ void main() {
           child: DirectPictureGrip(child: red),
         ),
       ]);
-      expect(drawn(7)!.gripRect, const Rect.fromLTWH(100, 20, 80, 20));
+      // With its shadow.
+      expect(drawn(7)!.gripRect, const Rect.fromLTWH(84, 4, 112, 52));
       await show(tester, const [
         picture,
         Positioned(
@@ -144,6 +157,36 @@ void main() {
         ),
       ]);
       expect(drawn(7), isNull, reason: 'a faded handle is not its image');
+    });
+    testWidgets('it says where in its box it draws', (tester) async {
+      Future<void> at(Rect? part, [double reach = 0]) => show(tester, [
+        picture,
+        Positioned(
+          left: 10,
+          top: 20,
+          width: 300,
+          height: 200,
+          child: DirectPictureGrip(
+            part: part,
+            reach: reach,
+            child: const Stack(
+              children: [
+                Positioned(left: 40, top: 0, width: 80, height: 20, child: red),
+              ],
+            ),
+          ),
+        ),
+      ]);
+      await at(const Rect.fromLTWH(40, 0, 80, 20));
+      expect(drawn(7)!.gripRect, const Rect.fromLTWH(50, 20, 80, 20));
+      expect(drawn(7)!.gripAt, const Offset(10, 20));
+      final layer = drawn(7)!.grip;
+      // Only what it says is different: nothing is drawn anew for that.
+      await at(const Rect.fromLTWH(40, 0, 80, 24), 6);
+      expect(drawn(7)!.gripRect, const Rect.fromLTWH(44, 14, 92, 36));
+      expect(drawn(7)!.grip, same(layer));
+      await at(null);
+      expect(drawn(7)!.gripRect, const Rect.fromLTWH(10, 20, 300, 200));
     });
     testWidgets('a handle under the picture is none', (tester) async {
       await show(tester, const [DirectPictureGrip(child: red), picture]);
@@ -344,7 +387,7 @@ void main() {
       unawaited(media.events.close());
     }
 
-    testWidgets('goes over, with the handle, and back for the bar', (tester) async {
+    testWidgets('goes over with the toolbar, folded and open', (tester) async {
       await open(tester);
       try {
         await settle(tester);
@@ -352,25 +395,128 @@ void main() {
         final grip = media.grips.single!;
         final handle = tester.getRect(find.byKey(const Key('session-tab')));
         expect(grip.top, 0);
-        expect(grip.left, (handle.left - DirectPictureGrip.reach).floor());
+        expect(grip.left, (handle.left - 16).floor());
         expect(grip.rgba.length, grip.width * grip.height * 4);
         // Premultiplied: opaque in the handle, clear in the corners, a shadow under it.
-        int alpha(double x, double y) =>
+        int alpha(DirectGripImage grip, double x, double y) =>
             grip.rgba[((y.floor() - grip.top) * grip.width +
                         x.floor() -
                         grip.left) *
                     4 +
                 3];
-        expect(alpha(handle.center.dx, 2), greaterThan(200));
-        expect(alpha(handle.center.dx, handle.bottom + 3), inInclusiveRange(1, 120));
+        expect(alpha(grip, handle.center.dx, 2), greaterThan(200));
+        expect(
+          alpha(grip, handle.center.dx, handle.bottom + 3),
+          inInclusiveRange(1, 120),
+        );
         expect(grip.rgba[grip.rgba.length - 1], 0);
+        // The open bar goes along as well: Flutter does not draw again for it.
         await tester.tap(find.byKey(const Key('expand-session-toolbar')));
         await tester.pump();
+        await pictured(tester);
+        expect(media.said, ['direct 41 0,0 1280x720', 'grip']);
+        final bar = tester.getRect(find.byKey(const Key('session-command-bar')));
+        final fold = tester.getRect(find.byKey(const Key('session-toolbar-fold')));
+        final wide = media.grips.last!;
+        expect(wide.width, inInclusiveRange(bar.width + 60, bar.width + 80));
+        expect(wide.height, lessThan(110), reason: 'not the whole window');
+        expect(alpha(wide, bar.left + 20, 2), greaterThan(200));
+        expect(alpha(wide, bar.right - 20, bar.bottom - 3), greaterThan(200));
+        expect(alpha(wide, fold.center.dx, fold.bottom - 6), greaterThan(200));
+        // A menu of it covers the picture; then the bar goes along again.
+        await tester.tap(find.byKey(const Key('stream-menu-화면')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.byKey(const Key('session-screen-panel')), findsOneWidget);
         expect(media.said.last, 'leave');
         await settle(tester);
-        expect(media.said, hasLength(2), reason: 'the open bar covers it');
+        expect(media.said.last, 'leave', reason: 'Flutter draws it');
+        await tester.tapAt(const Offset(640, 700));
+        await tester.pumpAndSettle();
+        await settle(tester);
+        expect(find.byKey(const Key('session-command-bar')), findsOneWidget);
+        expect(media.said.last, 'direct 41 0,0 1280x720');
+        expect(media.grips.last!.width, wide.width);
       } finally {
         await close(tester);
+      }
+    });
+    testWidgets('all that the toolbar draws goes along, its shadow too', (
+      tester,
+    ) async {
+      // (Tests draw shadows as plain boxes otherwise.)
+      final plain = debugDisableShadows;
+      debugDisableShadows = false;
+      await open(tester);
+      try {
+        Future<void> look(String name) async {
+          final view = drawn(41);
+          expect(view, isNotNull, reason: name);
+          final grip = view!.grip! as OffsetLayer;
+          const width = 1280, height = 720;
+          final rgba = await tester.runAsync(() async {
+            final image = await grip.toImage(
+              -view.gripAt & const Size(1280, 720),
+            );
+            final data = await image.toByteData(
+              format: ui.ImageByteFormat.rawRgba,
+            );
+            image.dispose();
+            return data!.buffer.asUint8List();
+          });
+          var inside = 0, outside = 0, most = 0;
+          for (var y = 0; y < height; y++) {
+            for (var x = 0; x < width; x++) {
+              final alpha = rgba![(y * width + x) * 4 + 3];
+              if (alpha == 0) continue;
+              if (view.gripRect.contains(Offset(x + .5, y + .5))) {
+                inside++;
+              } else {
+                outside++;
+                if (alpha > most) most = alpha;
+              }
+            }
+          }
+          expect(inside, greaterThan(300), reason: name);
+          expect(outside, 0, reason: '$name: up to $most of 255');
+        }
+
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: const Offset(400, 500));
+        addTearDown(mouse.removePointer);
+        await tester.pump();
+        await look('folded');
+        await mouse.moveTo(
+          tester.getCenter(find.byKey(const Key('session-tab'))),
+        );
+        await tester.pump();
+        await look('folded, under the pointer');
+        await mouse.moveTo(const Offset(400, 500));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('expand-session-toolbar')));
+        await tester.pump();
+        await look('open');
+        await mouse.moveTo(
+          tester.getCenter(find.byKey(const Key('session-command-bar'))),
+        );
+        await tester.pump();
+        await look('open, under the pointer');
+        // Moved to the side, as far as it goes.
+        await mouse.moveTo(const Offset(400, 500));
+        await tester.drag(
+          find.byKey(const Key('drag-session-toolbar')),
+          const Offset(900, 0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pump();
+        expect(
+          tester.getRect(find.byKey(const Key('session-command-bar'))).right,
+          greaterThan(1200),
+        );
+        await look('open, at the side');
+      } finally {
+        await close(tester);
+        debugDisableShadows = plain;
       }
     });
     testWidgets('the handle changes under the pointer; its tooltip covers', (
@@ -409,6 +555,33 @@ void main() {
         await settle(tester);
         expect(media.said.last, 'direct 41 0,0 1280x720');
         expect(media.grips.last!.width, media.grips.first!.width);
+      } finally {
+        await close(tester);
+      }
+    });
+    testWidgets('its image cannot go along: Flutter draws it, and then it goes over anew', (
+      tester,
+    ) async {
+      await open(tester);
+      try {
+        await settle(tester);
+        media.gripFails = true;
+        await tester.tap(find.byKey(const Key('expand-session-toolbar')));
+        // The toolbar has opened and draws nothing more; its image is still being made.
+        await tester.pumpAndSettle();
+        expect(tester.binding.hasScheduledFrame, isFalse);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 80)),
+        );
+        // What waits for it goes on, without a frame.
+        await tester.idle();
+        expect(media.said, ['direct 41 0,0 1280x720', 'grip', 'leave']);
+        expect(tester.binding.hasScheduledFrame, isTrue, reason: 'it looks again by itself');
+        media.gripFails = false;
+        await tester.pump();
+        await settle(tester);
+        expect(media.said.last, 'direct 41 0,0 1280x720');
+        expect(media.grips.last!.width, greaterThan(media.grips.first!.width));
       } finally {
         await close(tester);
       }

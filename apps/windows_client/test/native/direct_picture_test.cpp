@@ -1,6 +1,7 @@
 // direct-present-v1 (windows/runner/direct_picture.h): the pictures a stream hands straight to Windows, read back from the screen.
 // The window below stands for Flutter's: it is painted red, and it "draws" when it is asked to, as Flutter would.
 #include "direct_picture.h"
+#include "losable_card.h"
 #include <windows.h>
 #include <mmsystem.h>
 #include <cstdio>
@@ -70,8 +71,47 @@ static std::shared_ptr<DecodedFrame> OnCard(const std::shared_ptr<multitap::gpu:
 static DirectPicture::Image Half(uint32_t w, uint32_t h, int left, int top) { DirectPicture::Image i; i.width = w; i.height = h; i.left = left; i.top = top; i.rgba.assign(size_t(w) * h * 4, 128); return i; }  // half white
 static bool Near(COLORREF a, COLORREF b, int by = 3) { return std::abs(int(GetRValue(a)) - GetRValue(b)) <= by && std::abs(int(GetGValue(a)) - GetGValue(b)) <= by && std::abs(int(GetBValue(a)) - GetBValue(b)) <= by; }
 
+// A graphics card that goes away (reset, or its driver replaced) takes with it what it shows, but not this way of showing for the window's life:
+// the stream that comes after it has a card again. The window is never shown.
+static void LostCard() {
+  constexpr uint32_t W = 320, H = 200;
+  const HWND hidden = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, W, H, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  const auto told = [](const DirectPicture& p) { const auto s = p.stats(); char text[96]; std::snprintf(text, sizeof(text), "entered %llu left %llu failure %08lx step %d", static_cast<unsigned long long>(s.entered), static_cast<unsigned long long>(s.left), static_cast<unsigned long>(s.failure), s.step); return std::string(text); };
+  const auto begins = [&](DirectPicture& p, const std::shared_ptr<Stream>& s) { return p.Show(hidden, {0, 0}, W, H, s->Source(), {}) && Within(2000ms, [&] { return p.showing(); }); };
+  const auto ends = [](DirectPicture& p) { return Within(2500ms, [&] { return p.away(); }); };
+  { // Pictures of the CPU path. (It is looked after the card once a second.)
+    DirectPicture p; p.WarpForTests();
+    for (int time = 1; time <= DirectPicture::kLostMost; ++time) {
+      const auto which = std::to_string(time) + ": "; auto s = std::make_shared<Stream>(); s->Came(Colour(W, H, kGreen));
+      Check(begins(p, s), "a stream after a lost card", which + told(p)); Check(SUCCEEDED(p.stats().failure) && !p.stats().step, "what ended the last one is over", which + told(p));
+      p.FailForTests(DirectPicture::kLost); Check(ends(p) && FAILED(p.stats().failure) && p.stats().step == DirectPicture::kLost, "the card is lost", which + told(p)); p.FailForTests(DirectPicture::kNone);
+      std::lock_guard<std::mutex> lock(s->mutex); Check(s->came == nullptr && s->asked >= 2, "Flutter has the stream", which);
+    }
+    auto s = std::make_shared<Stream>(); s->Came(Colour(W, H, kGreen)); Check(!p.Show(hidden, {0, 0}, W, H, s->Source(), {}) && p.stats().step == DirectPicture::kLost, "not for ever", told(p));
+  }
+  { // The device they are uploaded with is kept for the next time, but not when it is gone by then. (The new one is not.)
+    DirectPicture p; p.WarpForTests(); std::atomic<int> made{0}; p.AtForTests([&](int step) { if (step == DirectPicture::kDevice) { ++made; p.FailForTests(DirectPicture::kNone); } });
+    auto s = std::make_shared<Stream>(); s->Came(Colour(W, H, kGreen));
+    for (const int want : {1, 1, 2}) {
+      if (want == 2) p.FailForTests(DirectPicture::kLost);
+      const bool began = begins(p, s);
+      Check(began && made == want && SUCCEEDED(p.stats().failure), "the device of the CPU path", std::to_string(made) + " instead of " + std::to_string(want) + ", " + told(p)); p.Leave(); Check(ends(p), "left", told(p));
+    }
+  }
+  // The stream's own device, really gone.
+  LosableCard losable; const auto healthy = multitap::gpu::Device::Create(nullptr, true);
+  if (healthy && losable.Make()) {
+    DirectPicture p; auto s = std::make_shared<Stream>(); s->Came(OnCard(losable.card, W, H, kGreen)); Check(begins(p, s), "a stream with a card of its own", told(p));
+    losable.Lose(); Check(ends(p) && p.stats().failure == DXGI_ERROR_DEVICE_REMOVED, "the card goes away", told(p));
+    // Uncovered again before the stream knows: there is nothing to show it with, and that counts for nothing.
+    for (int i = 0; i <= DirectPicture::kLostMost; ++i) { Check(p.Show(hidden, {0, 0}, W, H, s->Source(), {}), "asked again", told(p)); Pump(120ms); Check(!p.showing() && p.stats().entered == 1, "not with that card", told(p)); p.Leave(); Check(ends(p), "left again", told(p)); }
+    auto next = std::make_shared<Stream>(); next->Came(OnCard(healthy, W, H, kBlue)); Check(begins(p, next) && SUCCEEDED(p.stats().failure) && p.stats().entered == 2, "the next stream on the next card", told(p));
+  } else std::printf("direct picture: no D3D11 on D3D12 here, a card that is really gone was not tried\n");
+  DestroyWindow(hidden);
+}
+
 int wmain() {
-  // What needs no screen: nothing to show, given up, closed.
+  // What needs no screen: nothing to show, given up, closed, a card that goes away.
   {
     DirectPicture p; auto s = std::make_shared<Stream>();
     Check(!p.Show(nullptr, {}, 10, 10, s->Source(), {}), "no window");
@@ -79,6 +119,7 @@ int wmain() {
     Check(!p.Show(GetDesktopWindow(), {}, 10, 10, {}, {}), "no stream");
     p.Leave(); p.Handle({}); Check(!p.showing() && p.away() && p.stats().entered == 0, "never shown"); p.Close(); Check(!p.Show(GetDesktopWindow(), {}, 10, 10, s->Source(), {}), "closed");
   }
+  LostCard();
   wchar_t throwaway[8]{}; if (!GetEnvironmentVariableW(L"MULTITAP_THROWAWAY_MACHINE", throwaway, 8) || wcscmp(throwaway, L"yes")) { std::printf("direct picture: %d checks, %d failures (nothing was shown)\n", checks, failures); return failures ? 1 : 0; }
 
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

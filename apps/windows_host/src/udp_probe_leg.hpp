@@ -197,7 +197,7 @@ class UdpProbeLeg {
     media_->peer(std::move(candidates));
   }
   bool outgoing(bool text,std::vector<uint8_t>& bytes,bool recovery=false){
-    const bool taken=media_->outgoing(text,bytes,recovery);if(taken)SetEvent(events_->wake);return taken;
+    const bool taken=media_->outgoing(text,bytes,recovery);if(taken||media_->changed())SetEvent(events_->wake);return taken;
   }
   std::pair<uint64_t,uint64_t> takeAudio()noexcept{return media_->takeAudio();}
  private:

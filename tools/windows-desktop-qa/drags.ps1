@@ -97,8 +97,9 @@ if ($env:PROBE_DRAGS -and 'connectAgain' -in $env:PROBE_DRAGS.Split(',')) { App-
 } }
 # direct-present-v1: while nothing lies over the picture the app hands it straight to Windows (from 1.1.101). What is on the screen must be
 # the same as when Flutter draws it, the toolbar's folded handle included, without a moment of anything else when it changes over; and
-# what it saves: the processor time of the app and of its session's desktop, folded and with the bar open (then Flutter draws again).
-$direct = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.101'
+# what it saves: the processor time of the app and of its session's desktop, folded, with the bar open (from 1.1.104 it goes along;
+# before, Flutter drew again) and with a menu of the bar open (Flutter draws).
+$appVersion = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*'); $direct = $appVersion -ge [version]'1.1.101'; $barToo = $appVersion -ge [version]'1.1.104'
 # The test picture's four quarters, and how dark the handle's place in the middle above is, as the second session's screen shows them.
 function See-Picture([string]$name) {
   $seen = In-Second { param($x, $y, $middle)
@@ -128,10 +129,19 @@ function Change-Over([int[]]$press, [int]$key) {
 if ($direct) { Drag-Step 'directPicture' {
   $since = Get-Date; $middle = @(($script:map.x + 492), ($script:map.y + 6)); In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 3; $folded = See-Picture 'direct-folded'; $straight = Read-Cost 8
   $row = Wait-For 'pictures that went straight' 40 { App-Rows $since | Where-Object { $_.values.directFrames -gt 0 } | Select-Object -Last 1 }
-  $open = Change-Over $middle 0; $bar = See-Picture 'direct-bar'; $flutter = Read-Cost 8; $shut = Change-Over $middle 27; In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 2; $again = See-Picture 'direct-again'; $straight2 = Read-Cost 8
+  $open = Change-Over $middle 0; $opened = Get-Date; In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 1; $bar = See-Picture 'direct-bar'; $withBar = Read-Cost 8; $counted = $null
+  if ($barToo) {
+    # The app's own counts of a time that began with the bar open.
+    $row2 = Wait-For 'counts of the app with the bar open' 75 { App-Rows $opened | Where-Object { [string]::CompareOrdinal($_.time, $opened.ToUniversalTime().AddMilliseconds($_.values.windowMs).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')) -gt 0 } | Select-Object -First 1 }
+    $counted = [ordered]@{ windowMs = $row2.values.windowMs; directFrames = $row2.values.directFrames; entered = $row2.values.directEntered; decodeFps10 = $row2.values.decodeFps10 }
+    if ($counted.entered -or $counted.directFrames -lt $counted.windowMs / 1000 * $counted.decodeFps10 / 10 * 0.7) { throw "with the bar open the pictures did not go straight: $($counted | ConvertTo-Json -Compress)" }
+  }
+  $menu = In-Second { Click-Words $apps '^Screen$' 10 }; Start-Sleep 2; $flutter = Read-Cost 8; In-Second { [Probe.Keys]::Press(27, 0); Start-Sleep -Milliseconds 700 }
+  $shut = Change-Over $middle 27; In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 2; $again = See-Picture 'direct-again'; $straight2 = Read-Cost 8
   # The bar took the input from the desktop; a click into the picture (its bare part) gives it back.
   In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }
-  $said = [ordered]@{ directFrames = $row.values.directFrames; decodeFps10 = $row.values.decodeFps10; path = $row.values.texturePath; entered = $row.values.directEntered; late = $row.values.directLate; failure = $row.values.directFailure; handle = "$($folded.handle)/$($folded.beside)"; bar = "$($bar.handle)/$($bar.beside)"; again = "$($again.handle)/$($again.beside)"; straight = $straight; flutter = $flutter; straight2 = $straight2; open = $open; shut = $shut }
+  $said = [ordered]@{ directFrames = $row.values.directFrames; decodeFps10 = $row.values.decodeFps10; path = $row.values.texturePath; entered = $row.values.directEntered; late = $row.values.directLate; failure = $row.values.directFailure; handle = "$($folded.handle)/$($folded.beside)"; bar = "$($bar.handle)/$($bar.beside)"; again = "$($again.handle)/$($again.beside)"; straight = $straight; withBar = $withBar; counted = $counted; menu = $menu; flutter = $flutter; straight2 = $straight2; open = $open; shut = $shut }
+  if ($bar.handle -gt 90 -or $bar.beside -gt 90) { throw "the bar is not over the picture: $($said | ConvertTo-Json -Compress -Depth 5)" }
   if ($folded.handle -gt $folded.beside - 40 -or $again.handle -gt $again.beside - 40) { throw "the handle is not over the picture: $($said | ConvertTo-Json -Compress -Depth 5)" }
   if ($open.wrong -or $shut.wrong) { throw "the picture blinked: $($said | ConvertTo-Json -Compress -Depth 5)" }; $said
 } }

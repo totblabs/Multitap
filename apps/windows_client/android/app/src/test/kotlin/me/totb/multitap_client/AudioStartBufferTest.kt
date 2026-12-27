@@ -121,4 +121,21 @@ class AudioStartBufferTest {
         limiter.reset()
         assertTrue(limiter.allow(now))
     }
+
+    @Test fun theNextRemakeIsWaitedFor() {
+        // A track the platform refuses each time: the thread waits until exactly when the next one is allowed.
+        val limiter = RemakeLimiter()
+        val second = 1_000_000_000L
+        assertEquals("none made yet", 0L, limiter.waitNanos(0))
+        val made = ArrayList<Long>()
+        var now = 0L
+        while (now < 180 * second) {
+            assertTrue("$now", limiter.allow(now))
+            made += now / second
+            val wait = limiter.waitNanos(now)
+            assertFalse("$now: allowed before the wait is over", limiter.allow(now + wait - 1))
+            now += wait
+        }
+        assertEquals(listOf(0L, 1L, 2L, 60L, 61L, 62L, 120L, 121L, 122L), made)
+    }
 }

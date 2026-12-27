@@ -480,6 +480,12 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     }
   }
 
+  /// A desktop whose window is open and connected: that window comes forward.
+  Future<bool> _showWindow(DesktopMachine machine) async {
+    final origin = _origin;
+    return origin != null && await SessionWindows.front(origin, machine.id);
+  }
+
   Future<SessionWindowOpenResult?> _openWindow(
     DesktopMachine machine,
     SessionDisplayMode mode,
@@ -2964,6 +2970,9 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             onPrepareWindow: _previewOpen || !_detachedWindows
                 ? null
                 : _prepareWindow,
+            onShowWindow: _previewOpen || !_detachedWindows
+                ? null
+                : _showWindow,
             onOpenConsole: _previewOpen ? null : _openNegotiatedConsole,
             onEndConsoles: _previewOpen || _api is! ConsoleTakeoverBrokerApi
                 ? null

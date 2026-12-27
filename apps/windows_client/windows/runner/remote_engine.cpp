@@ -207,7 +207,7 @@ int64_t RemoteEngine::Start(uint32_t width, uint32_t height, bool audio_enabled,
   }
   texture_id_ = registrar_->RegisterTexture(texture_.get());
   if (texture_id_ < 0) { texture_.reset(); converter_.reset(); overlay_.reset(); return -1; }
-  { std::lock_guard<std::mutex> lock(mutex_); decode_calls_=texture_notify_calls_=texture_remarks_=rgba_buffer_reuses_=0; decode_total_ms_=decode_max_ms_=0; texture_notify_total_ms_=texture_notify_max_ms_=0;
+  { std::lock_guard<std::mutex> lock(mutex_); decode_calls_=texture_notify_calls_=texture_remarks_=rgba_buffer_reuses_=0; decode_total_ms_=decode_max_ms_=decode_busy_ms_=0; texture_notify_total_ms_=texture_notify_max_ms_=0;
     lossless_packets_=lossless_republishes_=lossless_deferred_=0; lossless_present_=0; lossless_compose_ms_=lossless_republish_ms_=0; lossless_poisoned_=lossless_scaled_=false; lossless_restarts_=lossless_rebases_=0; watched_.clear(); signal_->remark=signal_->reveal=false; deferred_=0;
     hardware_decode_=decoder_prestarted_=false; decode_tier_=0; decode_vendor_=0; decoder_fallbacks_=gpu_dropped_=0; decoder_fallback_reason_=0; gpu_convert_total_ms_=gpu_convert_max_ms_=gpu_wait_total_ms_=0; gpu_pipelined_=0; publish_delay_total_ms_=0; publish_delay_frames_=0;
     since_={}; stalls_.clear(); stall_serial_=0; publishing_key_=false; depth_checked_={}; }
@@ -354,6 +354,12 @@ flutter::EncodableMap RemoteEngine::Stats() {
       {V("decodeCalls"), V(static_cast<int64_t>(decode_calls_))},
       {V("decodeTotalMs"), V(decode_total_ms_)},
       {V("decodeMaxMs"), V(decode_max_ms_)},
+      // stream-size-v1: how long the worker was busy with pictures, which the Host's rate and scale control
+      // hears as a share of the time. decodeTotalMs leaves out the lossless tiles drawn over them, and since
+      // 1.1.98 the wait for the GPU belongs to that part: until 1.1.103, which had only decodeTotalMs to tell,
+      // the share of a picture with tiles reads far too low (20 % for a worker without a pause). Not in it:
+      // a tile packet's own work (losslessPacketMs), as with two monitors, and telling Flutter.
+      {V("decodeBusyMs"), V(decode_busy_ms_)},
       {V("textureNotifyTotalMs"), V(texture_notify_total_ms_)},
       {V("textureNotifyMaxMs"), V(texture_notify_max_ms_)},
       {V("textureNotifyCalls"), V(static_cast<int64_t>(texture_notify_calls_))},
@@ -583,17 +589,44 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
         }
         return S_OK;
       };
+      // New tiles wait for their picture (Options::tile_hold_ms): the next decoded one shows them, or a copy of the
+      // newest once `tiles_due` passes with nothing queued. More tiles do not move the first ones' time.
+      const auto hold = std::chrono::milliseconds(options_.tile_hold_ms < 0 ? 1000 / std::max<uint32_t>(1, options_.fps) : uint32_t(options_.tile_hold_ms));
+      bool tiles_held = false; std::chrono::steady_clock::time_point tiles_due{};
+      // After every packet. A hidden window's tiles appear when it is shown.
+      const auto keep_tiles = [&] {
+        if (hold.count() <= 0 || hidden_ || !lossless.republishPending()) { tiles_held = false; return; }
+        if (!tiles_held) { tiles_held = true; tiles_due = std::chrono::steady_clock::now() + hold; }
+      };
+      const auto show_tiles = [&]() -> HRESULT {
+        tiles_held = false;
+        if (hidden_ || !lossless.republishPending()) return S_OK;
+        if (const HRESULT settled = settle(true); FAILED(settled)) return settled;
+        const auto showing = std::chrono::steady_clock::now();
+        const bool shown = RepublishLossless(lossless, gpu_worker);
+        const double elapsed = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now() - showing).count();
+        std::lock_guard<std::mutex> lock(mutex_); lossless_republishes_ += shown ? 1 : 0; lossless_republish_ms_ += elapsed;
+        return S_OK;
+      };
       while (SUCCEEDED(hr) && running_) {
-        std::vector<uint8_t> packet; bool watch = false, video_next = false; std::chrono::steady_clock::time_point enqueued;
+        std::vector<uint8_t> packet; bool watch = false, video_next = false, alone = false; std::chrono::steady_clock::time_point enqueued;
         // (A finished conversion wakes this wait too: with a picture held back it is the GPU that is waited for.)
         { const PartScope part(&parts_, in_flight.empty() ? PartClock::waiting : PartClock::gpu);
-          std::unique_lock<std::mutex> lock(mutex_); wake_.wait(lock, [this] {
+          std::unique_lock<std::mutex> lock(mutex_);
+          const auto woken = [this] {
             const bool ready = !running_ || !queue_.empty() || signal_->remark || signal_->reveal || signal_->completed;
 #ifdef MULTITAP_ENGINE_WAIT_HOOK
             if (!ready && engine_wait_hook) engine_wait_hook();
 #endif
-            return ready; });
+            return ready; };
+          if (tiles_held) alone = !wake_.wait_until(lock, tiles_due, woken); else wake_.wait(lock, woken);
           if (!running_) break;
+          if (alone) {
+            // No picture came for the tiles that wait.
+            lock.unlock();
+            hr = show_tiles();
+            continue;
+          }
           if (signal_->completed) {
             // The GPU finished a picture held back: publish what is finished.
             signal_->completed = false; armed_ticket = 0; lock.unlock();
@@ -625,10 +658,15 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
           video_next = !queue_.empty() && !lossless::isTilePayload(queue_.front().bytes.data() + 12, queue_.front().bytes.size() - 12); }
         // ToTBSeamless lossless tiles (tiles-v1) arrive only after this client
         // opted in; they never reach the H.264 decoder. The host sends a tick's
-        // tile packet (pts T-1) right before its video (pts T): when that video
-        // is already queued, its decoded frame shows the new tiles instead of a
-        // republished intermediate picture.
-        if (lossless::isTilePayload(packet.data() + 12, packet.size() - 12)) { if (FAILED(hr = settle(true))) continue; AcceptLossless(lossless, packet, !video_next, gpu_worker); continue; }
+        // tile packet (pts T-1) right before its video (pts T): that video's
+        // decoded frame shows the new tiles instead of a republished
+        // intermediate picture, which the frame would replace some ms later.
+        if (lossless::isTilePayload(packet.data() + 12, packet.size() - 12)) {
+          if (FAILED(hr = settle(true))) continue;
+          AcceptLossless(lossless, packet, hold.count() <= 0 && !video_next, gpu_worker);
+          keep_tiles();
+          continue;
+        }
         uint64_t pts = 0; std::memcpy(&pts, packet.data() + 4, 8);
         publishing_key_ = (packet[1] & 1) != 0;
         if (watch) { watching.push_back({pts, enqueued}); while (watching.size() > kWatchingPackets) watching.pop_front(); }
@@ -654,16 +692,15 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
         if (SUCCEEDED(hr) && FAILED(compose_error)) hr = compose_error;
         publish_decoder_state();
         if (compose_ms > 0) { std::lock_guard<std::mutex> lock(mutex_); lossless_compose_ms_ += compose_ms; lossless_present_ = lossless.presentTiles(); lossless_poisoned_ = lossless.poisoned(); }
-        // Deferred tiles whose video packet produced no frame appear now (a
-        // hidden window's appear when it is shown).
-        if (SUCCEEDED(hr) && lossless.republishPending()) hr = settle(true);
-        if (SUCCEEDED(hr) && !hidden_ && lossless.republishPending() && RepublishLossless(lossless, gpu_worker)) { std::lock_guard<std::mutex> lock(mutex_); ++lossless_republishes_; }
+        // Tiles whose video packet produced no frame wait on until their time is up; without a hold they appear now.
+        if (SUCCEEDED(hr) && hold.count() <= 0) hr = show_tiles();
+        keep_tiles();
         // Decoder work includes MFT processing and NV12 -> RGBA conversion (or
         // the GPU conversion); publishing/Flutter notification can wait
         // independently and must not inflate the codec measurement. Neither
         // value measures presentation.
         const double decode_ms=std::max(0.0,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-decoding).count()-(texture_notify_ms+compose_ms-delivered_before));
-        { std::lock_guard<std::mutex> lock(mutex_); ++decode_calls_; rgba_buffer_reuses_+=reused?1:0; decode_total_ms_+=decode_ms; decode_max_ms_=std::max(decode_max_ms_,decode_ms); texture_notify_total_ms_+=texture_notify_ms; texture_notify_max_ms_=std::max(texture_notify_max_ms_,texture_notify_max_ms);texture_notify_calls_+=texture_notify_calls;
+        { std::lock_guard<std::mutex> lock(mutex_); ++decode_calls_; rgba_buffer_reuses_+=reused?1:0; decode_total_ms_+=decode_ms; decode_busy_ms_+=decode_ms+compose_ms; decode_max_ms_=std::max(decode_max_ms_,decode_ms); texture_notify_total_ms_+=texture_notify_ms; texture_notify_max_ms_=std::max(texture_notify_max_ms_,texture_notify_max_ms);texture_notify_calls_+=texture_notify_calls;
           gpu_wait_total_ms_+=gpu_wait_ms; gpu_pipelined_+=pipelined;
           // A call that published opened the next interval, so it counts there.
           ++since_.decodes; since_.decode_max_ms=std::max(since_.decode_max_ms,decode_ms); }

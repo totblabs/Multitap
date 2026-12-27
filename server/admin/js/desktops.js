@@ -260,6 +260,7 @@ function problemLines(ctx, desktop, status) {
       : status.cause === 'replaced' ? line(t('desktops.55'), t('desktops.vmReplaced', { vmid: desktop.pve_vmid }))
         : line(t('desktops.55'), t('desktops.57', { value: host?.lastSeenAt ? t('desktops.56', { relative: relative(host.lastSeenAt) }) : '' })));
   }
+  if (status.cause === 'still-on') lines.push(line(status.why, t('desktops.stillOn'), null, { class: 'dt-alert is-check', 'data-problem': 'still-on' }));
   if (status.key === 'check') lines.push(line(t('desktops.55'), [t('desktops.80'), messages[desktop.pve_power_error]].filter(Boolean).join(' '), null, { class: 'dt-alert is-check' }));
   const view = hostUpdateView(ctx, desktop);
   if (hostUpdateFailed(view)) {

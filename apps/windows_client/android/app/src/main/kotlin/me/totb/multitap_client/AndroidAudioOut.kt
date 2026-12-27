@@ -15,7 +15,9 @@ import java.util.concurrent.locks.LockSupport
  * written. Each look is AudioFeed.tick (AndroidAudioJitter.kt): the track's
  * level (frames written minus its play head) and its own underrun count go
  * to the buffer, what it gives is written without blocking, and what the
- * track did not take is written first at the next look.
+ * track did not take is written first at the next look. While nothing plays
+ * the thread is parked and does not wake the phone; the next push wakes it
+ * (AudioPace), so the first sound after silence waits for no look.
  *
  * Before API 31 (or when the start threshold does not take) the track's
  * buffer is the jitter target (audioBufferFollowsTarget). A track the
@@ -23,10 +25,9 @@ import java.util.concurrent.locks.LockSupport
  * made again within [RemakeLimiter]'s rate; a refused remake is asked for
  * again at a later look, so the sound comes back after a later route change.
  *
- * [onTrack] runs on the feeding thread when a track starts (its owner takes
- * audio focus), [onSound] when sound starts after priming (the stream's
- * start or the end of a silence) and once a second while it plays (its owner
- * asks again for a focus it does not hold, AndroidAudioFocus).
+ * [onTrack] runs on the feeding thread when a track starts, [onSound] on the
+ * worker when the VM is heard, at its first sound and once a second while it
+ * goes on (SoundNotice; its owner asks for audio focus, AndroidAudioFocus).
  *
  * A look that throws anything, a Java Error too, is counted ([threadErrors],
  * AudioLoopGuard) and its track given up, to be made again within the remake
@@ -66,6 +67,7 @@ internal class AndroidAudioOut(
 
     private var thread: Thread? = null
     @Volatile private var running = false
+    private val soundNotice = SoundNotice()
     // The feeding thread's own state.
     private var sink: AudioFeed.Sink? = null
     private val limiter = RemakeLimiter()
@@ -73,7 +75,7 @@ internal class AndroidAudioOut(
     private var forceFollow = false
     private val guard = AudioLoopGuard()
     private val keeper = AudioThreadKeeper()
-    private val soundNotice = SoundNotice()
+    private val pace = AudioPace(TICK_NANOS) { running }
 
     /** The decoder worker, at a stream's start: a track and its feeding thread. */
     fun open() {
@@ -85,6 +87,15 @@ internal class AndroidAudioOut(
         create()
         running = true; active = true
         thread = Thread({ loop() }, "Multitap audio").apply { start() }
+    }
+
+    /** The decoder worker: 48 kHz s16 stereo PCM ([bytes] at [offset]) with its Host PTS, for the feeding thread. */
+    fun push(ptsUs: Long, pcm: ByteArray, offset: Int, bytes: Int) {
+        val now = System.nanoTime()
+        if (!synchronized(playout) { playout.push(ptsUs, pcm, offset, bytes, now / 1000) }) return
+        pace.pushed(thread)
+        // Said now, a jitter target (40 ms or more) before it is played: audio focus has answered by then.
+        if (track != null && soundNotice.due(now, pcm, offset, bytes)) onSound()
     }
 
     /** The decoder worker: a feeding thread that ended while the stream still wants sound is started again. */
@@ -117,18 +128,14 @@ internal class AndroidAudioOut(
 
     private fun loop() {
         try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) } catch (_: Exception) {}
-        var next = System.nanoTime()
-        while (running) {
-            if (!guard.look(System.nanoTime(), ::tick)) {
+        pace.run {
+            val now = System.nanoTime()
+            if (!guard.look(now, ::tick)) {
                 // Anything a look threw (an Error too): counted, and the track made again within the remake rate.
                 error = -1; threadErrors = guard.errors
                 try { release() } catch (_: Throwable) { track = null; sink = null }
             }
-            next += TICK_NANOS
-            val now = System.nanoTime()
-            // Behind by more than a look (the thread was not run): no burst of looks to catch up.
-            if (next < now - TICK_NANOS) next = now
-            if (next > now) LockSupport.parkNanos(next - now)
+            if (track == null) limiter.waitNanos(now) else feed.restNanos(now)
         }
     }
 
@@ -145,7 +152,6 @@ internal class AndroidAudioOut(
             if (code == AudioTrack.ERROR_DEAD_OBJECT || code == AudioTrack.ERROR) release()
             return
         }
-        if (soundNotice.due(now, feed.soundStarted, feed.playing)) onSound()
         // A track that should be playing (AudioFeed.waitsToPlay) and whose head does not move is made again.
         if (startWatch.stuck(now, feed.head.toLong() and 0xffffffffL, feed.waitsToPlay) && limiter.allow(now)) {
             stuck++; forceFollow = true
@@ -178,8 +184,7 @@ internal class AndroidAudioOut(
                 val target = synchronized(playout) { playout.target }
                 val applied = try { made.setBufferSizeInFrames(if (follows) target else capacity) } catch (_: Exception) { -1 }
                 val buffer = (try { made.bufferSizeInFrames } catch (_: Exception) { applied }).let { if (it > 0) it else capacity }
-                val fast = try { made.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY } catch (_: Exception) { false }
-                feed.track(follows, buffer, capacity, if (follows) buffer else threshold.coerceAtLeast(0), fineReads = fast)
+                feed.track(follows, buffer, capacity, if (follows) buffer else threshold.coerceAtLeast(0))
                 startWatch.reset()
                 // Published before its volume is read: a focus change on the main thread meanwhile either
                 // came first (read here) or finds this track (setVolume), never neither.
@@ -209,10 +214,12 @@ internal class AndroidAudioOut(
         override fun write(buffer: ByteArray, offset: Int, bytes: Int): Int =
             track.write(buffer, offset, bytes, AudioTrack.WRITE_NON_BLOCKING)
         override fun bufferSize(frames: Int): Int = try { track.setBufferSizeInFrames(frames) } catch (_: Exception) { -1 }
+        override fun fineReads(): Boolean =
+            try { track.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY } catch (_: Exception) { false }
     }
 
     companion object {
-        /** How often the track is looked at: well inside a mixer period, so the next audio is in before it is read. */
+        /** How often a track that plays is looked at: well inside a mixer period, so the next audio is in before it is read. */
         const val TICK_NANOS = 5_000_000L
         /** 48 kHz stereo frames: the track's capacity, the jitter buffer's largest target. */
         const val CAPACITY_FRAMES = 48 * 200

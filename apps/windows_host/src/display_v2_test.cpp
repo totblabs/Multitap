@@ -494,6 +494,94 @@ int restoreFailureCases(){
   }
   return passed;
 }
+// What has come since the snapshot (displayV2Arrivals): somebody switches a monitor on while a stream runs. The PC here has one
+// monitor, the console of the other cases; no proof names it.
+int arrivalCases(){
+  int passed=0;
+  const auto pc=[](World& w,Memory& m){auto a=access(w,m,false);a.hidden=[](LUID){return true;};return a;};
+  const auto arrives=[](World& w,LONG x,LONG y=0){w.displays.push_back({extraAdapter,0,extraTarget,false,true,x,y,800,600,75,1,DISPLAYCONFIG_ROTATION_IDENTITY,800,600});};
+  const auto original=[](World& w,LONG x,LONG y,const char* reason){requireOriginal(w,true,reason);require(w.extra().x==x&&w.extra().y==y,reason);};
+  // It stays on beside the stream's output: the restore keeps it and brings the PC's own monitor back.
+  {World w;Memory m;DisplaySessionV2 session(pc(w,m));require(session.start("s",1600,900,false,deadline(w)).ok&&!w.console().active,"Fixture start failed");
+    arrives(w,1600);const auto restored=session.restore();
+    require(restored.outcome==DisplayV2Outcome::restored&&restored.arrived==1&&!m.bytes,"A monitor that came on during the stream made the restore refuse: the PC's own stays dark");
+    original(w,1024,0,"A monitor that came on during the stream is not on beside the PC's own after it");require(!w.remembered,"Windows was told to remember a layout this program made up");++passed;}
+  // The stream switches it off (a new window size): it comes back after the stream.
+  {World w;Memory m;DisplaySessionV2 session(pc(w,m));require(session.start("s",1600,900,false,deadline(w)).ok,"Fixture start failed");
+    arrives(w,1600);require(session.resize(1280,720,deadline(w)).ok&&!w.extra().active,"Fixture: the stream did not switch the new monitor off");
+    require(session.restore().ok()&&!m.bytes,"Restore failed");original(w,1024,0,"A monitor that the stream had switched off stayed dark after it");++passed;}
+  // Windows knows both and lays them out as the person had them, the new one left of the PC's own and the stream's output off; the
+  // stream puts its layout back (layout-keep-v1). Afterwards both are where the person had them.
+  {World w;Memory m;DisplaySessionV2 session(pc(w,m));require(session.start("s",1600,900,false,deadline(w)).ok,"Fixture start failed");
+    arrives(w,-800,100);w.owned().active=false;auto& c=w.console();c.active=true;c.x=c.y=0;c.width=c.dbWidth;c.height=c.dbHeight;
+    require(session.reapply(deadline(w))==LayoutKept::again&&!w.extra().active&&!w.console().active,"Fixture: the stream's layout was not put back");
+    require(session.restore().ok(),"Restore failed");original(w,-800,100,"The new monitor lost its place beside the PC's own");require(w.remembered==1,"Windows was not told to remember its own layout without the virtual output");++passed;}
+  // The only monitor was off when the stream began, so the snapshot has the virtual output alone.
+  {World w;Memory m;const auto monitor=w.console();std::erase_if(w.displays,[](const Display& d){return same(d.adapter,consoleAdapter);});w.owned().x=0;w.consoleReturns=false;
+    DisplaySessionV2 session(pc(w,m));require(session.start("s",1600,900,false,deadline(w)).ok,"Fixture start failed");
+    w.displays.push_back(monitor);w.console().x=1600;require(session.resize(1280,720,deadline(w)).ok&&!w.console().active,"Fixture: the stream did not switch the monitor off");
+    require(session.restore().ok()&&!m.bytes,"Restore failed");requireOriginal(w,false,"The PC's only monitor, switched on during the stream, stayed dark after it");++passed;}
+  // Its driver was updated during the stream: the monitor is back under another identity, the saved one is gone.
+  {World w;Memory m;DisplaySessionV2 session(pc(w,m));require(session.start("s",1600,900,false,deadline(w)).ok,"Fixture start failed");
+    w.restartConsoleAdapter(LUID{77,0});w.owned().active=false;auto& c=w.console();c.active=true;c.x=c.y=0;c.width=c.dbWidth;c.height=c.dbHeight;
+    require(session.reapply(deadline(w))==LayoutKept::again&&!w.console().active,"Fixture: the stream's layout was not put back");
+    const auto restored=session.restore();require(restored.ok()&&restored.arrived==1&&!m.bytes,"A monitor whose driver was updated during the stream made the restore refuse");
+    requireOriginal(w,false,"A monitor whose driver was updated during the stream stayed dark after it");++passed;}
+  // One that was connected but off before the stream is not a new one: off again, whether the stream switched it off or not.
+  for(const bool switchedOff:{true,false}){World w(true);Memory m;w.extra().active=false;DisplaySessionV2 session(pc(w,m));require(session.start("s",1600,900,false,deadline(w)).ok,"Fixture start failed");
+    auto& e=w.extra();e.active=true;e.x=1600;e.y=0;e.width=e.dbWidth;e.height=e.dbHeight;if(switchedOff)require(session.resize(1280,720,deadline(w)).ok&&!w.extra().active,"Fixture: the stream did not switch it off");
+    const auto restored=session.restore();require(restored.ok()&&!restored.arrived&&!m.bytes&&!w.extra().active,"A display that was off before the stream was on after it, or made the restore refuse");
+    requireOriginal(w,false,"The original did not come back beside a display that was off before the stream");++passed;}
+  // ... except when nothing else would be on: somebody may be looking at it.
+  {World w;Memory m;w.console().active=false;w.owned().x=0;DisplaySessionV2 session(access(w,m,false));require(session.start("s",1600,900,false,deadline(w)).ok,"Fixture start failed");
+    auto& c=w.console();c.active=true;c.x=1600;c.y=0;c.width=c.dbWidth;c.height=c.dbHeight;
+    require(session.restore().ok()&&!m.bytes,"Restore failed");requireOriginal(w,false,"The only display a person sees was switched off");++passed;}
+  // An earlier stream's original is still waiting (its restore failed), a monitor came on since, and the next stream starts on it.
+  {World w;Memory m;{DisplaySessionV2 first(pc(w,m));require(first.start("a",1600,900,false,deadline(w)).ok,"First start failed");w.reject=[](const NativeCcdData&,UINT32){return LONG(ERROR_GEN_FAILURE);};require(!first.restore().ok()&&m.bytes,"Fixture restore unexpectedly succeeded");}
+    w.reject=nullptr;arrives(w,1600);DisplaySessionV2 second(pc(w,m));require(second.start("b",1280,720,false,deadline(w)).ok&&!w.extra().active,"The next stream did not start on a waiting original");
+    require(second.restore().ok()&&!m.bytes,"The next stream's restore refused");original(w,1024,0,"A monitor that came on between two streams stayed dark after the next one");++passed;}
+  // The restore is another worker's, which has not seen the stream: what is on stays on, also with a state that has no list.
+  for(const bool list:{true,false}){World w;Memory m;{DisplaySessionV2 session(pc(w,m));require(session.start("s",1600,900,false,deadline(w)).ok,"Fixture start failed");}
+    if(!list){auto state=parseDisplayV2State(*m.bytes);require(state.off.has_value(),"The state does not list what was off");state.off.reset();m.bytes=displayV2StateBytes(state);}
+    arrives(w,1600);DisplaySessionV2 later(pc(w,m));require(later.restore().ok()&&!m.bytes,"The recovery refused a monitor that came on");original(w,1024,0,"The recovery did not keep a monitor that came on");++passed;}
+  // The stream ended locked, or Windows took no layout at its end: the state notes the new monitor for that other worker, beside
+  // the original, which stays as it was saved.
+  const auto notBoth=[](const NativeCcdData& plan,UINT32)->LONG{bool own=false,extra=false;for(const auto& p:plan.paths){own|=same(p.targetInfo.adapterId,consoleAdapter);extra|=same(p.targetInfo.adapterId,extraAdapter);}return own&&extra?LONG(ERROR_GEN_FAILURE):LONG(ERROR_SUCCESS);};
+  for(const bool locked:{true,false})for(const bool both:{true,false}){World w;Memory m;
+    {DisplaySessionV2 session(pc(w,m));require(session.start("s",1600,900,false,deadline(w)).ok,"Fixture start failed");const auto before=*m.bytes;arrives(w,1600);require(session.resize(1280,720,deadline(w)).ok&&!w.extra().active,"Fixture: the stream did not switch the new monitor off");
+      if(locked)w.eligible=false;else w.reject=[](const NativeCcdData&,UINT32){return LONG(ERROR_GEN_FAILURE);};
+      const auto applies=w.applies;require(!session.restore().ok()&&w.applies==applies&&m.bytes,"A locked or refused end changed Windows or dropped the state");
+      auto noted=parseDisplayV2State(*m.bytes);require(displayV2TargetActive(noted.came,extraAdapter,extraTarget),"The state does not note the monitor that came on before the end");
+      noted.came={};require(displayV2StateBytes(noted)==before,"The original itself was changed for the monitor that came on");}
+    w.eligible=true;w.reject=nullptr;if(!both)w.reject=notBoth;
+    DisplaySessionV2 later(pc(w,m));require(later.restore().ok()&&!m.bytes,"The recovery after a locked or refused end failed");
+    if(both)original(w,1024,0,"A monitor that came on before a locked or refused end stayed dark");
+    else{require(!w.extra().active,"Fixture: both monitors are on");requireOriginal(w,false,"A noted monitor that Windows cannot light beside the PC's own kept that one dark");}
+    ++passed;}
+  // Windows does not light both, by its answer or in fact: the PC's own monitor comes first.
+  for(const bool refused:{true,false}){World w;Memory m;DisplaySessionV2 session(pc(w,m));require(session.start("s",1600,900,false,deadline(w)).ok,"Fixture start failed");arrives(w,1600);
+    if(refused)w.reject=notBoth;else w.afterApply=[](World& v){v.extra().active=false;};
+    const auto restored=session.restore();require(restored.ok()&&!restored.arrived&&!restored.stage&&!m.bytes&&!w.extra().active,"A monitor that Windows cannot light beside the PC's own kept that one dark");requireOriginal(w,false,"The PC's own monitor did not come back first");++passed;}
+  // Two monitors of one card: the stream had given its own back, and Windows put the new one on the source the saved one had. In the
+  // restored layout each has its own source and a clone group of its own.
+  {const LUID card{7,0};const auto path=[&](UINT32 source,UINT32 target,bool on){DISPLAYCONFIG_PATH_INFO p{};p.flags=DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE|(on?DISPLAYCONFIG_PATH_ACTIVE:0);p.sourceInfo.adapterId=p.targetInfo.adapterId=card;p.sourceInfo.id=source;p.targetInfo.id=target;p.targetInfo.targetAvailable=TRUE;p.targetInfo.refreshRate={60,1};
+      p.sourceInfo.cloneGroupId=on?0:DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID;p.sourceInfo.sourceModeInfoIdx=on?0:DISPLAYCONFIG_PATH_SOURCE_MODE_IDX_INVALID;p.targetInfo.targetModeInfoIdx=DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID;p.targetInfo.desktopModeInfoIdx=DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID;return p;};
+    const auto one=[&](UINT32 target){NativeCcdData ccd;ccd.paths.push_back(path(0,target,true));DISPLAYCONFIG_MODE_INFO mode{};mode.infoType=DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;mode.adapterId=card;mode.sourceMode={1920,1080,DISPLAYCONFIG_PIXELFORMAT_32BPP,{0,0}};ccd.modes.push_back(mode);return ccd;};
+    NativeCcdData fresh;for(const UINT32 target:{9u,19u})for(const UINT32 source:{0u,1u,2u})fresh.paths.push_back(path(source,target,false));
+    const NativeDisplayTarget owned{"0",ownedAdapter,1,1920,1080};const DisplayV2State saved{"s",one(9),{owned},std::nullopt,std::vector<DisplayV2TargetId>{},{}};
+    const DisplayV2Seen seen{{{card.HighPart,card.LowPart,19},std::make_shared<const NativeCcdData>(one(19))}};
+    const auto came=displayV2Arrivals(saved,fresh,seen,{&owned,1});require(came.paths.size()==1,"A monitor of the same card did not join");
+    const auto plan=planDisplayV2Restore(displayV2WithArrivals(saved,came,fresh),fresh,{&owned,1});require(plan.paths.size()==2,"The restore left a monitor of the same card out");
+    const auto& a=plan.paths[0];const auto& b=plan.paths[1];
+    require(a.targetInfo.id==9&&b.targetInfo.id==19&&nativeSourceKey(a)!=nativeSourceKey(b)&&a.sourceInfo.cloneGroupId!=b.sourceInfo.cloneGroupId,"Two monitors of one card came back on one source");
+    require(!nativeCcdSource(plan,a).position.x&&nativeCcdSource(plan,b).position.x==1920&&nativeCcdSource(plan,b).position.y==0,"Two monitors of one card came back on top of each other");++passed;
+    // Both came during the stream and show the same picture ('복제'): one source, as Windows had them.
+    auto both=one(9);both.paths.push_back(path(0,19,true));const auto reading=std::make_shared<const NativeCcdData>(std::move(both));const DisplayV2State only{"s",{},{owned},std::nullopt,std::vector<DisplayV2TargetId>{},{}};
+    const DisplayV2Seen pair{{{card.HighPart,card.LowPart,9},reading},{{card.HighPart,card.LowPart,19},reading}};
+    const auto shown=displayV2Arrivals(only,fresh,pair,{&owned,1});
+    require(shown.paths.size()==2&&shown.modes.size()==1&&nativeSourceKey(shown.paths[0])==nativeSourceKey(shown.paths[1])&&shown.paths[0].sourceInfo.cloneGroupId==shown.paths[1].sourceInfo.cloneGroupId,"Two monitors that showed one picture came back with two");++passed;}
+  return passed;
+}
 int noLatchCases(){
   int passed=0;
   // SDK refusal: every attempt fails cleanly, nothing is left behind.
@@ -587,6 +675,13 @@ int codecCases(){
     bool rejected=false;try{(void)parseDisplayV2State(jsonObject(value));}catch(...){rejected=true;}require(rejected,"Malformed v2 state was accepted");++passed;
   }
   {bool rejected=false;try{(void)parseDisplayV2State(bytes+" ");}catch(...){rejected=true;}require(rejected,"Non-canonical v2 state was accepted");++passed;}
+  // What was connected but off is listed, and what came is noted; a state without either (an earlier Host's) stays readable.
+  {auto listed=state;listed.off=std::vector<DisplayV2TargetId>{{0,8,19},{0,8,20}};const auto text=displayV2StateBytes(listed);
+    require(parseDisplayV2State(text).off==listed.off&&displayV2StateBytes(parseDisplayV2State(text))==text&&!parseDisplayV2State(bytes).off,"The list of what was off did not round-trip, or an older state got one");
+    listed.off->clear();require(parseDisplayV2State(displayV2StateBytes(listed)).off==listed.off,"An empty list of what was off was lost");
+    listed.came=state.ccd;const auto noted=displayV2StateBytes(listed);require(displayV2StateBytes(parseDisplayV2State(noted))==noted&&parseDisplayV2State(noted).came.paths.size()==state.ccd.paths.size()&&parseDisplayV2State(bytes).came.paths.empty(),"What came did not round-trip, or an older state got it");
+    for(const char* wrong:{"\"off\":\"00\"","\"off\":1","\"off\":\"zz\"","\"came\":1","\"came\":{}","\"came\":{\"paths\":\"00\",\"modes\":\"\"}"}){bool rejected=false;try{(void)parseDisplayV2State(bytes.substr(0,bytes.size()-1)+','+wrong+'}');}catch(...){rejected=true;}require(rejected,"A malformed list of what was off, or of what came, was accepted");}
+    listed.off->resize(65);bool rejected=false;try{(void)displayV2StateBytes(listed);}catch(...){rejected=true;}require(rejected,"An endless list of what was off was written");++passed;}
   // An inactive path inside the saved topology is rejected.
   {auto bad=state;bad.ccd.paths[0].flags&=~DISPLAYCONFIG_PATH_ACTIVE;bool rejected=false;try{(void)displayV2StateBytes(bad);}catch(...){rejected=true;}require(rejected,"Inactive saved path was encoded");++passed;}
   return passed;
@@ -804,10 +899,22 @@ int planCases(){
     require(first.start("s",2560,1440,true,deadline(w)).ok,"Stale state fixture start failed");
     auto a=access(w,m);a.discardStale=[]{return true;};DisplaySessionV2 later(a);
     require(later.restore().outcome==DisplayV2Outcome::restored&&m.discards==0,"A resolvable state was not restored");++passed;}
-  // Unresolved with every adapter still present: it may resolve later, so it stays.
+  // The gone adapter's monitor is back under another identity, so the restore goes on without the adapter, but Windows does not take
+  // that layout: what is left to try names the gone one. Given up in the same way, or that state fails every minute for ever.
+  for(const bool giveUp:{true,false}){
+    World w;Memory m;const auto pc=[&]{auto a=access(w,m,false);a.hidden=[](LUID){return true;};return a;};
+    {DisplaySessionV2 first(pc());require(first.start("s",1600,900,false,deadline(w)).ok,"Stale state fixture start failed");}
+    const LUID renewed{77,0};w.restartConsoleAdapter(renewed);w.reject=[=](const NativeCcdData& plan,UINT32)->LONG{for(const auto& p:plan.paths)if(same(p.targetInfo.adapterId,renewed))return LONG(ERROR_GEN_FAILURE);return LONG(ERROR_SUCCESS);};
+    auto& c=w.console();c.active=true;c.x=1600;c.y=0;c.width=c.dbWidth;c.height=c.dbHeight;
+    auto a=pc();a.discardStale=[=]{return giveUp;};DisplaySessionV2 later(a);const auto result=later.restore();
+    if(giveUp)require(result.outcome==DisplayV2Outcome::nothing&&result.stale==1&&!result.stage&&!result.error&&!m.bytes&&m.discards==1,"A state whose adapter is gone was not given up when Windows took no layout with its monitor");
+    else require(result.outcome==DisplayV2Outcome::failed&&result.stale==1&&result.stage==displayV2Stage::foreign&&m.bytes&&m.discards==0,"A state was given up at its first failure");
+    ++passed;
+  }
+  // Unresolved with every adapter still present (the identified console is not listed): it may resolve later, so it stays.
   {World w(true);Memory m;DisplaySessionV2 first(access(w,m));
     require(first.start("s",2560,1440,true,deadline(w)).ok,"Stale state fixture start failed");
-    w.displays.push_back({extraAdapter,3,77,true,true,4000,0,800,600,60,1,DISPLAYCONFIG_ROTATION_IDENTITY,800,600});
+    w.console().target=77;
     auto a=access(w,m);a.discardStale=[]{return true;};DisplaySessionV2 later(a);const auto result=later.restore();
     require(result.outcome==DisplayV2Outcome::failed&&result.stale==0&&m.bytes&&m.discards==0,"A state with its adapters present was discarded");++passed;}
   return passed;
@@ -1338,15 +1445,233 @@ int retryCases(){
     // Windows moves the owned output after the CCD settled: the next round re-applies.
     int late=0;const auto moved=session.resize(1280,720,deadline(w),[&]{if(!late++){w.owned().x=1024;return false;}return w.owned().x==0;});
     require(moved.ok&&moved.confirmRetries==1&&w.owned().x==0,"A late re-layout after verification was not re-planned");
-    const auto never=session.resize(1920,1080,deadline(w),[]{return false;});
-    require(!never.ok&&never.stage==displayV2Stage::verify&&never.reason=="display_v2_capture_unavailable"&&never.confirmRetries==displayV2ConfirmRounds-1&&never.restore&&never.restore->ok()&&!m.bytes,"A capture proof that never comes did not fail cleanly");
+    // A proof that takes its whole wait each time fails after three rounds; one that is refused at once is planned again for as long.
+    const auto beganAt=w.clock;const auto never=session.resize(1920,1080,deadline(w),[&]{w.clock+=2500;return false;});
+    require(w.clock-beganAt>=displayV2ConfirmMs&&!never.ok&&never.stage==displayV2Stage::verify&&never.reason=="display_v2_capture_unavailable"&&never.confirmRetries==displayV2ConfirmRounds-1&&never.restore&&never.restore->ok()&&!m.bytes,"A capture proof that never comes did not fail cleanly");
     requireOriginal(w,false,"A failed confirmation did not restore");++passed;}
+  // layout-keep-v1: a proof refused at once (LayoutGone saw Windows lay the displays out again) does not use up the rounds.
+  {World w;Memory m;DisplaySessionV2 session(access(w,m));require(session.start("s",1920,1080,true,deadline(w)).ok,"Fixture start failed");
+    int calls=0;const auto busy=session.resize(1600,900,deadline(w),[&]{if(++calls<=6){w.owned().x=1024;return false;}return w.owned().x==0;});
+    require(busy.ok&&calls==7&&busy.confirmRetries==6&&busy.applies>=7,"Six re-layouts in a row within a second failed the change");
+    const auto beganAt=w.clock;const auto never=session.resize(1280,720,deadline(w),[]{return false;});
+    require(!never.ok&&w.clock-beganAt>=displayV2ConfirmMs&&w.clock-beganAt<displayV2ConfirmMs+1500&&never.confirmRetries>displayV2ConfirmRounds,"A proof that never comes did not end in its time");
+    requireOriginal(w,false,"A failed confirmation did not restore");++passed;}
+  // The time for those rounds begins after the first change: one display change of Windows can take 10 s, and a change like that
+  // was given up at its third look although Windows was still laying the displays out.
+  {World w;Memory m;DisplaySessionV2 session(access(w,m));require(session.start("s",1920,1080,true,deadline(w)).ok,"Fixture start failed");
+    int slow=0,calls=0;w.afterApply=[&](World& world){if(!slow++)world.clock+=10200;};
+    const auto late=session.resize(1600,900,deadline(w),[&]{w.clock+=300;if(calls++<5){w.owned().x=1024;return false;}return w.owned().x==0;});
+    require(late.ok&&calls==6&&late.confirmRetries==5,"A change of 10 s had no time left to be looked at again");w.afterApply=nullptr;requireStreaming(w,1600,900,true,"The slow change left a wrong layout");
+    require(session.restore().ok(),"Restore failed");++passed;}
   // Windows keeps re-laying the displays for a while after the previous
   // change (rapid changes): more re-plans than the old three succeed.
   {World w;Memory m;DisplaySessionV2 session(access(w,m));require(session.start("s",1920,1080,true,deadline(w)).ok,"Fixture start failed");
     int moves=0;w.afterApply=[&](World& world){if(moves++<3){world.owned().x=1024;world.owned().y=0;}};
     require(session.resize(1600,900,deadline(w)).ok&&moves>=4,"Four late re-layouts in a row failed the change");w.afterApply=nullptr;
     require(session.restore().ok(),"Restore failed");++passed;}
+  return passed;
+}
+// layout-keep-v1 (layout_keep.hpp): Windows laid its displays out again by itself while the stream runs. The layout of the last change is
+// put back by the same plan and proof, without an SDK call or a state file, and the session's end still restores the original.
+int layoutKeepCases(){
+  int passed=0;
+  // What GitHub's Windows Server 2022 did right after a second quick size: the stream's output off and the console on.
+  const auto away=[](World& w){auto& o=w.owned();o.active=false;if(w.hasSecond())w.second().active=false;auto& c=w.console();c.active=true;c.x=c.y=0;c.width=c.dbWidth;c.height=c.dbHeight;};
+  {World w;Memory m;DisplaySessionV2 session(access(w,m));
+    require(session.reapply(deadline(w))==LayoutKept::none&&!session.layoutStands(),"A layout was kept before there was a stream");
+    require(session.start("s",1920,1080,true,deadline(w)).ok&&session.resize(1600,900,deadline(w)).ok,"Fixture start failed");
+    const auto bytes=*m.bytes;const auto saves=m.saves,resizes=w.resizes,sizes=w.sizeCalls;auto applies=w.applies;
+    require(session.layoutStands()==true&&session.reapply(deadline(w))==LayoutKept::right&&w.applies==applies,"A layout that stands was applied again");
+    away(w);require(session.layoutStands()==false&&session.reapply(deadline(w))==LayoutKept::again,"A layout that Windows changed was not put back");
+    requireStreaming(w,1600,900,true,"The put-back left a wrong layout");
+    require(w.resizes==resizes&&w.sizeCalls==sizes&&m.saves==saves&&m.bytes&&*m.bytes==bytes&&session.active()&&session.layoutStands()==true,"A put-back made an SDK call, wrote the state or ended the session");
+    // Moved beside the console that came on.
+    away(w);w.owned().active=true;w.owned().x=1024;require(session.reapply(deadline(w))==LayoutKept::again,"An output beside the console was not put back");requireStreaming(w,1600,900,true,"The put-back left the console on");
+    // Windows lays them out twice more while the layout is put back.
+    int more=0;w.afterApply=[&](World& world){if(more++<2)away(world);};away(w);
+    require(session.reapply(deadline(w))==LayoutKept::again&&more==3,"Two more re-layouts failed the put-back");w.afterApply=nullptr;requireStreaming(w,1600,900,true,"The put-back stopped half-way");
+    // The desktop cannot be changed now: nothing is applied.
+    away(w);w.eligible=false;applies=w.applies;require(session.reapply(deadline(w))==LayoutKept::refused&&w.applies==applies,"A desktop that cannot be changed was changed");w.eligible=true;
+    // Windows refuses: failed, with the session as it was; it works again afterwards.
+    w.reject=[](const NativeCcdData&,UINT32)->LONG{return LONG(ERROR_GEN_FAILURE);};
+    require(session.reapply(w.clock+2500)==LayoutKept::failed&&session.active()&&m.bytes&&*m.bytes==bytes&&m.saves==saves,"A put-back that Windows refused ended the session or its record");
+    // The stream stops: the wait ends at once.
+    {const auto began=w.clock;int asked=0;require(session.reapply(w.clock+60000,[&]{return ++asked>2;})==LayoutKept::failed&&w.clock-began<1000,"A stopping stream kept putting its layout back");}
+    w.reject=nullptr;require(session.reapply(deadline(w))==LayoutKept::again,"A put-back after a refusal failed");requireStreaming(w,1600,900,true,"The put-back after a refusal left a wrong layout");
+    // The stream's end puts the PC back as it was before it, also when Windows had just changed the displays.
+    away(w);require(session.restore().ok()&&!m.bytes,"Restore failed");requireOriginal(w,false,"The original did not come back after a put-back");
+    require(session.reapply(deadline(w))==LayoutKept::none&&!session.layoutStands(),"A layout was kept after the stream");++passed;}
+  // Independent outputs: both in their places again.
+  {World w=dualWorld(true);Memory m;DisplaySessionV2 session(access(w,m));
+    require(session.startGroup("g",rightGroup,true,deadline(w)).ok,"Fixture group start failed");const auto sizes=w.sizeCalls,resizes=w.resizes,applies=w.applies;
+    require(session.layoutStands()==true&&session.reapply(deadline(w))==LayoutKept::right&&w.applies==applies,"Two outputs in their places were laid out again");
+    away(w);require(session.layoutStands()==false&&session.reapply(deadline(w))==LayoutKept::again&&w.sizeCalls==sizes&&w.resizes==resizes,"Two outputs were not put back");
+    requireGroup(w,{1600,900,0,0},{1280,720,1600,0},true,"The put-back left the two outputs in a wrong layout");
+    // Only the second one went off.
+    w.second().active=false;require(session.layoutStands()==false&&session.reapply(deadline(w))==LayoutKept::again,"One output of two was not put back");requireGroup(w,{1600,900,0,0},{1280,720,1600,0},true,"The put-back of one output moved the other");
+    require(session.restore().ok()&&!m.bytes,"Group restore failed");++passed;}
+  // A change of the count or of the size in between: the layout kept is the last one.
+  {World w;Memory m;DisplaySessionV2 session(access(w,m));require(session.start("s",1920,1080,true,deadline(w)).ok&&session.resize(1280,720,deadline(w)).ok,"Fixture start failed");
+    away(w);require(session.reapply(deadline(w))==LayoutKept::again,"The last size was not put back");requireStreaming(w,1280,720,true,"An older layout was put back");require(session.restore().ok(),"Restore failed");++passed;}
+  return passed;
+}
+// The same (arrivalCases) as the stream itself sees it, with layout-keep-v1 putting its layout back: monitors that are switched on or
+// plugged in while a stream runs stay dark, like every other display (access.hidden), and its end gives the PC all of them back. A is
+// the fixture's first display (nobody proves a Proxmox console here), B another one on the same graphics card; the virtual output is
+// off beside A at first.
+constexpr UINT32 monitorTarget=11;
+World pcWorld(bool extra=false){
+  World w(extra);w.consoleReturns=false;w.console().others={1};w.owned().active=false;if(extra)w.extra().x=1024;
+  Display b;b.adapter=consoleAdapter;b.source=1;b.target=monitorTarget;b.dbWidth=1920;b.dbHeight=1080;b.attached=false;b.others={0};w.displays.push_back(b);return w;
+}
+Display& monitorA(World& w){return w.console();}
+Display& monitorB(World& w){return *w.find(consoleAdapter,monitorTarget);}
+DisplayV2Access pcAccess(World& w,Memory& m){auto a=access(w,m,false);a.hidden=[](LUID){return true;};return a;}
+// Windows switches a display on at its own mode, and off.
+void shows(Display& d,LONG x,LONG y=0){d.attached=d.active=true;d.x=x;d.y=y;d.width=d.dbWidth;d.height=d.dbHeight;}
+void unplugs(Display& d){d.attached=d.active=false;}
+void requireOn(const Display& d,LONG x,LONG y,const char* reason,const std::source_location where=std::source_location::current()){require(d.active&&d.x==x&&d.y==y&&d.width==d.dbWidth&&d.height==d.dbHeight,reason,where);}
+void requireAlone(World& w,DWORD width,DWORD height,const char* reason,const std::source_location where=std::source_location::current()){
+  const auto& o=w.owned();require(o.active&&!o.x&&!o.y&&o.width==width&&o.height==height&&std::count_if(w.displays.begin(),w.displays.end(),[](const auto& d){return d.active;})==1,reason,where);
+}
+int arrivedDisplayCases(){
+  int passed=0;
+  const auto start=[](DisplaySessionV2& session,World& w){require(session.start("s",1920,1080,false,deadline(w)).ok&&session.resize(1600,900,deadline(w)).ok,"Fixture start failed");requireAlone(w,1600,900,"Fixture stream is not alone");};
+  // The PC's only monitor was off when the stream began, and somebody switches it on: Windows shows it instead of the output.
+  {World w=pcWorld();Memory m;unplugs(monitorA(w));w.owned().active=true;w.owned().x=0;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    const auto saves=m.saves;shows(monitorA(w),0);w.owned().active=false;
+    require(session.layoutStands()==false&&session.reapply(deadline(w))==LayoutKept::again,"A monitor that was switched on ended the stream's layout");
+    requireAlone(w,1600,900,"A monitor that was switched on during a stream stayed on");
+    require(session.reapply(deadline(w))==LayoutKept::right&&m.saves==saves,"A put-back wrote the state file");
+    const auto remembered=w.remembered;require(session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorA(w),0,0,"A monitor that was switched on during a stream stayed dark after it");
+    require(!w.owned().active&&w.ownedWidth==1920&&w.remembered==remembered+1,"The virtual output stayed on beside the monitor, or Windows was not told to remember it off");++passed;}
+  // A second monitor is plugged in beside the one that was on: both come back, where Windows had put them.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorA(w),0);shows(monitorB(w),1024);w.owned().active=false;
+    require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");requireAlone(w,1600,900,"The put-back left a monitor on");
+    const auto remembered=w.remembered;require(session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorA(w),0,0,"The monitor that was on before the stream lost its place");requireOn(monitorB(w),1024,0,"A monitor that was plugged in during a stream stayed dark after it");
+    require(!w.owned().active&&w.remembered==remembered+1&&!overlapping(w),"The virtual output stayed on, or the layout is not remembered");++passed;
+    // The next stream's original has both, and its end gives both back.
+    DisplaySessionV2 next(pcAccess(w,m));start(next,w);require(next.restore().ok(),"The next stream's end failed");
+    requireOn(monitorA(w),0,0,"The next stream lost a monitor");requireOn(monitorB(w),1024,0,"The next stream lost the new monitor");++passed;}
+  // With the output still on between them, as Windows extends onto everything: the gap it leaves is closed.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorA(w),0);w.owned().x=1024;shows(monitorB(w),2624);
+    require(session.reapply(deadline(w))==LayoutKept::again&&session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorA(w),0,0,"The monitor that was on before lost its place");requireOn(monitorB(w),1024,0,"The virtual output's gap stayed between the monitors");++passed;}
+  // It comes and the stream ends at once: nothing had put the layout back yet. Windows shows it beside the stream's output,
+  // with the first monitor still dark: that one is back in its place, the new one right of it, and Windows is not told to
+  // remember a layout it never had.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorB(w),1600);const auto remembered=w.remembered;
+    require(session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorA(w),0,0,"The monitor that was on before is not back");requireOn(monitorB(w),1024,0,"A monitor that came right before the end stayed dark or away from the other");
+    require(!w.owned().active&&w.remembered==remembered,"Windows was told to remember a layout this program made up");++passed;}
+  // It comes and goes again before the end: the original as it was.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorA(w),0);shows(monitorB(w),1024);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    unplugs(monitorB(w));const auto saves=m.saves;require(session.restore().ok()&&!m.bytes&&m.saves==saves,"A monitor that left again was written into the original");
+    requireOn(monitorA(w),0,0,"The original is not back");require(!monitorB(w).active&&!w.owned().active,"A monitor that left was asked for");++passed;}
+  // A notebook goes into its dock: the big monitor is the primary, the notebook's own beside it. Windows' places.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorB(w),0);shows(monitorA(w),-1024,200);w.owned().active=false;
+    require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");const auto remembered=w.remembered;
+    require(session.restore().ok()&&!m.bytes,"The stream's end failed");requireOn(monitorB(w),0,0,"The dock's monitor is not the primary");requireOn(monitorA(w),-1024,200,"The notebook's own display is not where Windows had put it");
+    require(w.remembered==remembered+1,"Windows' own layout is not remembered");++passed;}
+  // Out of the dock with its lid closed: the notebook's own display is gone at the end, the new one is on alone.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    unplugs(monitorA(w));shows(monitorB(w),0);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    require(session.restore().ok()&&!m.bytes,"The stream's end failed");requireOn(monitorB(w),0,0,"The only monitor left stayed dark");require(!monitorA(w).active&&!w.owned().active,"A display that is gone was asked for, or the virtual output stayed on");++passed;}
+  // Windows shows only the new one, on the other's source: the first is back as it was saved, the new one beside it on a free source.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    monitorA(w).take(1);monitorB(w).take(0);shows(monitorB(w),0);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    const auto remembered=w.remembered;require(session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorA(w),0,0,"The monitor that was on before is not back in its place");requireOn(monitorB(w),1024,0,"The new monitor is not beside it");
+    require(monitorA(w).source==0&&monitorB(w).source==1&&w.remembered==remembered,"The two monitors were asked for on one source, or a made-up layout is remembered");++passed;}
+  // A monitor the person had switched off in Windows stays off when Windows wakes it, also beside one that is new.
+  {World w=pcWorld(true);Memory m;monitorB(w).attached=true;unplugs(w.extra());DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorA(w),0);shows(monitorB(w),1024);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    {auto other=w;Memory n;n.bytes=m.bytes;DisplaySessionV2 later(pcAccess(other,n));require(later.restore().ok(),"The fixture's recovery failed");require(!monitorB(other).active,"Fixture: the saved original has the display that was off");}
+    shows(w.extra(),1600);require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    const auto remembered=w.remembered;require(session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorA(w),0,0,"The monitor that was on before is not back");requireOn(w.extra(),1024,0,"The new monitor is not beside it");require(!monitorB(w).active&&w.remembered==remembered,"A display that was off before the stream is on after it");++passed;}
+  // Windows shows all three, the one that was off before at the end: it goes off, and that layout is not Windows' own any more.
+  {World w=pcWorld(true);Memory m;monitorB(w).attached=true;unplugs(w.extra());DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorA(w),0);shows(w.extra(),1024);shows(monitorB(w),1824);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    const auto remembered=w.remembered;require(session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorA(w),0,0,"The monitor that was on before is not back");requireOn(w.extra(),1024,0,"The new monitor lost its place");require(!monitorB(w).active&&w.remembered==remembered,"A display that was off before the stream is on after it, or Windows was told to remember it off");++passed;}
+  // Two come at once, and Windows makes one of them the main display: all three come back like that.
+  {World w=pcWorld(true);Memory m;unplugs(w.extra());DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorB(w),0);shows(monitorA(w),-1024,200);shows(w.extra(),1920,-100);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    const auto remembered=w.remembered;require(session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorB(w),0,0,"The main display Windows had chosen is another one");requireOn(monitorA(w),-1024,200,"The PC's own monitor is not where Windows had put it");requireOn(w.extra(),1920,-100,"The third monitor is not where Windows had put it");require(w.remembered==remembered+1,"Windows' own layout is not remembered");++passed;}
+  // The stream's output was still the main display when the new one came, with the PC's own on: that one keeps its saved place.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorA(w),1600);shows(monitorB(w),2624);require(session.reapply(deadline(w))!=LayoutKept::failed,"The put-back failed");
+    const auto remembered=w.remembered;require(session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorA(w),0,0,"The monitor that was on before is not at its place");requireOn(monitorB(w),1024,0,"The new monitor is not beside it");require(!w.owned().active&&w.remembered==remembered+1,"The virtual output stayed on, or the layout is not remembered");++passed;}
+  // Two come one after the other; the stream had switched the first off again.
+  {World w=pcWorld(true);Memory m;unplugs(w.extra());DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorA(w),0);shows(monitorB(w),1024);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    shows(w.extra(),1600);require(session.reapply(deadline(w))==LayoutKept::again&&session.restore().ok()&&!m.bytes,"The stream's end failed");
+    requireOn(monitorA(w),0,0,"The first monitor is not back");require(monitorB(w).active&&w.extra().active&&!w.owned().active&&!overlapping(w),"One of two monitors that came stayed dark");++passed;}
+  // The desktop is locked when the stream ends: the state file says it, so the service's next attempt gives it back.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorA(w),0);shows(monitorB(w),1024);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    w.eligible=false;const auto applies=w.applies;const auto locked=session.restore();
+    require(locked.outcome==DisplayV2Outcome::failed&&locked.stage==displayV2Stage::ineligible&&m.bytes&&w.applies==applies,"A locked desktop was changed");
+    w.eligible=true;DisplaySessionV2 recovery(pcAccess(w,m));require(recovery.restore().ok()&&!m.bytes,"The recovery failed");
+    requireOn(monitorA(w),0,0,"The recovery lost the first monitor");requireOn(monitorB(w),1024,0,"The recovery does not know the monitor that came during the stream");++passed;}
+  // The same with a state file that could not be written: the session still knows it when it is asked again.
+  {World w=pcWorld();Memory m;DisplaySessionV2 session(pcAccess(w,m));start(session,w);
+    shows(monitorA(w),0);shows(monitorB(w),1024);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again,"The put-back failed");
+    w.eligible=false;m.failSave=true;require(!session.restore().ok()&&m.bytes,"A locked desktop was changed");
+    w.eligible=true;m.failSave=false;require(session.restore().ok()&&!m.bytes,"The second attempt failed");requireOn(monitorB(w),1024,0,"The second attempt had forgotten the new monitor");++passed;}
+  // Independent outputs: the same.
+  {World w=pcWorld();Memory m;require(w.setCount(2).has_value()&&!w.second().active,"Fixture count failed");DisplaySessionV2 session(pcAccess(w,m));
+    require(session.startGroup("g",rightGroup,false,deadline(w)).ok,"Fixture group start failed");
+    shows(monitorA(w),0);shows(monitorB(w),1024);w.owned().active=w.second().active=false;
+    require(session.reapply(deadline(w))==LayoutKept::again,"The put-back of two outputs failed");requireGroup(w,{1600,900,0,0},{1280,720,1600,0},true,"The put-back left the two outputs in a wrong layout");require(!monitorB(w).active,"The new monitor stayed on beside two outputs");
+    require(session.restore().ok()&&!m.bytes,"The stream's end failed");requireOn(monitorA(w),0,0,"The first monitor is not back after two outputs");requireOn(monitorB(w),1024,0,"The new monitor is not back after two outputs");require(!w.owned().active&&!w.second().active,"A virtual output stayed on");++passed;}
+  // Told to the service at once, one time each (leftLayout, service.hpp): a stream that ends locked may have no way to say it. The
+  // PC's only monitor was off when the stream began, so that its original has the virtual output alone.
+  {World w=pcWorld();Memory m;unplugs(monitorA(w));w.owned().active=true;w.owned().x=0;std::vector<uint32_t> told;auto a=pcAccess(w,m);a.arrived=[&](uint32_t displays){told.push_back(displays);};
+    DisplaySessionV2 session(std::move(a));start(session,w);require(told.empty(),"A stream's own start was told as a new display");
+    shows(monitorA(w),0);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again&&told==std::vector<uint32_t>{1},"The service is not told of a monitor that was switched on during a stream");
+    shows(monitorA(w),0);w.owned().active=false;require(session.reapply(deadline(w))==LayoutKept::again&&session.resize(1280,720,deadline(w)).ok&&told.size()==1,"One monitor was told twice");
+    shows(monitorB(w),1280);require(session.resize(1600,900,deadline(w)).ok&&told==std::vector<uint32_t>{1,2},"A second monitor, found by a change of the size, was not told");
+    require(session.restore().ok()&&!m.bytes,"The stream's end failed");++passed;}
+  // One that was on before the stream, and one that was connected and off, are no new ones, and the third is.
+  {World w=pcWorld(true);Memory m;monitorB(w).attached=true;unplugs(w.extra());std::vector<uint32_t> told;auto a=pcAccess(w,m);a.arrived=[&](uint32_t displays){told.push_back(displays);};
+    DisplaySessionV2 session(std::move(a));start(session,w);shows(monitorA(w),0);shows(monitorB(w),1024);w.owned().active=false;
+    require(session.reapply(deadline(w))==LayoutKept::again&&told.empty(),"A display that was on or connected before the stream was told as a new one");
+    shows(w.extra(),1600);require(session.reapply(deadline(w))==LayoutKept::again&&told==std::vector<uint32_t>{1},"A new monitor beside the known ones was not told");
+    require(session.restore().ok()&&!m.bytes,"The stream's end failed");++passed;}
+  // The next stream starts on an earlier one's waiting original, a monitor came on in between: told, except where that original has
+  // no list of the displays that were off, so that nobody can tell.
+  for(const bool list:{true,false}){World w=pcWorld();Memory m;{DisplaySessionV2 first(pcAccess(w,m));start(first,w);}
+    if(!list){auto state=parseDisplayV2State(*m.bytes);state.off.reset();m.bytes=displayV2StateBytes(state);}
+    shows(monitorB(w),1600);std::vector<uint32_t> told;auto a=pcAccess(w,m);a.arrived=[&](uint32_t displays){told.push_back(displays);};
+    DisplaySessionV2 second(std::move(a));require(second.start("t",1600,900,false,deadline(w)).ok,"The next stream did not start on a waiting original");
+    require(told==(list?std::vector<uint32_t>{1}:std::vector<uint32_t>{}),list?"A monitor that came on between two streams was not told":"A display was told as new without anything to compare it with");
+    require(second.restore().ok()&&!m.bytes,"The next stream's end failed");++passed;}
+  // An output of our own adapter that comes on is no monitor of the PC, and neither is a retired one.
+  {World w=pcWorld(true);Memory m;unplugs(w.extra());auto a=pcAccess(w,m);a.retired=[](LUID adapter){return same(adapter,extraAdapter);};unsigned told=0;a.arrived=[&](uint32_t){++told;};DisplaySessionV2 session(std::move(a));start(session,w);
+    require(w.setCount(2).has_value(),"Fixture count failed");shows(w.second(),1600);shows(w.extra(),3520);const auto saves=m.saves;(void)session.reapply(deadline(w));require(!told,"An output of this program was told as a monitor of the PC");
+    require(session.restore().ok()&&!m.bytes&&m.saves==saves,"An output of this program was taken for a monitor of the PC");requireOn(monitorA(w),0,0,"The original is not back");require(!w.second().active&&!w.extra().active&&!w.owned().active,"An output of this program stayed on");++passed;}
+  // The capture knows the output by its GDI name, which belongs to the source: the put-back gives it the source it had, and leaves
+  // it on another only when that one is in use.
+  {World w=pcWorld();Memory m;w.owned().others={1};DisplaySessionV2 session(pcAccess(w,m));require(session.start("s",1920,1080,false,deadline(w)).ok&&w.owned().source==0,"Fixture start failed");
+    w.owned().take(1);const auto applies=w.applies;require(session.reapply(deadline(w))==LayoutKept::again&&w.applies==applies+1&&w.owned().source==0,"The output came back under another name");requireAlone(w,1920,1080,"The put-back left a wrong layout");
+    require(session.reapply(deadline(w))==LayoutKept::right,"The output on its own source was put back again");require(session.restore().ok(),"The stream's end failed");++passed;}
+  {World w=pcWorld();Memory m;require(w.setCount(2).has_value(),"Fixture count failed");w.owned().others={1};w.second().others={0};DisplaySessionV2 session(pcAccess(w,m));
+    require(session.startGroup("g",std::vector<DisplayV2Output>{{"0",1920,1080,0,0},{"1",1920,1080,1920,0}},false,deadline(w)).ok&&w.owned().source==0&&w.second().source==1,"Fixture group start failed");
+    w.owned().take(1);w.second().take(0);require(session.reapply(deadline(w))==LayoutKept::again&&w.owned().source==0&&w.second().source==1,"Two outputs came back under each other's name");
+    requireGroup(w,{1920,1080,0,0},{1920,1080,1920,0},true,"The put-back left the two outputs in a wrong layout");require(session.restore().ok(),"The stream's end failed");++passed;}
+  {World w=pcWorld();Memory m;w.owned().others={1};DisplaySessionV2 session(pcAccess(w,m));require(session.start("s",1920,1080,false,deadline(w)).ok,"Fixture start failed");
+    w.owned().others.clear();w.owned().source=1;require(session.reapply(deadline(w))==LayoutKept::right,"A source that is not offered any more was waited for");++passed;}
   return passed;
 }
 // Last resort for independent outputs: a group the worker cannot apply is not
@@ -1532,6 +1857,7 @@ int main(int argc,char** argv){
     passed+=inactiveConsoleCases();
     passed+=crashRecoveryCases();
     passed+=restoreFailureCases();
+    passed+=arrivalCases();
     passed+=restoreVerificationCases();
     passed+=noLatchCases();
     passed+=codecCases();
@@ -1549,6 +1875,8 @@ int main(int argc,char** argv){
     passed+=trackPacketCases();
     passed+=interleaveCases();
     passed+=retryCases();
+    passed+=layoutKeepCases();
+    passed+=arrivedDisplayCases();
     passed+=groupFallbackCases();
     passed+=rapidChangeCases();
     passed+=configCases();

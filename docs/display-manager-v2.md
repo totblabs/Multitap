@@ -50,7 +50,9 @@ None of these leave the Host; the broker and client wire is described in
 
 Windows changes are made only while the worker runs in the unlocked
 interactive console session. In a locked or foreign session v2 changes
-nothing, not even the SDK size, and leaves the state file for later.
+nothing, not even the SDK size, and leaves the state file for later. Until then
+the service takes the owned outputs away, so that the machine's own displays
+show the lock screen ("Locked or signed out", below).
 
 ## Which Windows user
 
@@ -161,7 +163,12 @@ schema `multitap-display-v2`, version 1:
   target id, size);
 - `console`: the identified Proxmox console output, or `null`;
 - `paths`, `modes`: the exact active `DISPLAYCONFIG_PATH_INFO` and
-  `DISPLAYCONFIG_MODE_INFO` structures, hex encoded.
+  `DISPLAYCONFIG_MODE_INFO` structures, hex encoded;
+- `off`: the displays (adapter LUID, target id) that were connected but off at
+  that moment, at most 64. Missing in the Console's restore point and in files
+  written by older Hosts;
+- `came`: `paths` and `modes` of the displays that a restore which did not
+  succeed knew to have come during the stream (below). Missing otherwise.
 
 Writes go to a temporary file and replace the old one atomically. A file that
 cannot be parsed, or that does not re-encode to the same bytes, is moved aside
@@ -205,8 +212,10 @@ never left without a usable display.
    at the origin, the identified console is inactive and nothing overlaps the
    owned output. Windows may still apply a layout of its own after a monitor
    arrival, so v2 re-plans from a fresh query up to five times.
-6. Capture must then bind exactly that output (bounded 2.5 s). A failed binding
-   re-runs the change from fresh state, up to three rounds.
+6. Capture must then bind exactly that output (bounded 2.5 s; two readings that
+   show Windows' layout changed again end that wait sooner). A failed binding
+   re-runs the change from fresh state: at least three rounds, and more until
+   7.5 s have passed since the first change was made.
 
 Any failure restores the saved state.
 
@@ -246,6 +255,35 @@ stream's previous group back in place and report
 `stream.tracks.resize.restored`; the session then continues at the previous
 sizes.
 
+## While the stream runs (layout-keep-v1)
+
+Windows can lay its displays out again by itself: a moment after a change was
+confirmed, or when a monitor is switched on, off or plugged in. The stream's
+output is off then, or it lies beside a display that came on. Code:
+`layout_keep.hpp`, `ownedOutputsPlace` in `capture_follow.hpp`,
+`DisplaySessionV2::reapply`.
+
+The capture thread checks the monitors every 100 ms. What it finds decides:
+
+| The stream's outputs | What happens |
+|---|---|
+| in their place, alone | nothing (an application's own display mode is followed as before) |
+| one is off, none is the primary, or another display lies over one | the layout the last change had verified is put back by the same plan and proof, each output on the display source it had, and the capture is made again |
+| in their place, with another display on beside them | that display is switched off again, without a new capture |
+
+A put-back makes no SDK call and writes no state file. A failure ends nothing
+by itself: the capture waits 8 s for its outputs as it did before. Three failed
+put-backs in a row, or twenty in a minute, and it waits without asking again.
+Of the time Windows takes, up to 4 s are added to those 8 s, so that the wait
+ends before the service's own limit of 15 s without video. A display beside the
+outputs takes nothing from the picture: it is asked off once, for 1 s, and when it
+stays on or comes back three times in ten minutes it is left on for ten minutes.
+Under a UAC prompt the desktop cannot be changed; the layout is put back once
+the desktop returned.
+
+A display that comes on during a stream goes off with the others here, and is given
+back when the stream ends ("A display that comes during a stream" below).
+
 ## Output count 1 ↔ 2
 
 `host.display.configure` changes how many owned outputs exist, outside a
@@ -259,8 +297,8 @@ stream. It is a persistent user choice, not a temporary stream layout:
    `countAtRest`: the plan is the configuration before the change with the
    owned outputs off, applied with `SDC_SAVE_TO_DATABASE` (without it if
    refused); settled means every owned target present and off and every other
-   display at its previous mode and place; capture is not involved. Steps 3
-   and 4 below are for owned outputs that were on.
+   display at its previous mode and place. Steps 3 and 4 below are for owned
+   outputs that were on; the last look of step 4 is for both.
 3. Plan: output `0` at the origin, output `1` directly to its right. Every
    display that was active before the change, the console included, is
    supplied again with its previous modes and placed to the right of the owned
@@ -271,7 +309,10 @@ stream. It is a persistent user choice, not a temporary stream layout:
    owned target is still active, and every other display has its previous
    active state, mode size, refresh rate, rotation and pixel format. Up to
    three re-plans. Then capture must list exactly the owned outputs with
-   output `0` primary.
+   output `0` primary (at rest: list none of them).
+   When that look fails, Windows may have laid its displays out once more
+   after they had settled: the change is settled and looked at again, three
+   looks in all, before it counts as failed.
 5. On success the snapshot this operation created is deleted: the new layout
    is Windows' current configuration and the baseline of the next stream
    (its stop leaves owned outputs beside another display off: step 2 of "Stop,
@@ -324,6 +365,38 @@ background recovery. With no state file there is nothing to do.
    topology-only `SDC_TOPOLOGY_SUPPLIED` request) and delete the state file.
 5. Otherwise keep the state file for the background recovery.
 
+**A display that comes during a stream.** Somebody switches a monitor on or
+plugs it in while a stream runs, or the driver of the machine's card is
+updated, which gives every monitor on it a new identity. The state file cannot
+name such a display, and the stream switches it off at its next change like
+every other one. Each start, resize and put-back therefore notes the displays
+it finds on (`DisplaySessionV2::see`), and the restore adds what has come and is
+still connected to the saved configuration (`displayV2Arrivals`): at the place
+Windows gave it beside a saved display, or, where that does not fit, to the
+right of the others.
+
+- When Windows itself had shown just these displays together, in their saved sizes,
+  they come back in its arrangement, about its main display (a notebook in its
+  dock: the monitor there), and Windows remembers it. A layout with a place
+  chosen here is applied without `SDC_SAVE_TO_DATABASE`: it would take the place
+  of one the person has arranged.
+- If Windows does not bring them all back together, the saved configuration is
+  restored alone, and is not remembered either: what came is off in it.
+- A display that the state lists as `off` is not new: it goes off again, except
+  when no other display would be on.
+- A restore that does not succeed (a stream that ended locked) notes what came
+  in the state file (`came`), beside the saved configuration, which stays as it
+  is: the next attempt's worker has not seen the stream. A worker that is not an
+  administrator's cannot write the file while the session is locked. The service
+  knows of the display all the same (stage 263), and at a lock Windows shows it
+  again by itself ("Locked or signed out", below). A worker that dies leaves no
+  notes: a monitor that is off by then stays off until the next lock.
+- The worker tells the service of each such display once, when a change of the
+  stream finds it on (hostAction 200, stage 263).
+- A saved display whose adapter is gone does not hold the restore back when
+  another display has come: its monitor is that other one under a new identity.
+  An identified console still does.
+
 A stream's stop counts as clean once its worker has exited. A state file left
 by a failed restore belongs to the background recovery and does not hold back
 the broker's cleanup or the next stream.
@@ -337,15 +410,44 @@ restored at the next sign-in of anyone. Attempts back off from 5 s, doubling to 
 backoff. A stream start that finds a recovery running is refused for that
 moment with `host_maintenance`.
 
+**Locked or signed out.** A stream that ends because Windows was locked, or
+because its user signed out, leaves its layout in force: the owned outputs
+alone. A PC's own monitor would be dark at the lock screen, where the person has
+to sign in. While there is another display to show it and nobody is at an
+unlocked console session, the service therefore stops its SDK controller as it
+does for a console without an administrator (the console park in
+[console-display-mode.md](console-display-mode.md)): the owned outputs leave and
+Windows falls back to the machine's own displays. When somebody unlocks or signs
+in, the outputs come back first, and the background recovery restores the state
+after them.
+
+- Another display is one that the state file names as on, or one that came during
+  the stream: noted in the file (`came`), or told by the stream's worker. A PC
+  whose only monitor was off when the stream began has no other sign of it.
+
+- Only a layout that a stream of this service run left. After a start of the
+  service or of Windows, the displays that are on are the ones Windows chose
+  without the owned outputs.
+- A state that names an identified Proxmox console is left as it is: nobody sits
+  in front of it, and opening the Console takes the outputs away by itself.
+- Outputs that are busy are asked for again every second. Outputs that could not
+  be let go of in order recover by themselves, and nothing more is tried before
+  somebody unlocks or signs in.
+- Record: hostAction 215, stage 3 taken away or not (`cause` 1 nobody signed in,
+  2 locked; `error` 1 the SDK owner refused, or failed with `changed`), stage 4
+  called back.
+
 **Restarts.** Adapter LUIDs are valid for one boot. Before restoring, v2 checks
-that every adapter and console target the state names still exists, that no
-saved target is now an owned output, and that no unrecorded display is active.
-Anything unresolved is not restored, so a stale state can never turn into a
-configuration that switches off the display Windows uses now. A state whose
-named adapters are all gone was saved before a Windows restart; it is never
-restored, and the next start replaces it. A state where only some adapters are
-gone is retried; after six unsuccessful attempts the worker is told to discard
-it.
+that every adapter and console target the state names still exists and that no
+saved target is now an owned output. Displays that are on and that the state
+does not name have come since (above) and stay on. Anything unresolved is not
+restored, so a stale state can never turn into a configuration that switches off
+the display Windows uses now. A state whose named adapters are all gone was
+saved before a Windows restart: the next start replaces it, and the background
+recovery leaves the displays that are on as they are and deletes it. A state
+with a gone adapter is retried instead when nothing has come in its place, or
+when it names an identified console; after six unsuccessful attempts the worker
+is told to discard it.
 A display that was listed, off, when the restore began and that Windows
 switches on in reaction to the restore's own SDK size change is switched off
 again when a recorded display stays on beside it; without one (the console not
@@ -421,7 +523,8 @@ monitor or a VM's own display (console, vGPU head).
 
 It never saves a stream's layout to Windows' display database: `SDC_SAVE_TO_DATABASE`
 is used only by a restore that leaves owned outputs off beside another
-display (step 2 of "Stop, failure and recovery"). It never uses the
+display (step 2 of "Stop, failure and recovery"), and not when v2 itself chose a
+place for a display that came during the stream. It never uses the
 `SDC_TOPOLOGY_EXTEND`, `CLONE`, `INTERNAL` or `EXTERNAL` shortcuts, changes drivers, restarts Windows or
 changes security settings. Capture selects only owned outputs; when none is
 ready the stream fails instead of falling back to the console or another
@@ -436,10 +539,38 @@ v2 reports fixed numbers only, as `hostAction` events in the Host diagnostics
 |---|---|
 | 210 | stream start (`changed` = console switched off); the stream's preparation record (200) carries stage 100 + v2 stage |
 | 202 | resize; stage 100 + v2 stage on failure, 400 = console switched off again, 410/411/412 = queued packets, SDK retries, capture re-plans, 420 = group restored in place, 430 = refused before anything stopped (resize-accept-v1; `error` 1 = desktop not available, such as a UAC prompt, 4 = display mode) |
-| 212 | output count change |
-| 214 | restore or background recovery (`changed` = console-only fallback; `stale` = saved adapters missing) |
+| 200, stage 260 | the stream's layout put back (layout-keep-v1). `error` = result (1 already right, 2 put back, 3 the desktop cannot be changed now, 4 failed) + 16 × where (1 at a start, 2 running, 3 after a UAC prompt; + 8 when only a display beside the outputs was to go off) + 256 × times asked + 65,536 × milliseconds until the outputs were in place |
+| 200, stage 261 | the capture found its graphics device gone and goes on with a new one (a driver reset or update; `error` = Windows' reason, [x264-encoder.md](x264-encoder.md)) |
+| 200, stage 262 | a call of Windows the session worker waits for (display-watch-v1, below) |
+| 200, stage 263 | a display that the stream's original does not name was found on (`error` = how many so far): somebody switched a monitor on during the stream |
+| 212 | output count change; an extra row with stage 412 when the last look had to be repeated (`error` = how often) |
+| 214 | restore or background recovery (`changed` = console-only fallback; `stale` = saved adapters missing; `items` = displays that came during the stream and are on again). Stage 0 = no answer; `cause` 1 = the helper process never opened its pipe, 2 = it did and gave none |
+| 215 | stages 3 and 4: owned outputs taken away at a locked or signed-out console, and called back; stages 1 and 2: the console park |
 | 216 | v1 files archived |
 | 218 | display manager selected (`changed` = v2) |
+
+**A call that does not come back (display-watch-v1).** A display function of
+Windows can stand still, and with it everything behind it: the worker, then
+every new process, then a restart. The worker marks each call it makes at a
+stream's start, while it runs and at its end (`display_call_watch.hpp`,
+`display_call_marks.hpp`). A call that takes 3 s is recorded while it still
+stands, by a thread that only waits and writes to the worker's pipe, and once
+more when it comes back. `error` = call + 32 × phase (0 start, 1 running,
+2 end) + 128 when it came back + 256 × milliseconds. A record without the second
+one means that Windows had not answered by the time the worker was given up.
+
+| Call | What the worker waits for |
+|---|---|
+| 1, 2, 3 | the capture's end, the clipboard's end, the speakers' sound |
+| 4, 5, 6 | the Windows scale: its thread, reading, changing |
+| 7 | the outputs in the service's lease |
+| 8 | whether this desktop may be changed now |
+| 9, 10, 11 | `QueryDisplayConfig`, `SetDisplayConfig` asking only, `SetDisplayConfig` changing |
+| 12 | an output's size, by the service and the display driver |
+| 13 | the state file |
+| 14 | the outputs as Windows shows them to programs |
+
+A worker without a stream (background recovery, a count change) writes none.
 
 v2 stages: 1 not eligible, 2 display query, 3 state file, 4 SDK size or count,
 5 owned target missing, 6 apply, 7 verify, 8 another display changed, 9

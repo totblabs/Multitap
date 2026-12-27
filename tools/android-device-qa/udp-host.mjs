@@ -12,7 +12,7 @@ const micros = () => process.hrtime.bigint() / 1000n;
 export class UdpHost {
   // events: key() a key frame is wanted, ready() media can go.
   constructor(sessionId, send, events) {
-    Object.assign(this, { sessionId, send, events, socket: null, sealer: null, sequence: 0n, message: 0, kept: new Map(), stats: { bound: false, probes: 0, keyed: false, messages: 0, datagrams: 0, nacks: 0, repairs: 0, keyframes: 0, feedbacks: 0, refused: 0 } });
+    Object.assign(this, { sessionId, send, events, socket: null, sealer: null, sequence: 0n, message: 0, sound: 0, kept: new Map(), stats: { bound: false, probes: 0, keyed: false, messages: 0, datagrams: 0, nacks: 0, repairs: 0, keyframes: 0, feedbacks: 0, refused: 0 } });
   }
   grant({ relays, id, ticket }) {
     this.close();
@@ -61,16 +61,17 @@ export class UdpHost {
       }
     }
   }
-  // One whole media message (the WebSocket's own bytes).
+  // One whole media message (the WebSocket's own bytes). Sound is a class of its own with its own numbers, and what is lost of it is
+  // never asked for: the app takes no sound that comes as a picture.
   media(bytes) {
-    const id = ++this.message, count = Math.ceil(bytes.length / FRAGMENT), parts = [];
+    const sound = bytes[0] === 2, id = sound ? ++this.sound : ++this.message, count = Math.ceil(bytes.length / FRAGMENT), parts = [];
     for (let n = 0; n < count; n++) {
-      const head = Buffer.alloc(10); head[0] = 1; head.writeUInt32BE(id, 2); head.writeUInt16BE(n, 6); head.writeUInt16BE(count, 8);
+      const head = Buffer.alloc(10); head[0] = 1; head[1] = sound ? 1 : 0; head.writeUInt32BE(id, 2); head.writeUInt16BE(n, 6); head.writeUInt16BE(count, 8);
       parts.push(Buffer.concat([head, bytes.subarray(n * FRAGMENT, (n + 1) * FRAGMENT)]));
     }
-    this.kept.set(id, parts); this.kept.delete(id - KEPT); this.stats.messages++;
+    if (!sound) { this.kept.set(id, parts); this.kept.delete(id - KEPT); } this.stats.messages++;
     for (const part of parts) this.seal(part);
-    setTimeout(() => { if (this.sealer && this.message === id) this.tail(); }, 5);
+    if (!sound) setTimeout(() => { if (this.sealer && this.message === id) this.tail(); }, 5);
   }
   tail() {
     const p = Buffer.alloc(26); p[0] = 5; p.writeUInt32BE(this.message, 2); p.writeBigUInt64BE(micros(), 6); this.challenge.copy(p, 14); p.writeUInt32BE(5000, 22); this.seal(p);

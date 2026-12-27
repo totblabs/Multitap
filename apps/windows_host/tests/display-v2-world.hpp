@@ -11,7 +11,14 @@ inline bool same(LUID a,LUID b){return a.LowPart==b.LowPart&&a.HighPart==b.HighP
 inline const LUID consoleAdapter{7,0},ownedAdapter{44,0},extraAdapter{8,0};
 inline constexpr UINT32 consoleTarget=9,extraTarget=19;
 
-struct Display {LUID adapter{};UINT32 source=0,target=0;bool virtualMode=true,active=false;LONG x=0,y=0;DWORD width=0,height=0;UINT32 refreshN=60,refreshD=1;DISPLAYCONFIG_ROTATION rotation=DISPLAYCONFIG_ROTATION_IDENTITY;DWORD dbWidth=0,dbHeight=0;DISPLAYCONFIG_PIXELFORMAT format=DISPLAYCONFIG_PIXELFORMAT_32BPP;};
+struct Display {LUID adapter{};UINT32 source=0,target=0;bool virtualMode=true,active=false;LONG x=0,y=0;DWORD width=0,height=0;UINT32 refreshN=60,refreshD=1;DISPLAYCONFIG_ROTATION rotation=DISPLAYCONFIG_ROTATION_IDENTITY;DWORD dbWidth=0,dbHeight=0;DISPLAYCONFIG_PIXELFORMAT format=DISPLAYCONFIG_PIXELFORMAT_32BPP;
+  // Plugged in and switched on. Windows lists a target it cannot reach as not available.
+  bool attached=true;
+  // The other sources of its adapter that Windows offers for it (one inactive path each).
+  std::vector<UINT32> others{};
+  bool has(UINT32 id)const{return id==source||std::find(others.begin(),others.end(),id)!=others.end();}
+  void take(UINT32 id){for(auto& other:others)if(other==id)other=std::exchange(source,id);}
+};
 struct World {
   std::vector<Display> displays;
   // SDK output "0" (source 0) and output "1" (source 1; target 0 = absent).
@@ -54,7 +61,7 @@ struct World {
     for(const auto& d:displays){
       if(hiddenTarget&&clock<hiddenUntil&&same(d.adapter,ownedAdapter)&&d.target==hiddenTarget)continue;
       DISPLAYCONFIG_PATH_INFO p{};p.flags=(d.active?DISPLAYCONFIG_PATH_ACTIVE:0)|(d.virtualMode?DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE:0);
-      p.sourceInfo.adapterId=p.targetInfo.adapterId=d.adapter;p.sourceInfo.id=d.source;p.targetInfo.id=d.target;p.targetInfo.targetAvailable=TRUE;p.targetInfo.rotation=d.rotation;p.targetInfo.scaling=DISPLAYCONFIG_SCALING_IDENTITY;p.targetInfo.refreshRate={d.refreshN,d.refreshD};p.targetInfo.scanLineOrdering=DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+      p.sourceInfo.adapterId=p.targetInfo.adapterId=d.adapter;p.sourceInfo.id=d.source;p.targetInfo.id=d.target;p.targetInfo.targetAvailable=d.attached;p.targetInfo.rotation=d.rotation;p.targetInfo.scaling=DISPLAYCONFIG_SCALING_IDENTITY;p.targetInfo.refreshRate={d.refreshN,d.refreshD};p.targetInfo.scanLineOrdering=DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
       UINT32 source=0,target=0;
       if(d.active){
         DISPLAYCONFIG_MODE_INFO s{};s.infoType=DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;s.adapterId=d.adapter;s.id=d.source;s.sourceMode={d.width,d.height,d.format,{d.x,d.y}};source=UINT32(ccd.modes.size());ccd.modes.push_back(s);
@@ -63,6 +70,10 @@ struct World {
       if(d.virtualMode){p.sourceInfo.cloneGroupId=DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID;p.sourceInfo.sourceModeInfoIdx=d.active?source:DISPLAYCONFIG_PATH_SOURCE_MODE_IDX_INVALID;p.targetInfo.targetModeInfoIdx=d.active?target:DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID;p.targetInfo.desktopModeInfoIdx=DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID;}
       else{p.sourceInfo.modeInfoIdx=d.active?source:DISPLAYCONFIG_PATH_MODE_IDX_INVALID;p.targetInfo.modeInfoIdx=d.active?target:DISPLAYCONFIG_PATH_MODE_IDX_INVALID;}
       ccd.paths.push_back(p);
+      p.flags&=~UINT32(DISPLAYCONFIG_PATH_ACTIVE);
+      if(d.virtualMode){p.sourceInfo.sourceModeInfoIdx=DISPLAYCONFIG_PATH_SOURCE_MODE_IDX_INVALID;p.targetInfo.targetModeInfoIdx=DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID;}
+      else p.sourceInfo.modeInfoIdx=p.targetInfo.modeInfoIdx=DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+      for(const auto other:d.others){p.sourceInfo.id=other;ccd.paths.push_back(p);}
     }
     return ccd;
   }
@@ -80,12 +91,12 @@ struct World {
     const bool topology=(options&SDC_TOPOLOGY_SUPPLIED)!=0;
     if(topology)worldRequire(plan.modes.empty()&&!(options&SDC_USE_SUPPLIED_DISPLAY_CONFIG),"Topology-only apply carried modes");
     else worldRequire((options&SDC_USE_SUPPLIED_DISPLAY_CONFIG)!=0,"Unsupported display apply");
-    struct Wanted {Display* display;LONG x=0,y=0;DWORD w=0,h=0;UINT32 rn=60,rd=1;DISPLAYCONFIG_ROTATION rotation=DISPLAYCONFIG_ROTATION_IDENTITY;DISPLAYCONFIG_PIXELFORMAT format=DISPLAYCONFIG_PIXELFORMAT_32BPP;};std::vector<Wanted> wanted;
+    struct Wanted {Display* display;UINT32 source=0;LONG x=0,y=0;DWORD w=0,h=0;UINT32 rn=60,rd=1;DISPLAYCONFIG_ROTATION rotation=DISPLAYCONFIG_ROTATION_IDENTITY;DISPLAYCONFIG_PIXELFORMAT format=DISPLAYCONFIG_PIXELFORMAT_32BPP;};std::vector<Wanted> wanted;
     for(const auto& p:plan.paths){
       if(!(p.flags&DISPLAYCONFIG_PATH_ACTIVE))continue;
-      auto* d=find(p.targetInfo.adapterId,p.targetInfo.id);if(!d)return LONG(ERROR_GEN_FAILURE);
-      if(!same(p.sourceInfo.adapterId,d->adapter)||p.sourceInfo.id!=d->source)return LONG(ERROR_INVALID_PARAMETER);
-      Wanted w{d,0,0,d->dbWidth,d->dbHeight,d->refreshN,d->refreshD,d->rotation,d->format};
+      auto* d=find(p.targetInfo.adapterId,p.targetInfo.id);if(!d||!d->attached)return LONG(ERROR_GEN_FAILURE);
+      if(!same(p.sourceInfo.adapterId,d->adapter)||!d->has(p.sourceInfo.id))return LONG(ERROR_INVALID_PARAMETER);
+      Wanted w{d,p.sourceInfo.id,0,0,d->dbWidth,d->dbHeight,d->refreshN,d->refreshD,d->rotation,d->format};
       if(!topology){
         const auto& s=nativeCcdSource(plan,p);w.x=s.position.x;w.y=s.position.y;w.w=s.width;w.h=s.height;w.rotation=p.targetInfo.rotation;w.format=s.pixelFormat;
         const UINT32 invalid=(p.flags&DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE)?DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID:DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
@@ -95,6 +106,8 @@ struct World {
       wanted.push_back(w);
     }
     if(wanted.empty())return LONG(ERROR_INVALID_PARAMETER);
+    // One source is one desktop picture: two displays on it are a clone, which nothing here asks for.
+    for(size_t i=0;i<wanted.size();++i)for(size_t j=0;j<i;++j)if(same(wanted[i].display->adapter,wanted[j].display->adapter)&&wanted[i].source==wanted[j].source)return LONG(ERROR_INVALID_PARAMETER);
     // An owned output exposes only its SDK size.
     for(auto& w:wanted)if(same(w.display->adapter,ownedAdapter)){const auto [sw,sh]=sdkSize(w.display->target);if(w.w!=sw||w.h!=sh){if(!(options&SDC_ALLOW_CHANGES))return LONG(ERROR_INVALID_PARAMETER);w.w=sw;w.h=sh;}}
     if(topology){LONG x=0;for(auto& w:wanted){w.x=x;w.y=0;x+=LONG(w.w);}}
@@ -108,7 +121,7 @@ struct World {
     worldRequire((options&SDC_APPLY)!=0,"Neither validate nor apply");
     ++applies;if(topology)++topologyApplies;if(options&SDC_SAVE_TO_DATABASE)++remembered;
     for(auto& d:displays)d.active=false;
-    for(const auto& w:wanted){auto& d=*w.display;d.active=true;d.x=w.x;d.y=w.y;d.width=w.w;d.height=w.h;d.refreshN=w.rn;d.refreshD=w.rd;d.rotation=w.rotation;d.format=w.format;if(!same(d.adapter,ownedAdapter)){d.dbWidth=w.w;d.dbHeight=w.h;}}
+    for(const auto& w:wanted){auto& d=*w.display;d.take(w.source);d.active=true;d.x=w.x;d.y=w.y;d.width=w.w;d.height=w.h;d.refreshN=w.rn;d.refreshD=w.rd;d.rotation=w.rotation;d.format=w.format;if(!same(d.adapter,ownedAdapter)){d.dbWidth=w.w;d.dbHeight=w.h;}}
     if(afterApply)afterApply(*this);
     return LONG(ERROR_SUCCESS);
   }

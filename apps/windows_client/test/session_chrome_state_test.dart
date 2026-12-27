@@ -487,6 +487,61 @@ void main() {
   );
 
   testWidgets(
+    'a window tells the runner when its connection is over and when it has one again, also while nothing of it is shown',
+    (tester) async {
+      final first = _Stream(viewport: false);
+      final second = _Stream(viewport: false, id: 'chrome-qa-2');
+      final said = <Object?>[];
+      await _mount(
+        tester,
+        first,
+        mode: SessionDisplayMode.windowed,
+        windowActions: SessionWindowActions(closeWindow: () async {}),
+        onReconnect: (_) async => second.session,
+        window: (call) async {
+          if (call.method == 'over') said.add(call.arguments);
+          return false;
+        },
+      );
+      void end(_Stream stream) => stream.socket.incoming.add(
+        jsonEncode({
+          'type': 'stream.unavailable',
+          'sessionId': stream.id,
+          'reason': 'worker_failed',
+        }),
+      );
+      try {
+        await first.firstFrame(tester);
+        expect(said, isEmpty, reason: 'it stands');
+        end(first);
+        await tester.pump();
+        await tester.pump();
+        expect(first.session.closed, isTrue);
+        expect(said, [true]);
+        await tester.tap(find.byKey(const Key('retry-remote-connection')));
+        await tester.pump();
+        expect(said, [true, false], reason: 'on its way again');
+        await tester.pump();
+        await second.firstFrame(tester);
+        // Minimized: Flutter draws nothing, and the connection ends then.
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.hidden,
+        );
+        end(second);
+        await tester.pump();
+        await tester.pump();
+        expect(second.session.closed, isTrue);
+        expect(said, [true, false, true]);
+      } finally {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await _unmount(tester, [first, second]);
+      }
+    },
+  );
+
+  testWidgets(
     'the cover goes with the paste it keeps: a paste given up leaves the desktop usable while the copy goes on',
     (tester) async {
       final stream = _Stream(viewport: false);

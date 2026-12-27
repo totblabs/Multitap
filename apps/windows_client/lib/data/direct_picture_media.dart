@@ -3,7 +3,7 @@ import 'dart:typed_data';
 /// The picture's place in the window, in physical pixels.
 typedef DirectPlace = ({int left, int top, int width, int height});
 
-/// The toolbar's folded handle as it lies over the picture: premultiplied RGBA
+/// The session toolbar as it lies over the picture: premultiplied RGBA
 /// and its place in the picture.
 typedef DirectGripImage = ({
   Uint8List rgba,
@@ -23,7 +23,10 @@ typedef DirectPictureTick = ({
   int entered,
   int late,
 
-  /// Why this window gave it up, and at which step (direct_picture.h).
+  /// Why Flutter draws the pictures after a failure, and at which step
+  /// (direct_picture.h). Gone once they are shown that way again, after a
+  /// graphics card that went away; until app 1.1.103 every failure was for the
+  /// window's life, and so were these.
   int? failure,
   int? step,
 });
@@ -66,7 +69,7 @@ abstract interface class DirectPictureMedia {
   /// with Flutter.
   Future<bool> direct(int texture, DirectPlace place, DirectGripImage? grip);
 
-  /// The handle looks different now.
+  /// The toolbar looks different now.
   Future<void> directGrip(DirectGripImage? grip);
 
   /// Flutter shows the pictures again.

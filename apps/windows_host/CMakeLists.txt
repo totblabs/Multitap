@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.107 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.108 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -86,7 +86,7 @@ endif()
 # registration cache. Synthetic textures only; --benchmark measures per frame.
 add_executable(MultitapHostGpuCaptureTest EXCLUDE_FROM_ALL src/gpu_capture_test.cpp ../windows_client/windows/runner/remote_decoder.cpp)
 target_include_directories(MultitapHostGpuCaptureTest PRIVATE ../windows_client/windows/runner)
-target_link_libraries(MultitapHostGpuCaptureTest PRIVATE host_engine)
+target_link_libraries(MultitapHostGpuCaptureTest PRIVATE host_engine d3d12)
 target_compile_options(MultitapHostGpuCaptureTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # Hardware MFT texture input (Intel QSV's path) on this PC's own GPU: texture vs byte path through the client decoder.
 add_executable(MultitapHostMftTextureTest EXCLUDE_FROM_ALL src/mft_texture_test.cpp ../windows_client/windows/runner/remote_decoder.cpp)
@@ -230,7 +230,7 @@ target_compile_options(MultitapWindowCloseTest PRIVATE /W4 /permissive- /EHsc /u
 target_link_libraries(MultitapWindowCloseTest PRIVATE user32)
 add_executable(MultitapHostServiceTest src/service_test.cpp)
 add_executable(MultitapHostSessionStopTest EXCLUDE_FROM_ALL src/session_stop_test.cpp)
-target_compile_definitions(MultitapHostSessionStopTest PRIVATE MULTITAP_NATIVE_DISPLAY_TEST MULTITAP_SESSION_STOP_TEST)
+target_compile_definitions(MultitapHostSessionStopTest PRIVATE MULTITAP_NATIVE_DISPLAY_TEST MULTITAP_SESSION_STOP_TEST "MULTITAP_SERVICE_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/service.hpp\"")
 target_compile_options(MultitapHostSessionStopTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_link_libraries(MultitapHostSessionStopTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
 add_executable(MultitapHostWorkerExitFenceTest EXCLUDE_FROM_ALL src/worker_exit_fence_test.cpp)
@@ -292,6 +292,11 @@ target_compile_options(MultitapHostClipboardReconnectTest PRIVATE /W4 /WX /permi
 add_executable(MultitapHostHeldRecordTest EXCLUDE_FROM_ALL src/held_record_test.cpp)
 target_link_libraries(MultitapHostHeldRecordTest PRIVATE host_engine)
 target_compile_options(MultitapHostHeldRecordTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# display-watch-v1: a call of Windows' display part that stands is told while it stands, by its own number (substituted displays,
+# and the worker's pipe within the test).
+add_executable(MultitapHostDisplayCallWatchTest EXCLUDE_FROM_ALL src/display_call_watch_test.cpp)
+target_link_libraries(MultitapHostDisplayCallWatchTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
+target_compile_options(MultitapHostDisplayCallWatchTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # worker-commands-v1, scale-beside-v1: a session worker that takes no command for seconds holds neither the relay nor the
 # input, on the product's pipe and beside the way it was (which does). Takes about ten seconds.
 add_executable(MultitapHostWorkerCommandsTest EXCLUDE_FROM_ALL src/worker_commands_test.cpp)
@@ -897,6 +902,10 @@ target_compile_options(MultitapHostStillRepaintTest PRIVATE /W4 /WX /permissive-
 add_executable(MultitapHostWindowsStopTest EXCLUDE_FROM_ALL src/windows_stop_test.cpp)
 target_link_libraries(MultitapHostWindowsStopTest PRIVATE host_engine)
 target_compile_options(MultitapHostWindowsStopTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# live-report-v1: what Windows noted about itself while it ran on (the files, what is new, the record, this PC's own folder).
+add_executable(MultitapHostLiveReportTest EXCLUDE_FROM_ALL src/live_report_test.cpp)
+target_link_libraries(MultitapHostLiveReportTest PRIVATE host_engine)
+target_compile_options(MultitapHostLiveReportTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # The capture loop's window diagnostics (skipped ticks by reason, pacing lateness, tail, pipe write maximum).
 add_executable(MultitapHostLosslessMovesTest EXCLUDE_FROM_ALL src/lossless_moves_test.cpp)
 target_compile_features(MultitapHostLosslessMovesTest PRIVATE cxx_std_20)

@@ -245,9 +245,10 @@ client, C++17).
   new epoch, topology or resize creates a new engine, so everything is cleared.
 - Full-frame RGBA lossless layer plus per-tile `present` and `dropAtPts`.
 - Tile packet: record drops (pending until a decoded frame with pts ≥
-  `dropPts`), decode adds into the layer and republish (a copy of the latest
-  published frame plus the added tiles), so lossless content appears without
-  waiting for the next video frame.
+  `dropPts`) and decode adds into the layer. The next decoded frame shows the
+  added tiles; when none comes within one picture time they are republished (a
+  copy of the latest published frame plus the added tiles), so lossless content
+  appears without a new video frame ("Tiles and their picture" below).
 - Decoded video frame: apply due drops, then write every present tile over it
   before publication. A stale tile is therefore never composited on the video
   frame that carries its change, nor on any later frame.
@@ -466,11 +467,13 @@ only the newly exposed strip as pixels.
 - **Not measured yet:** a real session (capture path, relay, a real GPU, a
   phone); the upload cost per scrolled frame on the clients.
 
-## Two monitors (tracks-v1): tiles and their picture
+## Tiles and their picture
 
-The Host sends a tick's tile packet (pts T-1) right before its picture (pts T), per output. The one-monitor engine shows new tiles with that picture when it is already queued. The two-monitor engine (`RemoteTrackEngine`, one lane per output) used to put every tile packet on a copy of the newest picture at once: a full-picture copy and two GPU waits per tick besides the decode, two publications for one picture. Field records of 2026-11-18 (Windows app 1.1.27) showed what that cost: decoded count twice the encoded count, the lane's queue of 8 full in 52 of 146 half-minute windows (never with one monitor), the relay reader waiting, GPU load two to three times higher.
+The Host sends a tick's tile packet (pts T-1) right before its picture (pts T), per output. The two-monitor engine (`RemoteTrackEngine`, one lane per output) used to put every tile packet on a copy of the newest picture at once: a full-picture copy and two GPU waits per tick besides the decode, two publications for one picture. Field records of 2026-11-18 (Windows app 1.1.27) showed what that cost: decoded count twice the encoded count, the lane's queue of 8 full in 52 of 146 half-minute windows (never with one monitor), the relay reader waiting, GPU load two to three times higher.
 
 Since Windows app 1.1.28 a lane holds new tiles for one picture time (`Options::tile_hold_ms`, 16 ms at 60 a second): the next decoded picture of the output carries them; when none comes they are shown alone, several waiting packets as one publication. `track_lanes_smoke` checks it on the CPU and the WARP path; its `--tile-benchmark` on a test VM (WARP, one 1080p output, a tile packet before each picture): publications 479 to 240, lane time per tick 23.6 to 15.5 ms, full-lane offers 403 to 0. Not yet in two-monitor records: Host stage times and stall events (the tracks statistics carry rates only).
+
+The one-monitor engine (`RemoteEngine`) used to wait only for a picture that was queued already, and the picture follows its tiles by some milliseconds: on the hardware path the records show about 90 more publications for every 100 encoded pictures and not one more picture on the screen. It holds new tiles in the same way now (`Options::tile_hold_ms`, the same rule). `lossless_engine_smoke` checks it on the CPU path, WARP and a real card (`tileHold`) and compares it with the order before (`changingPane`: 1920x1080, 120 ticks, 12 new tiles and their picture 4 ms later): publications 240 to 120, worker time per tick 3.0 to 2.5 ms on the CPU path, 7.7 to 6.1 ms on WARP, 2.3 ms either way on an NVIDIA card. Flutter's redraw of the window for every publication is not in these times. In the records: `republishedFrames` and `presentReplaced` fall. What it costs: a small change appears with its tick's picture and no longer the few milliseconds before it, and tiles without a picture (a screen that came to rest) one picture time later.
 
 ## Limits
 

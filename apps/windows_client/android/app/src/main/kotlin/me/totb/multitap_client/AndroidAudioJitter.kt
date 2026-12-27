@@ -1,6 +1,8 @@
 package me.totb.multitap_client
 
+import java.util.concurrent.locks.LockSupport
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -139,7 +141,7 @@ internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJi
      * the fast mixer path). A track on the normal mixer path is read a whole
      * period (~20 ms) at a time, so its level dips under concealBelow after
      * every read without running dry: a tail there would be a blip in sound
-     * that had no gap.
+     * that had no gap. AudioFeed asks the track at each look.
      */
     var tailsAllowed = true
     // The newest received frames (for the tail) and where the received sound ends.
@@ -310,6 +312,8 @@ internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJi
     }
 
     val queuedFrames get() = queued
+    /** When the target next goes down while this plays (µs of this device's time), null once it is at its lowest. */
+    val shrinksAtUs get() = if (target > max(config.minTarget, floor)) calmSince + config.calmUs else null
     /** Frames, as of the last pull or push. */
     val level get() = queued + device
 
@@ -423,8 +427,9 @@ internal object PcmFade {
 }
 
 /**
- * One look at the track by its feeding thread (AndroidAudioOut, every 5 ms),
- * against a [Sink] (the AudioTrack there, a simulated track in the tests).
+ * One look at the track by its feeding thread (AndroidAudioOut; every 5 ms
+ * while sound plays, and [restNanos] says when none is needed), against a
+ * [Sink] (the AudioTrack there, a simulated track in the tests).
  * The track's level is frames written minus its play head. What the track did
  * not take of a write stays here and is written first at the next look; no
  * new audio is pulled until it is in, so nothing is dropped or reordered.
@@ -442,6 +447,12 @@ internal class AudioFeed(private val playout: AudioJitterBuffer, capacityFrames:
         fun write(buffer: ByteArray, offset: Int, bytes: Int): Int
         /** setBufferSizeInFrames: the buffer the platform applied (<= 0: refused). */
         fun bufferSize(frames: Int): Int
+        /**
+         * Its mixer reads it in small steps now (the fast path), where a fade-out tail can be in time
+         * (AudioJitterBuffer.tailsAllowed). When the sound's way changes (Bluetooth headphones), the platform makes
+         * the same track anew within [head] or [write], and its path may be another one from then on.
+         */
+        fun fineReads(): Boolean
     }
 
     private val scratch = ByteArray(capacityFrames * AudioJitterBuffer.FRAME_BYTES)
@@ -463,17 +474,18 @@ internal class AudioFeed(private val playout: AudioJitterBuffer, capacityFrames:
         private set
     @Volatile var written = 0L
         private set
-    /** As of the last look: the play head, the track's level, whether sound plays and whether it started then. */
+    /** As of the last look: the play head, the track's level and whether sound plays. */
     var head = 0
         private set
     var device = 0
         private set
     var playing = false
         private set
-    var soundStarted = false
-        private set
     /** Bytes the track has not taken yet (written first at the next look). */
     val pending get() = pendingBytes
+    // Nothing to do after the last look before a push comes ([restNanos]).
+    private var idle = false
+    private val restWatch = AudioStartWatch()
 
     /**
      * Sound is due and the track should be playing as of the last look: it
@@ -490,27 +502,25 @@ internal class AudioFeed(private val playout: AudioJitterBuffer, capacityFrames:
 
     /**
      * A new track: its buffer is the target ([follows]) or its whole capacity
-     * ([bufferFrames]); it waits for [startLevel] before it plays; [fineReads]:
-     * its mixer reads it in small steps (the fast path), where a fade-out tail
-     * can be in time (AudioJitterBuffer.tailsAllowed).
+     * ([bufferFrames]); it waits for [startLevel] before it plays.
      */
-    fun track(follows: Boolean, bufferFrames: Int, capacityFrames: Int, startLevel: Int, fineReads: Boolean) {
+    fun track(follows: Boolean, bufferFrames: Int, capacityFrames: Int, startLevel: Int) {
         this.follows = follows
         this.bufferFrames = bufferFrames
         capacity = min(capacityFrames, scratch.size / AudioJitterBuffer.FRAME_BYTES)
         this.startLevel = startLevel
         appliedTarget = if (follows) bufferFrames else 0
         trackWritten = 0; pendingBytes = 0; device = 0; head = 0; playing = false
+        idle = false; restWatch.reset()
         synchronized(playout) {
             playout.restartDevice()
-            playout.tailsAllowed = fineReads
             if (follows) playout.followDevice(bufferFrames) else playout.raiseFloor(startLevel)
         }
     }
 
     /** One look at [nowNanos]: 0, or the negative error of a write (the track is lost). */
     fun tick(sink: Sink, nowNanos: Long): Int {
-        soundStarted = false
+        idle = false
         if (pendingBytes > 0) {
             val n = sink.write(scratch, pendingOffset, pendingBytes)
             if (n < 0) return n
@@ -525,14 +535,16 @@ internal class AudioFeed(private val playout: AudioJitterBuffer, capacityFrames:
         head = sink.head()
         device = audioDeviceFrames(trackWritten, head, capacity)
         val underruns = sink.underruns()
+        val fine = sink.fineReads()
         val frames: Int
         val target: Int
+        val empty: Boolean
         synchronized(playout) {
-            val was = playout.playing
+            playout.tailsAllowed = fine
             frames = playout.pull(scratch, (bufferFrames - device).coerceAtLeast(0), device, nowNanos / 1000, underruns)
             playing = playout.playing
-            soundStarted = playing && !was
             target = playout.target
+            empty = playout.queuedFrames == 0
         }
         if (follows && target != appliedTarget) {
             appliedTarget = target
@@ -549,7 +561,23 @@ internal class AudioFeed(private val playout: AudioJitterBuffer, capacityFrames:
             took(n)
             if (n < bytes) { pendingOffset = n; pendingBytes = bytes - n }
         }
+        // Neither given anything nor read for a second.
+        val still = restWatch.stuck(nowNanos, trackWritten + (head.toLong() and 0xffffffffL), playing && empty)
+        idle = !waitsToPlay && (!playing || still)
         return 0
+    }
+
+    /**
+     * How long after the look at [nowNanos] no other one is needed: 0 while sound plays or is due,
+     * [Long.MAX_VALUE] until the next push. Only a push starts a buffer that does not play. One still plays
+     * after the sound ended when its track keeps less than its mixer reads at once (the normal path): once that
+     * has not moved for a second (its underrun is counted by then, and is not taken for one of the next
+     * sound), only the target goes on shrinking, so that the next sound starts no later for it.
+     */
+    fun restNanos(nowNanos: Long): Long {
+        if (!idle) return 0L
+        val shrinks = if (playing) synchronized(playout) { playout.shrinksAtUs } else null
+        return if (shrinks == null) Long.MAX_VALUE else max(shrinks * 1000 - nowNanos, 0L)
     }
 
     private fun took(bytes: Int) {
@@ -631,6 +659,59 @@ internal class RemakeLimiter(
         recent.addLast(now)
         return true
     }
+
+    /** How long after [now] the next remake is allowed (0: now); nothing is counted. */
+    fun waitNanos(now: Long): Long {
+        val last = recent.lastOrNull() ?: return 0L
+        val window = if (recent.size >= perWindow) recent.first() + windowNanos else now
+        return max(max(last + gapNanos, window) - now, 0L)
+    }
+}
+
+/**
+ * When the audio thread (AndroidAudioOut) looks at its track: every [tickNanos] while sound plays, and where
+ * only a push changes anything (AudioFeed.restNanos) not before the next one. No push is missed: each side
+ * writes its own field before it reads the other's, so either the push finds the thread resting and wakes it, or
+ * the thread finds the push and does not park.
+ */
+internal class AudioPace(private val tickNanos: Long, private val running: () -> Boolean) {
+    @Volatile private var pushes = 0L
+    @Volatile private var resting = false
+
+    /**
+     * The worker, after a push: a resting [thread] looks at it now, any other one at its next look. A wake-up too many
+     * makes one look early, no more.
+     */
+    fun pushed(thread: Thread?) {
+        pushes++
+        if (resting) LockSupport.unpark(thread)
+    }
+
+    /**
+     * The audio thread: [look] after look while the stream is [running]; each says for how long none is needed after
+     * it. Whoever ends the stream unparks the thread.
+     */
+    fun run(look: () -> Long) {
+        var next = System.nanoTime()
+        while (running()) {
+            val seen = pushes
+            val rest = look()
+            if (rest > 0) {
+                resting = true
+                if (running() && pushes == seen) {
+                    if (rest == Long.MAX_VALUE) LockSupport.park(this) else LockSupport.parkNanos(this, rest)
+                }
+                resting = false
+                next = System.nanoTime()
+                continue
+            }
+            next += tickNanos
+            val now = System.nanoTime()
+            // Behind by more than a look (the thread was not run): no burst of looks to catch up.
+            if (next < now - tickNanos) next = now
+            if (next > now) LockSupport.parkNanos(next - now)
+        }
+    }
 }
 
 /**
@@ -678,16 +759,28 @@ internal class AudioThreadKeeper(private val limiter: RemakeLimiter = RemakeLimi
 }
 
 /**
- * Whether the VM's sound is to be reported as playing at [now] (AndroidAudioOut's onSound, which asks
- * audio focus again where it is not held): when it starts, then once every [periodNanos] while it goes on.
+ * When the VM is reported as heard (AndroidAudioOut's onSound, which asks for audio focus): at its first
+ * packet with sound in it, then once every [periodNanos] while it goes on. That a packet comes says nothing:
+ * the Host sends silence as well while a program there keeps an audio stream open and plays nothing on it.
  */
 internal class SoundNotice(private val periodNanos: Long = 1_000_000_000L) {
     private var last = 0L
     private var noted = false
 
-    fun due(now: Long, started: Boolean, playing: Boolean): Boolean {
-        if (started || (playing && (!noted || now - last >= periodNanos))) { last = now; noted = true; return true }
-        if (!playing) noted = false
+    /** 48 kHz s16 stereo PCM ([bytes] at [offset]) came at [now]. */
+    fun due(now: Long, pcm: ByteArray, offset: Int, bytes: Int): Boolean {
+        if (noted && now - last < periodNanos || !heard(pcm, offset, bytes)) return false
+        last = now; noted = true
+        return true
+    }
+
+    private fun heard(pcm: ByteArray, offset: Int, bytes: Int): Boolean {
+        for (at in offset until offset + bytes step 2) if (abs(PcmFade.sample(pcm, at)) > SILENCE) return true
         return false
+    }
+
+    private companion object {
+        /** About -60 dB: a sample within it is silence, or what a mixer's or a coder's rounding left of it. */
+        const val SILENCE = 32
     }
 }

@@ -63,8 +63,10 @@ StreamOptions androidViewportOptions(
     audio: quality.audio,
     monitor: '0',
     // 자동 (the default) must reach the broker request, where it is
-    // negotiated (bitrate-adaptive-v1, else the released fixed 20 Mbps).
+    // negotiated (bitrate-adaptive-v1, else the released fixed 20 Mbps),
+    // and 절약's ceiling with it.
     bitrateMode: quality.bitrateMode,
+    bitrateCap: quality.bitrateCap,
   );
 }
 
@@ -593,6 +595,7 @@ class AndroidStreamPreparation {
         audio: options.audio,
         monitor: options.monitor,
         bitrateMode: options.bitrateMode,
+        bitrateCap: options.bitrateCap,
       );
     }
     if (displayScale != null &&

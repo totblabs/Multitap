@@ -162,6 +162,15 @@ test('Adaptive host: manual fixed ceilings up to the advertised maximum; auto st
   start = await host.take(value => value.type === 'session.start');
   assert.equal(start.bitrate, 12000000); assert.equal(start.bitrateMax, 12000000); assert.equal(start.bitrateMode, 'auto');
   client.json({ type: 'session.stop' }); await host.take(value => value.type === 'session.stop'); await closed(client);
+  // The app's 절약: at most 8 Mbps from the first picture on, and the arrivals its rate is judged by.
+  const saver = await f.connect({ maxWidth: 3840, maxHeight: 2160, fps: 30, bitrate: 8000000, bitrateMode: 'auto', audio: true, monitor: '0' });
+  assert.equal(saver.status, 200); assert.equal(saver.body.bitrateProtocol, 'bitrate-adaptive-v1'); assert.equal(saver.body.options.bitrate, 8000000);
+  client = await f.client(saver.body.sessionId);
+  start = await host.take(value => value.type === 'session.start');
+  assert.deepEqual([start.fps, start.bitrate, start.bitrateMode, start.bitrateMax], [30, 8000000, 'auto', 8000000]);
+  host.json({ ...streamInfo, fpsTarget: 30, bitrate: 8000000, bitrateMode: 'auto', bitrateMax: 8000000 }); await client.take(value => value.type === 'stream.info');
+  client.json(feedback); await host.take(value => value.type === 'stream.feedback');
+  client.json({ type: 'session.stop' }); await host.take(value => value.type === 'session.stop'); await closed(client);
   const explicitFixed = await f.connect({ bitrate: 20000000, bitrateMode: 'fixed' });
   assert.equal(explicitFixed.status, 200); assert.equal(explicitFixed.body.options.bitrateMode, 'fixed'); assert.equal(explicitFixed.body.bitrateProtocol, undefined);
   client = await f.client(explicitFixed.body.sessionId);

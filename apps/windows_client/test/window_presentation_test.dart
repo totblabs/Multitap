@@ -64,6 +64,8 @@ void main() {
       expect((presentation.nextDesktop, told), ('설계실', 1));
       await presentation.goToNextDesktop();
       expect(calls.last.method, 'nextDesktop');
+      await presentation.over(true);
+      expect((calls.last.method, calls.last.arguments), ('over', true));
       for (final none in [null, '', 7]) {
         await emit({'type': 'nextDesktop', 'name': none});
         await t.pump();
@@ -83,6 +85,8 @@ void main() {
       presentation.dispose();
       await presentation.goToNextDesktop();
       expect(calls.where((c) => c.method == 'nextDesktop'), hasLength(asked));
+      await presentation.over(false);
+      expect(calls.where((c) => c.method == 'over'), hasLength(1));
       await t.pump();
       expect(
         calls.map((c) => '${c.method}:${c.arguments}'),

@@ -3,8 +3,10 @@
 // (media.cpp Loopback::run applies them; audio_capture_control_test.cpp checks them).
 //  - Restart: a capture that fails (any WASAPI error, an endpoint that went away)
 //    or whose default render endpoint changed is opened again for the life of the
-//    stream, after AudioCaptureRestart's backoff. The audio thread never ends for
-//    an error; only the stream's stop ends it.
+//    stream, after AudioCaptureRestart's backoff. So is one that found no device
+//    when the stream began: the desktop had just started, or its only speakers
+//    were in the monitor that the stream switched off. The audio thread never
+//    ends for an error; only the stream's stop ends it.
 //  - Cadence: the loop wakes on the capture's own event (event-driven loopback,
 //    Windows 10 1703 and later) or, until that event is seen to work, on a
 //    high-resolution timer every audioPollPeriod. A packet the engine finished
@@ -16,15 +18,19 @@
 //    apart; it follows the stream clock slowly and starts over after a gap.
 //  - Journal: the worker sends each event as stage 47 of its fixed record
 //    (worker.stream.failure); the service writes it as hostAction 297
-//    (audioCaptureJournal below). Fixed numbers only: no device name or id.
+//    (audioCaptureJournal below). Fixed numbers only: no device name or id. A
+//    capture that keeps failing to open the same way is one row
+//    (AudioCaptureUnopened): a desktop may never have a sound device.
 //  - Process loopback: a capture that is given AudioProcessCapture hooks (a
 //    streamed physical PC whose own speakers are muted, speaker_mute.hpp) opens
 //    the process-loopback device first: everything Windows plays except the
 //    worker's own process tree, whatever the default endpoint is and whether it
 //    is muted (Windows 10 2004 and later). Restart, cadence, PTS and journal are
-//    the ones above. Where it does not open, the hooks hear why and that open
-//    goes on with the default endpoint's loopback as before; a capture that
-//    never got it stops asking, one that had it asks again at every open.
+//    the ones above. Where it does not open, that open goes on with the default
+//    endpoint's loopback as before, and the hooks hear why once that is open; a
+//    capture that never got it stops asking then, one that had it asks again at
+//    every open. Where neither opens, Windows has no sound at that moment, which
+//    says nothing about process loopback: the next open asks for both.
 //    That device hands on a packet every 10 ms also while nothing plays (seen
 //    on Windows 11 26100), where the endpoint's loopback sends nothing. So
 //    AudioSilenceGate lets its silence through for a moment and then pauses:
@@ -106,7 +112,8 @@ struct AudioProcessCapture {
   std::function<void(bool process)> started;
   std::function<void(AudioCaptureStep step, int32_t hresult)> unavailable;
 };
-// Whether an open asks for the process-loopback device: wanted, and it either has not failed yet or once ran.
+// Whether an open asks for the process-loopback device: wanted, and it either has not failed yet (where the
+// endpoint opened) or once ran.
 inline bool audioProcessCaptureAsked(bool wanted, bool failedBefore, bool ranBefore) { return wanted && (!failedBefore || ranBefore); }
 // How long its activation may take. The stream's start waits 3 s for the capture as a whole, and an open that
 // gives up here still has to open the endpoint.
@@ -183,6 +190,22 @@ class AudioCaptureRestart {
   Clock::time_point openedAt_{}, due_{}, lastRecord_{};
   bool open_ = false;
   uint32_t failures_ = 0, attempt_ = 0, recorded_ = 0;
+};
+
+// What the journal hears of a capture that does not open. A desktop without a sound device fails the same way at
+// every attempt for as long as the stream lasts: that failure is one row, and the attempts after it are none until
+// the capture opens or fails in another way. Not thread-safe (the audio thread).
+class AudioCaptureUnopened {
+ public:
+  // `failed`: the record of the open before the first attempt, which its owner has journaled (0: it opened).
+  explicit AudioCaptureUnopened(uint32_t failed) : failed_(failed) {}
+  // Whether the attempt that begins now is a row.
+  bool attempt() const { return !failed_; }
+  // It did not open: whether this failed record is a row.
+  bool failed(uint32_t value) { const bool other = value != failed_; failed_ = value; return other; }
+  void opened() { failed_ = 0; }
+ private:
+  uint32_t failed_;
 };
 
 // How long the capture loop sleeps at most before it looks again. Until its

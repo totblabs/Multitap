@@ -58,6 +58,15 @@ inline bool clipboardDesktopReady() {
   wchar_t desktop[64]{};DWORD needed=0;if(!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,desktop,sizeof(desktop),&needed)||_wcsicmp(desktop,L"Default"))return false;
   return true;
 }
+// This session is in front and unlocked, whichever of its desktops shows: a UAC prompt or Ctrl+Alt+Del only covers the person's
+// desktop, the lock screen and another person's session take it away.
+inline bool clipboardSessionOpen() {
+  DWORD session=0;if(!ProcessIdToSessionId(GetCurrentProcessId(),&session)||!session)return false;
+  LPWSTR buffer=nullptr;DWORD length=0;bool open=false;
+  if(WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,session,WTSSessionInfoEx,&buffer,&length)&&length>=sizeof(WTSINFOEXW)){
+    const auto* info=reinterpret_cast<const WTSINFOEXW*>(buffer);open=info->Level==1&&info->Data.WTSInfoExLevel1.SessionState==WTSActive&&info->Data.WTSInfoExLevel1.SessionFlags==WTS_SESSIONSTATE_UNLOCK;}
+  if(buffer)WTSFreeMemory(buffer);return open;
+}
 inline bool clipboardRuntimeReady() {
   if(!clipboardDesktopReady())return false;
   const auto owner=CreateWindowExW(0,L"STATIC",L"Multitap Clipboard",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);if(!owner)return false;DestroyWindow(owner);return true;
@@ -80,6 +89,8 @@ struct ClipboardWorkerAccess {
   // A paste on the PC of copied virtual files that were not read at copy time (clip::stageDeferred).
   std::function<std::shared_ptr<clip::StagedSource>(const clip::VirtualStageOptions&)> stageVirtual=[](const clip::VirtualStageOptions& options){return clip::stageVirtualFiles(nullptr,options);};
   clip::ChangeWatchAccess watch;
+  // Asked while the desktop is away: whether what was copied here may still be read for a paste on the PC (ClipboardWorker::pasteOpen).
+  std::function<bool()> sessionOpen=clipboardSessionOpen;
   // Which kinds of content are on the clipboard (a bit mask, diagnostics only; no content is read).
   std::function<uint32_t()> formats=[]{return clip::availableFormats();};
   // How a received rich text / image / folder tree is published; unset members publish on the Windows clipboard (QA stand-ins replace them).
@@ -342,6 +353,10 @@ class ClipboardWorker {
   // A transfer ends when the worker stops or the peer cancelled it; a locked screen or a secure desktop (UAC, Ctrl+Alt+Del) is its own
   // condition, so the peer is told "no interactive session" and the record carries its own cause (not a generic write failure).
   void current(){require(!stopped_&&!cancelled_);if(!check_())throw std::runtime_error("clipboard_desktop_unavailable");}
+  // What a paste on the PC reads here was copied before, and a paste that has begun goes on to its end: a UAC prompt or Ctrl+Alt+Del,
+  // which only covers the desktop for a while, does not end it. The lock screen and another person's session do.
+  bool pasteOpen(){return check_()||access_.sessionOpen();}
+  void reading(){require(!stopped_&&!cancelled_);if(!pasteOpen())throw std::runtime_error("clipboard_desktop_unavailable");}
   void permitted(bool sending,bool text){require(sending?(text?textToLocal_.load():filesToLocal_.load()):(text?textToRemote_.load():filesToRemote_.load()));}
   void emit(const std::string& message){emit(message,pairGeneration_.load());}
   void emit(const std::string& message,uint64_t generation){if(stopped_)throw std::runtime_error("Clipboard worker stopped");if(!ready_||generation!=pairGeneration_)return;
@@ -350,7 +365,7 @@ class ClipboardWorker {
     std::lock_guard lock(flowMutex_);if(emittedGeneration_!=generation){emittedGeneration_=generation;emitted_=0;}++emitted_;}
   // A list's pages have no window: the next page goes out only while at most 96 messages of this worker still wait in the channel's
   // queue (which ends the channel beyond 192 messages or 12 MiB; the relay holds this side back while the receiver catches up). STA:
-  // pumps meanwhile; the request's cancel and the desktop are honoured. No word from the channel for 60 s fails the request.
+  // pumps meanwhile; the request's cancel and the session are honoured. No word from the channel for 60 s fails the request.
   void waitRoom(){
     auto heard=Clock::now();uint64_t lastSent=0;
     for(;;){
@@ -359,7 +374,7 @@ class ClipboardWorker {
         const uint64_t sent=flowGeneration_==g||flowGeneration_==0?flowSent_:0;
         if(emittedGeneration_!=g||emitted_<=sent+96)return;
         if(sent!=lastSent){lastSent=sent;heard=Clock::now();}}
-      pump(20);current();
+      pump(20);reading();
       if(Clock::now()-heard>std::chrono::seconds(60))throw std::runtime_error("clipboard_timeout");
     }
   }
@@ -395,8 +410,8 @@ class ClipboardWorker {
     if(what=="clipboard_selected_file_unavailable"||what=="clipboard_selected_file_changed")return "clipboard_file_unavailable";
     return "clipboard_read_failed";
   }
-  // The reasons a pull may end with (the relay accepts the changed-file and expired-offer reasons for pull ids only). A UAC prompt or
-  // the lock screen during a paste is the secure-desktop reason the PC shows as such, as for every other transfer.
+  // The reasons a pull may end with (the relay accepts the changed-file and expired-offer reasons for pull ids only). The lock screen
+  // during a paste is the secure-desktop reason the PC shows as such, as for every other transfer.
   static const char* pullReason(const std::string& what){
     if(what=="clipboard_desktop_unavailable")return "no_interactive_session";
     if(what=="clipboard_selected_file_changed")return "clipboard_selected_file_changed";
@@ -610,7 +625,7 @@ class ClipboardWorker {
       if(!activeId_.empty()||!waitingPulls_.empty()||!serves_.empty()||!servingId_.empty()){require(waitingPulls_.size()<64);waitingPulls_.push_back(request);waits=true;}
       else{activeId_=id;sending_=true;acks_.clear();cancelled_=false;}}
     if(waits){if(wanted())offers_.listing(offerId);return;}
-    current();const auto L=limits();textFormat_=false;
+    reading();const auto L=limits();textFormat_=false;
     if(!filesToLocal_.load())throw std::runtime_error("clipboard_policy_denied");
     if(!stub)throw std::runtime_error("clipboard_offer_expired");
     // Asked again for a copy already walked (the first answer was cut off or refused): the same list, without walking again. A list
@@ -623,10 +638,10 @@ class ClipboardWorker {
     auto last=Clock::now();
     const auto alive=[&](size_t entries){
       // Every step of the walk (256 entries, a folder's end) lets Explorer's calls into this STA and the PC's cancel through; the
-      // progress message (and the desktop check) once a second.
+      // progress message (and the session check) once a second.
       pump(0);require(!stopped_&&!cancelled_);
       const auto now=Clock::now();if(now-last<clip::manifestProgressEvery)return;last=now;
-      current();if(!filesToLocal_.load())throw std::runtime_error("clipboard_policy_denied");
+      reading();if(!filesToLocal_.load())throw std::runtime_error("clipboard_policy_denied");
       offers_.listing(offerId);  // a reading longer than OfferRegistry::pasteHold is still this paste
       emit(fields("clipboard.manifest.progress",id)+",\"entries\":"+std::to_string(entries)+'}');
     };
@@ -640,7 +655,7 @@ class ClipboardWorker {
       const size_t walked=scan.entries.size();
       offer=clip::SourceOffer::fromScan(offerId,std::move(scan),[&](size_t){alive(walked);});
     }
-    current();
+    reading();
     if(!filesToLocal_.load())throw std::runtime_error("clipboard_policy_denied");
     if(!offers_.materialize(offerId,offer))throw std::runtime_error("clipboard_offer_expired");
     const auto kept=offers_.deferred(offerId);
@@ -656,7 +671,7 @@ class ClipboardWorker {
   // The entries of an offer in clipboard.entries pages (at most 200 entries or 40,000 characters each), with write times.
   void sendEntryPages(const std::string& id,const clip::SourceOffer& offer){
     size_t start=0;std::string page;size_t inPage=0;
-    const auto flush=[&]{if(!inPage)return;current();waitRoom();emit(fields("clipboard.entries",id)+",\"start\":"+std::to_string(start)+",\"entries\":["+page+"]}");start+=inPage;page.clear();inPage=0;};
+    const auto flush=[&]{if(!inPage)return;reading();waitRoom();emit(fields("clipboard.entries",id)+",\"start\":"+std::to_string(start)+",\"entries\":["+page+"]}");start+=inPage;page.clear();inPage=0;};
     for(size_t at=0;at<offer.items().size();++at){
       const auto& item=offer.items()[at];std::wstring wire=item.name;std::replace(wire.begin(),wire.end(),L'\\',L'/');
       if(inPage)page+=',';
@@ -766,7 +781,7 @@ class ClipboardWorker {
     const auto& request=serve.request;const auto id=request.get("requestId").string();const auto L=limits();bool text=false;
     auto heldAt=Clock::now();
     const auto going=[&]{
-      require(!stopped_&&!serveCancelled_);if(!check_())throw std::runtime_error("clipboard_desktop_unavailable");permitted(true,text);
+      require(!stopped_&&!serveCancelled_);if(!pasteOpen())throw std::runtime_error("clipboard_desktop_unavailable");permitted(true,text);
       // What waits behind this file is still being pasted, however long this one takes.
       const auto now=Clock::now();if(now-heldAt<std::chrono::seconds(1))return;heldAt=now;
       std::vector<std::string> waiting;{std::lock_guard lock(mutex_);for(const auto& next:serves_)waiting.push_back(next.request.get("offerId").string());for(const auto& next:waitingPulls_)waiting.push_back(next.get("offerId").string());}

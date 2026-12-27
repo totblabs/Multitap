@@ -35,13 +35,13 @@ const kept = ['id', 'desktopId', 'localPc', 'userId', 'tokenHash', 'createdAt', 
   'initialViewport', 'profileViewport', 'profileTracks', 'profilePreparing', 'profileDispatched', 'viewportEncoderLimits', 'clipboardEnabled', 'clipboardPolicy', 'clipboardProtocol', 'clipboardSync', 'clipboardWiden', 'clipboardLivePolicy',
   'bitrateAdaptive', 'cursorTracks', 'cursorEcho', 'cursorCompose', 'backgroundVideo', 'gamepad', 'textInput', 'displayScaleControl', 'displayScale', 'displayScaleOutputs',
   'touchInput', 'horizontalWheel', 'relativeMouse', 'caret', 'streamSize', 'streamSizeVersion', 'print', 'driveEnabled', 'driveFs', 'driveClosed', 'deviceReach', 'source', 'usb',
-  'udpMedia', 'udpDirect', 'udpTracks', 'udpGranted', 'audioOpus', 'resume', 'epoch', 'nextEpoch', 'streamReady', 'awaitingKeyFrame', 'clientOrigin', 'hostDispatched', 'notices', 'channelResume'];
+  'udpMedia', 'udpDirect', 'udpTracks', 'udpGranted', 'udpKeyed', 'audioOpus', 'resume', 'epoch', 'nextEpoch', 'streamReady', 'awaitingKeyFrame', 'clientOrigin', 'hostDispatched', 'notices', 'channelResume'];
 // Written in a form of their own below.
 const shaped = ['cursor', 'inputLatency', 'gamepadPads', 'channelState', 'resumeTokens', 'unproven', 'detached', 'hostHeld'];
 // Counters, timers and sockets of this process: they begin anew. Two screens
 // and sign-in streams, which are never carried, have more (session-carry.test.mjs).
 const dropped = ['host', 'ws', 'trackState', 'trackTunnel', 'trackHeld', 'trackAlive', 'trackTraffic', 'alive', 'expiresAt', 'resize', 'resizeWindow', 'resizeCount', 'initialFrameDeadline', 'profileDeadline', 'consoleIdentity', 'keyFrameRequestedAt', 'skippingVideo',
-  'decoderReportAt', 'caretRate', 'gamepadRumble', 'releasedAt', 'resetOwed', 'observabilityForward', 'observabilityPending', 'hostPings', 'hostRttMaxMs', 'clipboardPair', 'printPair', 'drivePair', 'usbPair', 'takenBy'];
+  'decoderReportAt', 'caretRate', 'gamepadRumble', 'releasedAt', 'resetOwed', 'observabilityForward', 'observabilityPending', 'hostPings', 'hostRttMaxMs', 'clipboardPair', 'printPair', 'drivePair', 'usbPair', 'takenBy', 'udpAgain'];
 const known = new Set([...kept, ...shaped, ...dropped]);
 export const unknownFields = session => Object.keys(session).filter(key => !known.has(key));
 
@@ -123,6 +123,8 @@ export function restoreCarried(relay, value, time = Date.now()) {
       const session = restored(relay, row, value.at, time);
       if (!session || !relay.authorized(session)) continue;
       relay.sessions.set(session.id, session); count++;
+      // A server before udp-again-v1 does not say whether a key had passed: two bound legs may be in use.
+      if (session.udpGranted) session.udpKeyed ??= !!row.udp;
       if (row.udp && session.udpGranted) relay.udp?.restore(session.id, row.udp);
     } catch { /* one session that does not fit leaves the others alone */ }
   }

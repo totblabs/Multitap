@@ -119,7 +119,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     private val playout: AudioJitterBuffer = AudioJitterBuffer(AudioJitterConfig.ANDROID)
     // AndroidAudioOut.kt: the stream's track, fed from [playout] by its own audio-priority thread.
     private val audioOut: AndroidAudioOut = AndroidAudioOut(playout, { audioFocus.volume },
-        onTrack = { main.post { audioFocus.acquire() } }, onSound = { main.post { audioFocus.soundStarted() } })
+        onTrack = { main.post { audioFocus.start() } }, onSound = { main.post { audioFocus.soundHeard() } })
     // AndroidStreamWifi.kt: the Wi-Fi low-latency lock of a stream that is shown (main thread; not for a track's own decoder).
     private val wifi = if (registerChannels) AndroidStreamWifi(activity) else null
     // AndroidThermal.kt: the device's thermal status while a stream runs, for the statistics only.
@@ -282,8 +282,8 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     /**
      * Main thread: the Activity's window gained or lost input focus (the user
      * is in the app, or went to another window in split screen, a dialog or
-     * the shade). A permanent audio-focus loss is asked back when the user
-     * returns (AndroidAudioFocus.windowFocus).
+     * the shade). While the VM is heard, an audio focus that was lost is asked
+     * back when the user returns (AndroidAudioFocus.windowFocus).
      */
     fun windowFocus(focused: Boolean) {
         trackState?.lanes?.forEach { it.decoder.windowFocus(focused) }
@@ -724,7 +724,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
         // Flutter took any frame), rendered frames stand in for taken ones.
         val textureFrames = if (pacer.taken > 0 || pacer.gated) pacer.taken else pacer.rendered
         val trackMs = if (track == null) 0.0 else (audioOut.trackWritten - played).coerceAtLeast(0) / 48.0
-        // One consistent reading of the jitter buffer (the audio thread changes it every 5 ms).
+        // One consistent reading of the jitter buffer (the audio thread changes it every 5 ms while sound plays).
         val sound = synchronized(playout) {
             val c = playout.counters
             longArrayOf(c.underruns, c.overruns, c.trimmedFrames, c.insertedFrames, c.overrunFrames + c.trimmedFrames,
@@ -807,7 +807,8 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
             // no sound; 1 the platform's software Opus decoder, 2 another Opus decoder, 3 none could be used),
             // the format it stated, the track's start level and whether its buffer is the jitter target, tracks
             // made again (dead / written to and not playing), audio focus (AudioFocusPolicy.State ordinal:
-            // 0 none, 1 held, 2 waiting, 3 paused, 4 lost) and whether it mutes the track, and the API level.
+            // 0 none, as while the VM is silent, 1 held, 2 waiting, 3 paused, 4 lost) and whether it mutes the
+            // track, and the API level.
             "audioDecoder" to when {
                 !audioOpus || !audioEnabled -> 0
                 decoder == null || decoder.failed -> 3
@@ -970,9 +971,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
      * audio thread (AndroidAudioOut) hands it to the track.
      */
     private fun playPcm(pcm: ByteArray, offset: Int, bytes: Int, pts: Long) {
-        if (!audioEnabled || !audioOut.active) return
-        val now = System.nanoTime() / 1000
-        synchronized(playout) { playout.push(pts, pcm, offset, bytes, now) }
+        if (audioEnabled && audioOut.active) audioOut.push(pts, pcm, offset, bytes)
     }
 
     /** Worker, after the start answer: the decoder before its key frame arrives. */

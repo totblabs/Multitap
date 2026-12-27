@@ -17,12 +17,14 @@ const pcId = 'pc-' + pcUuid;
 const mac = 'D8:BB:C1:12:34:56';
 const caps = { service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true, monitors: [{ id: '0', width: 1920, height: 1080, primary: true }] };
 
-async function fixture(t, { wakeMs = 240000, replyMs = 15000, sendWake, wakeBlocked } = {}) {
+async function fixture(t, { wakeMs = 240000, replyMs = 15000, endMs, sendWake, wakeBlocked } = {}) {
   const store = new Store(':memory:'), vault = new Vault(randomBytes(32));
+  // Added to the clock of the power requests, so that a test can let their time pass.
+  const clock = { ahead: 0 };
   const tokens = {};
-  for (const [name, role] of [['alice', 'user'], ['bob', 'user'], ['carol', 'user']]) {
+  for (const [name, role, purpose] of [['alice', 'user', 'client'], ['bob', 'user', 'client'], ['carol', 'user', 'client'], ['admin', 'admin', 'admin']]) {
     store.addUser({ name, passwordHash: 'fixture', role });
-    tokens[name] = newToken(); store.createSession(store.findUser(name), tokenHash(tokens[name]), Date.now(), 3600000, 'client');
+    tokens[name] = newToken(); store.createSession(store.findUser(name), tokenHash(tokens[name]), Date.now(), 3600000, purpose);
   }
   store.syncProxmox([{ vmid: 149, node: 'fixture', name: 'VM', status: 'running' }], 'fixture');
   store.saveSetting('proxmox', vault.seal({ endpoint: 'https://pve.invalid', tokenId: 'fixture@pve!fixture', secret: 'fixture' }), 'fixture');
@@ -34,7 +36,7 @@ async function fixture(t, { wakeMs = 240000, replyMs = 15000, sendWake, wakeBloc
   store.replaceVmAssignments('alice', [pcId], 'fixture'); store.replaceVmAssignments('bob', [pcId], 'fixture');
   const woken = [];
   const server = await buildServer({ store, vault, publicOrigin: origin, proxmox: { inventory: async () => [{ vmid: 149, node: 'fixture', name: 'VM', status: 'running' }] },
-    relayOptions: { authorizationMs: 20, heartbeatMs: 1000 }, pcPowerOptions: { tickMs: 10, wakeMs, replyMs, sendWake: sendWake ?? (async macs => { woken.push(macs); return macs.length; }), ...(wakeBlocked ? { wakeBlocked } : {}) }, logger: { error: value => assert.fail(value) } });
+    relayOptions: { authorizationMs: 20, heartbeatMs: 1000 }, pcPowerOptions: { tickMs: 10, wakeMs, replyMs, now: () => Date.now() + clock.ahead, ...(endMs === undefined ? {} : { endMs }), sendWake: sendWake ?? (async macs => { woken.push(macs); return macs.length; }), ...(wakeBlocked ? { wakeBlocked } : {}) }, logger: { error: value => assert.fail(value) } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { await new Promise(resolve => server.close(resolve)); store.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -51,6 +53,8 @@ async function fixture(t, { wakeMs = 240000, replyMs = 15000, sendWake, wakeBloc
     ws.json = value => ws.send(JSON.stringify(value));
     ws.take = (predicate, ms = 2000) => { const index = queue.findIndex(predicate); if (index >= 0) return Promise.resolve(queue.splice(index, 1)[0]); return new Promise((resolve, reject) => { waiting.push({ predicate, resolve, timer: setTimeout(() => reject(new Error('message_timeout')), ms) }); }); };
     ws.none = async (predicate, ms = 150) => { await new Promise(resolve => setTimeout(resolve, ms)); assert.equal(queue.some(predicate), false); };
+    // A heartbeat of a Windows that has run for `uptimeSeconds` (host-resources-v2), or of a Host that does not tell.
+    ws.beat = async uptimeSeconds => { ws.json({ type: 'host.heartbeat', version: '0.2.146', resources: { cpuPercent: 5, cpuCount: 8, memoryUsedBytes: 4e9, memoryTotalBytes: 16e9, ...(uptimeSeconds === undefined ? {} : { uptimeSeconds }) } }); await ws.take(v => v.type === 'host.heartbeat.ack'); };
     if (hello) ws.json(hello);
     ws.json({ type: 'host.capabilities', capabilities: caps }); await ws.take(v => v.type === 'host.capabilities.ack');
     t.after(() => ws.terminate());
@@ -58,8 +62,29 @@ async function fixture(t, { wakeMs = 240000, replyMs = 15000, sendWake, wakeBloc
   }
   const pc = async (as = 'alice') => (await client(as, 'GET', '/desktops')).body.desktops.find(d => d.id === pcId);
   const until = async (read, predicate, label) => { for (let i = 0; i < 300; i++) { const value = await read(); if (predicate(value)) return value; await new Promise(resolve => setTimeout(resolve, 10)); } assert.fail('Timed out waiting for ' + label); };
-  const close = async ws => { ws.close(); await until(pc, d => d?.host?.connected === false, 'Host offline'); };
-  return { store, client, host, pc, until, close, woken };
+  const gone = () => until(pc, d => d?.host?.connected === false, 'Host offline');
+  const close = async ws => { ws.close(); await gone(); };
+  // Windows ends: it stops the Host's service, which says so before it closes.
+  const goodbye = async ws => { ws.json({ type: 'host.closing', reason: 'service_stopping' }); await gone(); };
+  const task = (id, as = 'alice') => async () => (await client(as, 'GET', `/desktops/${pcId}/power/tasks/${id}`)).body.powerTask;
+  // 종료 or 다시 시작 through this account, as far as the Host; the answer is the test's.
+  const ask = async (ws, action, as = 'alice') => {
+    const submitted = await client(as, 'POST', `/desktops/${pcId}/power`, { action });
+    assert.equal(submitted.status, 202, submitted.text);
+    const id = submitted.body.powerTask.id;
+    assert.deepEqual(await ws.take(v => v.type === 'host.power.request'), { type: 'host.power.request', requestId: id, action });
+    return id;
+  };
+  const taken = async (ws, action, as = 'alice') => {
+    const id = await ask(ws, action, as);
+    ws.json({ type: 'host.power.result', requestId: id, state: 'accepted', code: '' });
+    await until(task(id, as), v => v.status !== 'submitted', 'the answer');
+    return id;
+  };
+  const audit = () => store.auditLog().map(row => `${row.event}:${row.subject}`);
+  // The PC's row of the Host list, which an open administrator page reads again and again.
+  const hostRow = async () => (await (await fetch(base + '/api/v1/admin/hosts', { headers: { Cookie: '__Secure-multitap-admin=' + tokens.admin } })).json()).hosts.find(row => row.desktopId === pcId);
+  return { store, client, host, pc, until, close, woken, clock, goodbye, task, ask, taken, audit, hostRow, relay: server.relay };
 }
 
 test('A Host before pc-power-v1 is offered no PC power and receives no request', async t => {
@@ -73,7 +98,7 @@ test('A Host before pc-power-v1 is offered no PC power and receives no request',
   assert.ok(f.store.auditLog().some(row => row.event === 'power_refused' && row.subject === `${pcId}:reboot:pc_power_unsupported`));
 });
 
-test('다시 시작 goes to the assigned PC Host once, its acceptance ends the task, and no client sees the MAC', async t => {
+test('다시 시작 goes to the assigned PC Host once, the end of its Windows ends the task, and no client sees the MAC', async t => {
   const f = await fixture(t), host = await f.host();
   const listed = await f.until(f.pc, d => d.pcPower.actions.length === 2, 'announced actions');
   assert.deepEqual(listed.pcPower, { protocol: 'pc-power-v1', actions: ['shutdown', 'reboot'], wake: true, wakeSender: 'server', busy: false });
@@ -96,7 +121,11 @@ test('다시 시작 goes to the assigned PC Host once, its acceptance ends the t
   // Another account cannot read this account's task.
   assert.equal((await f.client('bob', 'GET', `/desktops/${pcId}/power/tasks/${request.requestId}`)).status, 404);
   host.json({ type: 'host.power.result', requestId: request.requestId, state: 'accepted', code: '' });
-  const done = await f.until(async () => (await f.client('alice', 'GET', `/desktops/${pcId}/power/tasks/${request.requestId}`)).body, v => v.powerTask.status === 'stopped', 'accepted');
+  // Windows took it. That it also ends is said by its Host, whose service it stops.
+  const under = await f.until(async () => (await f.client('alice', 'GET', `/desktops/${pcId}/power/tasks/${request.requestId}`)).body, v => v.powerTask.status !== 'submitted', 'accepted');
+  assert.deepEqual([under.powerTask.status, under.powerTask.exitStatus, under.powerBusy], ['running', null, true]);
+  await f.goodbye(host);
+  const done = await f.until(async () => (await f.client('alice', 'GET', `/desktops/${pcId}/power/tasks/${request.requestId}`)).body, v => v.powerTask.status === 'stopped', 'the end');
   assert.equal(done.powerTask.exitStatus, 'OK'); assert.equal(done.powerTask.action, 'reboot'); assert.equal(done.powerBusy, false);
   const audit = f.store.auditLog().map(row => `${row.event}:${row.subject}`);
   assert.ok(audit.includes(`power_submitted:${pcId}:reboot`)); assert.ok(audit.includes(`pc_power_accepted:${pcId}:reboot`));
@@ -191,5 +220,164 @@ test('Malformed wake reports store nothing', async t => {
   for (const wake of [[{ mac: '01:00:5E:00:00:01' }], [{ mac: '00:00:00:00:00:00' }], [{ mac: mac, wakeEnabled: 'yes' }], [{ mac, extra: 1 }], Array(9).fill({ mac })]) {
     await f.close(await f.host({ hello: { type: 'host.power.hello', protocol: 'pc-power-v1', actions: ['reboot'], wake } }));
     assert.equal(f.store.db.prepare('SELECT count(*) n FROM pc_wake').get().n, 0, JSON.stringify(wake));
+  }
+});
+
+// A 종료 or 다시 시작 Windows took and did not carry out (2026-12-27: a Windows that stood still accepted both, and nothing
+// said that neither happened). Every day it is a program with an unsaved document, which holds it for as long as
+// nobody answers in front of the PC.
+test('A request Windows took is under way until the PC has ended: an update waits for it, a picture does not end for it', async t => {
+  const f = await fixture(t), host = await f.host(), { pcPower, hostUpdate } = f.relay;
+  const id = await f.ask(host, 'shutdown');
+  assert.equal(f.relay.powerBusy(pcId), true);
+  host.json({ type: 'host.power.result', requestId: id, state: 'accepted', code: '' });
+  await f.until(f.task(id), v => v.status === 'running', 'the acceptance');
+  assert.deepEqual([pcPower.busy(pcId), pcPower.working(), hostUpdate.busy(pcId), pcPower.explainsAbsence(pcId, Date.now() - 60000)], [true, true, true, true]);
+  // The PC may stay on: a stream whose line drops now is kept for the Host's return, and the displays can be changed.
+  assert.equal(f.relay.powerBusy(pcId), false);
+  const mine = (await f.pc()).pcPower, theirs = (await f.pc('bob')).pcPower;
+  assert.deepEqual([mine.busy, mine.task.id, mine.task.status, mine.task.exitStatus], [true, id, 'running', null]);
+  assert.deepEqual([theirs.busy, Object.hasOwn(theirs, 'task')], [true, false]);
+  await f.goodbye(host);
+  const ended = await f.task(id)();
+  assert.deepEqual([ended.status, ended.exitStatus], ['stopped', 'OK']);
+  assert.deepEqual([pcPower.busy(pcId), pcPower.working(), hostUpdate.busy(pcId), pcPower.explainsAbsence(pcId, Date.now() - 60000)], [false, false, false, true]);
+  assert.deepEqual(f.audit().filter(row => row.startsWith('pc_power_')), [`pc_power_accepted:${pcId}:shutdown`]);
+});
+
+test('A PC that is still on 75 seconds after Windows took the request ends as windows_still_on, with a row of its own in the log', async t => {
+  for (const action of ['reboot', 'shutdown']) {
+    const f = await fixture(t), host = await f.host(), id = await f.taken(host, action);
+    f.clock.ahead = 70000;
+    // Asked again and again, as the app does.
+    for (let i = 0; i < 5; i++) assert.equal((await f.task(id)()).status, 'running');
+    f.clock.ahead = 76000;
+    const ended = await f.until(f.task(id), v => v.status !== 'running', 'the end');
+    assert.deepEqual([ended.status, ended.exitStatus, ended.action], ['stopped', 'windows_still_on', action]);
+    const listed = (await f.pc()).pcPower;
+    assert.deepEqual([listed.busy, listed.task], [false, ended]);
+    assert.deepEqual([f.relay.pcPower.working(), f.relay.hostUpdate.busy(pcId)], [false, false]);
+    // Nobody asked for more: nothing is sent again, and it is told once.
+    await host.none(v => v.type === 'host.power.request');
+    assert.deepEqual(f.audit().filter(row => row.startsWith('pc_power_')).sort(), [`pc_power_accepted:${pcId}:${action}`, `pc_power_timeout:${pcId}:${action}`]);
+    // The person may ask again, and a PC that goes away now is one that was told to.
+    assert.equal(f.relay.pcPower.explainsAbsence(pcId, Date.now() - 60000), true);
+    await f.ask(host, 'shutdown');
+  }
+});
+
+test('종료 goes to a PC that does not carry out its 다시 시작, and gets a time of its own', async t => {
+  const f = await fixture(t), host = await f.host(), first = await f.taken(host, 'reboot');
+  f.clock.ahead = 37000;
+  // Another account that may use the PC, as well as this one.
+  const second = await f.ask(host, 'shutdown', 'bob');
+  assert.equal((await f.task(first)()).status, 'running');
+  const third = await f.client('alice', 'POST', `/desktops/${pcId}/power`, { action: 'shutdown' });
+  assert.deepEqual([third.status, third.body.error.code], [409, 'power_in_progress']);
+  host.json({ type: 'host.power.result', requestId: second, state: 'accepted', code: '' });
+  await f.until(f.task(second, 'bob'), v => v.status === 'running', 'the second acceptance');
+  // Whoever pressed the first one is told nothing more of it.
+  const replaced = await f.task(first)();
+  assert.deepEqual([replaced.status, replaced.exitStatus], ['superseded', null]);
+  assert.equal((await f.client('bob', 'GET', `/desktops/${pcId}/power/tasks/${first}`)).status, 404);
+  f.clock.ahead = 100000;
+  for (let i = 0; i < 5; i++) assert.equal((await f.task(second, 'bob')()).status, 'running');
+  f.clock.ahead = 113000;
+  assert.equal((await f.until(f.task(second, 'bob'), v => v.status !== 'running', 'the end')).exitStatus, 'windows_still_on');
+  assert.deepEqual(f.audit().filter(row => row.startsWith('pc_power_timeout')), [`pc_power_timeout:${pcId}:shutdown`]);
+});
+
+test('A second request that Windows does not take leaves the first one under way', async t => {
+  for (const end of ['refused', 'unanswered', 'goodbye']) {
+    const f = await fixture(t, { replyMs: 300 }), host = await f.host(), first = await f.taken(host, 'reboot');
+    const second = await f.ask(host, 'shutdown');
+    if (end === 'refused') host.json({ type: 'host.power.result', requestId: second, state: 'refused', code: 'shutdown_in_progress' });
+    if (end === 'goodbye') await f.goodbye(host);
+    const told = await f.until(f.task(second), v => v.status !== 'submitted', 'the end of the second');
+    assert.deepEqual([told.status, told.exitStatus], { refused: ['stopped', 'shutdown_in_progress'], unanswered: ['unknown', 'host_no_response'], goodbye: ['unknown', 'host_disconnected'] }[end], end);
+    if (end === 'goodbye') { assert.deepEqual([(await f.task(first)()).exitStatus, (await f.pc()).pcPower.task.id], ['OK', first]); continue; }
+    const listed = (await f.pc()).pcPower;
+    assert.deepEqual([listed.busy, listed.task.id, listed.task.status, f.relay.powerBusy(pcId)], [true, first, 'running', false], end);
+    f.clock.ahead = 76000;
+    assert.equal((await f.until(f.task(first), v => v.status !== 'running', 'the end of the first')).exitStatus, 'windows_still_on', end);
+    assert.equal((await f.task(second)()).id, second, end);
+  }
+});
+
+test('A line that drops is no PC that has ended: the Host that comes back says since when its Windows runs', async t => {
+  // The same Windows on a new channel: it still has not done what it was asked for.
+  const same = await fixture(t), line = await same.host(), held = await same.taken(line, 'reboot');
+  await same.close(line);
+  assert.deepEqual([(await same.task(held)()).status, (await same.pc()).pcPower.busy], ['running', true]);
+  const again = await same.host(); await again.beat(3600);
+  same.clock.ahead = 70000;
+  for (let i = 0; i < 5; i++) assert.equal((await same.task(held)()).status, 'running');
+  same.clock.ahead = 76000;
+  assert.equal((await same.until(same.task(held), v => v.status !== 'running', 'the end')).exitStatus, 'windows_still_on');
+  // Another Windows: the PC restarted, though no goodbye was heard.
+  const fresh = await fixture(t), before = await fresh.host(), restarted = await fresh.taken(before, 'reboot');
+  await fresh.close(before);
+  const back = await fresh.host();
+  for (let i = 0; i < 5; i++) assert.equal((await fresh.task(restarted)()).status, 'running', 'it has not told yet');
+  await back.beat(0);
+  assert.equal((await fresh.until(fresh.task(restarted), v => v.status !== 'running', 'the restart')).exitStatus, 'OK');
+  assert.ok(!fresh.audit().some(row => row.startsWith('pc_power_timeout')));
+});
+
+test('A PC that went away without a goodbye is off once the time is over, and a Host that is just back is heard first', async t => {
+  const off = await fixture(t), line = await off.host(), shut = await off.taken(line, 'shutdown');
+  await off.close(line);
+  off.clock.ahead = 70000;
+  for (let i = 0; i < 5; i++) assert.equal((await off.task(shut)()).status, 'running');
+  off.clock.ahead = 76000;
+  assert.equal((await off.until(off.task(shut), v => v.status !== 'running', 'the end')).exitStatus, 'OK');
+  for (const [told, uptime, exit] of [['the same Windows', 3600, 'windows_still_on'], ['a Host that does not tell', undefined, 'OK'], ['nothing', null, 'OK']]) {
+    const f = await fixture(t), host = await f.host(), id = await f.taken(host, 'reboot');
+    await f.close(host);
+    const back = await f.host();
+    f.clock.ahead = 76000;
+    for (let i = 0; i < 5; i++) assert.equal((await f.task(id)()).status, 'running', told);
+    if (uptime === null) f.clock.ahead = 101000; else await back.beat(uptime);
+    assert.equal((await f.until(f.task(id), v => v.status !== 'running', told)).exitStatus, exit, told);
+  }
+});
+
+test('A PC that ends after all takes the failure back; a line that drops and an update of its Host do not', async t => {
+  for (const [how, exit] of [['goodbye', 'OK'], ['drop', 'windows_still_on'], ['update', 'windows_still_on']]) {
+    const f = await fixture(t), host = await f.host(), id = await f.taken(host, 'reboot');
+    f.clock.ahead = 76000;
+    await f.until(f.task(id), v => v.status !== 'running', 'the end');
+    if (how === 'update') f.relay.hostUpdate.ending = () => true;
+    await (how === 'drop' ? f.close(host) : f.goodbye(host));
+    assert.equal((await f.task(id)()).exitStatus, exit, how);
+    assert.ok(f.audit().includes(`pc_power_timeout:${pcId}:reboot`), how);
+  }
+});
+
+test('켜기 is there for a PC that went away without a goodbye', async t => {
+  const f = await fixture(t), host = await f.host(), shut = await f.taken(host, 'shutdown');
+  await f.close(host);
+  assert.deepEqual((await f.pc()).pcPower.actions, ['start']);
+  const started = await f.client('alice', 'POST', `/desktops/${pcId}/power`, { action: 'start' });
+  assert.equal(started.status, 202); assert.deepEqual(f.woken, [[mac]]);
+  assert.equal((await f.task(shut)()).status, 'superseded');
+  await f.host();
+  assert.equal((await f.until(f.task(started.body.powerTask.id), v => v.status === 'stopped', 'online')).exitStatus, 'OK');
+});
+
+test('The administrator sees which request a PC did not carry out, until it is used, started, gone or asked again', async t => {
+  for (const then of ['used', 'started', 'gone', 'asked again']) {
+    const f = await fixture(t, { endMs: 100 }), host = await f.host(), id = await f.taken(host, 'reboot');
+    await f.until(f.task(id), v => v.status !== 'running', 'the end');
+    assert.equal((await f.hostRow()).stillOn, 'reboot', then);
+    // The same Windows tells how long it runs: nothing has changed.
+    await host.beat(3600);
+    assert.equal((await f.hostRow()).stillOn, 'reboot', then);
+    if (then === 'used') f.store.markUsed(f.store.findUser('bob').id, pcId);
+    if (then === 'started') { await f.close(host); await (await f.host()).beat(0); }
+    if (then === 'gone') await f.close(host);
+    if (then === 'asked again') await f.ask(host, 'shutdown');
+    const row = await f.hostRow();
+    assert.deepEqual([Object.hasOwn(row, 'stillOn'), row.connected], [false, then !== 'gone'], then);
   }
 });

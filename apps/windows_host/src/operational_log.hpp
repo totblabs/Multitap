@@ -35,7 +35,9 @@ inline bool hostLogField(const std::string& name) {
     // hostAction 275 (process_exit_record.hpp): how long the process that ended had run.
     "runSeconds",
     // hostAction 286 (windows_stop_record.hpp): the graphics card at the start after Windows stopped.
-    "graphicsVendor","graphicsDevice","graphicsDriver"};
+    "graphicsVendor","graphicsDevice","graphicsDriver",
+    // hostAction 303 (live_report.hpp): when Windows wrote a report about itself, and how long before the row that was.
+    "reportUtc","reportAgeSeconds"};
   return allowed.count(name)!=0;
 }
 inline bool hostLogBoolean(const std::string& name) {
@@ -43,7 +45,7 @@ inline bool hostLogBoolean(const std::string& name) {
     "mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaWarm",
     "mediaCapGdiMs","mediaCapDeviceMs","mediaCapItemMs","mediaCapPoolMs","mediaCapSessionMs","mediaCapStartMs","mediaEncoderOpenMs","mediaEarly","mediaCapListMs","mediaCapHold",
     "uptimeMs","configMs","brokerMs","virtualDisplayMs","logonMs","sessionWorkerMs","readyMs","runSeconds",
-    "graphicsVendor","graphicsDevice","graphicsDriver"};
+    "graphicsVendor","graphicsDevice","graphicsDriver","reportUtc","reportAgeSeconds"};
   return numbers.count(name)==0;
 }
 inline std::string hostLogTime() {

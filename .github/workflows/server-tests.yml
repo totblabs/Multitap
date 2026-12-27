@@ -9,11 +9,15 @@
 # ask for and runs it. Each account's run is four jobs side by side, each a
 # quarter of the test files. Another job builds the server's image and looks at a
 # stream while that server is updated and restarted under it
-# (tools/oss/stream-carry-docker.sh). Nothing is built for release and nothing
+# (tools/oss/stream-carry-docker.sh). One more installs that server with the
+# install command, on real Docker and systemd, and restores a backup in its
+# admin console, also with restores that fail or are cut off in the middle
+# (tools/oss/console-restore-test.sh). Nothing is built for release and nothing
 # is published.
 #
-# Runs for every push to main and every pull request that changes the server
-# or this test's own files, and by hand (Run workflow). About 7 minutes.
+# Runs for every push to main and every pull request that changes the server,
+# its install command or this test's own files, and by hand (Run workflow).
+# About 7 minutes.
 name: Server tests
 
 on:
@@ -22,15 +26,19 @@ on:
     paths:
       - server/**
       - compose.yaml
+      - deploy/docker/**
       - tools/oss/server-tests-linux.sh
       - tools/oss/stream-carry-docker.*
+      - tools/oss/console-restore-test.sh
       - .github/workflows/server-tests.yml
   pull_request:
     paths:
       - server/**
       - compose.yaml
+      - deploy/docker/**
       - tools/oss/server-tests-linux.sh
       - tools/oss/stream-carry-docker.*
+      - tools/oss/console-restore-test.sh
       - .github/workflows/server-tests.yml
   workflow_dispatch:
 
@@ -120,4 +128,22 @@ jobs:
           status=0
           sudo bash tools/oss/stream-carry-docker.sh 2>&1 | tee "$RUNNER_TEMP/stream-carry.log" || status=$?
           { echo '```'; grep '^stream-carry: ' "$RUNNER_TEMP/stream-carry.log" | cut -c1-300 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  restore:
+    name: A restore from the admin console (Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install, make a backup and restore it
+        run: |
+          status=0
+          sudo env MULTITAP_THROWAWAY_MACHINE=yes bash tools/oss/console-restore-test.sh 2>&1 | tee "$RUNNER_TEMP/console-restore.log" || status=$?
+          { echo '```'; grep '^console-restore: ' "$RUNNER_TEMP/console-restore.log" | cut -c1-300 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"

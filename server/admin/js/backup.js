@@ -5,12 +5,14 @@
 import { el, button, icon, panel, facts, disable, date, bytes } from './dom.js';
 import { messages } from './labels.js';
 import { announceFirst, announcements, everyoneAudience } from './notices.js';
+import { addressReason } from './server-access.js';
 import { autoRow } from './system.js';
 import { t } from './i18n.js';
 import { commandBox } from '../proxmox-shell-setup.js';
 
-// A Docker install restores with a command on the server (restore.state 'docker-command', server/src/backup.mjs):
-// the server names the command, the console adds where the file goes. Only a plain command is shown.
+// A Docker server whose machine has no restore helper yet (console-restore-v1, server/src/docker-restore.mjs) restores
+// with a command there (restore.state 'docker-command', server/src/backup.mjs): the server names the command, the
+// console adds where the file goes. Only a plain command is shown.
 export const dockerRestoreCommand = status => status?.restore?.state === 'docker-command' && typeof status.restore.command === 'string' && /^[A-Za-z0-9 ._/-]{1,80}$/.test(status.restore.command) ? status.restore.command : null;
 // What a server that cannot restore from the console says: on Docker the command to run there.
 function unsupportedNote(status) {
@@ -23,7 +25,8 @@ function unsupportedNote(status) {
 }
 export const validResponse = value => value?.protocol === 'backup-v1' && !!value.export && !!value.restore && typeof value.restore.supported === 'boolean';
 
-// Why a restore did not happen, by the updater's fixed codes.
+// Why a restore did not happen, by the fixed codes of what does it on the machine: the updater, or a Docker server's
+// helper. The last three are the helper's alone.
 export const restoreErrors = {
   restore_idle_timeout: t('backup.1'),
   restore_fence_lost: t('backup.2'), restore_activity_changed: t('backup.3'),
@@ -31,6 +34,7 @@ export const restoreErrors = {
   restore_staging_changed: t('backup.6'), restore_staging_invalid: t('backup.7'), restore_staged_database_invalid: t('backup.8'),
   restore_installation_changed: t('backup.9'), restore_health_failed: t('backup.10'),
   restore_interrupted: t('backup.11'), restore_recovery_required: t('backup.12'),
+  restore_backup_failed: t('backup.copyFailed'), restore_stop_failed: t('backup.stopFailed'), restore_helper_unavailable: t('backup.helperUnavailable'),
 };
 export const blockerText = { restore_host_updates_busy: t('common.33'), restore_desktop_settings_busy: t('backup.13'), restore_power_busy: t('backup.14'), restore_activity_unverified: t('backup.15') };
 const activeStates = new Set(['waiting_idle', 'applying', 'health_check']);
@@ -164,7 +168,7 @@ function watch(flow) {
       const restore = status.restore ?? {};
       ui.operation.lost = false;
       if (restore.operationId !== ui.operation.operationId) {
-        // The server answers but does not name this restore (its update service does not answer it): after
+        // The server answers but does not name this restore (what does it there says nothing of it): after
         // twenty such answers in a row (half a minute) the page stops waiting instead of showing progress for ever.
         if ((ui.operation.unnamed = (ui.operation.unnamed ?? 0) + 1) >= 20) {
           ui.operation.done = true; ctx.announceAtLogin?.('');
@@ -266,6 +270,9 @@ export function restoreSteps(flow, status) {
   return ui.preview ? previewView(flow, status) : chooseView(flow, status);
 }
 
+// Why the backup's access settings were not taken: an address that does not lead to this server has the words of the
+// test on the 서버 접속 설정 page.
+const accessReason = code => /^server_access_address_/.test(code ?? '') ? addressReason({ code }) : messages[code] ?? null;
 function lastRestore(ctx, last) {
   const proxmox = last.proxmox ?? {}, access = last.access ?? {};
   const proxmoxText = { ok: t('backup.83'), checking: t('backup.84'), none: t('backup.85'), error: t('backup.86') }[proxmox.state] ?? t('common.17');
@@ -277,7 +284,7 @@ function lastRestore(ctx, last) {
       [t('backup.95'), date(last.restoredAt), last.actor === 'multitap restore' ? t('backup.dockerActor') : last.actor ? t('backup.96', { actor: last.actor }) : null],
       [t('backup.97'), date(last.backup?.createdAt), [last.backup?.origin, last.backup?.serverVersion ? t('common.34') + last.backup.serverVersion : null].filter(Boolean).join(' · ') || null],
       [t('common.10'), proxmoxText],
-      [t('common.12'), accessText, access.state === 'requested' ? ctx.link(t('backup.98'), 'server-access') : access.state === 'failed' ? messages[access.errorCode] ?? null : null],
+      [t('common.12'), accessText, access.state === 'requested' ? ctx.link(t('backup.98'), 'server-access') : access.state === 'failed' ? accessReason(access.errorCode) : null],
     ]));
 }
 
@@ -319,7 +326,7 @@ export function renderSetupRestore(ctx, container, { back }) {
   container.replaceChildren(...[
     el('h2', {}, t('backup.107')),
     el('p', { class: 'auth-lead' }, t('backup.108')),
-    // A fresh Docker server restores with its command; the file can still be checked here.
+    // A fresh Docker server without the helper restores with its command; the file can still be checked here.
     dockerRestoreCommand(ui.status) && !restoring ? unsupportedNote(ui.status) : null,
     restoreSteps(flow, ui.status ?? null),
     restoring ? null : el('button', { type: 'button', class: 'quiet', onclick: back }, t('backup.109'))].filter(Boolean));

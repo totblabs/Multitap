@@ -291,11 +291,17 @@ void callSites() {
   // Taken into a local first, so that its wait is timed apart from the capture's build (media_start_stages.hpp).
   // The warm device is created on one explicit adapter, by the display service's rule; a capture's own stays as it was.
   require(count(media, "chooseNativeRenderAdapter(gpu::enumerateAdapters(),") == 1 && count(media, "D3D_DRIVER_TYPE_UNKNOWN") == 2 && count(agent, "mediaStages.warm=captureDevices_.lastTake();") == 1, "The warm device is not created by the display's render adapter rule, or the start record does not carry take()'s answer");
-  require(count(agent, "auto warmDevice=captureDevices_.take();") == 1 && count(agent, "captureSlot.emplace(width, height, source, std::move(warmDevice));") == 1, "A stream's first capture does not start with the kept or warmed device");
+  require(count(agent, "auto warmDevice=captureDevices_.take();") == 1 && count(agent, "captureSlot.emplace(width, height, startRect, std::move(warmDevice));") == 1, "A stream's first capture does not start with the kept or warmed device");
   require(count(agent, "keepCaptureDevice{captureDevices_,captureSlot}") == 1 && count(agent, "devices.keep(capture->sharedDevice())") == 1, "A capture no longer leaves its device for the next one");
-  require(count(agent, "startDevice=warmDevice;") == 1 && count(agent, "retryWgcStart(source,std::move(startDevice));") == 1 && count(agent, "retryWgcOnDevice(captureDevices_,std::move(first),") == 1,
+  require(count(agent, "startDevice=warmDevice;") == 1 && count(agent, "retryWgcStart(startRect,std::move(startDevice));") == 1 && count(agent, "retryWgcOnDevice(captureDevices_,std::move(first),") == 1,
     "A start's WGC tries are not built on the device its first build was given");
   require(count(agent, "captureDevices_.keep(captureSlot->sharedDevice());captureSlot.reset();") == 1 && count(agent, "{auto kept=captureDevices_.take();captureSlot.emplace(width,height,current,kept);retryWgcStart(current,std::move(kept));}") == 1, "An encode-scale rebuild no longer keeps its device");
+  // A driver reset (media.hpp withCaptureDevice): a running stream's capture that is made again leaves through dropCapture, which sees that its
+  // device is gone, and the encoder is opened anew before the GPU path is armed. What a tick reads after its frame is followed like the frame.
+  require(count(media, "withCaptureDevice(modern_") == 3 && count(media, "return readFrame(began);") == 1, "A read of the capture does not say that its device is gone");
+  require(count(agent, "dropCapture();captureSlot.emplace(") == 2 && count(agent, "renewEncoder();armGpu();") == 2, "A capture made again after a driver reset leaves the encoder on the old device");
+  const auto follows = agent.rfind("if(!followable||!captureMayFollow(error.what()))throw;"), tiles = agent.find("tiled=losslessStreamTick("), video = agent.find("if(decision.submit)encoder.encode(encoderInput,", tiles);
+  require(count(agent, "if(!followable||!captureMayFollow(error.what()))throw;") == 2 && tiles != std::string::npos && video != std::string::npos && tiles < video && video < follows, "A device that went away under the tiles or the encoder ends the stream");
   const auto start = service.find("\"worker.v2.start\""), warm = service.find("worker.warmMedia(", start), change = service.find("displayV2->start(", start);
   require(count(agent, "captureService_.begin(openCaptureService); captureDevices_.warm(audio);") == 1, "The warm-up no longer keeps Windows' capture service up");
   require(start != std::string::npos && warm != std::string::npos && change != std::string::npos && warm < change, "A single-output start no longer warms media before its display change");

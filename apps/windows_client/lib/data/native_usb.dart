@@ -202,7 +202,11 @@ class NativeUsbBackend extends UsbBackend {
         UsbLocalDevice(
           id: item['id'] as String,
           name: item['name'] as String,
-          descriptors: item['descriptors'] as Uint8List,
+          // The runner says "high" of a device at SuperSpeed as well: here
+          // are the descriptors that go with it, for everything that follows.
+          descriptors: UsbDescriptors.atHighSpeed(
+            item['descriptors'] as Uint8List,
+          ),
           speed: item['speed'] as String,
           busy: item['busy'] == true,
           subtitle: _text(item['subtitle'], 160),

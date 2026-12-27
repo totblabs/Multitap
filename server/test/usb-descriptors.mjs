@@ -47,8 +47,12 @@ export const vectors = {
 
 // Sets the builder cannot make, kept as their bytes: the client's virtual game mouse
 // (usb_game_mouse.dart) has strings, a HID descriptor before its endpoint and a 1 ms interval.
+// The two others are what the client makes of USB 3 devices in a USB 3 port (UsbDescriptors.atHighSpeed
+// in usb_redirection.dart): a drive without its UAS setting, and a serial port with a drive.
 export const recorded = {
   'multitap game mouse (report-protocol hid, made up by the client)': ['12010002000000400912010000010102030109022200010100a032090400000103000000092111010001224f0007058103070001', { allowed: true, requires: [], classes: [3] }],
+  'usb 3 drive at high speed (made by the client)': ['1201000200000040341278560001010203010902200001010080fa0904000002080650000705810200020007050202000200', { allowed: true, requires: ['drives'], classes: [8] }],
+  'usb 3 serial port with a drive at high speed (made by the client)': ['12010002ef0201403412795600010102030109026200030100c034080b000202020100090400000102020100052400100105240100010424020205240600010705830310000909040100020a00000007058402000200070504020002000904020002080650000705810200020007050202000200', { allowed: true, requires: ['drives', 'serialPorts'], classes: [2, 8, 10] }],
 };
 
 export function vectorFile() {

@@ -92,7 +92,23 @@ struct SessionStopTestAccess {
   // display_v2_state_rpc.hpp through the bridge: the file and the Windows session view are substituted.
   static void stateFixture(ServiceBridge& bridge,std::function<DisplayV2Store()> store,std::function<bool(DWORD,bool)> session){bridge.displayV2StateStoreFixture_=std::move(store);bridge.displayV2StateSessionFixture_=std::move(session);}
   static DisplayV2Dispatch statePacket(ServiceBridge& bridge,const Json& value,bool authorized,DWORD session){return bridge.displayV2Packet(value,authorized,session);}
+  // The recovery's pass (recoverDisplayV2) as far as the worker it would start; nothing of this PC's own Host is read or moved.
+  static void recoveryModel(ServiceBridge& bridge){bridge.v1Migrated_=true;bridge.qemuAdmissionModel_=true;}
+  static unsigned recoveries(ServiceBridge& bridge){return bridge.v2RecoveryAdmissions_;}
+  static void streamRan(ServiceBridge& bridge){bridge.streamLayout_=true;}
+  static void streamRecord(ServiceBridge& bridge,uint32_t stage,uint32_t error){bridge.observeStreamRecord(stage,error);}
   static void invalidateInputs(ServiceBridge& bridge){bridge.capabilityInputs_.invalidate();}
+  static SessionPrinter& printer(ServiceBridge& bridge){return bridge.print_;}
+};
+// A printer the client has asked for whose making waits for `user` (the first thing it asks). No channel, printer or spooler of this PC.
+struct PrintEndOrderTestAccess {
+  static void begin(SessionPrinter& bridge,const std::string& id,std::function<std::optional<std::wstring>(DWORD)> user){
+    PrintRedirection::Options options;options.spooler={};options.defaultPrinter={};options.userSid=std::move(user);
+    bridge.begin([id,options](PrintRedirection& printer){
+      printer.sessionId_=id;printer.options_=options;printer.stopped_=false;printer.controller_=std::thread([&printer]{printer.run();});
+      printer.receive("{\"type\":\"print.ready\",\"sessionId\":"+jsonQuote(id)+",\"protocol\":\"print-v1\",\"limits\":{\"chunkBytes\":1024,\"windowChunks\":2,\"maxJobBytes\":1048576}}");
+    });
+  }
 };
 }
 namespace {
@@ -260,6 +276,32 @@ void busyWorkerClipboardCases(){
   DWORD before=0,after=0;stopCheck(PeekNamedPipe(peer.value,nullptr,0,nullptr,&before,nullptr)!=FALSE,"The test pipe cannot be read");
   stopCheck(!SessionStopTestAccess::relayCommand(bridge,pipe.value,"{}")&&!SessionStopTestAccess::clipboardCommand(bridge,pipe.value,"{}"),"A command was taken after the end of the queue");
   stopCheck(PeekNamedPipe(peer.value,nullptr,0,nullptr,&after,nullptr)!=FALSE&&before==after,"Something was written behind what may be half a command");
+}
+// The Print Spooler hangs while a stream has its printer. The stream's end tells the worker at once (it gives the
+// original displays back) and lets go of the thread it came on: that one keeps the Host's channel to the Broker.
+void hungPrinterCases(){
+  WinHandle goesOn(CreateEventW(nullptr,TRUE,FALSE,nullptr));std::atomic<int> held{0};
+  {
+    ServiceBridge bridge(Credentials{});
+    const auto name=L"\\\\.\\pipe\\multitap-hung-printer-"+std::to_wstring(GetCurrentProcessId());
+    WinHandle pipe(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX|FILE_FLAG_OVERLAPPED,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT,1,workerPipeOutboundBytes,workerPipeInboundBytes,0,nullptr));
+    WinHandle peer(CreateFileW(name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr));
+    stopCheck(goesOn.value&&pipe.value!=INVALID_HANDLE_VALUE&&peer.value!=INVALID_HANDLE_VALUE,"Own hung printer pipe unavailable");
+    SessionStopTestAccess::commandsBegin(bridge,pipe.value,stopSessionId,true);
+    PrintEndOrderTestAccess::begin(SessionStopTestAccess::printer(bridge),stopSessionId,[&](DWORD)->std::optional<std::wstring>{++held;WaitForSingleObject(goesOn.value,40000);--held;return std::nullopt;});
+    for(int i=0;i<500&&!held;++i)Sleep(10);
+    stopCheck(held==1,"The printer did not begin");
+    const auto since=[](auto began){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-began).count();};
+    const auto began=std::chrono::steady_clock::now();std::thread ending([&]{bridge.stop();});
+    std::atomic<bool> never{false};bool text=false;std::vector<uint8_t> bytes;const bool told=readPipePacket(peer.value,text,bytes,never,std::chrono::seconds(3));const auto toldMs=since(began);
+    ending.join();const auto endMs=since(began);const bool waiting=held==1;
+    SessionStopTestAccess::commandsEnd(bridge);
+    stopCheck(told&&text&&JsonParser::parse(std::string(bytes.begin(),bytes.end())).get("type").string()=="session.stop"&&toldMs<2000,"The worker was not told of the end while the printer waited for its spooler");
+    stopCheck(waiting&&endMs<9000,"The end of the stream waited for a spooler that hangs");
+  }
+  stopCheck(held==1,"The bridge that goes waited for a spooler that hangs");
+  SetEvent(goesOn.value);for(int i=0;i<500&&held;++i)Sleep(10);
+  Sleep(200);  // the thread that was left behind lets go of what it has
 }
 // An own child process standing in for a stream worker that outlived the
 // 8 s + 5 s exit bounds (stuck in a driver call, a starved VM).
@@ -565,14 +607,101 @@ void stateRpcBridgeCases(){
   stopCheck(sized.handled&&JsonParser::parse(sized.response).get("ok").boolean()&&nativeDisplayTargets(f.state())[0].width==1600,"The size request stopped reaching the SDK owner");
   f.transport.checkForeign();
 }
+// A stream that ended because Windows was locked, or because its user signed out, left its layout in force: our output alone,
+// so a PC's own monitor was dark at the lock screen. The service takes the outputs away until somebody is back
+// (ServiceBridge::leftLayout); then they return first and the recovery after them. The production bridge and SDK owner over the
+// in-memory driver; the state file and the Windows session are substituted, and the recovery's worker is counted, not started.
+struct LeftLayoutFixture {
+  Fixture f{true};std::unique_ptr<ServiceBridge> bridge;std::optional<std::string> state;bool someone=true,unlocked=false;
+  explicit LeftLayoutFixture(bool streamed=true){
+    f.service->setDisplayManagerV2(true);bridge=std::make_unique<ServiceBridge>(Credentials{},nullptr,f.service.get());
+    SessionStopTestAccess::recoveryModel(*bridge);
+    SessionStopTestAccess::stateFixture(*bridge,[this]{DisplayV2Store s;s.load=[this]{return state;};return s;},[this](DWORD,bool needUnlocked){return someone&&(!needUnlocked||unlocked);});
+    state=saved({7,0},9);if(streamed)SessionStopTestAccess::streamRan(*bridge);
+  }
+  // A saved configuration of one display: a monitor of the PC unless it is our own output.
+  std::string saved(LUID adapter,UINT32 target,std::optional<DisplayV2Console> console={}){
+    NativeCcdData ccd;auto path=WorkerFixture::path(adapter,0,target);path.flags=DISPLAYCONFIG_PATH_ACTIVE;path.sourceInfo.modeInfoIdx=0;
+    DISPLAYCONFIG_MODE_INFO mode{};mode.infoType=DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;mode.adapterId=adapter;mode.sourceMode={1600,900,DISPLAYCONFIG_PIXELFORMAT_32BPP,{0,0}};
+    ccd.paths.push_back(path);ccd.modes.push_back(mode);return displayV2StateBytes({"stream-x",ccd,nativeDisplayTargets(f.state()),console});
+  }
+  // One pass of the service's loop, a second after the one before it.
+  void pass(int count=1){for(int i=0;i<count;++i){f.recoveryTick+=1000;f.service->tick();bridge->recoverDisplayV2();}}
+  bool away(){return f.service->consoleParked()&&!f.state().get("leaseActive").boolean();}
+  bool here(){return !f.service->consoleParked()&&f.state().get("leaseActive").boolean()&&!f.state().get("recoveryRequired").boolean();}
+  unsigned recoveries(){return SessionStopTestAccess::recoveries(*bridge);}
+};
+void leftLayoutCases(){
+  // What the fixture says itself, a stream's start says in the service: with a worker in the real Windows session, out of reach here.
+  {std::ifstream file(MULTITAP_SERVICE_SOURCE);std::stringstream text;text<<file.rdbuf();
+    stopCheck(text.str().find("v2Session_=v2;streamLayout_=streamLayout_||v2;")!=std::string::npos,"A stream no longer says that it may leave its layout behind");
+    // Every place that reads a record of the stream's worker looks at it too: a monitor that came during the stream is told there.
+    const auto count=[&](const char* what){size_t n=0;for(auto at=text.str().find(what);at!=std::string::npos;at=text.str().find(what,at+1))++n;return n;};
+    stopCheck(count("streamPreparationObservation(value,id_)")==3&&count("observeStreamRecord(diagnostic->first,diagnostic->second)")==3,"A record of the stream's worker is read and not looked at");}
+  for(const bool signedOut:{false,true}){
+    LeftLayoutFixture l;l.someone=!signedOut;const int releases=l.f.transport.releases,creates=l.f.transport.creates;
+    l.pass();stopCheck(l.f.transport.releases==releases+1&&l.away()&&!l.recoveries(),"The stream's layout stayed at a locked or signed-out PC: its own monitor is dark");
+    // For as long as nobody is there: longer than one park lasts.
+    l.pass(60);stopCheck(l.f.transport.releases==releases+1&&l.f.transport.creates==creates&&l.away()&&!l.recoveries(),"The outputs came back while nobody was there");
+    // Somebody is: first the outputs, then the recovery, and no display probe before it.
+    l.someone=l.unlocked=true;l.pass();
+    stopCheck(!l.f.service->consoleParked()&&l.f.transport.creates==creates&&!l.recoveries()&&SessionStopTestAccess::probeBlocked(*l.bridge),"The recovery or a display probe did not wait for the outputs");
+    l.pass();stopCheck(l.here()&&l.f.transport.creates==creates+1&&l.recoveries()==1&&SessionStopTestAccess::probeAdmitted(*l.bridge),"The outputs and the recovery did not follow an unlock");
+    // Locked again before the recovery has restored anything: away again. Restored: they stay.
+    l.unlocked=false;l.pass();stopCheck(l.away()&&l.f.transport.releases==releases+2,"A second lock left the PC's own monitor dark");
+    l.unlocked=true;l.pass(2);stopCheck(l.here()&&l.recoveries()==2,"The outputs did not come back after a second lock");
+    l.state.reset();l.pass();l.unlocked=false;l.state=l.saved({7,0},9);l.pass();
+    stopCheck(l.here()&&l.f.transport.releases==releases+2,"A display state that no stream of this service run left took the outputs away");l.f.transport.checkForeign();
+  }
+  // The PC slept: the park has run out, the outputs are back for one pass.
+  {LeftLayoutFixture l;l.pass();stopCheck(l.away(),"Fixture park failed");l.f.recoveryTick+=60000;l.pass();stopCheck(l.away()&&!l.recoveries(),"After a sleep the PC's own monitor stayed dark at the lock screen");}
+  // The bridge goes (a new configuration): nobody would end the park.
+  {LeftLayoutFixture l;l.pass();stopCheck(l.away(),"Fixture park failed");l.bridge.reset();stopCheck(!l.f.service->consoleParked(),"The outputs stayed away after the bridge had gone");}
+  // Nothing is taken away: somebody is there (the recovery as ever), a state from before this service run, no display but ours, or
+  // the identified Proxmox console.
+  const auto stays=[](LeftLayoutFixture& l,unsigned recoveries,const char* reason){const int releases=l.f.transport.releases;l.pass(3);stopCheck(l.here()&&l.f.transport.releases==releases&&l.recoveries()==recoveries,reason);l.f.transport.checkForeign();};
+  {LeftLayoutFixture l;l.unlocked=true;stays(l,3,"An unlocked PC lost the outputs, or the recovery did not run");}
+  {LeftLayoutFixture l(false);stays(l,0,"A state from before this service run took the outputs away");}
+  {LeftLayoutFixture l;const auto own=nativeDisplayTargets(l.f.state()).front();l.state=l.saved(own.adapter,own.target);stays(l,0,"The outputs were taken away with no other display to show the lock screen");}
+  {LeftLayoutFixture l;l.state=l.saved({7,0},9,DisplayV2Console{{7,0},{7,0},0,9});stays(l,0,"A Proxmox console, which has a park of its own, lost the outputs at a lock");}
+  // The PC's monitor was off when the stream began, so the state has our output alone, and somebody switched it on while the stream
+  // ran: the stream's worker told so, or a restore that found the desktop locked noted it in the state.
+  for(const bool told:{true,false}){LeftLayoutFixture l;const auto own=nativeDisplayTargets(l.f.state()).front();const auto alone=l.saved(own.adapter,own.target);l.state=alone;
+    if(told)SessionStopTestAccess::streamRecord(*l.bridge,displayArrivedStage,1);
+    else{auto noted=parseDisplayV2State(alone);noted.came=parseDisplayV2State(l.saved({7,0},9)).ccd;l.state=displayV2StateBytes(noted);}
+    l.pass();stopCheck(l.away()&&!l.recoveries(),"A monitor that was switched on during a stream stayed dark at the lock screen");
+    l.unlocked=true;l.pass(2);stopCheck(l.here()&&l.recoveries()==1,"The outputs and the recovery did not follow an unlock");
+    // Restored: the next stream's layout, with no display but ours, is judged by itself.
+    l.state.reset();l.pass();SessionStopTestAccess::streamRan(*l.bridge);l.unlocked=false;l.state=alone;stays(l,1,"A monitor of an earlier stream took the outputs away");}
+  {LeftLayoutFixture l;l.state=l.saved({7,0},9,DisplayV2Console{{7,0},{7,0},0,9});SessionStopTestAccess::streamRecord(*l.bridge,displayArrivedStage,1);stays(l,0,"A display that came beside a Proxmox console took the outputs away at a lock");}
+  // The outputs are busy: asked again in the next pass.
+  {LeftLayoutFixture l;const std::string stream=stopSessionId;stopCheck(l.f.service->reservePreparation(stream,nativeDisplayLeaseKey(l.f.state())),"Fixture reservation failed");
+    l.pass(2);stopCheck(l.f.state().get("leaseActive").boolean()&&!l.f.service->consoleParked(),"Busy outputs were taken away");
+    stopCheck(l.f.service->releasePreparation(stream),"Fixture reservation was not released");l.pass();stopCheck(l.away(),"The outputs were not taken away once they were free");}
+  // They could not be let go of in order: their own recovery brings them back, and nothing more is tried before somebody is there.
+  {LeftLayoutFixture l;l.f.allowRecovery=true;l.f.failJournal=true;l.pass();l.f.failJournal=false;const int releases=l.f.transport.releases;
+    stopCheck(!l.f.service->consoleParked(),"Outputs in recovery were called away");
+    l.pass(40);stopCheck(l.here()&&l.f.transport.releases==releases&&!l.recoveries(),"Outputs that could not be let go of did not recover, or were taken away again and again");
+    l.unlocked=true;l.pass();l.unlocked=false;l.pass();stopCheck(l.recoveries()==1&&l.away(),"The next lock left the PC's own monitor dark");}
+  // A Console opened over the park finds the outputs gone; its end leaves them away.
+  {const std::string machine="01234567-89ab-cdef-8123-456789abcdef";const DisplayOperationKey key{stopRequestId,std::string(43,'a')};
+    const auto command=[&](const char* type,const std::string& extra={}){return JsonParser::parse("{\"type\":"+jsonQuote(type)+",\"protocol\":\"qemu-console-v2\","+displayOperationFields(key)+extra+'}');};
+    LeftLayoutFixture l;const int releases=l.f.transport.releases,creates=l.f.transport.creates;l.pass();stopCheck(l.away(),"Fixture park failed");
+    SessionStopTestAccess::consoleSession(*l.bridge,QemuConsoleSessionFacts{true,true,false,false},machine);ParkReplies replies;
+    l.bridge->qemuConsoleControl(command("host.qemu-console.prepare",",\"machineUuid\":"+jsonQuote(machine)+",\"model\":\"std\""),replies.send());
+    stopCheck(replies.wait(1).get("ok").boolean()&&SessionStopTestAccess::holding(*l.bridge)&&l.away(),"A console over the park was not prepared");
+    l.pass(3);l.bridge->qemuConsoleControl(command("host.qemu-console.cancel"),replies.send());(void)replies.wait(2);
+    l.pass(3);stopCheck(l.away()&&l.f.transport.releases==releases+1&&l.f.transport.creates==creates,"A closed console brought the outputs back to a locked PC");
+    l.unlocked=true;l.pass(2);stopCheck(l.here()&&l.recoveries()==1,"The outputs did not come back after a console and an unlock");}
+}
 #endif
 }
 int main(int argc,char** argv){if(argc==2&&std::string(argv[1])=="--qemu-hold-model"){try{qemuHoldModelCases();std::cout<<stopChecks<<" QEMU service hold model checks passed; no worker/device/input operation\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}
  if(argc==2&&std::string(argv[1])=="--linger"){Sleep(120000);return 0;}
  if(argc==2&&std::string(argv[1])=="--capability-cost")return capabilityCost();
- try{protocolCases();agentCases();serviceCases();busyWorkerCases();busyWorkerClipboardCases();unexitedWorkerCases();qemuWorkerCases();capabilityInputCases();
+ try{protocolCases();agentCases();serviceCases();busyWorkerCases();busyWorkerClipboardCases();hungPrinterCases();unexitedWorkerCases();qemuWorkerCases();capabilityInputCases();
 #ifdef MULTITAP_NATIVE_DISPLAY
- nativeCases();qemuParkCases();stateRpcBridgeCases();
+ nativeCases();qemuParkCases();stateRpcBridgeCases();leftLayoutCases();
 #endif
  std::cout<<"{\"kind\":\"session-stop-correlation\",\"checks\":"<<stopChecks<<",\"lateWorkerExitReopensSessions\":true,\"agentBridgeAndServiceProductionMethods\":true,\"sdkAndWorkerFacts\":\"injected\",\"installedDriverContacted\":false,\"windowsDisplayChanges\":0}\n";return 0;
  }catch(const std::exception& error){std::cerr<<"Session stop: "<<error.what()<<'\n';return 1;}}

@@ -42,6 +42,10 @@ class _Printer extends PrintSession {
 
   final held = <PrintDocument>[];
   final finished = <(PrintDocument, PrintOutcome)>[];
+  bool arriving = false;
+
+  @override
+  bool get receiving => arriving;
 
   @override
   Future<void> start() async {
@@ -383,6 +387,29 @@ void main() {
           await _frames(t);
           expect(a.finished, hasLength(1));
           expect(find.byType(PrintDialog), findsNothing);
+        },
+        windowed: true,
+      );
+
+      _windowsTest(
+        'Windows says before a window closes that a document on its way goes with it',
+        (t, window) async {
+          final a = window.printers.single;
+          Future<void> asked(Matcher said) async {
+            unawaited(window.actions!.requestClose());
+            await _frames(t);
+            expect(find.text(l10n.disconnect2), findsOneWidget);
+            expect(find.textContaining(l10n.text14(1)), said);
+            await t.tap(find.text(l10n.cancel));
+            await _frames(t);
+            expect(window.closes, 0);
+          }
+
+          await asked(findsNothing);
+          a.arriving = true;
+          await asked(findsOneWidget);
+          a.arriving = false;
+          await asked(findsNothing);
         },
         windowed: true,
       );

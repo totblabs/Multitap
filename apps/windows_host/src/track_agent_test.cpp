@@ -1,6 +1,7 @@
 #include "agent.hpp"
 #include "remote_track_decoder.h"
 #include "x264_encoder_testing.hpp"
+#include "sound_device_fixture.hpp"
 #include "../../windows_client/test/native/track_gpu_fixture.hpp"
 #include <iostream>
 #include <sstream>
@@ -225,6 +226,35 @@ void keyFrames(){
   require(restarted,"stream.keyframe did not restart every output at an IDR");
   std::cout<<"{\"kind\":\"track-agent-keyframe\",\"restartedOutputs\":2}\n";
 }
+// A stream of two outputs that begins while Windows has no sound device, over substituted devices: its metadata says sound all the
+// same, because the relay and the client take no sound packet otherwise, and the sound of a device that comes during the stream goes out.
+void laterSound(){
+  soundfixture::Devices sound;Observations observations;std::mutex peer;std::condition_variable arrived;std::array<bool,2> keyed{};unsigned packets=0;std::optional<bool> told;std::vector<uint32_t> journal;
+  host::Agent agent([](const std::wstring&){},
+    [&](bool text,std::vector<uint8_t> bytes){
+      std::lock_guard lock(peer);multitap::tracks::Packet packet;
+      if(text){const auto message=host::JsonParser::parse(std::string(bytes.begin(),bytes.end()));if(message.get("type").string()=="stream.tracks.info")told=message.get("audio").get("available").boolean();}
+      else if(multitap::tracks::parse(bytes.data(),bytes.size(),packet)){if(packet.kind==multitap::tracks::audio)++packets;else if(packet.kind==multitap::tracks::video&&(packet.flags&1))keyed[packet.track]=true;}
+      arrived.notify_all();
+    },
+    [](INPUT&)->UINT{return 1;},observed,
+    [&](const host::OwnedTrackSource& output)->std::unique_ptr<host::TrackCapture>{return std::make_unique<Pixels>(observations,output,true);},
+    []{return RECT{-1920,-200,1920,1080};});
+  agent.captureDiagnostic([&](uint32_t stage,uint32_t value){if(stage==host::audioCaptureRecordStage){std::lock_guard lock(peer);journal.push_back(value);}});
+  auto start=command("12345678-1234-4234-8234-00000000f000");std::get<host::Json::Object>(start.value)["audio"].value=true;
+  agent.localTrackStart(start,host::bindOwnedTrackSources(start,display(),observed()));
+  const auto wait=[&](auto predicate,std::chrono::milliseconds limit){std::unique_lock lock(peer);return arrived.wait_for(lock,limit,predicate);};
+  const bool flowing=wait([&]{return keyed[0]&&keyed[1];},std::chrono::seconds(60));
+  const bool silent=!wait([&]{return packets>0;},std::chrono::milliseconds(500));
+  sound.state->device=true;
+  const bool heard=wait([&]{return packets>=5;},std::chrono::seconds(10));
+  agent.suspendStreaming();agent.stop();
+  require(flowing&&silent,"The later sound fixture did not stream, or had sound without a device");
+  require(told.has_value()&&*told,"A stream that asked for sound told the relay and the client that there is none");
+  require(heard,"A sound device that came during a stream of two outputs stayed silent");
+  require(journal.size()==2&&!host::audioCaptureRecordOk(journal[0])&&host::audioCaptureRecordOk(journal[1]),"The journal of a sound device that came later");
+  std::cout<<"{\"kind\":\"track-agent-later-sound\",\"substitutedDevices\":true}\n";
+}
 }
 // gpu: the client decodes through the GPU presentation path (WARP stands in for a
 // GPU, see track_gpu_fixture.hpp); the soak runs once, on the CPU pass.
@@ -305,6 +335,6 @@ int run(bool gpu){
   }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }
 int main(){
-  int cursor=0;try{host::Runtime runtime;cursorRecords();gameMouse();keyFrames();}catch(const std::exception& error){std::cerr<<"cursor-records: "<<error.what()<<'\n';cursor=1;}
+  int cursor=0;try{host::Runtime runtime;cursorRecords();gameMouse();keyFrames();laterSound();}catch(const std::exception& error){std::cerr<<"cursor-records: "<<error.what()<<'\n';cursor=1;}
   const int cpu=run(false);const int gpu=run(true);return cursor==0&&cpu==0&&gpu==0?0:1;
 }

@@ -60,8 +60,12 @@ struct Link {
   int tileHolds=0;std::vector<uint32_t> tilesLost,tilesAtRecover;  // tiles-keep-v1: what the hook was told, and that as each `recover` came
   struct Sample {uint64_t rtt;uint32_t received,lost;};std::vector<Sample> samples;std::vector<uint32_t> lates;int pace=0,paceAsked=0;std::vector<std::pair<uint32_t,uint32_t>> arrived;  // per FEEDBACK: bytes arrived, bytes sent
   UdpMediaPath path;Client client;uint64_t now=10000000,upDelayUs=0;size_t wire=0;bool upCut=false,downCut=false,wssFeedback=false,socketFull=false,tailsPass=false;std::function<bool(size_t)> dropDown;std::deque<std::pair<uint64_t,Bytes>> flying;
-  UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){samples.push_back({rtt,received,lost});lates.push_back(lateUs);arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){tilesAtRecover=tilesLost;recoveries.push_back(lastGood);}};out.tilesLost=[this](uint32_t from){tilesLost.push_back(from);};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};out.pace=[this]{++paceAsked;return pace;};out.holdTiles=[this]{++tileHolds;};return out;}
-  explicit Link(bool direct=false):path(hostLeg,hooks(),[this](uint32_t stage,uint32_t reason,uint32_t cause){records.push_back({stage,reason});causes.push_back(cause);},direct){}
+  // The leg's own loop (udp_probe_leg.hpp) in place of a pump each millisecond, with `asLeg`: one when its timer is over, after what the
+  // client sent, and when media or a change of the path woke it. `rests` false: a still stream at a millisecond too, as before udpRestUs.
+  // seen: each datagram, record, key frame request and report of the path, and when.
+  bool asLeg=false,rests=true,woken=false;int pumps=0;uint64_t pumpAt=0;std::vector<std::array<uint64_t,4>> seen;
+  UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;seen.push_back({now,3,0,0});},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){samples.push_back({rtt,received,lost});lates.push_back(lateUs);seen.push_back({now,4,received,lateUs});arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){tilesAtRecover=tilesLost;recoveries.push_back(lastGood);}};out.tilesLost=[this](uint32_t from){tilesLost.push_back(from);};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};out.pace=[this]{++paceAsked;return pace;};out.holdTiles=[this]{++tileHolds;};return out;}
+  explicit Link(bool direct=false):path(hostLeg,hooks(),[this](uint32_t stage,uint32_t reason,uint32_t cause){records.push_back({stage,reason});causes.push_back(cause);seen.push_back({now,2,stage*256+reason,cause});},direct){}
   // The client on the broker channel, as the app does it (`wssFeedback`): stream.feedback for each 100 ms in
   // which a media message arrived, and a ping each second whatever arrives, heard `pingLagUs` later. One that
   // falls due while that channel carries nothing (`brokerCut`, `away`) is written when it carries again.
@@ -76,18 +80,22 @@ struct Link {
         if(pingDue&&up){pings.push_back(now+pingLagUs);pingDue=false;}
       }
       for(auto ping=pings.begin();ping!=pings.end();)if(*ping<=now){path.pingHeard(now);ping=pings.erase(ping);}else ++ping;
-      path.pump(now,[&](std::span<const uint8_t> bytes){if(socketFull){path.refused(10035);return;}++wire;if(away){if(!downCut)heldDown.emplace_back(bytes.begin(),bytes.end());return;}if(!downCut&&!(dropDown&&dropDown(wire)&&!(tailsPass&&bytes.size()<100)))client.datagram(bytes,now);});
+      if(!asLeg||woken||path.changed()||now>=pumpAt){
+        woken=false;++pumps;
+        path.pump(now,[&](std::span<const uint8_t> bytes){seen.push_back({now,1,bytes.size(),0});if(socketFull){path.refused(10035);return;}++wire;if(away){if(!downCut)heldDown.emplace_back(bytes.begin(),bytes.end());return;}if(!downCut&&!(dropDown&&dropDown(wire)&&!(tailsPass&&bytes.size()<100)))client.datagram(bytes,now);});
+        uint32_t wait=path.paceUs();if(!wait||(!rests&&wait>1000&&!paths.empty()&&paths.back()))wait=1000;pumpAt=now+wait;
+      }
       client.tick(now);
       for(auto& bytes:client.outbound)if(away||upHeld)heldUp.push_back(std::move(bytes));else if(!upCut)flying.push_back({now+upDelayUs,std::move(bytes)});
       client.outbound.clear();
-      while(!flying.empty()&&flying.front().first<=now){path.received(flying.front().second,now);flying.pop_front();}
+      while(!flying.empty()&&flying.front().first<=now){path.received(flying.front().second,now);flying.pop_front();woken=true;}
     }
   }
   // The client's network away (`away`): what either side sends is held, the Host's only without downCut, and
   // arrives in order when it is back.
   // upHeld: only what the client sends is held (return-late-v1).
   bool away=false,upHeld=false;std::vector<Bytes> heldDown,heldUp;
-  void back(){away=upHeld=false;for(const auto& bytes:heldDown)client.datagram(bytes,now);heldDown.clear();for(const auto& bytes:heldUp)path.received(bytes,now);heldUp.clear();}
+  void back(){away=upHeld=false;for(const auto& bytes:heldDown)client.datagram(bytes,now);heldDown.clear();for(const auto& bytes:heldUp)path.received(bytes,now);heldUp.clear();woken=true;}
   void handshake(){
     path.probePassed();const auto reply=path.exchange(keyMessage(client.publicKey()),sessionId,target);
     require(bool(reply),"The key exchange failed");client.adopt(*reply,now);
@@ -97,7 +105,7 @@ struct Link {
   bool hasRecord(uint32_t stage,uint32_t reason)const{return std::find(records.begin(),records.end(),std::pair{stage,reason})!=records.end();}
   double stat(const char* key){auto text=textBytes(R"({"type":"stream.stats","encodedFps":60})");path.outgoing(true,text);return JsonParser::parse(std::string(text.begin(),text.end())).get(key).number(-1);}
 };
-bool route(Link& link,const Bytes& message){auto copy=message;const bool taken=link.path.outgoing(false,copy);if(!taken)require(copy==message,"A message left on WebSocket was altered");return taken;}
+bool route(Link& link,const Bytes& message){auto copy=message;const bool taken=link.path.outgoing(false,copy);if(taken)link.woken=true;else require(copy==message,"A message left on WebSocket was altered");return taken;}
 // Session, first IDR on WebSocket, keys, proof, then the key frame that switches.
 uint64_t onUdp(Link& link){
   require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");
@@ -462,6 +470,23 @@ void retry(){
   }
   ++passed;
 }
+// Ten good minutes on UDP end what was before: the next wait is the first one again. Nine do not, and neither a new stream's moment on
+// WebSocket nor a network that was away begins them anew.
+void goodMinutes(){
+  Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,600,pts);
+  // UDP dies and works again at once: how many seconds the stream stays on WebSocket.
+  const auto away=[&]{
+    link.upCut=link.downCut=true;const auto gone=link.stat("udpFallbacks");require(link.stepUntil([&]{return link.stat("udpFallbacks")>gone;},4000),"No fallback");const auto left=link.now;
+    pts+=1000;require(!route(link,video(pts,true)),"The forced IDR went on UDP");link.client.receiver->keyFrameOtherPath();link.upCut=link.downCut=false;
+    const int forced=link.keyFrames;require(link.stepUntil([&]{return link.keyFrames>forced;},310000),"UDP was not tried again");const auto waited=(link.now-left+500000)/1000000;
+    pts+=1000;require(route(link,video(pts,true)),"The retry's key frame stayed on WebSocket");play(link,1000,pts);return waited;};
+  require(away()==30&&away()==60&&away()==120,"Fixture: the wait doubles");
+  link.step(540000);require(away()==240,"Nine minutes on UDP ended the doubling");
+  link.step(300000);auto info=streamInfo;link.path.outgoing(true,info);pts+=1000;require(!route(link,video(pts,true)),"The new stream's first IDR went on UDP");link.client.receiver->keyFrameOtherPath();link.armed();
+  pts+=1000;require(route(link,video(pts,true)),"The path did not come back after the new stream");play(link,1000,pts);
+  link.away=link.brokerCut=true;play(link,1300,pts);link.brokerCut=false;link.back();play(link,1500,pts);require(link.stat("udpPath")==1,"Fixture: a pause that was held through");
+  link.step(297000);require(away()==30,"Ten good minutes on UDP did not end the doubling");require(away()==60,"The wait does not double any more");++passed;
+}
 void legEnds(){
   {Link link;onUdp(link);const int before=link.keyFrames;link.path.ended();require(!route(link,video(9000))&&link.keyFrames==before+1&&link.hasRecord(udpPathOnWss,udpPathSocketFailed)&&!link.paths.back(),"A dead leg left media on UDP");++passed;}
   // A leg closed on UDP hands media back at a forced IDR, then nothing reaches the session.
@@ -666,6 +691,39 @@ void bitrate(){
    asked.path.received(asked.client.seal(keyframePlain(1)),asked.now);asked.step(5);
    require(asked.keyFrames==before+1&&asked.stat("udpClientKeys")==1&&asked.stat("udpBacklogKeys")==0,"A client KEYFRAME request was not counted");++passed;}
 }
+// A still stream rests (udpRestUs): the leg's thread runs some 200 times a second and not 1,000. Nothing comes later for it: each TAIL,
+// picture, sound packet, report, key frame request and record is where it is with a pump each millisecond, a verdict on silence too.
+void resting(){
+  int still=0,busy=0;
+  const auto run=[&](bool rests,const std::function<void(Link&,uint64_t&)>& scenario){
+    Link link;link.asLeg=link.wssFeedback=true;link.rests=rests;link.upDelayUs=12000;auto pts=onUdp(link);play(link,300,pts);scenario(link,pts);return std::pair{std::move(link.seen),std::move(link.records)};};
+  const auto same=[&](const char* what,const std::function<void(Link&,uint64_t&)>& scenario){
+    const auto [before,rows]=run(false,scenario);const auto [after,others]=run(true,scenario);require(before.size()>100&&rows==others,what);
+    for(size_t n=0;n<before.size();++n)require(n<after.size()&&before[n]==after[n],what);require(before.size()==after.size(),what);return rows;};
+  same("A rest moved something of a still stream",[&](Link& link,uint64_t& pts){
+    link.step(1000);const int from=link.pumps;link.step(4000);(link.rests?still:busy)=(link.pumps-from)/4;
+    for(int n=0;n<40;++n){link.step(37+n*53%190);pts+=16667;route(link,video(pts,false,n%5?900:60000));}
+    for(int n=0;n<80;++n){link.step(10);pts+=10000;route(link,media(2,false,pts,160));}
+    link.step(700);auto info=streamInfo;link.path.outgoing(true,info);pts+=1000;require(!route(link,video(pts,true)),"The new stream's first IDR went on UDP");link.client.receiver->keyFrameOtherPath();link.armed();
+    pts+=1000;require(route(link,video(pts,true)),"The path did not come back after the new stream");link.step(900);});
+  require(busy>=990&&still<=230,"The leg's thread does not rest on a still screen");++passed;
+  // The client's network away under a still screen, then under a picture each half second.
+  const auto held=same("A rest moved something of a pause",[&](Link& link,uint64_t& pts){
+    for(const int gone:{250,320,480,900,1500,3000}){link.step(777);link.away=true;link.step(gone);link.back();link.step(1300);pts+=500000;route(link,video(pts));}});
+  require(std::count(held.begin(),held.end(),std::pair{udpPathHeld,uint32_t(udpPathPaused)})==3,"Fixture: the pauses were not seen");
+  // UDP dead both ways, the client's network not, and the way back after 30 s; then only the reports missing.
+  const auto left=same("A rest moved a verdict",[&](Link& link,uint64_t& pts){
+    link.step(777);link.upCut=link.downCut=true;link.step(4000);link.upCut=link.downCut=false;require(link.stat("udpPath")==0,"Fixture: a dead path did not end");
+    pts+=1000;require(!route(link,video(pts,true)),"The forced IDR went on UDP");link.client.receiver->keyFrameOtherPath();const int forced=link.keyFrames;require(link.stepUntil([&]{return link.keyFrames>forced;},31000),"UDP was not tried again");
+    pts+=1000;require(route(link,video(pts,true)),"The retry's key frame stayed on WebSocket");link.step(1777);link.upCut=true;link.step(4000);});
+  require(std::count(left.begin(),left.end(),std::pair{udpPathOnWss,uint32_t(udpPathSilent)})==2,"Fixture: the verdicts were not taken");++passed;
+  // How late the thread is stays known: a report that lay here longer than the sleep it was given says so, and the sleep itself is no delay.
+  {Link link;auto pts=onUdp(link);play(link,300,pts);link.step(600);link.upCut=true;
+   // (Right behind a datagram of its own, so that no TAIL is due.)
+   const auto late=[&](uint64_t us){const auto sent=link.wire;require(link.stepUntil([&]{return link.wire>sent;},250),"Fixture: no TAIL");const auto report=link.client.seal(feedbackPlain(link.client.challenge,5,uint32_t(link.stat("udpDatagrams"))+1));link.now+=us;link.path.received(report,link.now);return link.lates.back();};
+   require(late(udpRestUs+udpReadLateUs)==0&&late(udpRestUs+udpReadLateUs+1000)==udpRestUs+udpReadLateUs+1000,"A still stream's late thread did not say so");
+   pts+=16667;route(link,video(pts));require(late(udpReadLateUs+1000)==udpReadLateUs+1000,"Behind a picture the thread was thought to rest");++passed;}
+}
 // What arrived, for the rate controller: the bytes sent since the last FEEDBACK and the share of them the client counted.
 void arrival(){
   Link link;auto pts=onUdp(link);link.arrived.clear();
@@ -795,7 +853,7 @@ void legLate(){
 int main(){
   try{
     socketRefusals();legLate();
-    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,returnLate,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesFirst,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
+    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,returnLate,retry,goodMinutes,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesFirst,tilesKept,bitrate,resting,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}
 }

@@ -100,7 +100,7 @@ export class HostUpdates {
   }
   // The Host goes away for its installer now: that is how its connections end.
   ending(desktopId) { return this.operations.get(desktopId)?.status === 'installing'; }
-  busy(desktopId, watched = false) { const r = this.relay; return r.accessPending?.() === true || (!watched && this.sessionActive(desktopId)) || r.vmConfigBusy?.(desktopId) === true || r.displayBusy.has(desktopId) || !!r.powerBusy(desktopId) || r.sessionStop.blocked(desktopId); }
+  busy(desktopId, watched = false) { const r = this.relay; return r.accessPending?.() === true || (!watched && this.sessionActive(desktopId)) || r.vmConfigBusy?.(desktopId) === true || r.displayBusy.has(desktopId) || !!r.powerBusy(desktopId) || r.pcPower?.busy(desktopId) === true || r.sessionStop.blocked(desktopId); }
   // Sessions, display/console changes and power actions wait for a dispatched
   // update; a disconnecting request also holds them while it waits for its
   // connected Host. With the Host gone (the desktop shut down) nothing can be

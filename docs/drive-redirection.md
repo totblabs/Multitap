@@ -147,6 +147,7 @@ the broker closes the pair (`drive_timeout`).
 | `write` | binary kind 2 | — |
 | `setsize` | `size` (`driveFs` only; truncate or zero-extend) | — |
 | `flush` | — (`driveFs` only; FlushFileBuffers on a file, no-op otherwise) | — |
+| `deletable` | — (`driveFs` only, and only where `drive.ready` offered it: would `delete` work now? Nothing is changed) | — |
 
 Responses are `{"type":"drive.response","id":N,"ok":true,…}` or
 `{"type":"drive.response","id":N,"ok":false,"error":"<code>"}`.
@@ -175,9 +176,9 @@ Error codes: `drive_not_found`, `drive_exists`, `drive_not_empty`,
 `session_ended`, `server_stopping`. Mapping errors: `drive_webclient_unavailable`,
 `drive_letter_unavailable`, `drive_map_failed`, `no_interactive_session`.
 
-### Notices and opening a share
+### Notices, opening a share, asking before a deletion
 
-Two optional additions are negotiated without changing older shapes:
+Three optional additions are negotiated without changing older shapes:
 
 * **Notices** (`drive.notice`, Host → client, `drive_webclient_old_limit` or
   `drive_file_too_large`, once per session and code, never a name or size).
@@ -192,6 +193,11 @@ Two optional additions are negotiated without changing older shapes:
   answers `drive.opened {id, share, ok, error?}` (`drive_open_unavailable`,
   `drive_open_failed`, `drive_open_unknown`, `drive_busy`, …). No path,
   command or executable is ever accepted from the client.
+* **Asking before a deletion** (`deletable`). A client that answers it says
+  `X-Multitap-Drive-Deletable: 1` in its upgrade; the broker then adds
+  `"deletable":true` to the Host's `drive.ready` of a `driveFs` session. To any
+  other client the Host never sends it, and a deletion the PC refuses is seen
+  only when the file is back in the next listing.
 
 ### Flow control, revocation and end
 
@@ -254,7 +260,7 @@ sharing ended.
 | Flush (`FlushFileBuffers`) | `flush`: the PC's disk has the data. Closing a file sends nothing: every write was answered by the PC before the program heard of it, and as on a local disk only a program that asks waits for the disk |
 | SetBasicInfo | last write time → `touch`; other attributes and times are accepted and ignored |
 | Rename | `rename` with `replace` (also case-only) |
-| SetDelete / CanDelete + Cleanup | `list` (empty-folder check), then `delete` at cleanup |
+| SetDelete / CanDelete + Cleanup | `deletable`, whose answer the deleting program gets as Windows' own error (open in a program on the PC, no right to it, a folder with something in it), then `delete` at cleanup, which has no way to say that it failed. Once the PC has agreed the program does not wait for that one (at most 8 are on their way), so the question adds no waiting. What asks for the name, for a folder above it or for something in it does wait, and so does whatever makes a name. With a client that does not answer it: `list` (empty-folder check), and a `delete` that is waited for |
 | ReadDirectory | all `list` pages (≤ 20,000 entries) into WinFsp's directory buffer |
 | GetVolumeInfo | root `stat` space (unknown: 1 TiB, so Explorer never refuses a copy); label `<name> (PC)` |
 
@@ -454,9 +460,10 @@ NTSTATUS). Never names, paths or bytes.
   is a symbolic link, junction or mount point; before anything changes, the
   opened object's final path must lie under the share root's final path;
   deletes and renames go through checked handles (rename uses
-  `NtSetInformationFile` relative to a checked parent). Every path is opened in
-  the `\\?\` long form. Cloud placeholders (OneDrive) are not links and hydrate
-  on first read. The folder picker only allows file-system folders.
+  `NtSetInformationFile` relative to a checked parent; `deletable` marks the
+  handle for deletion as `delete` does and takes the mark back). Every path is
+  opened in the `\\?\` long form. Cloud placeholders (OneDrive) are not links
+  and hydrate on first read. The folder picker only allows file-system folders.
 * **Files the desktop writes.** Every file the VM creates or writes into gets
   a Mark-of-the-Web (`Zone.Identifier`, ZoneId=3, fixed `about:internet`
   URLs) before content lands, so SmartScreen and Protected View apply on the
@@ -578,7 +585,7 @@ Messages are the Korean strings of `lib/ui/drive_panel.dart`.
 | WebClient disabled and no WinFsp | The button is disabled with the reason | `VM의 WebClient 서비스가 꺼져 있거나 없어서 …` |
 | `WNetAddConnection2` fails (WebDAV) | `drive_map_failed`, the Windows error recorded | `VM에서 드라이브를 연결하지 못했어요. …` |
 | A file of 4 GB or more on the WebDAV fallback | The copy fails in Windows; the notice is shown once | `파일 하나가 4GB를 넘으면 공유 폴더로 옮길 수 없어요. 클립보드 복사·붙여넣기로 옮기세요.` |
-| A file locked by a PC program | `drive_busy` (sharing violation / HTTP 423) | the VM program's own message |
+| A file locked by a PC program | `drive_busy` (sharing violation / HTTP 423), also when it is deleted or cut (`deletable`) | the VM program's own message |
 | Disk full on the PC | `drive_no_space` (disk full / HTTP 507) | the VM program's own message |
 | A save interrupted by a network drop or PC sleep | The file is written in place, so a half-written file can remain on the PC (as with a network share or RDP drive) | the connection-lost toast (next row) |
 | The PC sleeps or the network drops | The pair closes. WinFsp drives, open files and running calls wait for up to 45 s and go on with the session's next pair (drive-hold-v1); WebDAV drives are removed. When the stream goes on later than that, the folders come back by themselves | none; when they cannot come back, `공유 폴더 연결이 끊겼어요 · 다시 연결한 뒤 공유할 폴더를 선택해 주세요` |
@@ -593,6 +600,9 @@ Messages are the Korean strings of `lib/ui/drive_panel.dart`.
   surrogates) are not listed; alternate data streams are refused.
 * Deleting from Explorer is permanent; there is no recycle bin for the PC's
   files.
+* A program that opens a file to have it deleted on closing
+  (`FILE_FLAG_DELETE_ON_CLOSE`) is not told when the PC refuses: Windows asks
+  the file system nothing in between.
 * Writes from a memory-mapped view reach the PC when Windows flushes the
   mapping, at the latest on close.
 * Antivirus or other scanners running as SYSTEM in the VM may read files

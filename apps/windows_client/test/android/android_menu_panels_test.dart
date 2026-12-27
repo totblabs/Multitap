@@ -665,7 +665,7 @@ void main() {
 
   for (final audio in [true, false]) {
     testWidgets('A round trip of 80 ms or more for 5 s brings the advice; '
-        '절약으로 다시 연결 reconnects with 30 fps and a fixed 8 Mbps, sound '
+        '절약으로 다시 연결 reconnects with 30 fps and at most 8 Mbps, sound '
         '${audio ? 'on' : 'off'} as it was', (tester) async {
       final options = StreamOptions(audio: audio);
       final h = await _open(tester, options: options);
@@ -714,8 +714,9 @@ void main() {
         final kept = h.remembered.single;
         expect(
           (kept.fps, kept.bitrate, kept.bitrateMode),
-          (30, 8000000, StreamBitrateMode.fixed),
+          (30, 8000000, StreamBitrateMode.auto),
         );
+        expect(kept.negotiated(100000000).bitrate, 8000000);
         expect((kept.audio, kept.monitor), (audio, options.monitor));
         expect(
           (kept.maxWidth, kept.maxHeight),
@@ -727,8 +728,9 @@ void main() {
         final asked = h.requested.last;
         expect(
           (asked.fps, asked.bitrate, asked.automaticBitrate),
-          (30, 8000000, false),
+          (30, 8000000, true),
         );
+        expect(asked.negotiated(100000000).bitrate, 8000000);
         expect((asked.audio, asked.monitor), (audio, options.monitor));
         // The menu went with the old connection.
         expect(_card, findsNothing);

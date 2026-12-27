@@ -15,8 +15,10 @@ class Link final : public Backend {
   Link(Mem& pc, std::chrono::microseconds rtt, double bytesPerSecond) : pc_(pc), rtt_(rtt), bytesPerSecond_(bytesPerSecond) {
     for (size_t i = 0; i < maxInFlight; ++i) workers_.emplace_back([this] { run(); });
   }
+  bool asks = true;  // the app answers `deletable`; an older one is never asked (Requests::deletable)
   ~Link() override { { std::lock_guard lock(mutex_); stop_ = true; } wake_.notify_all(); for (auto& t : workers_) t.join(); }
   std::future<Result> submit(Call call) override {
+    if (call.op == Op::deletable && !asks) return readyResult("drive_unsupported");
     auto promise = std::make_shared<std::promise<Result>>(); auto future = promise->get_future();
     { std::lock_guard lock(mutex_); ++counts[int(call.op)]; queue_.push_back({std::move(call), promise, Clock::now()}); }
     wake_.notify_one(); return future;
@@ -41,7 +43,7 @@ class Link final : public Backend {
   }
   Mem& pc_; std::chrono::microseconds rtt_; double bytesPerSecond_;
   std::mutex mutex_; std::condition_variable wake_; std::deque<Job> queue_; bool stop_ = false; Clock::time_point linkFree_{};
-  std::vector<std::thread> workers_; size_t counts[10]{};
+  std::vector<std::thread> workers_; size_t counts[int(Op::deletable) + 1]{};
 };
 double msSince(Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
 void line(const char* scenario, int rttMs, double ms, size_t calls, double mbps = 0) {
@@ -51,6 +53,7 @@ void line(const char* scenario, int rttMs, double ms, size_t calls, double mbps 
 }
 void scenarios(int rttMs) {
   Mem pc; pc.page = 256; pc.dir("folder"); for (int i = 0; i < 500; ++i) pc.file("folder/f" + std::to_string(i) + ".txt", "x"); pc.sparse("movie.bin", 64ULL << 20);
+  for (const std::string folder : {"unasked", "asked"}) { pc.dir(folder); for (int i = 0; i < 100; ++i) pc.file(folder + "/f" + std::to_string(i) + ".txt", "x"); }
   const auto fresh = [&](auto&& body) {
     Link link(pc, std::chrono::milliseconds(rttMs), 100e6); FakeFsp fsp; const auto api = fsp.api(); auto o = options(); o.callTimeout = std::chrono::seconds(60);
     fs::ShareFs share(api, link, o); std::wstring letter; if (share.mount(letter)) throw std::runtime_error("mount");
@@ -76,6 +79,20 @@ void scenarios(int rttMs) {
     const size_t before = link.total(); const auto again = Clock::now();
     v.open(L"\\folder", &d, &info); (void)v.list(d); v.close(d);
     line("relist-500", rttMs, msSince(again), link.total() - before);
+  });
+  // 100 files of a folder deleted one after the other, as Explorer does: with an app that is not asked first, and with one that is.
+  for (const bool asks : {false, true}) fresh([&](Vol& v, Link& link) {
+    link.asks = asks; const std::wstring folder = asks ? L"\\asked" : L"\\unasked"; PVOID d = nullptr; FSP_FSCTL_FILE_INFO info{};
+    v.open(folder.c_str(), &d, &info); const auto names = v.list(d); v.close(d);
+    const auto start = Clock::now(); const size_t before = link.total();
+    for (const auto& name : names) {
+      if (name == L"." || name == L"..") continue;
+      auto path = folder + L"\\" + name; UINT32 attr = 0; PVOID c = nullptr;
+      v.sec(path.c_str(), &attr); v.open(path.c_str(), &c, &info);
+      if (v.t->SetDelete(v.fs, c, path.data(), TRUE)) throw std::runtime_error("SetDelete");
+      v.cleanup(c, path.c_str(), FspCleanupDelete); v.close(c);
+    }
+    line(asks ? "delete-100-asked" : "delete-100", rttMs, msSince(start), link.total() - before);
   });
   // Sequential reads of a 64 MiB file, as an application (64 KiB) and as a copy (1 MiB) reads it.
   for (const ULONG size : {ULONG(64 << 10), ULONG(1 << 20)}) fresh([&](Vol& v, Link& link) {

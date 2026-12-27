@@ -111,6 +111,55 @@ test('A stream of several monitors and the first moments of a Host are told in w
   assert.equal(activation.title, 'Host 작업 · 가상 화면 켜기가 끝나지 않음'); assert.equal(activation.failure, true);
 });
 
+// display_call_watch.hpp: call | phase (2 = the stream was ending) << 5 | came back << 7 | ms << 8; and a restore without an answer (214 cause).
+test('A call of Windows that the stream worker waits for is told in words, as a problem only while it stands', () => {
+  const [stands, back, start, unknown, never, silent, answered] = entries([
+    { action: 200, stage: 262, ok: false, error: 11 | 2 << 5 | 3000 << 8 }, { action: 200, stage: 262, ok: true, error: 11 | 2 << 5 | 128 | 10204 << 8 },
+    { action: 200, stage: 262, ok: true, error: 10 | 128 | 10040 << 8 }, { action: 200, stage: 262, ok: false, error: (31 | 1 << 5 | 0xffffff << 8) >>> 0 },
+    { action: 214, stage: 0, ok: false, cause: 1, error: 0 }, { action: 214, stage: 0, ok: false, cause: 2, error: 0 }, { action: 214, stage: 5, ok: false, cause: 0, error: 87 }]);
+  assert.deepEqual(stands.detail, ['Windows가 3.0초째 답하지 않음: 화면 배치 바꾸기', '연결을 끝내는 중']); assert.equal(stands.failure, true);
+  assert.deepEqual(back.detail, ['Windows가 10.2초 만에 답함: 화면 배치 바꾸기', '연결을 끝내는 중']); assert.notEqual(back.failure, true);
+  assert.deepEqual(start.detail, ['Windows가 10.0초 만에 답함: 화면 배치 확인']); assert.notEqual(start.failure, true);
+  assert.deepEqual(unknown.detail, ['Windows가 16777.2초째 답하지 않음: 31'], 'a number that this page does not know yet stays a number');
+  assert.deepEqual(never.detail, ['도우미가 시작되지 못함: Windows의 화면 부분이 멈췄을 수 있음']); assert.equal(never.failure, true);
+  assert.deepEqual(silent.detail, ['도우미가 시작됐지만 답하지 않음']); assert.equal(silent.failure, true);
+  assert.ok(!answered.detail.some(text => text.includes('도우미')), 'a restore that answered keeps its own numbers');
+});
+
+// host 1.1.108: a graphics driver that restarted (200 stage 261), monitors that came during a stream (200 stage 263, and items of 214
+// and 280 stage 3), a locked PC's own monitor (215 stages 3 and 4) and a hung Print Spooler (242 stage 35).
+test('A driver reset, monitors that came, a locked PC and a hung spooler are told in words', () => {
+  const [found, reset, came, plain, taken, refused, back, silent, answered, late] = entries([
+    { action: 200, stage: 263, ok: true, error: 1 },
+    { action: 200, stage: 261, ok: false, error: 0x887a0006 }, { action: 214, stage: 0, ok: true, error: 0, stale: 0, items: 1 }, { action: 214, stage: 0, ok: true, error: 0, stale: 0, items: 0 },
+    { action: 215, stage: 3, ok: true, cause: 2, error: 0, changed: true }, { action: 215, stage: 3, ok: false, cause: 1, error: 1, changed: false }, { action: 215, stage: 4, ok: true },
+    { action: 242, stage: 35, ok: false, error: 1 }, { action: 242, stage: 35, ok: true, error: 1, expected: 42 }, { action: 242, stage: 35, ok: false, error: 2 }]);
+  assert.deepEqual(found.detail, ['스트리밍 중에 모니터 1대가 새로 켜짐']); assert.notEqual(found.failure, true);
+  assert.deepEqual(reset.detail, ['그래픽 장치가 다시 시작되어 화면 캡처를 새로 시작함', '오류 번호 0x887a0006']);
+  assert.equal(came.detail[0], '스트리밍 중에 켜진 모니터 1대도 함께 켬'); assert.notEqual(came.failure, true);
+  assert.ok(!plain.detail.some(text => text.includes('모니터') || text.includes('items')), 'a restore without such a monitor does not speak of one');
+  assert.deepEqual(taken.detail, ['모니터에 로그인 화면이 보이게 가상 화면을 뺌', 'Windows 잠김']);
+  assert.deepEqual(refused.detail, ['모니터에 로그인 화면이 보이게 가상 화면을 빼지 못함', '화면이 다른 작업에 쓰이는 중', 'Windows에 로그인한 사람 없음']);
+  assert.deepEqual(back.detail, ['로그인하거나 잠금을 풀어 가상 화면을 되돌림']);
+  assert.deepEqual(silent.detail, ['인쇄 스풀러가 답하지 않음']); assert.equal(silent.failure, true);
+  assert.deepEqual(answered.detail, ['인쇄 스풀러가 42초 만에 답함']); assert.notEqual(answered.failure, true);
+  assert.deepEqual(late.detail, ['인쇄 스풀러가 답하지 않음']);
+});
+
+// layout_keep.hpp: result (2 put back, 4 failed) | place (1 start, 2 running, + 8 only a monitor beside the stream) << 4 | asks << 8 | ms << 16.
+test('A layout that Windows changed under a stream or a monitor count is told in words', () => {
+  const [back, kept, off, left, counted, none] = entries([
+    { action: 200, stage: 260, ok: true, error: 2 | 2 << 4 | 1 << 8 | 336 << 16 }, { action: 200, stage: 260, ok: false, error: (4 | 1 << 4 | 3 << 8 | 40000 << 16) >>> 0 },
+    { action: 200, stage: 260, ok: true, error: 2 | 10 << 4 | 1 << 8 | 210 << 16 }, { action: 200, stage: 260, ok: false, error: 4 | 10 << 4 | 1 << 8 | 1000 << 16 },
+    { action: 212, stage: 412, ok: true, error: 1 }, { action: 200, stage: 260, ok: true, error: 0 }]);
+  assert.deepEqual(back.detail, ['Windows가 바꾼 화면 배치를 0.3초 만에 되돌림']); assert.notEqual(back.failure, true);
+  assert.deepEqual(kept.detail, ['Windows가 바꾼 화면 배치를 되돌리지 못함(40.0초)']); assert.equal(kept.failure, true);
+  assert.deepEqual(off.detail, ['스트리밍 화면 옆에 켜진 모니터를 다시 끔']); assert.notEqual(off.failure, true);
+  assert.deepEqual(left.detail, ['스트리밍 화면 옆에 켜진 모니터를 그대로 둠']); assert.notEqual(left.failure, true, 'a monitor beside the stream takes nothing from it');
+  assert.deepEqual(counted.detail, ['Windows가 화면을 다시 바꿔 1번 더 맞춤']); assert.notEqual(counted.failure, true);
+  assert.ok(!none.detail.some(text => text.includes('배치')), 'an empty record stays as its numbers');
+});
+
 test('The command and request labels cover what the Host records', { skip: !hostSources }, () => {
   const held = readFileSync(source('held_record.hpp'), 'utf8'), commands = readFileSync(source('worker_commands.hpp'), 'utf8'), stages = readFileSync(source('stream_prepare_diagnostics.hpp'), 'utf8');
   assert.match(held, /`cause`: 1 sign-in, 2 a resize, 3 input,\r?\n\/\/ +4 a game controller, 5 anything else/);

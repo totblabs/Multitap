@@ -1523,6 +1523,10 @@ class SessionToolbarState extends State<SessionToolbar> {
         ),
       );
 
+  // How far the shadows are to be seen: that of the handle, and that of the
+  // open bar (a blur of 24 fades out over 43, less its spread).
+  static const _handleReach = 16.0, _barReach = 36.0;
+
   // Flat against the top edge it hangs from.
   static const _barRadius = BorderRadius.vertical(bottom: Radius.circular(14));
 
@@ -1584,6 +1588,13 @@ class SessionToolbarState extends State<SessionToolbar> {
             }
           });
         }
+        // The handle under the open bar, at the bar's centre.
+        final lip = Rect.fromLTWH(
+          bounds.center.dx - _lipSize.width / 2,
+          bounds.bottom - 1,
+          _lipSize.width,
+          _lipSize.height,
+        );
         final stack = Stack(
           clipBehavior: Clip.none,
           children: [
@@ -1611,28 +1622,20 @@ class SessionToolbarState extends State<SessionToolbar> {
                         ),
                         child: _expanded(chrome, built!.bar, limit),
                       )
-                    // The one thing that may lie over a picture Windows
-                    // shows itself (direct_picture.dart).
-                    : DirectPictureGrip(
-                        child: _handle(chrome, limit, (
-                          child: look!.child,
-                          size: handleSize,
-                          fill: look.fill,
-                          edge: look.edge,
-                        )),
-                      ),
+                    : _handle(chrome, limit, (
+                        child: look!.child,
+                        size: handleSize,
+                        fill: look.fill,
+                        edge: look.edge,
+                      )),
               ),
             ),
-            // The handle under the bar, at the bar's centre: one more press
-            // at the same place folds what a press there opened.
-            // It makes way for a menu or panel dropped from the bar (their
+            // One more press at the same place folds what a press there
+            // opened. It makes way for a menu or panel dropped from the bar (their
             // barrier takes the pointer anyway).
             if (expanded && !_menuOpen)
-              Positioned(
-                left: bounds.center.dx - _lipSize.width / 2,
-                top: bounds.bottom - 1,
-                width: _lipSize.width,
-                height: _lipSize.height,
+              Positioned.fromRect(
+                rect: lip,
                 child: IgnorePointer(
                   ignoring: widget.pointerHeld,
                   child: _control('fold', _lip(chrome)),
@@ -1640,7 +1643,14 @@ class SessionToolbarState extends State<SessionToolbar> {
               ),
           ],
         );
-        return widget.touch ? SessionTouchScope(child: stack) : stack;
+        // The one thing that may lie over a picture Windows shows itself
+        // (direct_picture.dart), folded or open.
+        final grip = DirectPictureGrip(
+          part: expanded ? bounds.expandToInclude(lip) : bounds,
+          reach: expanded ? _barReach : _handleReach,
+          child: stack,
+        );
+        return widget.touch ? SessionTouchScope(child: grip) : grip;
       },
     );
   }

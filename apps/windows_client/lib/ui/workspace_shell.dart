@@ -121,6 +121,7 @@ class WorkspaceShell extends StatefulWidget {
     this.onPrepareConsole,
     this.onOpenWindow,
     this.onPrepareWindow,
+    this.onShowWindow,
     this.onOpenConsole,
     this.onEndConsoles,
     this.onConnectTracks,
@@ -308,6 +309,9 @@ class WorkspaceShell extends StatefulWidget {
   /// The question before a connection is on the screen: its window may be made
   /// ahead, hidden. Null: the answer was no.
   final void Function(DesktopMachine? machine)? onPrepareWindow;
+
+  /// Brings the desktop's window forward if it is open and connected.
+  final Future<bool> Function(DesktopMachine machine)? onShowWindow;
   final Future<SessionWindowOpenResult?> Function(DesktopMachine machine)?
   onOpenConsole;
 
@@ -1528,6 +1532,19 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       await connect(current, false);
       return;
     }
+    // Its window is open and connected: that window comes forward, as from the
+    // tray menu. It is no new connection, so nothing is asked.
+    final show = widget.onShowWindow;
+    if (show != null) {
+      _confirming = true;
+      final bool shown;
+      try {
+        shown = await show(current);
+      } finally {
+        _confirming = false;
+      }
+      if (shown || !mounted) return;
+    }
     bool handover(DesktopMachine value) =>
         !value.isReady &&
         value.canRecoverConsole &&
@@ -1894,7 +1911,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           noticeBar(
             pc && action == 'start'
                 ? l10n.localPc4(machine.name)
-                // Accepted is not done: Windows still closes its apps.
+                // Not "finished": a server that does not follow the PC ends
+                // the task once Windows took it, and a PC that restarts is
+                // not back yet.
                 : pc
                 ? l10n.windowsReceivedRequest(machine.name, label)
                 : l10n.finished(machine.name, label),

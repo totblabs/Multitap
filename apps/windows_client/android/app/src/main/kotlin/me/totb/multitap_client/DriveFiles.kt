@@ -450,7 +450,12 @@ internal class DriveShare(
     }
 
     /** A file or an empty folder (a provider deletes a folder with everything in it). */
-    fun delete(path: String): Unit = edge {
+    fun delete(path: String): Unit = remove(path, onlyAsk = false)
+
+    /** What [delete] would answer now, as far as it can be told without deleting anything. */
+    fun deletable(path: String): Unit = remove(path, onlyAsk = true)
+
+    private fun remove(path: String, onlyAsk: Boolean): Unit = edge {
         if (readOnly) throw DriveFailure("drive_read_only")
         val segments = driveSegments(path)
         if (segments.isEmpty()) throw DriveFailure("drive_denied")
@@ -458,6 +463,7 @@ internal class DriveShare(
             val doc = found.doc ?: throw DriveMissing()
             if (!doc.deletable) throw DriveFailure("drive_denied")
             if (doc.dir && store.children(doc.id, 1).isNotEmpty()) throw DriveFailure("drive_not_empty")
+            if (onlyAsk) return@at
             letGo(doc.id)
             requireOpen()
             store.delete(doc.id)

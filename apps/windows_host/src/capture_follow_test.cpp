@@ -89,6 +89,161 @@ void settlesEveryOutput() {
   require(unreadable && waits == 3, "An output unreadable between two observations counted as settled");
 }
 
+// layout-keep-v1 (layout_keep.hpp): what tells Windows laying its displays out again from an application's own mode change.
+constexpr auto inPlace = OwnedPlace::held, withBeside = OwnedPlace::beside, placeTaken = OwnedPlace::taken;
+void tellsADisplacedOutput() {
+  const std::wstring pcName = L"\\\\.\\DISPLAY1", pcIdentity = L"MONITOR\\REAL0001|{4d36e96e}\\0001", secondName = L"\\\\.\\DISPLAY4", secondIdentity = L"MONITOR\\TOTB0001|{4d36e96e}\\0004";
+  const auto pc = [&](RECT bounds, bool primary) { return CaptureMonitor{pcName, pcIdentity, bounds, primary}; };
+  const auto own = [&](RECT bounds, bool primary) { return CaptureMonitor{name, identity, bounds, primary}; };
+  const std::vector<CaptureMonitor> one{own({0, 0, 1600, 900}, false)};  // what a command says: no primary flag
+  require(ownedOutputsPlace(one, {own({0, 0, 1600, 900}, true)}) == inPlace, "An output in its place was taken for displaced");
+  require(ownedOutputsPlace(one, {own({0, 0, 1280, 720}, true)}) == inPlace && ownedOutputsPlace(one, {own({0, 0, 1920, 1080}, true)}) == inPlace, "A game's own mode was taken for a displaced output");
+  require(ownedOutputsPlace(one, {pc({0, 0, 1024, 768}, true)}) == placeTaken, "An output that Windows switched off stayed in its place");
+  require(ownedOutputsPlace(one, {own({1024, 0, 2624, 900}, false), pc({0, 0, 1024, 768}, true)}) == placeTaken, "An output beside a display that came on stayed in its place");
+  require(ownedOutputsPlace(one, {own({0, 0, 1600, 900}, true), pc({0, 0, 1024, 768}, false)}) == placeTaken, "A display over the output left it in its place");
+  require(ownedOutputsPlace(one, {}) == placeTaken, "No monitor at all left the output in its place");
+  require(ownedOutputsPlace(one, {{name, L"OTHER|KEY", {0, 0, 1600, 900}, true}}) == placeTaken, "Another device under the output's name was taken for it");
+  // One that came on beside it takes nothing from the picture; windows can land on it, so it is told apart.
+  require(ownedOutputsPlace(one, {own({0, 0, 1600, 900}, true), pc({1600, 0, 2624, 768}, false)}) == withBeside && ownedOutputsPlace(one, {pc({-1024, 0, 0, 768}, false), own({0, 0, 1600, 900}, true)}) == withBeside, "A display beside the output was not told, or displaced it");
+  require(ownedOutputsPlace(one, {own({0, 0, 1280, 720}, true), pc({1600, 0, 2624, 768}, false)}) == withBeside, "A display beside a game's mode was not told");
+  // One more output of the stream's own adapter is no display of the PC: a change of the number of outputs is under way.
+  require(ownedOutputsPlace(one, {own({0, 0, 1600, 900}, true), {secondName, secondIdentity, {1600, 0, 2880, 720}, false}}) == inPlace, "Another output of the stream's own adapter was taken for a display of the PC");
+  // Independent outputs: each has its own place; the one that is not at the origin need not be the primary.
+  const std::vector<CaptureMonitor> two{own({0, 0, 1600, 900}, false), {secondName, secondIdentity, {1600, 0, 2880, 720}, false}};
+  const CaptureMonitor second{secondName, secondIdentity, {1600, 0, 2880, 720}, false};
+  require(ownedOutputsPlace(two, {own({0, 0, 1600, 900}, true), second}) == inPlace, "Two outputs in their places were displaced");
+  require(ownedOutputsPlace(two, {own({0, 0, 800, 600}, true), {secondName, secondIdentity, {800, 0, 2080, 720}, false}}) == inPlace, "A game's mode moved the other output, which is no displaced layout");
+  require(ownedOutputsPlace(two, {own({0, 0, 1600, 900}, true)}) == placeTaken, "One output of two that went off was not missed");
+  // The person made the second one the main display in Windows' settings: theirs to choose, and both are captured where they are.
+  require(ownedOutputsPlace(two, {own({-1600, 0, 0, 900}, false), {secondName, secondIdentity, {0, 0, 1280, 720}, true}}) == inPlace, "The main display that the person chose among the two was taken back");
+  require(ownedOutputsPlace(two, {own({1024, 0, 2624, 900}, false), {secondName, secondIdentity, {2624, 0, 3904, 720}, false}, pc({0, 0, 1024, 768}, true)}) == placeTaken, "Two outputs beside a display that came on as the main one stayed in their place");
+  require(ownedOutputsPlace(two, {own({0, 0, 1600, 900}, true), second, pc({2880, 0, 3904, 768}, false)}) == withBeside, "A display beside two outputs was not told");
+}
+// The capture may work again on the same output after these, and only these.
+void saysWhenACaptureMayWorkAgain() {
+  require(captureMayFollow("Windows capture failed (0x80070057)") && captureMayFollow("No initial virtual display frame"), "A capture that may work again ends its stream");
+  // A driver reset took its device: what withCaptureDevice says (gpu_capture_test.cpp), journalled as a failure.
+  require(captureMayFollow("Windows capture failed (0x887a0005)") && !streamObservationOk(captureDeviceLostStage, 0x887a0005u), "A capture whose device is gone ends its stream");
+  require(streamObservationOk(displayArrivedStage, 1), "A monitor that was switched on during the stream reads as a failure of it");
+  require(!captureMayFollow("Desktop capture failed; check the interactive desktop") && !captureMayFollow("") && !captureMayFollow("Capture frame compose failed"), "Another failure is followed");
+}
+// One wait for the outputs (LayoutKeep::Look): how often the layout is asked for, when it gives up, and what it writes down.
+void asksForTheLayout() {
+  using Clock = LayoutKeep::Clock;
+  auto now = Clock::time_point{} + std::chrono::hours(1);
+  std::vector<LayoutKept> answers; size_t at = 0; std::vector<uint32_t> records; unsigned asked = 0;
+  const auto took = std::chrono::milliseconds(300);
+  LayoutKeep keep([&](const std::function<bool()>&) { ++asked; now += took; return at < answers.size() ? answers[at++] : answers.back(); }, [&](uint32_t value) { records.push_back(value); }, [&] { return now; });
+  // In its place: nothing is asked and nothing written.
+  { LayoutKeep::Look look(keep, LayoutPlace::running, {}); require(!look.hold(inPlace) && !look.lost() && !look.asks() && look.asked() == Clock::duration::zero(), "An output in its place asked for the layout"); }
+  require(!asked && records.empty(), "Nothing was displaced and something was written");
+  // Displaced: asked, looked at again, and taken as it is once it is back. The time in it is not the output's.
+  answers = {LayoutKept::failed, LayoutKept::again};
+  { LayoutKeep::Look look(keep, LayoutPlace::start, {});
+    require(look.hold(placeTaken) && look.hold(placeTaken) && !look.hold(inPlace) && look.lost() && look.asks() == 2 && !look.refused() && look.asked() == 2 * took, "The layout was not asked for until it was back"); now += std::chrono::milliseconds(100); }
+  require(records.size() == 1 && records[0] == layoutKeepRecord(LayoutKept::again, LayoutPlace::start, 2, std::chrono::milliseconds(700)) && (records[0] & 0xf) == 2 && (records[0] >> 4 & 0xf) == 1 && (records[0] >> 8 & 0xff) == 2 && records[0] >> 16 == 700,
+          "What was written does not say what happened");
+  // Three failures in a row: the wait goes on as without a keeper. A refusal in between is none.
+  answers = {LayoutKept::failed, LayoutKept::failed, LayoutKept::refused, LayoutKept::failed, LayoutKept::failed, LayoutKept::failed}; at = 0; asked = 0; records.clear();
+  { LayoutKeep::Look look(keep, LayoutPlace::running, {});
+    require(look.hold(placeTaken) && look.hold(placeTaken) && look.hold(placeTaken) && look.refused() && look.hold(placeTaken) && look.hold(placeTaken) && !look.hold(placeTaken) && !look.hold(placeTaken), "Three failures in a row did not end the asking"); }
+  require(asked == 6 && records.size() == 1 && !layoutKeepRecordOk(records[0]), "A layout that did not come back was written as one that did");
+  // No layout to keep (a session without one): as without a keeper, and nothing written.
+  answers = {LayoutKept::none}; at = 0; records.clear();
+  { LayoutKeep::Look look(keep, LayoutPlace::running, {}); require(!look.hold(placeTaken) && !look.lost() && !look.hold(placeTaken), "A keeper with nothing to keep held the wait"); }
+  require(records.empty(), "A keeper with nothing to keep wrote something");
+  // Something keeps changing the displays: at most twenty put-backs in a minute, over every wait of the stream.
+  now += std::chrono::minutes(2); answers = {LayoutKept::again}; at = 0; asked = 0;
+  for (unsigned n = 0; n < layoutKeepPerMinute; ++n) { LayoutKeep::Look look(keep, LayoutPlace::running, {}); require(look.hold(placeTaken), "A put-back within the minute's number was refused"); }
+  { LayoutKeep::Look look(keep, LayoutPlace::running, {}); require(!look.hold(placeTaken) && asked == layoutKeepPerMinute, "The layout was fought over without an end"); }
+  now += std::chrono::minutes(2);
+  { LayoutKeep::Look look(keep, LayoutPlace::running, {}); require(look.hold(placeTaken), "A minute later the layout was not asked for"); }
+  // A keeper that throws has failed; without one nothing is held, and the stop goes to the keeper.
+  { LayoutKeep broken([](const std::function<bool()>&) -> LayoutKept { throw std::runtime_error("x"); }); LayoutKeep::Look look(broken, LayoutPlace::running, {}); require(look.hold(placeTaken) && look.hold(placeTaken) && !look.hold(placeTaken), "A keeper that throws was not counted as failed"); }
+  { LayoutKeep none; LayoutKeep::Look look(none, LayoutPlace::running, {}); require(!look.hold(placeTaken) && !look.hold(withBeside) && !look.lost() && !none.keeps() && !none.alone(), "Without a keeper the wait was held"); }
+  { bool stopped = false; LayoutKeep stops([&](const std::function<bool()>& stop) { stopped = stop(); return LayoutKept::failed; }); LayoutKeep::Look look(stops, LayoutPlace::running, [] { return true; }); (void)look.hold(placeTaken); require(stopped, "The keeper was not told that the stream stops"); }
+  // Windows can hold one display change for 10 s: of the time in the keeper the outputs get back 4 s at most, or a stream that stands
+  // still would be ended by the service (15 s without video) before the wait here gave up.
+  answers = {LayoutKept::failed, LayoutKept::again}; at = 0; auto slow = std::chrono::milliseconds(3000);
+  { LayoutKeep late([&](const std::function<bool()>&) { now += slow; return at < answers.size() ? answers[at++] : answers.back(); }, {}, [&] { return now; });
+    LayoutKeep::Look look(late, LayoutPlace::running, {}); require(look.hold(placeTaken) && look.asked() == slow && look.hold(placeTaken) && look.asked() == layoutKeepAllowance, "Windows' own time was given back without an end"); }
+}
+// A display that came on beside the outputs (OwnedPlace::beside): switched off as well, with a short wait, and left on when it
+// does not go off or keeps coming back. The picture goes on whatever comes of it.
+void asksForADisplayBeside() {
+  using Clock = LayoutKeep::Clock;
+  auto now = Clock::time_point{} + std::chrono::hours(1); LayoutKept answer = LayoutKept::again; unsigned asked = 0; std::vector<uint32_t> records;
+  auto took = std::chrono::milliseconds(200); bool stops = false;
+  const auto make = [&] { return std::make_unique<LayoutKeep>([&](const std::function<bool()>& stop) { ++asked; now += took; stops = stop && stop(); return answer; }, [&](uint32_t value) { records.push_back(value); }, [&] { return now; }); };
+  // It goes off: one put-back, looked at again, nothing lost and written as a display beside.
+  { auto keep = make(); require(keep->alone(), "The outputs were not to be alone at first");
+    { LayoutKeep::Look look(*keep, LayoutPlace::running, {}); require(look.hold(withBeside) && look.hold(withBeside) && !look.hold(inPlace) && asked == 1 && !stops && !look.lost() && !look.asks() && !look.refused() && look.asked() == took, "A display beside the outputs was not switched off once, or something was lost by it"); }
+    require(records.size() == 1 && records[0] == layoutKeepRecord(LayoutKept::again, LayoutPlace::running, 1, took, true) && (records[0] >> 4 & 0xf) == (uint32_t(LayoutPlace::running) | 8) && layoutKeepRecordOk(records[0]) && keep->alone(), "What was written does not say that a display beside went off"); }
+  // It stays in Windows' lists: three looks, then it is left on for ten minutes, for every wait and for the watch.
+  asked = 0; records.clear();
+  { auto keep = make();
+    { LayoutKeep::Look look(*keep, LayoutPlace::running, {}); require(look.hold(withBeside) && look.hold(withBeside) && look.hold(withBeside) && look.hold(withBeside) && !look.hold(withBeside) && asked == 1, "A display that stays on was waited for without an end"); }
+    require(records.size() == 1 && !layoutKeepRecordOk(records[0]) && !keep->alone(), "A display that stayed on was written as one that went off");
+    { LayoutKeep::Look look(*keep, LayoutPlace::running, {}); require(!look.hold(withBeside) && asked == 1, "A display that stays on was asked for again at once"); }
+    require(records.size() == 1, "A wait in which nothing was asked was written");
+    now += layoutBesideRest; require(keep->alone(), "Ten minutes later the outputs were not to be alone");
+    LayoutKeep::Look look(*keep, LayoutPlace::running, {}); require(look.hold(withBeside) && asked == 2, "Ten minutes later the display was not asked for"); }
+  // Windows does not take it, or the desktop cannot be changed: left on at once. The keeper is told to stop after a second.
+  for (const auto failed : {LayoutKept::failed, LayoutKept::refused, LayoutKept::none}) {
+    answer = failed; took = std::chrono::milliseconds(1100); asked = 0; records.clear(); auto keep = make();
+    { LayoutKeep::Look look(*keep, LayoutPlace::running, {}); require(!look.hold(withBeside) && !look.hold(withBeside) && asked == 1 && stops && !look.refused(), "A display that Windows keeps on held the wait, or its put-back had no end"); }
+    require(!keep->alone() && records.size() == 1 && !layoutKeepRecordOk(records[0]), "A display that Windows keeps on was not left on, or not written");
+  }
+  // It keeps coming back (a monitor that wakes by itself): three times in ten minutes, then it is left on.
+  answer = LayoutKept::again; took = std::chrono::milliseconds(200); asked = 0;
+  { auto keep = make();
+    for (size_t n = 0; n < layoutBesideTimes; ++n) { require(keep->alone(), "A display beside was left on too early"); LayoutKeep::Look look(*keep, LayoutPlace::running, {}); require(look.hold(withBeside) && !look.hold(inPlace), "A display that came back was not switched off"); now += std::chrono::seconds(20); }
+    require(!keep->alone(), "A display that keeps coming back was fought over without an end");
+    { LayoutKeep::Look look(*keep, LayoutPlace::running, {}); require(!look.hold(withBeside) && asked == layoutBesideTimes, "A display that keeps coming back was switched off once more"); }
+    // One that takes the outputs' place is put away all the same.
+    LayoutKeep::Look look(*keep, LayoutPlace::running, {}); require(look.hold(placeTaken) && look.lost(), "The outputs' own place was given up with a display beside"); }
+  // It first lies beside and then takes the place: written as a put-back of the outputs, with what the last one said.
+  records.clear(); answer = LayoutKept::right;
+  { auto keep = make(); { LayoutKeep::Look look(*keep, LayoutPlace::resumed, {}); require(look.hold(withBeside), "A display beside was not asked for"); answer = LayoutKept::again; require(look.hold(placeTaken) && !look.hold(inPlace) && look.asks() == 1 && look.lost(), "The outputs' place was not asked for after a display beside"); }
+    require(records.size() == 1 && (records[0] >> 4 & 0xf) == uint32_t(LayoutPlace::resumed) && (records[0] >> 8 & 0xff) == 1 && layoutKeepRecordOk(records[0]), "A wait with both was written as a display beside"); }
+}
+// A start whose outputs Windows laid out again (settleCaptureStart), in real time.
+void settlesAStart() {
+  std::atomic<bool> stop{false};
+  CaptureSelection selected; selected.bounds = {0, 0, 1600, 900}; selected.monitors.push_back({name, identity, {0, 0, 1600, 900}, false});
+  const std::vector<CaptureMonitor> right{monitor({0, 0, 1600, 900})}, away{monitor({0, 0, 1024, 768}, L"\\\\.\\DISPLAY1", L"MONITOR\\REAL0001|k")};
+  std::vector<CaptureMonitor> shown = right; unsigned asked = 0; std::vector<uint32_t> records;
+  const auto mode = [&]() -> std::optional<RECT> { for (const auto& value : shown) if (value.name == name) return value.bounds; return std::nullopt; };
+  const auto observed = [&] { return shown; };
+  LayoutKeep keep([&](const std::function<bool()>&) { ++asked; shown = right; return LayoutKept::again; }, [&](uint32_t value) { records.push_back(value); });
+  { LayoutKeep::Look look(keep, LayoutPlace::start, {}); const auto found = settleCaptureStart(selected, observed, mode, look, stop); require(found && sameRect(*found, selected.bounds) && !asked, "A start in its place waited"); }
+  shown = away;
+  { LayoutKeep::Look look(keep, LayoutPlace::start, {}); const auto found = settleCaptureStart(selected, observed, mode, look, stop); require(found && sameRect(*found, selected.bounds) && asked == 1 && look.lost(), "A start whose layout Windows changed did not get it back"); }
+  require(records.size() == 1 && layoutKeepRecordOk(records[0]), "The start's put-back was not written");
+  // A display beside the output takes nothing from the picture: the start goes on at once (the checks after it report the display).
+  shown = {right.front(), monitor({1600, 0, 2624, 768}, L"\\\\.\\DISPLAY1", L"MONITOR\\REAL0001|k")};
+  { LayoutKeep::Look look(keep, LayoutPlace::start, {}); const auto found = settleCaptureStart(selected, observed, mode, look, stop); require(found && sameRect(*found, selected.bounds) && asked == 1, "A start waited for a display beside its output"); }
+  // A game's mode as the start finds it: taken as it is, nothing put back.
+  shown = {monitor({0, 0, 1280, 720})};
+  { LayoutKeep::Look look(keep, LayoutPlace::start, {}); const auto found = settleCaptureStart(selected, observed, mode, look, stop); require(found && sameRect(*found, RECT{0, 0, 1280, 720}) && asked == 1, "A start over a game's mode did not take it"); }
+  // Not back in time, without a keeper: what the first look found. A stop ends the wait with nothing.
+  shown = away; LayoutKeep none; std::string said;
+  { LayoutKeep::Look look(none, LayoutPlace::start, {}); try { (void)settleCaptureStart(selected, observed, mode, look, stop, std::chrono::milliseconds(250)); } catch (const std::exception& error) { said = error.what(); } }
+  require(said == "Selected virtual monitor changed; reconnect the session", "A start that did not settle lost its reason");
+  stop = true;
+  { LayoutKeep::Look look(none, LayoutPlace::start, {}); require(!settleCaptureStart(selected, observed, mode, look, stop), "A stopped start went on"); }
+}
+// A change's wait for its proof (LayoutGone): over once two readings say that Windows has laid the displays out again.
+void leavesAWaitWhenTheLayoutIsGone() {
+  using Clock = LayoutGone::Clock;
+  const auto began = Clock::time_point{} + std::chrono::hours(1); const auto ms = [](int value) { return std::chrono::milliseconds(value); };
+  std::optional<bool> stands = false; unsigned read = 0;
+  const auto reader = [&] { ++read; return stands; };
+  { LayoutGone gone(reader, began); require(!gone(began + ms(150)) && !read, "A wait of the usual length was asked about"); require(!gone(began + ms(200)) && !gone(began + ms(230)) && read == 1 && !gone(began + ms(260)) && gone(began + ms(310)), "Two readings of a changed layout did not end the wait"); }
+  { LayoutGone gone(reader, began); stands = false; (void)gone(began + ms(200)); stands = true; require(!gone(began + ms(260)), "A layout that stands ended the wait"); stands = false; require(!gone(began + ms(320)) && gone(began + ms(430)), "One reading between two steps of Windows counted with a later one"); }
+  { stands = std::nullopt; LayoutGone gone(reader, began); for (int at = 200; at < 2500; at += 60) require(!gone(began + ms(at)), "A layout that cannot be read ended the wait"); }
+}
+
 void failureNoticeAfterTheStreamStarted() {
   const std::string fields = ",\"sessionId\":\"s-1\",\"epoch\":3,\"requestId\":\"r\",\"resizeId\":\"z\"";
   // Before its stream.info, a resize restart's failure is the resize's.
@@ -143,7 +298,8 @@ void recordsWhatTheLastReadingShowed() {
 int main() {
   const struct { const char* name; void (*run)(); } cases[] = {{"follows-owned-output", followsTheOwnedOutput}, {"refuses-other-output", refusesWhatIsNotTheSameOutput},
     {"settles-before-following", settlesBeforeFollowing}, {"settles-every-output", settlesEveryOutput}, {"failure-notice-after-start", failureNoticeAfterTheStreamStarted},
-    {"records-last-reading", recordsWhatTheLastReadingShowed}};
+    {"records-last-reading", recordsWhatTheLastReadingShowed}, {"displaced-output", tellsADisplacedOutput}, {"capture-may-work-again", saysWhenACaptureMayWorkAgain}, {"asks-for-the-layout", asksForTheLayout}, {"asks-for-a-display-beside", asksForADisplayBeside},
+    {"settles-a-start", settlesAStart}, {"leaves-a-wait", leavesAWaitWhenTheLayoutIsGone}};
   unsigned passed = 0, failed = 0;
   for (const auto& value : cases) try { value.run(); ++passed; } catch (const std::exception& error) { ++failed; std::cerr << value.name << ": " << error.what() << '\n'; }
   std::cout << "{\"kind\":\"capture-follow\",\"passed\":" << passed << ",\"failed\":" << failed << ",\"checks\":" << checks << ",\"displayChanged\":false,\"captureStarted\":false}\n";

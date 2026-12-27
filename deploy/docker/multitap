@@ -30,9 +30,10 @@ SYSCTLS=${MULTITAP_SYSCTL_DIR:-/etc/sysctl.d}
 # How many of the copies `multitap update` makes by itself are kept (see backup).
 UPDATE_COPIES=3
 # The folder this machine shares with the server for the admin console's
-# server update, and the request being done now (see console_run).
+# server update and restore, and the request being done now (see console_run).
 CONSOLE=$DIR/console
 CONSOLE_OPERATION='' CONSOLE_FROM='' CONSOLE_TO='' CONSOLE_STARTED=''
+RESTORE_OPERATION='' RESTORE_STARTED=''
 
 # Language (docs/i18n.md). .env is root-only: without root the locale decides.
 saved_lang=$( { grep -E '^MULTITAP_LANG=' "$DIR/.env" 2>/dev/null | tail -n 1 | cut -d= -f2-; } || true)
@@ -548,7 +549,7 @@ save_volume() { # save_volume <file name in $DIR/backups>; the server is already
 # Three kinds of copy share $DIR/backups, told apart by their names:
 #   multitap-data-<version>-<date>-<time>.tar.gz                 made by `multitap backup`
 #   multitap-data-<version>-<date>-<time>-before-update.tar.gz   made by `multitap update`
-#   multitap-data-<version>-<date>-<time>-before-restore.tar.gz  made by `multitap restore`
+#   multitap-data-<version>-<date>-<time>-before-restore.tar.gz  made by `multitap restore` and by a restore in the admin console
 # Only the before-update copies are removed by this command: the newest
 # UPDATE_COPIES stay. Three keep the way back over the last three updates,
 # long enough to notice a release that went wrong, and they are small (no
@@ -582,6 +583,10 @@ backup() {
 # copy that nobody waits for any more cannot get the name of a whole one.
 # Before it says that it is ready it looks for room: for the copy as it is and
 # the small one beside it.
+# A restore in the admin console makes its copy the same way, under a name it has
+# chosen before. That one may have to go back after a power cut: it is on the
+# disk before it gets its whole name, and it stays as it was written until the
+# restore has ended (copy_small).
 COPY_LIMIT=${MULTITAP_COPY_LIMIT:-600} # seconds for each of its two steps: copying, and making it small
 COPY_FILE='' COPY_PID=''
 copy_shows() { # copy_shows <file> <seconds>: true once it is there; false when the container ends without it or needs longer
@@ -589,8 +594,8 @@ copy_shows() { # copy_shows <file> <seconds>: true once it is there; false when 
   while [ ! -e "$DIR/backups/$1" ] && kill -0 "$COPY_PID" 2>/dev/null && [ "$SECONDS" -lt "$end" ]; do sleep 0.005; done
   [ -e "$DIR/backups/$1" ]
 }
-copy_ready() { # copy_ready <release whose image makes the copy>: true when the container stands ready
-  COPY_FILE="multitap-data-$(version)-$(date +%Y%m%d-%H%M%S)-before-update.tar"
+copy_ready() { # copy_ready <release whose image makes the copy> [<a restore's copy>.tar]: true when the container stands ready
+  COPY_FILE=${2:-multitap-data-$(version)-$(date +%Y%m%d-%H%M%S)-before-update.tar}
   install -d -m 0700 "$DIR/backups" || return 1
   docker run --rm --network none --user 0 --entrypoint sh -v "$(volume):/data:ro" -v "$DIR/backups:/out" "$(image):$1" -c '
     empty() { : > "$1" && chmod 600 "$1"; } # before anything is in it: the copy holds the vault key
@@ -602,10 +607,12 @@ copy_ready() { # copy_ready <release whose image makes the copy>: true when the 
     empty "$1.ready" || exit 1
     while [ -e "$1.ready" ]; do sleep 0.005; left=$((left - 1)); [ "$left" -gt 0 ] || rm -f "$1.ready"; done
     [ -e "$1.part" ] || exit 1
-    if ! tar --format=posix -cf "$1.part" --anchored "--exclude=./downloads/*.exe" "--exclude=./downloads/*.apk" -C "$2" . || ! mv "$1.part" "$1"; then rm -f "$1.part"; exit 1; fi
+    if ! tar --format=posix -cf "$1.part" --anchored "--exclude=./downloads/*.exe" "--exclude=./downloads/*.apk" -C "$2" . ||
+       { [ "$3" = restore ] && ! sync "$1.part"; } || ! mv "$1.part" "$1"; then rm -f "$1.part"; exit 1; fi
+    [ "$3" != restore ] || exit 0
     sleep 3
     if empty "$1.gz.part" && gzip -c "$1" > "$1.gz.part" && mv "$1.gz.part" "$1.gz"; then rm -f "$1"; else rm -f "$1.gz.part"; exit 1; fi
-  ' copy "/out/$COPY_FILE" /data < /dev/null > /dev/null 2>&1 9>&- &
+  ' copy "/out/$COPY_FILE" /data "${2:+restore}" < /dev/null > /dev/null 2>&1 9>&- &
   COPY_PID=$!
   copy_shows "$COPY_FILE.ready" 60
 }
@@ -619,19 +626,20 @@ copy_end() { # waits until the copy is small and says where it is; one that was 
   [ -n "$COPY_PID" ] || return 0
   while kill -0 "$COPY_PID" 2>/dev/null && [ "$SECONDS" -lt "$end" ]; do rm -f "$DIR/backups/$COPY_FILE.ready"; sleep 0.1; done
   COPY_PID=''
+  case "$COPY_FILE" in *-before-restore.tar) return 0 ;; esac # copy_small says where that one is
   if [ -f "$DIR/backups/$COPY_FILE.gz" ]; then
     ok "$(t "업데이트 전 데이터를 백업했어요: $DIR/backups/$COPY_FILE.gz" "The data from before the update is backed up: $DIR/backups/$COPY_FILE.gz")"
     prune_update_copies
   elif [ -f "$DIR/backups/$COPY_FILE" ]; then
     warn "$(t "업데이트 전 데이터의 백업을 압축하지 못해 그대로 두었어요: $DIR/backups/$COPY_FILE" "The backup of the data from before the update could not be compressed and stays as it is: $DIR/backups/$COPY_FILE")"
-    note "$(t "디스크 공간을 확인해 주세요. 되돌리기에 쓰려면 먼저: gzip $DIR/backups/$COPY_FILE" "Check the disk space. To restore from it, first run: gzip $DIR/backups/$COPY_FILE")"
+    note "$(t "디스크 공간을 확인해 주세요. 되돌리려면: sudo multitap restore $DIR/backups/$COPY_FILE" "Check the disk space. To go back to it: sudo multitap restore $DIR/backups/$COPY_FILE")"
     prune_update_copies
   fi
 }
 prune_update_copies() {
   local path name rows=() old
-  # What an update that was cut off left there: never a whole copy.
-  find "$DIR/backups" -maxdepth 1 -type f -name 'multitap-data-*-before-update.tar*' \( -name '*.part' -o -name '*.ready' \) -mmin +60 -delete 2>/dev/null || true
+  # What an update or a restore that was cut off left there: never a whole copy.
+  find "$DIR/backups" -maxdepth 1 -type f -name 'multitap-data-*-before-*.tar*' \( -name '*.part' -o -name '*.ready' \) -mmin +60 -delete 2>/dev/null || true
   for path in "$DIR"/backups/multitap-data-*-before-update.tar "$DIR"/backups/multitap-data-*-before-update.tar.gz; do
     name=${path##*/}
     if [ -f "$path" ] && [[ $name =~ ^multitap-data-[0-9]+\.[0-9]+\.[0-9]+-([0-9]{8}-[0-9]{6})-before-update\.tar(\.gz)?$ ]]; then rows+=("${BASH_REMATCH[1]} $name"); fi
@@ -690,53 +698,72 @@ disk_space() {
 #    the network as it is now (a domain added since, the public IP followed
 #    since), and going back to that time must not close the way in.
 # So a restore never changes how the server is reached. Only the automatic way
-# back from the safety backup puts the volume back whole, access/ included:
-# that copy is this server a moment ago.
+# back from the safety backup puts access/ back too: that copy is this server a
+# moment ago.
 BROKER_UID=1000 BROKER_GID=1000 # compose.yaml's user
 WORK="$DIR/restore-work"        # $DIR is root-only (0750 root): no other account reaches it
 
+# What works on the data volume beside the server does it under one name. A
+# command that was cut off leaves such a container to Docker, which lets it go
+# on: it is ended before anything else is done to the volume.
+on_volume() { # on_volume <docker run arguments>...
+  local name i
+  name=$(volume)-restore
+  for ((i = 0; i < 150; i++)); do
+    docker container inspect "$name" >/dev/null 2>&1 < /dev/null || break
+    [ "$i" = 0 ] || sleep 0.2
+    docker rm -f "$name" >/dev/null 2>&1 < /dev/null || true
+  done
+  docker run --rm --name "$name" "$@"
+}
 # The CLI as the server's own account, without network. stdin goes to it.
-restore_cli() { # restore_cli <mount the data volume: yes|no> <arguments...>
-  local data=$1 mounts
+restore_cli() { # restore_cli <what it sees: no (the work folder)|yes (and the data volume)|only (the data volume alone)> <arguments...>
+  local data=$1 mounts=() run=(docker run --rm)
   shift
-  mounts=(-v "$WORK:/restore")
-  [ "$data" = yes ] && mounts+=(-v "$(volume):/var/lib/multitap")
-  docker run --rm -i --network none --user "$BROKER_UID:$BROKER_GID" --read-only \
+  [ "$data" = only ] || mounts+=(-v "$WORK:/restore")
+  [ "$data" = no ] || { mounts+=(-v "$(volume):/var/lib/multitap"); run=(on_volume); }
+  "${run[@]}" -i --network none --user "$BROKER_UID:$BROKER_GID" --read-only \
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m --cap-drop ALL --security-opt no-new-privileges \
     --pids-limit 128 --memory 768m "${mounts[@]}" \
     --entrypoint node "$(image):$(version)" /app/src/restore-cli.mjs "$@"
 }
+# z for a copy that is small (gzip), nothing for one that is still as it was written.
+packed() { [ "$(head -c 2 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" != 1f8b ] || printf z; }
 # A `multitap backup` copy holds only names inside the data folder, and only
 # regular files and folders: no link, hard link, device or pipe.
 plain_copy() { # plain_copy <file>
-  local names types
-  names=$(tar tzf "$1" 2>/dev/null) || return 1
+  local names types z
+  z=$(packed "$1")
+  names=$(tar "t${z}f" "$1" 2>/dev/null) || return 1
   if grep -qE '^/|(^|/)\.\.(/|$)' <<< "$names"; then return 1; fi
-  types=$(tar tvzf "$1" 2>/dev/null | cut -c1 | sort -u | tr -d '\n') || return 1
+  types=$(tar "tv${z}f" "$1" 2>/dev/null | cut -c1 | sort -u | tr -d '\n') || return 1
   [[ $types =~ ^[-d]+$ ]]
 }
 # The volume replaced by a `multitap backup` copy. Root only empties the
 # volume and gives it to the server's account; the copy is unpacked as that
 # account, without the owners and modes it records. `whole` replaces
-# everything. `keep` leaves two things of the volume where they are:
+# everything. `back` does too, but leaves the installer files that such a copy
+# does not carry (below). `keep` leaves two things of the volume where they are:
 #  - its own access/ folder, and unpacks none from the copy (see above);
 #  - the installer files in downloads/ (*.exe, *.apk). A copy made before an
 #    update does not carry them (save_volume), and they only ever get added,
 #    so the ones the copy's list names are there. A copy that does carry them
 #    writes its own over them.
-put_volume() { # put_volume <file> <keep|whole>
+put_volume() { # put_volume <file> <keep|back|whole>
   local empty unpack=()
   plain_copy "$1" || { warn "$(t "이 복사본에는 보통 파일과 폴더가 아닌 것이 있어요." "This copy holds something other than plain files and folders.")"; return 1; }
-  if [ "$2" = keep ]; then
+  if [ "$2" = back ]; then
+    empty="find /data -mindepth 1 ! -path /data/downloads ! -path '/data/downloads/*.exe' ! -path '/data/downloads/*.apk' -delete"
+  elif [ "$2" = keep ]; then
     empty="find /data -mindepth 1 ! -path /data/access ! -path '/data/access/*' ! -path /data/downloads ! -path '/data/downloads/*.exe' ! -path '/data/downloads/*.apk' -delete"
     unpack=(--anchored --exclude=./access --exclude=access)
   else
     empty='find /data -mindepth 1 -delete'
   fi
-  docker run --rm --network none --user 0 --entrypoint sh -v "$(volume):/data" "$(image):$(version)" \
+  on_volume --network none --user 0 --entrypoint sh -v "$(volume):/data" "$(image):$(version)" \
     -c "$empty && chown $BROKER_UID:$BROKER_GID /data" || return 1
-  docker run --rm -i --network none --user "$BROKER_UID:$BROKER_GID" --cap-drop ALL --security-opt no-new-privileges --entrypoint tar \
-    -v "$(volume):/data" "$(image):$(version)" xzf - -C /data --no-same-owner --no-same-permissions ${unpack[@]+"${unpack[@]}"} < "$1"
+  on_volume -i --network none --user "$BROKER_UID:$BROKER_GID" --cap-drop ALL --security-opt no-new-privileges --entrypoint tar \
+    -v "$(volume):/data" "$(image):$(version)" "x$(packed "$1")f" - -C /data --no-same-owner --no-same-permissions ${unpack[@]+"${unpack[@]}"} < "$1"
 }
 restore_reason() { # restore_reason <fixed code from restore-cli.mjs>
   case "$1" in
@@ -758,7 +785,7 @@ restore_reason() { # restore_reason <fixed code from restore-cli.mjs>
 show_time() { date -d "$1" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$1"; }
 
 restore() {
-  local file='' yes=no arg kind magic out passphrase='' answer when made_by list name names=() safety reason='' origin
+  local file='' yes=no arg kind magic out passphrase='' answer when made_by list name names=() safety reason='' origin copy='' half=no
   for arg in "$@"; do
     case "$arg" in
       --yes|-y) yes=yes ;;
@@ -772,8 +799,24 @@ restore() {
   case "$magic" in
     894d54424b0d0a1a) kind=console ;;
     1f8b*) kind=volume ;;
-    *) fail "$(t "Multitap 백업 파일이 아니에요: $file  아무것도 바꾸지 않았어요." "Not a Multitap backup file: $file  Nothing was changed.")" ;;
+    # A copy that is still as it was written, not small: a tar says so at byte 257.
+    *) [ "$(head -c 262 "$file" | tail -c 5 | od -An -tx1 | tr -d ' \n')" = 7573746172 ] && kind=volume \
+         || fail "$(t "Multitap 백업 파일이 아니에요: $file  아무것도 바꾸지 않았어요." "Not a Multitap backup file: $file  Nothing was changed.")" ;;
   esac
+  # What a restore of the admin console left undone comes first. The copy that
+  # it could not put back is this server a moment ago, its access/ too: it goes
+  # back the way it should have, whole.
+  restore_over
+  if [ -e "$HALF_RESTORED" ]; then
+    read -r RESTORE_OPERATION copy RESTORE_STARTED < "$HALF_RESTORED" || true
+    if whole_copy "$copy"; then
+      [ "$file" -ef "$DIR/backups/$copy" ] || fail "$(half_note)"
+      not_beside_update
+      docker info >/dev/null 2>&1 || fail "$(t "Docker가 응답하지 않아요. 아무것도 바꾸지 않았어요." "Docker does not answer. Nothing was changed.")"
+      restore_back "$copy" restore_interrupted || exit 1
+      return 0
+    fi
+  fi
   # Before anything is read that an update would change, and until this ends: an
   # update asked for meanwhile, by the server itself perhaps, waits its turn.
   not_beside_update
@@ -803,7 +846,7 @@ restore() {
     passphrase=''
     rm -f "$WORK/backup.mtbk"
   else
-    list=$(tar tzf "$file" 2>/dev/null) || fail "$(t "백업 복사본이 손상됐어요: $file" "The backup copy is damaged: $file")"
+    list=$(tar "t$(packed "$file")f" "$file" 2>/dev/null) || fail "$(t "백업 복사본이 손상됐어요: $file" "The backup copy is damaged: $file")"
     if grep -qE '^/|(^|/)\.\.(/|$)' <<< "$list"; then fail "$(t "이 복사본에는 데이터 폴더 밖을 가리키는 이름이 있어요." "This copy has names that point outside the data folder.")"; fi
     plain_copy "$file" || fail "$(t "이 복사본에는 보통 파일과 폴더가 아닌 것이 있어요. 아무것도 바꾸지 않았어요." "This copy holds something other than plain files and folders. Nothing was changed.")"
     for name in broker.sqlite vault.key broker.sqlite-wal; do
@@ -813,7 +856,7 @@ restore() {
       fi
     done
     install -d -m 0700 -o "$BROKER_UID" -g "$BROKER_GID" "$WORK/volume"
-    tar xzf "$file" -C "$WORK/volume" --no-same-owner --no-same-permissions "${names[@]}" || fail "$(t "백업 복사본을 읽지 못했어요." "Could not read the backup copy.")"
+    tar "x$(packed "$file")f" "$file" -C "$WORK/volume" --no-same-owner --no-same-permissions "${names[@]}" || fail "$(t "백업 복사본을 읽지 못했어요." "Could not read the backup copy.")"
     chown -R "$BROKER_UID:$BROKER_GID" "$WORK/volume"
     out=$(restore_cli no inspect-volume --work /restore < /dev/null) || true
   fi
@@ -850,7 +893,7 @@ restore() {
   else
     note "$(t "데이터 볼륨 전체가 그때로 돌아가요. 접속 주소는 이 서버의 지금 것 그대로예요." "The whole data volume goes back to that time. The addresses stay as this server has them now.")"
     if ! grep -qE '(^|/)downloads/[^/]+\.(exe|apk)$' <<< "$list"; then
-      note "$(t "업데이트 전에 만든 복사본이라 앱·Host 설치 파일은 들어 있지 않아요. 서버에 있는 파일을 그대로 써요." "A copy made before an update: it carries no app or Host setup files. The ones on this server stay in use.")"
+      note "$(t "업데이트나 복원 전에 만든 복사본이라 앱·Host 설치 파일은 들어 있지 않아요. 서버에 있는 파일을 그대로 써요." "A copy made before an update or a restore: it carries no app or Host setup files. The ones on this server stay in use.")"
     fi
   fi
   note "$(t "지금 데이터는 복원 전에 $DIR/backups 에 안전 백업으로 남겨요. 서버는 잠시 멈춰요." "The current data is kept as a safety backup in $DIR/backups first. The server stops for a moment.")"
@@ -862,10 +905,14 @@ restore() {
   fi
 
   # From here on, anything that fails puts the safety backup back.
+  # What a failed restore of the admin console left is half of a server's data (whole_data): it goes back the same way,
+  # but no server is started with it.
+  [ ! -e "$HALF_RESTORED" ] || half=yes
   say "$(t "서버를 멈추고 지금 데이터를 안전 백업해요." "Stopping the server and keeping a safety backup of the current data.")"
   compose stop broker >/dev/null 2>&1 || fail "$(t "서버를 멈추지 못했어요. 아무것도 바꾸지 않았어요." "Could not stop the server. Nothing was changed.")"
   safety="multitap-data-$(version)-$(date +%Y%m%d-%H%M%S)-before-restore.tar.gz"
   if ! save_volume "$safety"; then
+    [ "$half" = no ] || fail "$(t "안전 백업을 만들지 못해 복원하지 않았어요. 데이터가 온전하지 않아서 서버는 멈춰 둬요. 디스크 공간을 확인해 주세요: multitap status" "Could not make the safety backup, so nothing was restored. The server stays stopped: its data is not whole. Check the disk space: multitap status")"
     compose up -d >/dev/null 2>&1 || true
     fail "$(t "안전 백업을 만들지 못해 복원하지 않았어요. 서버는 그대로예요 (다시 시작함)." "Could not make the safety backup, so nothing was restored. The server is unchanged (started again).")"
   fi
@@ -890,6 +937,8 @@ restore() {
       if [ "$kind" = console ]; then note "$(t "모두 다시 로그인해야 해요. 관리자 페이지 > 백업·복원에 이번 복원 기록이 있어요." "Everyone signs in again. The admin console > Backup and restore shows this restore.")"
       else note "$(t "모두 다시 로그인해야 해요." "Everyone signs in again.")"; fi
       note "$(t "복원 전 데이터: $DIR/backups/$safety (필요 없으면 지워도 돼요)" "Data from before the restore: $DIR/backups/$safety (delete it when no longer needed)")"
+      # Whole data again, also where the copy of a restore of the admin console was damaged (above).
+      rm -f "$HALF_RESTORED"
       unusable_policy || true
       return 0
     fi
@@ -899,6 +948,10 @@ restore() {
   warn "$(t "복원하지 못했어요: $reason" "The restore failed: $reason")"
   say "$(t "안전 백업으로 되돌려요." "Putting the safety backup back.")"
   compose stop broker >/dev/null 2>&1 || true
+  if [ "$half" = yes ]; then
+    put_volume "$DIR/backups/$safety" whole || true
+    fail "$(t "복원하지 못했어요. 데이터가 온전하지 않아서 서버는 멈춰 둬요. 이유: $reason  다시 하거나 다른 백업으로 복원해 주세요: sudo multitap restore <파일>" "Nothing was restored. The server stays stopped: its data is not whole. Reason: $reason  Try again, or restore another backup: sudo multitap restore <file>")"
+  fi
   if put_volume "$DIR/backups/$safety" whole && compose up -d >/dev/null 2>&1 && wait_ready; then
     fail "$(t "복원 전 상태로 되돌렸어요. 서버는 다시 실행 중이에요. 이유: $reason  기록: multitap logs" "Went back to the state before the restore. The server is running again. Reason: $reason  Log: multitap logs")"
   fi
@@ -972,10 +1025,14 @@ stays() { # stays <release> <its container's line at the first answer> <SECONDS 
   done
   return 1
 }
+# A new file that only root may read, before anything is in it. umask alone does
+# not make one: it counts for nothing in a folder with a default ACL, which /opt
+# has on some machines.
+only_root() { rm -f "$1" && : > "$1" && chmod 0600 "$1"; }
 # The log of a new version that did not stay goes with its container: its last
 # lines are kept, after what Docker said when it could not start it. Root's only.
 keep_log() { # keep_log <container> <what Docker said>
-  (umask 077; rm -f "$DIR/update-failed.log"; { [ -z "$2" ] || printf '%s\n' "$2"; [ -z "$1" ] || docker logs --tail 400 "$1"; } > "$DIR/update-failed.log" 2>&1) || true
+  { only_root "$DIR/update-failed.log" && { [ -z "$2" ] || printf '%s\n' "$2"; [ -z "$1" ] || docker logs --tail 400 "$1"; } > "$DIR/update-failed.log" 2>&1; } || true
 }
 # Ends an update that cannot go on once the settings are the new release's: the
 # release before gets its files back and runs (again). They are renamed, which a
@@ -1119,7 +1176,7 @@ update_server() { # update_server [release]: back up, then move to that release 
   if [ "$brought" = no ] || ! /usr/local/bin/multitap console-helper; then install_console_helper; fi
 }
 
-# ---- the admin console's server update ---------------------------------------
+# ---- the admin console's server update and restore ---------------------------
 # console-update-v1 (server/src/docker-update-check.mjs, DockerConsoleUpdate).
 # 업데이트 in the admin console moves the server to the newest release as
 # `multitap update` does, without anybody signing in to this machine. The
@@ -1128,12 +1185,37 @@ update_server() { # update_server [release]: back up, then move to that release 
 # container, and reads the result in $CONSOLE/state, root's folder, mounted
 # read-only. A systemd path unit on this machine sees the request and starts
 # `multitap console-run` once, which takes the request and runs update_server.
-# That is all the helper does. The request names a release, and it is done only
+# The request names a release, and it is done only
 # when the release running now made it, for a release newer than itself that
 # is also the newest public one (asked of GitHub here, not of the server). So
 # the server cannot choose what runs on this machine, take itself back to an
 # older release or start anything else, and a request it repeats changes
 # nothing once the update is done.
+#
+# console-restore-v1 (server/src/docker-restore.mjs). 복원 in the admin console
+# goes the same way. The server has read the backup file and checked it, and
+# put the database and the vault key to install into its own folder on the data
+# volume. Its request (restore.json) names that operation and what the two files
+# are, by size and hash: no path, no address, nothing this machine would run.
+# restore_server has this release's own restore code hold the files to that,
+# copies the data, puts them in place and starts the server; if it does not
+# answer, the data of a moment ago goes back. The server's account can already
+# write every file this changes, so a forged request gains nothing.
+#
+# $RESTORING marks it from the moment the request is taken until its end has
+# been said, and names the copy that goes back. A power cut, or a command that is
+# killed, leaves the mark behind: the path unit sees it (at once, or at the next
+# start of the machine) and console_run ends that restore first. When its copy is
+# whole the data may be half replaced, and the copy goes back; before that
+# nothing was replaced, and the server only has to run again.
+#
+# When the copy cannot go back either, $HALF_RESTORED names it for whoever comes
+# to this machine, and no command here starts a server with what is in the volume
+# before a copy is in place again (whole_data).
+#
+# These two, an update and a restore, are all the helper does.
+RESTORING=$CONSOLE/restoring
+HALF_RESTORED=$CONSOLE/half-restored
 console_folders() {
   install -d -o root -g root -m 0755 "$CONSOLE" "$CONSOLE/state"
   install -d -o "$BROKER_UID" -g "$BROKER_GID" -m 0700 "$CONSOLE/request"
@@ -1142,12 +1224,12 @@ console_folders() {
 }
 systemd_here() { [ -n "${MULTITAP_UNIT_DIR:-}" ] || [ -d /run/systemd/system ]; }
 console_units_text() { # console_units_text path|service
-  printf '%s\n' "# Multitap: the admin console's server update (deploy/docker/multitap, console-update-v1)" '[Unit]'
+  printf '%s\n' "# Multitap: the admin console's server update and restore (deploy/docker/multitap, console-update-v1, console-restore-v1)" '[Unit]'
   if [ "$1" = path ]; then
-    printf '%s\n' 'Description=Multitap: wait for a server update asked for in the admin console' '' '[Path]' \
-      "PathExists=$CONSOLE/request/update.json" 'Unit=multitap-console.service' '' '[Install]' 'WantedBy=multi-user.target'
+    printf '%s\n' 'Description=Multitap: wait for a server update or a restore asked for in the admin console' '' '[Path]' \
+      "PathExists=$CONSOLE/request/update.json" "PathExists=$CONSOLE/request/restore.json" "PathExists=$RESTORING" 'Unit=multitap-console.service' '' '[Install]' 'WantedBy=multi-user.target'
   else
-    printf '%s\n' 'Description=Multitap: update the server as the admin console asked' 'After=docker.service' 'Wants=docker.service' '' '[Service]' \
+    printf '%s\n' 'Description=Multitap: update or restore the server as the admin console asked' 'After=docker.service' 'Wants=docker.service' '' '[Service]' \
       'Type=oneshot' 'Environment=HOME=/root' "Environment=MULTITAP_DIR=$DIR" 'ExecStart=/usr/local/bin/multitap console-run' 'TimeoutStartSec=30min'
   fi
 }
@@ -1166,13 +1248,18 @@ install_console_helper() {
   [ "$changed" = no ] || systemctl daemon-reload >/dev/null 2>&1 || true
   if ! systemctl enable --now multitap-console.path >/dev/null 2>&1; then
     rm -f "$CONSOLE/state/helper.json"
-    warn "$(t "관리자 페이지에서 서버를 업데이트하는 도우미를 켜지 못했어요. 업데이트는 multitap update 로 해요." "Could not turn on the helper that updates the server from the admin console. Update with multitap update.")"
+    warn "$(t "관리자 페이지에서 서버를 업데이트하고 백업을 복원하는 도우미를 켜지 못했어요. multitap update, multitap restore 로 해요." "Could not turn on the helper that updates the server and restores a backup from the admin console. Use multitap update and multitap restore.")"
     return 0
   fi
-  # Written last: the server offers the console's update only once something here waits for its request.
-  printf '%s\n' '{"schema":1,"protocol":"console-update-v1","commands":["update"]}' > "$CONSOLE/state/helper.json.new"
-  chmod 0644 "$CONSOLE/state/helper.json.new" && mv -f "$CONSOLE/state/helper.json.new" "$CONSOLE/state/helper.json"
-  [ "$was" = yes ] || ok "$(t "이제 관리자 페이지 > 업데이트에서 서버도 업데이트할 수 있어요." "The server can now be updated from the admin console > Updates as well.")"
+  # One that already waited goes on waiting for what it knew: it starts anew with the files it waits for now.
+  if [ "$was" = yes ] && [ "$changed" = yes ]; then systemctl restart multitap-console.path >/dev/null 2>&1 || true; fi
+  # Written last: the server offers the console's update and restore only once something here waits for its request.
+  console_write helper.json '{"schema":1,"protocol":"console-update-v1","commands":["update","restore"]}'
+  [ "$was" = yes ] || ok "$(t "이제 관리자 페이지에서 서버를 업데이트하고 백업을 복원할 수 있어요." "The server can now be updated, and a backup restored, from the admin console as well.")"
+}
+# console_write <file in state/> <its one line>: what the server reads is there whole or not at all.
+console_write() {
+  { printf '%s\n' "$2" > "$CONSOLE/state/$1.new" && chmod 0644 "$CONSOLE/state/$1.new" && mv -f "$CONSOLE/state/$1.new" "$CONSOLE/state/$1"; } 2>/dev/null || true
 }
 remove_console_helper() {
   systemctl disable --now multitap-console.path >/dev/null 2>&1 || true
@@ -1185,25 +1272,57 @@ console_state() { # console_state <state> [error code]
   local error=null now
   [ -z "${2:-}" ] || error="\"$2\""
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  {
-    printf '{"schema":1,"operationId":"%s","fromVersion":"%s","toVersion":"%s","state":"%s","errorCode":%s,"startedAt":"%s","updatedAt":"%s"}\n' \
-      "$CONSOLE_OPERATION" "$CONSOLE_FROM" "$CONSOLE_TO" "$1" "$error" "${CONSOLE_STARTED:-$now}" "$now" > "$CONSOLE/state/update.json.new" \
-      && chmod 0644 "$CONSOLE/state/update.json.new" && mv -f "$CONSOLE/state/update.json.new" "$CONSOLE/state/update.json"
-  } 2>/dev/null || true
+  console_write update.json "$(printf '{"schema":1,"operationId":"%s","fromVersion":"%s","toVersion":"%s","state":"%s","errorCode":%s,"startedAt":"%s","updatedAt":"%s"}' \
+    "$CONSOLE_OPERATION" "$CONSOLE_FROM" "$CONSOLE_TO" "$1" "$error" "${CONSOLE_STARTED:-$now}" "$now")"
 }
 console_step() { case "$1" in 1) console_state downloading ;; 2) console_state applying ;; 3) console_state backing_up ;; 4) console_state restarting ;; 5) console_state health_check ;; esac; }
 console_end() { [ -z "$CONSOLE_OPERATION" ] || console_state "$@"; }
 console_last_state() { sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$CONSOLE/state/update.json" 2>/dev/null | head -n 1 || true; }
+# What the path unit starts: a restore that was cut off ends first, then what the
+# server asked for. False when that end could not be tried yet: the mark is still
+# there then, and the path unit starts this again.
 console_run() {
-  local file=$CONSOLE/request/update.json body='' current newest result=0 last
+  if [ -e "$RESTORING" ]; then
+    docker_answers || true
+    console_restore_cut || return 1
+  fi
+  console_update
+  console_restore
+}
+# Docker is waited for: it may not answer yet at a start of the machine, and an
+# update of Docker itself starts it anew, whatever runs here at that moment.
+docker_answers() {
+  local i
+  for ((i = 0; i < 60; i++)); do docker info >/dev/null 2>&1 && return 0; sleep 5; done
+  return 1
+}
+# A step of the way back that failed is done once more when Docker answers:
+# Docker may have gone away in the middle of it and taken what ran along, which
+# nothing can tell afterwards.
+again() { "$@" || { docker_answers && "$@"; }; } # again <step> [arguments]...
+# The request in the server's folder, taken away with this. It is taken by its
+# name, which only one side can do: the server takes back a request that nobody
+# came for, and then nothing here may start. The folder is the server's: only a
+# plain file is read, at most 1024 bytes and five seconds, and whatever is there
+# is removed unread or read, a folder of that name too: what stays would start
+# this again and again. False when there is none.
+CONSOLE_REQUEST=''
+console_request() { # console_request <file in request/>
+  local file=$CONSOLE/request/$1 taken=$CONSOLE/taken
+  CONSOLE_REQUEST=''
+  [ -e "$file" ] || [ -L "$file" ] || return 1
+  rm -rf -- "$taken"
+  mv -T -- "$file" "$taken" 2>/dev/null || { rm -rf -- "$file"; return 1; }
+  if [ -f "$taken" ] && [ ! -L "$taken" ]; then CONSOLE_REQUEST=$(timeout 5 head -c 1024 -- "$taken" 2>/dev/null || true); fi
+  rm -rf -- "$taken"
+}
+console_update() {
+  local body current newest result=0 last
   local re='^\{"schema":1,"operationId":"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})","version":"([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})","fromVersion":"([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})"\}$'
-  [ -e "$file" ] || [ -L "$file" ] || return 0
-  # The server's folder is the server's: only a plain file is read, at most
-  # 512 bytes and five seconds, and whatever is there is removed unread or
-  # read. Content that is not exactly a request is never used or shown.
-  if [ -f "$file" ] && [ ! -L "$file" ]; then body=$(timeout 5 head -c 512 -- "$file" 2>/dev/null || true); fi
-  rm -f -- "$file"
+  console_request update.json || return 0
+  body=$CONSOLE_REQUEST
   CONSOLE_STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  # Content that is not exactly a request is never used or shown.
   if ! [[ $body =~ $re ]]; then
     CONSOLE_OPERATION='' CONSOLE_FROM='' CONSOLE_TO=''
     console_state failed update_command_invalid
@@ -1239,6 +1358,223 @@ console_run() {
   case "$last" in backing_up) console_state failed update_backup_failed ;; *) console_state failed update_failed ;; esac
 }
 
+# What the admin console reads about the restore being done: its operation, the
+# state and the reason it ended. Never a log line.
+restore_state() { # restore_state <applying|health_check|succeeded|rolled_back|failed|recovery_required> [error code]
+  local error=null now
+  [ -z "${2:-}" ] || error="\"$2\""
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  console_write restore.json "$(printf '{"schema":1,"operationId":"%s","state":"%s","errorCode":%s,"startedAt":"%s","updatedAt":"%s"}' "$RESTORE_OPERATION" "$1" "$error" "${RESTORE_STARTED:-$now}" "$now")"
+}
+restore_said() { # restore_said <operation>: true when the end of that restore has been said
+  grep -qE "\"operationId\":\"$1\",\"state\":\"(succeeded|rolled_back|failed|recovery_required)\"" "$CONSOLE/state/restore.json" 2>/dev/null
+}
+on_disk() { sync "$@" 2>/dev/null || sync || true; } # on_disk <file or folder>...: a power cut does not take it any more
+# The end of it, said first and on the disk before the mark goes: a power cut in
+# between must not put the data of before over a restore that is called done.
+restore_end() { # restore_end <state> [error code]
+  restore_state "$@"
+  on_disk "$CONSOLE/state/restore.json" "$CONSOLE/state"
+  [ "$1" != succeeded ] || rm -f "$HALF_RESTORED"
+  rm -f "$RESTORING"
+  on_disk "$CONSOLE"
+}
+# The server has stopped, as Docker says it: no answer is not a stopped server.
+server_stopped() {
+  local id
+  id=$(compose ps -aq broker 2>/dev/null) || return 1
+  [ -z "$id" ] || [ "$(docker inspect -f '{{.State.Running}}' "${id%%$'\n'*}" 2>/dev/null || true)" = false ]
+}
+# True when all of the data is in a copy and put_volume can take it.
+whole_copy() { # whole_copy <copy>.tar
+  local names path=$DIR/backups/$1
+  [ -f "$path" ] && names=$(tar tf "$path" 2>/dev/null) && grep -qxF ./broker.sqlite <<< "$names" && grep -qxF ./vault.key <<< "$names" && plain_copy "$path"
+}
+# The restore has ended and its copy is only kept: made small, and never gone before the small one is on the disk.
+copy_small() { # copy_small <copy>.tar
+  local path=$DIR/backups/$1
+  if { only_root "$path.gz.part" && gzip -c "$path" > "$path.gz.part"; } 2>/dev/null && on_disk "$path.gz.part" && mv -f "$path.gz.part" "$path.gz"; then
+    on_disk "$DIR/backups"
+    rm -f "$path"
+    ok "$(t "복원 전 데이터를 백업했어요: $path.gz" "The data from before the restore is backed up: $path.gz")"
+  else
+    rm -f "$path.gz.part"
+    warn "$(t "복원 전 데이터의 백업을 압축하지 못해 그대로 두었어요: $path" "The backup of the data from before the restore could not be compressed and stays as it is: $path")"
+  fi
+}
+# The server with the data it has now: started, and there after the first moments too.
+server_started() { compose start broker >/dev/null 2>&1 || compose up -d >/dev/null 2>&1; }
+restored_answers() {
+  local started line
+  again server_started || true
+  started=$SECONDS
+  wait_ready || return 1
+  line=$(container_line)
+  stays "$(version)" "$line" "$started"
+}
+# Ends one that has replaced nothing: the server runs with its data as before.
+# False while Docker does not answer: nothing is said, and the mark stays.
+restore_unchanged() { # restore_unchanged <error code>
+  docker_answers || return 1
+  if restored_answers; then
+    ok "$(t "데이터는 그대로예요. 서버는 실행 중이에요." "The data is unchanged. The server is running.")"
+    restore_end failed "$1"
+  else
+    docker info >/dev/null 2>&1 || return 1
+    warn "$(t "데이터는 그대로지만 서버가 응답하지 않아요. 기록: multitap logs" "The data is unchanged, but the server does not answer. Log: multitap logs")"
+    restore_end recovery_required restore_recovery_required
+  fi
+}
+# The data of a moment ago in place again. The volume is emptied for it only once the server has stopped and the copy
+# is whole.
+put_back() { # put_back <copy>.tar
+  compose stop broker >/dev/null 2>&1 || true
+  server_stopped && whole_copy "$1" && put_volume "$DIR/backups/$1" back
+}
+# The data of a moment ago goes back, and the server starts with it. The mark
+# stays while Docker does not answer, as above.
+restore_back() { # restore_back <copy>.tar <error code>
+  say "$(t "복원 전 데이터로 되돌려요." "Putting the data from before the restore back.")"
+  restore_state applying
+  docker_answers || return 1
+  if ! again put_back "$1"; then
+    docker info >/dev/null 2>&1 || return 1
+    # Not started: with half of its data it would be another server, without its accounts or its secrets.
+    warn "$(t "되돌리기도 하지 못했어요 ($2). 되돌리려면: sudo multitap restore $DIR/backups/$1" "Going back failed too ($2). To put the data back: sudo multitap restore $DIR/backups/$1")"
+    # No command by hand may start it: marked before the end is said. A second name for the mark that is there needs no
+    # room, which a full disk does not have. Where not even that can be made, the first mark stays, and this is tried again.
+    if [ -e "$RESTORING" ] && ! ln -f "$RESTORING" "$HALF_RESTORED" 2>/dev/null && ! cp "$RESTORING" "$HALF_RESTORED" 2>/dev/null; then return 1; fi
+    restore_end recovery_required restore_recovery_required
+    return 1
+  fi
+  # On the disk before the server starts with it: a power cut now must not leave files without their content.
+  sync || true
+  rm -f "$HALF_RESTORED"
+  if ! restored_answers; then
+    docker info >/dev/null 2>&1 || return 1
+    warn "$(t "복원 전 데이터로 되돌렸지만 서버가 응답하지 않아요 ($2). 기록: multitap logs" "The data from before the restore is back, but the server does not answer ($2). Log: multitap logs")"
+    restore_end recovery_required restore_recovery_required
+    return 1
+  fi
+  ok "$(t "복원 전 상태로 되돌렸어요. 서버는 다시 실행 중이에요 ($2)." "Went back to the state before the restore. The server is running again ($2).")"
+  restore_end rolled_back "$2"
+  copy_small "$1"
+}
+# What the server asked for, step by step: each end says itself how it went.
+restore_server() { # restore_server <copy>.tar <operation> <the database's sha256> <its size> <the vault key's sha256> <the schema's number>
+  local out staged=(--data /var/lib/multitap --operation "$2" --database-sha256 "$3" --database-size "$4" --vault-sha256 "$5" --schema "$6")
+  # What runs is what counts (see update_server).
+  [ "$(release_now)" = "$(version)" ] || set_env MULTITAP_VERSION "$(release_now)" || { restore_end failed restore_failed; return 1; }
+  say "$(t "복원할 데이터를 확인해요. 서버는 계속 실행 중이에요." "Checking the data to restore. The server keeps running.")"
+  out=$(restore_cli only console-check "${staged[@]}" < /dev/null) || true
+  if [ "$(kv ok "$out")" != 1 ]; then warn "$(restore_reason "$(kv code "$out")")"; restore_end failed "$(restore_code "$out")"; return 1; fi
+  if ! copy_ready "$(version)" "$1"; then copy_end; warn "$(t "지금 데이터를 백업할 수 없어요. 디스크 공간을 확인해 주세요: multitap status" "The current data cannot be backed up. Check the disk space: multitap status")"; restore_end failed restore_backup_failed; return 1; fi
+  say "$(t "서버를 멈추고 지금 데이터를 백업해요." "Stopping the server and backing up the current data.")"
+  compose stop broker >/dev/null 2>&1 || true
+  if ! server_stopped; then
+    warn "$(t "서버를 멈추지 못해 복원하지 않았어요." "The server could not be stopped, so nothing was restored.")"
+    restore_unchanged restore_stop_failed || true
+    copy_end
+    return 1
+  fi
+  # Nothing is replaced before a copy is there that can go back. The server comes first then, and the container that
+  # makes the copy afterwards: one that takes too long goes on for a while.
+  if ! copy_now || ! whole_copy "$1"; then
+    rm -f "$DIR/backups/$1" "$DIR/backups/$1.part"
+    warn "$(t "데이터를 백업하지 못해 복원하지 않았어요. 디스크 공간을 확인해 주세요: multitap status" "The data could not be backed up, so nothing was restored. Check the disk space: multitap status")"
+    restore_unchanged restore_backup_failed || true
+    copy_end
+    rm -f "$DIR/backups/$1"
+    return 1
+  fi
+  on_disk "$DIR/backups"
+  say "$(t "복원해요." "Restoring.")"
+  restore_state applying
+  out=$(restore_cli only console-apply "${staged[@]}" < /dev/null) || true
+  if [ "$(kv ok "$out")" != 1 ]; then warn "$(restore_reason "$(kv code "$out")")"; restore_back "$1" "$(restore_code "$out")"; return 1; fi
+  say "$(t "복원한 서버가 응답하기를 기다려요." "Waiting for the restored server to answer.")"
+  restore_state health_check
+  if ! restored_answers; then
+    warn "$(t "복원한 서버가 응답하지 않았어요. 그 서버의 기록: $DIR/restore-failed.log" "The restored server did not answer. Its log: $DIR/restore-failed.log")"
+    { only_root "$DIR/restore-failed.log" && compose logs --no-color --tail 400 broker > "$DIR/restore-failed.log" 2>&1; } || true
+    restore_back "$1" restore_health_failed
+    return 1
+  fi
+  restore_end succeeded
+  ok "$(t "복원했어요. 서버($(version))가 응답해요." "Restored. Server $(version) is answering.")"
+  copy_small "$1"
+}
+# Why restore-cli.mjs refused, as the console's code for it.
+restore_code() { local code; code=$(kv code "$1"); if [[ $code =~ ^restore_[a-z_]{1,60}$ ]]; then printf '%s\n' "$code"; else echo restore_failed; fi; }
+# Ends a restore that something cut off in the middle, a power cut above all: the
+# server was stopped for it, and Docker does not start such a one by itself.
+# False when that could not be tried yet, and the mark stays.
+console_restore_cut() {
+  local operation='' copy='' started=''
+  [ -e "$RESTORING" ] || return 0
+  read -r operation copy started < "$RESTORING" || true
+  # A mark without its content was not on the disk yet, and nothing is stopped before it is. One whose end has been
+  # said is over, and only the mark was left.
+  if ! [[ $operation =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ && $copy =~ ^multitap-data-[0-9]+\.[0-9]+\.[0-9]+-[0-9]{8}-[0-9]{6}-before-restore\.tar$ && $started =~ ^[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z$ ]] || restore_said "$operation"; then
+    rm -f "$RESTORING"
+    return 0
+  fi
+  RESTORE_OPERATION=$operation RESTORE_STARTED=$started
+  { : >> "$CONSOLE/last-restore.log" && chmod 0600 "$CONSOLE/last-restore.log"; } 2>/dev/null || true
+  ( restore_cut "$copy" ) >> "$CONSOLE/last-restore.log" 2>&1 || true
+  [ ! -e "$RESTORING" ]
+}
+restore_cut() { # restore_cut <copy>.tar
+  docker info >/dev/null 2>&1 || { warn "$(t "Docker가 응답하지 않아요." "Docker does not answer.")"; return 1; }
+  one_update || return 1
+  [ -e "$RESTORING" ] || return 0 # the one this waited for has ended it
+  warn "$(t "복원이 중간에 끊겼어요." "The restore was cut off in the middle.")"
+  # A copy that is still being made is called off: it must not get the name of a whole one now.
+  rm -f "$DIR/backups/$1.ready" "$DIR/backups/$1.part"
+  if [ -e "$DIR/backups/$1" ]; then restore_back "$1" restore_interrupted; else restore_unchanged restore_interrupted; fi
+}
+console_restore() {
+  local re='^\{"schema":1,"operationId":"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})","fromVersion":"([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})","database":\{"sha256":"([0-9a-f]{64})","size":([1-9][0-9]{2,14})\},"vault":\{"sha256":"([0-9a-f]{64})"\},"schemaVersion":([1-9][0-9]{0,5})\}$'
+  local from copy arguments
+  console_request restore.json || return 0
+  RESTORE_STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  if ! [[ $CONSOLE_REQUEST =~ $re ]]; then RESTORE_OPERATION=''; restore_state failed restore_command_invalid; return 0; fi
+  RESTORE_OPERATION=${BASH_REMATCH[1]} from=${BASH_REMATCH[2]}
+  copy="multitap-data-$from-$(date +%Y%m%d-%H%M%S)-before-restore.tar"
+  arguments=("$copy" "$RESTORE_OPERATION" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}" "${BASH_REMATCH[6]}")
+  # Marked before the console hears that it was taken: whatever ends this run, the next one says so.
+  if ! { printf '%s %s %s\n' "$RESTORE_OPERATION" "$copy" "$RESTORE_STARTED" > "$RESTORING.new" && mv -f "$RESTORING.new" "$RESTORING"; } 2>/dev/null; then restore_state failed restore_failed; return 0; fi
+  restore_state applying
+  on_disk "$RESTORING" "$CONSOLE"
+  one_update || { restore_end failed restore_failed; return 0; }
+  [ -e "$RESTORING" ] || return 0 # a command by hand has ended it meanwhile (whole_data)
+  if [ "$from" != "$(release_now)" ] || ! running; then restore_end failed restore_installation_changed; return 0; fi
+  restore_state applying
+  # What it prints stays on this machine (root's only) for whoever looks into it later.
+  { : > "$CONSOLE/last-restore.log" && chmod 0600 "$CONSOLE/last-restore.log"; } 2>/dev/null || true
+  ( restore_server "${arguments[@]}" ) >> "$CONSOLE/last-restore.log" 2>&1 || true
+  # Still marked: it ended without an end of its own.
+  console_restore_cut
+}
+# A restore of the admin console that was cut off ends before a command by hand
+# does anything to the server or its data.
+restore_over() {
+  [ -e "$RESTORING" ] || return 0
+  say "$(t "관리자 페이지에서 시작한 복원이 아직 끝나지 않았어요. 그것부터 끝내요." "A restore from the admin console has not ended yet. That comes first.")"
+  console_restore_cut || fail "$(t "복원을 끝내지 못했어요. Docker가 실행 중인지 확인해 주세요. 기록: $CONSOLE/last-restore.log" "The restore could not be ended. Check that Docker is running. Log: $CONSOLE/last-restore.log")"
+}
+# No command by hand starts a server with half of its data, or keeps a copy of it
+# as a backup: after a restore that could not go back, its copy comes first.
+whole_data() {
+  restore_over
+  [ ! -e "$HALF_RESTORED" ] || fail "$(half_note)"
+}
+half_note() {
+  local copy=''
+  read -r _ copy _ < "$HALF_RESTORED" || true
+  t "복원이 실패했고 복원 전 데이터로도 되돌리지 못했어요. 되돌리려면: sudo multitap restore $DIR/backups/$copy" "A restore failed, and the data from before it could not be put back either. To put it back: sudo multitap restore $DIR/backups/$copy"
+}
+
 case "${1:-status}" in
   status)
     # What the container is doing now, in one line; when it is not answering,
@@ -1256,9 +1592,13 @@ case "${1:-status}" in
       warn "$(t "Multitap 서버 $release 는 실행 중이지만 응답하지 않아요." "Multitap server $release is running but not answering.")"
     elif [ "$state" = restarting ]; then
       warn "$(t "Multitap 서버가 시작하지 못하고 계속 다시 시작되고 있어요." "The Multitap server cannot start and keeps restarting.")"
+    elif [ -e "$RESTORING" ] || [ -e "$HALF_RESTORED" ]; then
+      warn "$(t "Multitap 서버($(version))가 멈춰 있어요." "Multitap server $(version) is stopped.")"
     else
       warn "$(t "Multitap 서버($(version))가 멈춰 있어요. 켜려면: multitap start" "Multitap server $(version) is stopped. To start it: multitap start")"
     fi
+    if [ -e "$RESTORING" ]; then say "$(t "관리자 페이지에서 시작한 복원이 아직 끝나지 않았어요. 기록: $CONSOLE/last-restore.log" "A restore from the admin console has not ended yet. Log: $CONSOLE/last-restore.log")"; fi
+    if [ -e "$HALF_RESTORED" ]; then warn "$(half_note)"; fi
     if [[ $restarts =~ ^[0-9]+$ ]] && [ "$restarts" -gt 0 ]; then note "$(t "스스로 다시 시작한 횟수: $restarts" "Restarts on its own: $restarts")"; fi
     if [ "$state" = running ] && [ -n "$release" ] && [ "$release" != "$(version)" ]; then note "$(t "실행 중인 버전은 $release, 설정($DIR/.env)은 $(version)이에요. 맞추려면: multitap start" "Running release $release; the settings ($DIR/.env) say $(version). To bring them in line: multitap start")"; fi
     if [ "$good" != yes ] && [ -n "$state" ]; then
@@ -1289,7 +1629,7 @@ case "${1:-status}" in
       ok "$(t "처음 설정을 이미 마친 서버예요. 만든 관리자 계정으로 로그인하세요." "First setup is already done on this server. Sign in with the admin account you created.")"
     fi
     ;;
-  backup) backup ;;
+  backup) whole_data; backup ;;
   restore) shift; restore "$@" ;;
   public-ip)
     case "${2:-status}" in
@@ -1367,6 +1707,7 @@ case "${1:-status}" in
       esac
     done
     [ "${#urls[@]}" -gt 0 ] || fail "$(t "주소를 하나 이상 넣어 주세요.  (multitap address --help)" "Give at least one address.  (multitap address --help)")"
+    whole_data
     not_beside_update
     # Whether a policy is saved now: only then is there one to put back.
     saved=no followed=''
@@ -1441,6 +1782,7 @@ case "${1:-status}" in
     fi
     ;;
   restart)
+    whole_data
     say "$(t "다시 시작해요." "Restarting.")"
     udp_buffers_note || true
     compose restart broker >/dev/null 2>&1 || fail "$(t "다시 시작하지 못했어요. 기록: multitap logs" "Could not restart. Log: multitap logs")"
@@ -1451,6 +1793,7 @@ case "${1:-status}" in
     ;;
   stop) compose stop broker >/dev/null 2>&1 && ok "$(t "멈췄어요. 다시 켜려면: multitap start" "Stopped. To start it again: multitap start")" ;;
   start)
+    whole_data
     say "$(t "시작해요." "Starting.")"
     udp_buffers_note || true
     console_folders
@@ -1460,8 +1803,8 @@ case "${1:-status}" in
     if access show; then show_addresses "$ACCESS"; elif policy_unusable "$(kv code "$ACCESS")"; then say_unusable "$(kv code "$ACCESS")"; fi
     install_console_helper
     ;;
-  update) update_server "${2:-}" ;;
-  # Only the helper's systemd unit runs this, and install.sh the second (see "the admin console's server update").
+  update) whole_data; update_server "${2:-}" ;;
+  # Only the helper's systemd unit runs this, and install.sh the second (see "the admin console's server update and restore").
   console-run) console_run ;;
   console-helper) install_console_helper ;;
   uninstall)

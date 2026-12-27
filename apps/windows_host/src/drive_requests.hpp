@@ -8,8 +8,8 @@
 // keep(true), drive-hold-v1: a lost channel keeps the calls. They wait, and
 // resume() sends them again on the session's next channel with fresh ids. One
 // that had been sent may have been done already; its second answer is read so:
-//   * reads, writes (they name their offset), setsize, touch and flush give
-//     the same result twice;
+//   * reads, writes (they name their offset), setsize, touch, flush and
+//     deletable give the same result twice;
 //   * deleting what is gone is done;
 //   * "exists" for a new entry is done when it is what was asked for: a
 //     folder, or a file that is still empty;
@@ -19,7 +19,7 @@
 
 namespace host::drive {
 inline std::string requestJson(uint32_t id, const Call& call) {
-  static const char* names[] = {"stat", "list", "read", "write", "create", "rename", "delete", "touch", "setsize", "flush"};
+  static const char* names[] = {"stat", "list", "read", "write", "create", "rename", "delete", "touch", "setsize", "flush", "deletable"};
   std::string out = "{\"type\":\"drive.request\",\"id\":" + std::to_string(id) + ",\"op\":\"" + names[int(call.op)] + "\",\"share\":" + jsonQuote(call.share) + ",\"path\":" + jsonQuote(call.path);
   switch (call.op) {
     case Op::list: out += ",\"cursor\":" + std::to_string(call.cursor); break;
@@ -115,6 +115,9 @@ class Requests final : public Backend {
   }
   // For good: every call, waiting or later, is answered drive_unavailable.
   void close() { std::lock_guard lock(mutex_); closed_ = true; failAll(); }
+  // Whether the app on this channel answers `deletable` (drive.ready). Asking one that does not would end the channel, so the
+  // question is answered here instead: drive_unsupported.
+  void deletable(bool value) { std::lock_guard lock(mutex_); deletable_ = value; }
   // drive-hold-v1. Whether a call that cannot be sent waits for the next channel.
   void keep(bool value, std::chrono::milliseconds limit = resendLimit) { std::lock_guard lock(mutex_); keeps_ = value; limit_ = limit; }
   // The channel is lost: calls wait from here on.
@@ -143,9 +146,10 @@ class Requests final : public Backend {
   enum class Question { none, target, source };
   struct Pending { Call call; std::promise<Result> promise; std::chrono::steady_clock::time_point since; bool sent = false, again = false; Question question = Question::none; std::string error; };
   SendText text_; SendBinary binary_; std::chrono::milliseconds slotWait_, limit_ = resendLimit;
-  std::mutex mutex_; std::condition_variable slots_; bool closed_ = false, keeps_ = false, parked_ = false, refusing_ = false; uint32_t lastId_ = 0; std::map<uint32_t, Pending> pending_;
+  std::mutex mutex_; std::condition_variable slots_; bool closed_ = false, keeps_ = false, parked_ = false, refusing_ = false, deletable_ = false; uint32_t lastId_ = 0; std::map<uint32_t, Pending> pending_;
   // Ids must reach the relay in order: assigned and queued under one lock (the caller's).
   void dispatch(Pending pending) {
+    if (pending.call.op == Op::deletable && !deletable_) { Result result; result.error = "drive_unsupported"; pending.promise.set_value(std::move(result)); slots_.notify_all(); return; }
     const uint32_t id = ++lastId_; const auto& call = pending.call; bool sent;
     if (pending.question != Question::none) { Call stat; stat.op = Op::stat; stat.share = call.share; stat.path = pending.question == Question::target && call.op == Op::rename ? call.to : call.path; sent = text_(requestJson(id, stat)); }
     else sent = call.op == Op::write ? binary_(writeFrame(id, call)) : text_(requestJson(id, call));

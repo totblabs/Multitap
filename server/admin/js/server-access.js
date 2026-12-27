@@ -30,7 +30,7 @@ function outsideOf(snapshot) {
 const minutes = ms => { const seconds = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'); };
 // The link that proves an address: its console, with the code after the page's name (app.js keeps it through the sign-in).
 export const outsideLink = (origin, code) => origin + '/admin/#/server-access/confirm-' + code;
-function addressReason(check) {
+export function addressReason(check) {
   const code = check.code === 'server_access_address_proxy_untrusted' && !check.peer ? 'server_access_address_not_admitted' : check.code;
   return t(addressReasons[code] ?? 'server-access.addressNoAnswer', { peer: check.peer ?? '' });
 }

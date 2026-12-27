@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/desktop_mapping.dart';
+import 'package:multitap_client/l10n/l10n.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
 import 'package:multitap_client/models/session_display_mode.dart';
 import 'package:multitap_client/models/stream_options.dart';
@@ -244,6 +245,69 @@ void main() {
       _desktop(pc: true, on: false, action: 'start', exit: 'wake_timeout'),
     );
     expect(asleep.checks.first.state, isNot(CheckState.warn));
+  });
+
+  test('A local PC that is still on says what may hold it, in both languages', () {
+    addTearDown(() => AppLanguageController.debugSystemLanguage = 'ko');
+    for (final (language, shutdown, restart, notice, more) in [
+      (
+        'ko',
+        '종료하지 못했어요',
+        '다시 시작하지 못했어요',
+        '요청을 받고도 로컬 PC가 꺼지지 않았어요.\n'
+            '본체 화면에 저장을 묻는 창이 있나 보세요.',
+        '반응이 없으면 본체 전원을 길게 누르세요.',
+      ),
+      (
+        'en',
+        "Couldn't shut down",
+        "Couldn't restart",
+        'The local PC accepted, but is still on.\n'
+            'Check its screen for a save prompt.',
+        "If it's frozen, hold its power button.",
+      ),
+    ]) {
+      AppLanguageController.debugSystemLanguage = language;
+      // Two lines are what a notice on a phone has room for.
+      expect(const BrokerException('windows_still_on').message, notice);
+      for (final (action, line) in [
+        ('shutdown', shutdown),
+        ('reboot', restart),
+      ]) {
+        final (detail, power) = _says(
+          _desktop(pc: true, action: action, exit: 'windows_still_on'),
+        );
+        expect(detail, line);
+        expect(power.detail, '$notice\n$more');
+        expect(power.state, CheckState.warn);
+      }
+    }
+  });
+
+  test('A local PC that ended after all, or was used since, says nothing', () {
+    for (final (what, machine) in [
+      ('off', _desktop(pc: true, on: false, exit: 'windows_still_on')),
+      (
+        'used since',
+        _desktop(
+          pc: true,
+          exit: 'windows_still_on',
+          usedAt: _ended.add(const Duration(minutes: 1)),
+        ),
+      ),
+      (
+        'started since',
+        _desktop(
+          pc: true,
+          action: 'reboot',
+          exit: 'windows_still_on',
+          uptime: const Duration(minutes: 9),
+          sampled: _ended.add(const Duration(minutes: 10)),
+        ),
+      ),
+    ]) {
+      expect(DesktopReadiness.of(machine).powerFailure, isNull, reason: what);
+    }
   });
 
   test('A list that is merged keeps it', () {

@@ -107,6 +107,8 @@ class NativeDisplayService {
   // outputs leave, Windows falls back to the displays that remain) and stays
   // stopped for `holdMs`, which the bridge's console hold renews. When the hold
   // ends, or is not renewed in time, the next tick is the ordinary cold start.
+  // A stream's layout left at a lock screen is parked the same way and renewed
+  // by the bridge's own passes (ServiceBridge::leftLayout).
   // Fail closed: display manager v2 only, and a reservation, a pending change,
   // any recovery or a lease that is not this controller's leaves the display as
   // it is (refused). A failed SDK stop is "recovery", as it is at a service

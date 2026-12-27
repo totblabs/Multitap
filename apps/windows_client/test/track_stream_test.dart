@@ -315,8 +315,9 @@ void main() {
     };
     Future<(List<Map>, BrokerConnection)> run(
       Map<String, dynamic> listed,
-      List<(int, Map<String, dynamic>)> replies,
-    ) async {
+      List<(int, Map<String, dynamic>)> replies, {
+      StreamOptions asked = chosen,
+    }) async {
       final client = ApiClient()
         ..responses.add((
           200,
@@ -334,7 +335,7 @@ void main() {
         'qa-only-token',
         'pve-149',
         plan(),
-        chosen,
+        asked,
       );
       api.close();
       return (
@@ -370,6 +371,55 @@ void main() {
     ]);
     expect(stale.$1, [auto.toJson(), fixed.toJson()]);
     expect(stale.$2.bitrateAdaptive, isFalse);
+    // 절약 keeps its 8 Mbps on two monitors, as the most of an automatic rate
+    // or as a fixed one, and on the one monitor that comes after them.
+    const saver = StreamOptions(
+      maxWidth: 1920,
+      maxHeight: 1080,
+      fps: 30,
+      audio: false,
+      monitor: 'all',
+      bitrate: 8000000,
+      bitrateMode: StreamBitrateMode.auto,
+      bitrateCap: 8000000,
+    );
+    for (final offered in [true, false]) {
+      final wire = {
+        'maxWidth': 1920,
+        'maxHeight': 1080,
+        'fps': 30,
+        'bitrate': 8000000,
+        'audio': false,
+        'monitor': 'all',
+        if (offered) 'bitrateMode': 'auto',
+      };
+      final held = await run(desktop(tracks: offered), [
+        (
+          200,
+          {
+            ...response(),
+            'options': wire,
+            if (offered) 'bitrateProtocol': 'bitrate-adaptive-v1',
+            if (offered) 'bitrateTracksProtocol': 'bitrate-adaptive-tracks-v1',
+          },
+        ),
+      ], asked: saver);
+      expect(held.$1, [wire]);
+      expect(held.$2.bitrateAdaptive, offered);
+      expect(StreamPreset.of(held.$2.options, 100000000), StreamPreset.saver);
+      final single = held.$2.options.forSingleDisplay().negotiated(100000000);
+      expect((single.automaticBitrate, single.bitrate), (true, 8000000));
+    }
+    // So does the frame rate the user holds it at: the settings of the window
+    // still show it, and its next connection does not go up to the monitor's.
+    final held = await run(
+      desktop(),
+      [(200, granted(auto))],
+      asked: chosen.withRateChoice(90),
+    );
+    expect(held.$2.options.rateChoice, 90);
+    expect(held.$2.options.toJson(), auto.toJson());
+    expect(held.$2.options.forSingleDisplay().rateCap, 90);
     // A grant must name both protocols and answer an automatic request.
     final origin = Uri.parse('https://cloud.example.com');
     expect(

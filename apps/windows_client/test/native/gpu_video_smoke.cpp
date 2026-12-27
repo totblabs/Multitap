@@ -1,17 +1,20 @@
 // GPU presentation plumbing on the WARP software rasterizer: the D3D11 video
 // processor NV12 -> BGRA conversion against the CPU reference, the pooled
 // shared textures (opened by a second device the way Flutter's renderer opens
-// them), scaling, the lossless overlay copy, moves on the overlay and the adapter selection
-// fallbacks. WARP stands in for a GPU; it proves the plumbing and the colour
+// them), scaling, the lossless overlay copy, moves on the overlay, the waits for the GPU, a card
+// that goes away and the adapter selection fallbacks. WARP stands in for a GPU; it proves the plumbing and the colour
 // maths, not a real GPU's speed or driver behaviour.
 #include "gpu_video.h"
 #include "gpu_lossless.h"
+#include "losable_card.h"
 #include "../../../../native/windows_video/color.hpp"
+#include <intrin.h>
 #include <cmath>
 #include <iostream>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 using namespace multitap;
 namespace {
@@ -309,6 +312,97 @@ std::string restartOnOverlay(const std::shared_ptr<gpu::Device>& device) {
   return "{\"case\":\"restartOnOverlay\",\"pendingAddsBefore\":24,\"exact\":true}";
 }
 
+// The two waits for the GPU (Wait for a ticket, Finish for everything) leave the processor to the others: both used to
+// ask again and again until the work was done, some milliseconds of a whole processor for every picture with a tile on
+// it. Neither may return early: another device reads the picture right after it (Flutter's, without a lock).
+std::string waiting(const std::shared_ptr<gpu::Device>& device) {
+  constexpr uint32_t w = 1280, h = 720, lw = 2560, lh = 1440;
+  Microsoft::WRL::ComPtr<ID3D11Device> reader; Microsoft::WRL::ComPtr<ID3D11DeviceContext> readerContext;
+  require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &reader, nullptr, &readerContext)), "Second device");
+  const auto seen = [&](const gpu::Frame& frame) {  // one pixel near the last corner, as the other device finds it now
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> opened, staging;
+    require(SUCCEEDED(reader->OpenSharedResource(frame.shared, IID_PPV_ARGS(&opened))), "The other device cannot open the picture");
+    D3D11_TEXTURE2D_DESC desc{}; opened->GetDesc(&desc);
+    desc.Width = desc.Height = 1; desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0; desc.MiscFlags = 0; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    require(SUCCEEDED(reader->CreateTexture2D(&desc, nullptr, &staging)), "Staging");
+    const D3D11_BOX box{frame.width - 9, frame.height - 9, 0, frame.width - 8, frame.height - 8, 1};
+    readerContext->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, opened.Get(), 0, &box);
+    D3D11_MAPPED_SUBRESOURCE map{}; require(SUCCEEDED(readerContext->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)), "Map");
+    const int grey = static_cast<const uint8_t*>(map.pData)[1]; readerContext->Unmap(staging.Get(), 0); return grey;
+  };
+  gpu::Converter converter(device);
+  std::shared_ptr<gpu::Frame> dark, light;
+  std::vector<uint8_t> nv12(size_t(w) * h * 3 / 2, uint8_t(128));
+  std::fill(nv12.begin(), nv12.begin() + size_t(w) * h, uint8_t(40));
+  require(SUCCEEDED(converter.FromSystem(nv12.data(), w, h, w, h, w, h, gpu::Colour{}, dark)), "Dark picture");
+  std::fill(nv12.begin(), nv12.begin() + size_t(w) * h, uint8_t(200));
+  require(SUCCEEDED(converter.FromSystem(nv12.data(), w, h, w, h, w, h, gpu::Colour{}, light)), "Light picture");
+  converter.set_deferred(true);
+  if (!converter.deferred()) return "{\"case\":\"waiting\",\"skipped\":\"no fences\"}";
+  std::string out;
+  for (const bool ticket : {true, false}) {
+    // Work for some hundredths of a second into one texture, the light picture last.
+    std::shared_ptr<gpu::Frame> large, last;
+    for (int i = 0; i < 40; ++i) { large.reset(); require(SUCCEEDED(converter.Scale(i % 2 ? *light : *dark, lw, lh, large, false)), "Scaling"); }
+    require(SUCCEEDED(converter.FromSystem(nv12.data(), w, h, w, h, w, h, gpu::Colour{}, last)), "Last picture");
+    const uint64_t number = converter.TakeTicket();
+    require(number && !converter.Completed(number), "Fixture: nothing left to wait for");
+    ULONG64 before = 0, after = 0; const bool counted = QueryThreadCycleTime(GetCurrentThread(), &before);
+    const uint64_t clock = __rdtsc(); const auto began = std::chrono::steady_clock::now();
+    const HRESULT waited = ticket ? converter.Wait(number) : converter.Finish();
+    const uint64_t passed = __rdtsc() - clock; const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    require(counted && QueryThreadCycleTime(GetCurrentThread(), &after) && passed, "Thread time");
+    require(SUCCEEDED(waited) && converter.Completed(number), "The wait ended before the GPU did");
+    const int grey = seen(*large); require(grey > 200, "The other device found an unfinished picture");
+    const double share = double(after - before) / double(passed);
+    out += std::string(",\"") + (ticket ? "ticket" : "finish") + "\":{\"waitedMs\":" + std::to_string(ms) + ",\"processorShare\":" + std::to_string(share) + "}";
+    ++checks; if (share >= 0.25) throw std::runtime_error("A wait for the GPU kept a processor busy" + out);
+  }
+  return "{\"case\":\"waiting\"" + out + "}";
+}
+
+// The card stops while it is waited for: a wait that sleeps still ends when the card goes on, says so soon when the card
+// is gone, and gives a card up that does nothing for two seconds.
+std::string waitingForACardThatStops() {
+  constexpr uint32_t w = 640, h = 360;
+  const std::vector<uint8_t> nv12(size_t(w) * h * 3 / 2, uint8_t(128));
+  std::string out;
+  enum { goesOn, gone, still };
+  for (const int then : {goesOn, gone, still}) for (const bool ticket : {true, false}) {
+    LosableCard losable;
+    if (!losable.Make()) return "{\"case\":\"waitingForACardThatStops\",\"skipped\":\"no D3D11 on D3D12\"}";
+    gpu::Converter converter(losable.card); std::shared_ptr<gpu::Frame> frame;
+    require(SUCCEEDED(converter.FromSystem(nv12.data(), w, h, w, h, w, h, gpu::Colour{}, frame)), "Conversion on D3D12");
+    converter.set_deferred(true);
+    if (!converter.deferred()) return "{\"case\":\"waitingForACardThatStops\",\"skipped\":\"no fences on D3D12\"}";
+    losable.Hang();
+    require(SUCCEEDED(converter.FromSystem(nv12.data(), w, h, w, h, w, h, gpu::Colour{}, frame)), "Conversion that does not begin");
+    const uint64_t number = converter.TakeTicket(); require(number && !converter.Completed(number), "Fixture: the card did not stop");
+    std::thread later([&] { Sleep(200); if (then == goesOn) losable.GoOn(); else if (then == gone) losable.Lose(); });
+    const auto began = std::chrono::steady_clock::now();
+    const HRESULT waited = ticket ? converter.Wait(number) : converter.Finish();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    later.join(); losable.GoOn();
+    require(waited == (then == goesOn ? S_OK : then == gone ? DXGI_ERROR_DEVICE_REMOVED : HRESULT_FROM_WIN32(ERROR_TIMEOUT)), "The wait did not say what became of the card");
+    require(ms >= (then == still ? 1990 : 190) && ms < (then == still ? 4000 : 1500), "The wait ended too early or too late");
+    out += (out.empty() ? "" : ",") + std::to_string(int(ms));
+  }
+  return "{\"case\":\"waitingForACardThatStops\",\"endedAfterMs\":[" + out + "]}";
+}
+
+// A card that went away while another desktop, or the picture that is held during a reconnect, still has its device: the
+// stream that begins next gets a device that works.
+std::string goneDevice() {
+  Microsoft::WRL::ComPtr<IDXGIFactory4> factory; Microsoft::WRL::ComPtr<IDXGIAdapter> warp; LosableCard losable;
+  if (!losable.Make() || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))) return "{\"case\":\"goneDevice\",\"skipped\":\"no D3D11 on D3D12\"}";
+  const auto held = gpu::Device::Create(warp.Get()); require(held && gpu::Device::Create(warp.Get()) == held, "Not one device for an adapter");
+  held->device = losable.card->device; losable.Lose();
+  const auto next = gpu::Device::Create(warp.Get());
+  require(next && next != held && SUCCEEDED(next->device->GetDeviceRemovedReason()), "The next stream got the device that is gone");
+  require(gpu::Device::Create(warp.Get()) == next, "Not one device for the adapter after it");
+  return "{\"case\":\"goneDevice\",\"replaced\":true}";
+}
+
 std::string selection() {
   gpu::SelectionOptions options; options.warp_render = true; options.allow_software_render = true;
   auto result = gpu::Select(nullptr, 1920, 1080, options);
@@ -379,8 +473,8 @@ int main() {
     HRESULT failure = S_OK;
     const auto device = gpu::Device::Create(nullptr, true, &failure);
     if (!device) { std::cout << "{\"kind\":\"gpu-video-smoke\",\"skipped\":\"no D3D11 WARP device\",\"hr\":" << failure << "}\n"; return 0; }
-    const auto a = conversion(device), b = sharing(device), c = scalingAndOverlay(device), m = movesOnOverlay(device), r = restartOnOverlay(device), t = textureInput(device), d = selection(), e = trackSelection(device);
-    std::cout << "{\"kind\":\"gpu-video-smoke\",\"checks\":" << checks << ",\"adapter\":\"warp\",\"cases\":[" << a << ',' << b << ',' << c << ',' << m << ',' << r << ',' << t << ',' << d << ',' << e << "],\"realGpu\":false}\n";
+    const auto a = conversion(device), b = sharing(device), c = scalingAndOverlay(device), m = movesOnOverlay(device), r = restartOnOverlay(device), t = textureInput(device), g = waiting(device), s = waitingForACardThatStops(), n = goneDevice(), d = selection(), e = trackSelection(device);
+    std::cout << "{\"kind\":\"gpu-video-smoke\",\"checks\":" << checks << ",\"adapter\":\"warp\",\"cases\":[" << a << ',' << b << ',' << c << ',' << m << ',' << r << ',' << t << ',' << g << ',' << s << ',' << n << ',' << d << ',' << e << "],\"realGpu\":false}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "gpu video smoke: " << error.what() << '\n'; return 1; }
 }

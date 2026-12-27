@@ -11,7 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { VERSION } from '../src/restore-cli.mjs';
-import { bash, commandMachine } from './docker-command-fixture.mjs';
+import { bash, commandMachine, noUmask, modes } from './docker-command-fixture.mjs';
 
 const skip = !bash && 'no bash';
 const env = ['MULTITAP_SERVER_ADDRESS=192.0.2.20', 'MULTITAP_PUBLISH_PORT=0.0.0.0:18480', 'MULTITAP_HTTP_ORIGIN=http://192.0.2.20:18480', 'MULTITAP_ALLOW_INSECURE_HTTP=1'];
@@ -89,7 +89,7 @@ test('the ways round: a container that will not start by its name, services of o
   const full = m.run(['update', '9.9.8'], { FAKE_NO_GZIP: '1', FAKE_OTHER_SERVICE: 'tunnel' });
   assert.equal(full.status, 0, full.out);
   const plain = m.backups().filter(name => name.endsWith('-before-update.tar'));
-  assert.equal(plain.length, 1, 'kept as it is: ' + m.backups()); assert.match(full.out, /could not be compressed and stays as it is: .*-before-update\.tar\n.*To restore from it, first run: gzip /);
+  assert.equal(plain.length, 1, 'kept as it is: ' + m.backups()); assert.match(full.out, /could not be compressed and stays as it is: .*-before-update\.tar\n.*To go back to it: sudo multitap restore \S*-before-update\.tar\n/);
   assert.ok(m.backups().every(name => !name.endsWith('.part')));
   const after = lines(full.calls), started = after.lastIndexOf('start multitap-broker-1');
   assert.ok(after.slice(started).includes('compose up -d --quiet-pull'), 'the other services follow the new files');
@@ -107,9 +107,10 @@ test('a closed terminal, a Ctrl+C or the machine shutting down while the server 
 test('a new version that does not stay is not kept, and what it said last is', { skip }, t => {
   const m = machine(t), before = files(m), log = () => readFileSync(join(m.opt, 'update-failed.log'), 'utf8');
   // It answers, and has started once more by the time it is looked at again.
-  const ended = m.run(['update', '9.9.9'], { FAKE_ENDS_AGAIN: '9.9.9' });
+  const ended = m.run(['update', '9.9.9'], { FAKE_ENDS_AGAIN: '9.9.9', ...noUmask });
   assert.equal(ended.status, 1, ended.out); assert.match(ended.out, /9\.9\.9 started and then ended again\. Went back to [0-9.]+ and the server is running again\. The log of 9\.9\.9: .*update-failed\.log/);
   assert.deepEqual(files(m), before); assert.equal(ended.state, 'running'); assert.equal(m.read('container-version').trim(), VERSION); assert.equal(log(), 'log of 9.9.9\n');
+  assert.deepEqual(modes(m.opt, 'update-failed.log') ?? ['600'], ['600'], "root's only");
   // Docker cannot start it at all (its port is taken): nobody waits three minutes for that.
   const from = lines(ended.calls).length, taken = m.run(['update', '9.9.8'], { FAKE_PORT_TAKEN: '9.9.8' });
   assert.equal(taken.status, 1, taken.out); assert.match(taken.out, /9\.9\.8 did not start\. Went back to [0-9.]+ and the server is running again\./);

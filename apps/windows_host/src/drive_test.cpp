@@ -334,6 +334,11 @@ void requests() {
   auto again = multiplexer.submit(read);
   CHECK(!multiplexer.receive(JsonParser::parse("{\"type\":\"drive.response\",\"id\":5,\"ok\":false,\"error\":\"C:\\\\secret\"}")));
   CHECK(!multiplexer.receive(JsonParser::parse("{\"type\":\"drive.response\",\"id\":5,\"ok\":true}")));
+  // `deletable` goes only to an app that answers it; for another one it is answered here and nothing is sent.
+  Call able; able.op = Op::deletable; able.share = "docs"; able.path = "d"; auto sent = texts.size();
+  CHECK(multiplexer.submit(able).get().error == "drive_unsupported" && texts.size() == sent && multiplexer.inFlight() == 1);
+  multiplexer.deletable(true); auto asked = multiplexer.submit(able); CHECK(texts.size() == sent + 1 && texts.back() == "{\"type\":\"drive.request\",\"id\":6,\"op\":\"deletable\",\"share\":\"docs\",\"path\":\"d\"}");
+  CHECK(multiplexer.receive(JsonParser::parse("{\"type\":\"drive.response\",\"id\":6,\"ok\":false,\"error\":\"drive_busy\"}")) && asked.get().error == "drive_busy");
   // At most 8 in flight: the ninth waits, then times out.
   std::vector<std::future<Result>> waiting; for (int i = 0; i < 7; ++i) waiting.push_back(multiplexer.submit(stat));
   CHECK(multiplexer.inFlight() == 8);
@@ -386,6 +391,9 @@ void requestsHeld() {
   twice(rename, {missing, entry(false, 9)}, "", "to"); twice(rename, {missing, missing}, "drive_not_found", "to");
   twice(rename, {exists, missing}, "", "from"); twice(rename, {exists, entry(false, 1)}, "drive_exists", "from");
   twice(make(Op::stat, "s"), {missing}, "drive_not_found");
+  // Asked again as well: the app of the next channel may be another one, which cannot say.
+  calls.deletable(true); twice(make(Op::deletable, "open"), {"\"ok\":false,\"error\":\"drive_busy\""}, "drive_busy");
+  { auto future = calls.submit(make(Op::deletable, "open")); calls.park(); calls.deletable(false); const auto count = texts.size(); CHECK(calls.resume() == 1 && texts.size() == count && future.get().error == "drive_unsupported" && calls.inFlight() == 0); }
   // Asked once and answered: the same codes mean what they say.
   auto once = calls.submit(make(Op::remove, "gone")); CHECK(answer(id(texts.back()), missing) && once.get().error == "drive_not_found");
   once = calls.submit(rename); CHECK(answer(id(texts.back()), missing) && once.get().error == "drive_not_found");

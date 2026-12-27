@@ -486,6 +486,11 @@ test('show-rate-v1: what the presenter did is kept on streamStats, and why a con
   assert.deepEqual(kept,{ok:true,width:1920,height:1080,...facts});
   assert.deepEqual([...connectRateNumeric].sort(),Object.keys(facts).sort(),'the list names exactly the client facts');
 });
+test('The ceiling of an automatic rate is kept on streamStats beside its target',()=>{
+  const sent=statsReport(1);Object.assign(sent.events[0].values,{auto:true,targetKbps:5200,ceilingKbps:8000});
+  const values=safeClientDiagnosticReport(sent).events[0].values;
+  assert.deepEqual([values.auto,values.targetKbps,values.ceilingKbps],[true,5200,8000]);
+});
 test('What a resume took is kept on streamStats as numbers',()=>{
   const sent=statsReport(1),took={resumes:2,resumeGapMs:2410,resumeDials:3,resumeConnects:2,resumeConnectMs:1180};Object.assign(sent.events[0].values,took,{resumeToken:'PRIVATE_SENTINEL'});
   const values=safeClientDiagnosticReport(sent).events[0].values;

@@ -169,6 +169,14 @@ void main() {
     await call({'button': 'x3', 'down': true});
     await call(null);
     expect(got, [(button: 'x2', down: true), (button: 'x2', down: false)]);
+
+    // Whether a touchpad or a mouse moves the pointer comes the same way.
+    addTearDown(() => AndroidApplication.touchpad = false);
+    expect(AndroidApplication.touchpad, false);
+    await native(tester, 'touchpad', true);
+    expect(AndroidApplication.touchpad, true);
+    await native(tester, 'touchpad', false);
+    expect(AndroidApplication.touchpad, false);
   });
 
   testWidgets('TV starts on a visible control and OK opens server settings', (

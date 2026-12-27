@@ -148,5 +148,32 @@
       "allowed": false,
       "reason": "usb_isochronous_denied"
     }
+  },
+  "usb 3 drive at high speed (made by the client)": {
+    "descriptors": "1201000200000040341278560001010203010902200001010080fa0904000002080650000705810200020007050202000200",
+    "expect": {
+      "allowed": true,
+      "requires": [
+        "drives"
+      ],
+      "classes": [
+        8
+      ]
+    }
+  },
+  "usb 3 serial port with a drive at high speed (made by the client)": {
+    "descriptors": "12010002ef0201403412795600010102030109026200030100c034080b000202020100090400000102020100052400100105240100010424020205240600010705830310000909040100020a00000007058402000200070504020002000904020002080650000705810200020007050202000200",
+    "expect": {
+      "allowed": true,
+      "requires": [
+        "drives",
+        "serialPorts"
+      ],
+      "classes": [
+        2,
+        8,
+        10
+      ]
+    }
   }
 }
