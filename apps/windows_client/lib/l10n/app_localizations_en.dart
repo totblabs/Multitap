@@ -1831,10 +1831,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get backRemoteScreen => 'Back to remote screen';
 
   @override
-  String get installPermissionConfirmedTapDownload =>
-      'Install permission confirmed. Tap ‘Download and install’.';
-
-  @override
   String get couldntCheckInstallPermissionDownload =>
       'Couldn\'t check the install permission or download location. Try again.';
 
@@ -1872,9 +1868,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get later => 'Later';
-
-  @override
-  String get downloadInstall => 'Download and install';
 
   @override
   String newVersion3(Object version) {
@@ -5851,6 +5844,17 @@ class AppLocalizationsEn extends AppLocalizations {
   String get youCanConnectOnceIts => 'You can connect once it\'s on.';
 
   @override
+  String get startThenConnect => 'Start and connect';
+
+  @override
+  String get startsThenConnects =>
+      'With Start and connect, you\'re connected as soon as Windows is ready.';
+
+  @override
+  String get startsLocalPcThenConnects =>
+      'Starts the local PC over the network. With Start and connect, you\'re connected as soon as it\'s ready.';
+
+  @override
   String get cutsPowerRightAwayUnsaved =>
       'Cuts the power right away. Unsaved work may be lost. Use this only when Windows isn\'t responding.';
 
@@ -6174,6 +6178,22 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pressStartStartDesktop => 'Press ‘Start’ to start the desktop.';
+
+  @override
+  String get powerStartFailed => 'Couldn\'t start';
+
+  @override
+  String get powerShutdownFailed => 'Couldn\'t shut down';
+
+  @override
+  String get powerRestartFailed => 'Couldn\'t restart';
+
+  @override
+  String get powerStopFailed => 'Couldn\'t stop';
+
+  @override
+  String get tellAdministratorIfItKeeps =>
+      'If it keeps happening, tell your administrator.';
 
   @override
   String get paused => 'Paused';
@@ -10591,6 +10611,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String autoSignOutMinutes(Object minutes) {
+    return 'Auto sign-out in $minutes min';
+  }
+
+  @override
   String get youStaySignedWithoutInput =>
       'You stay signed in without input. You\'re signed out if you sign in elsewhere or the sign-in expires.';
 
@@ -12631,5 +12656,25 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String nextDesktopNamed(String name) {
     return 'Next desktop: $name';
+  }
+
+  @override
+  String get addToHomeScreen => 'Add to Home screen';
+
+  @override
+  String get couldntAddToHomeScreen => 'Couldn’t add it to the Home screen';
+
+  @override
+  String get shortcutNotListed => 'That desktop isn’t in your list';
+
+  @override
+  String get otherDesktop => 'Another desktop';
+
+  @override
+  String get chooseToSwitch => 'Choose one to connect';
+
+  @override
+  String connectionEndsForNext(String name) {
+    return 'The connection to $name ends.';
   }
 }

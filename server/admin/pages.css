@@ -33,6 +33,7 @@
 .dt-alerts{display:grid;gap:6px}
 .dt-alert{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;min-height:40px;padding:7px 12px;border:1px solid var(--line);background:var(--surface);font-size:13px;line-height:1.5}
 .dt-alert>strong{color:var(--red);font-weight:700}
+.dt-alert.is-check>strong{color:var(--warn)}
 .dt-alert>span{color:var(--ink-2)}
 .dt-alert>:is(button,.button){margin-left:auto}
 .dt-alert :is(button,.button) .icon{display:none}

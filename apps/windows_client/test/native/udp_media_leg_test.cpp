@@ -128,6 +128,17 @@ void bindSchedule() {
     sim.probe.resolved(0); require(sim.sent.size() == 1 && sim.sent[0].ms == 100, "BIND at once, on its own turn"); }
 }
 
+void rebindSchedule() {
+  udp::Rebind rebind(proof(bindBytes), proof(ackBytes), 1000);
+  require(rebind.bind() == proof(bindBytes) && rebind.due(1000), "The new proof goes at once");
+  require(!rebind.due(1000 + udp::bindIntervalUs - 1) && rebind.due(1000 + udp::bindIntervalUs), "And then every 200 ms");
+  rebind.found();
+  require(rebind.due(1000 + udp::bindIntervalUs + 1), "A place that was found is asked with the next pass");
+  require(!rebind.unresolved(1000 + udp::rebindLookupUs - 1) && rebind.unresolved(1000 + udp::rebindLookupUs), "Half a second for the name");
+  require(!rebind.over(1000 + udp::rebindBudgetUs - 1) && rebind.over(1000 + udp::rebindBudgetUs), "Ten seconds for an answer");
+  require(rebind.answers(ackBytes.data(), ackBytes.size()) && !rebind.answers(ackBytes.data(), ackBytes.size() - 1) && !rebind.answers(bindBytes.data(), bindBytes.size()), "Only the relay's answer to this ticket counts");
+}
+
 void failureCodes() {
   { ProbeSim sim(2); sim.ready.clear(); sim.start(); sim.until(5000); require(sim.probe.report().code == udp::probeLookupFailed && sim.sent.empty(), "3 when no name resolves"); }
   { ProbeSim sim; sim.failing.insert(0); sim.start(); sim.until(5000); require(sim.probe.report().code == udp::probeSocketError, "2 when every send fails"); }
@@ -432,6 +443,11 @@ class FakeHost {
   std::atomic<int> firstPingsDropped{0};
   std::atomic<bool> pinFirstBind{true};
   std::vector<uint8_t> firstBind() { std::lock_guard<std::mutex> lock(mutex_); return bind_; }
+  // A second ticket's proof and answer: counted apart, and the client's address is taken from it alone.
+  using Proofs = std::pair<udp::Probe::Proof, udp::Probe::Proof>;
+  void Second(const Proofs& proofs) { std::atomic<bool> done{false}; Post([&] { second_ = proofs; done = true; }); while (!done) std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+  std::atomic<int> rebinds{0}, others{0}, afterwards{0};
+  std::atomic<bool> answering{true};
 
  private:
   bool Lose(std::atomic<int>& rate) { state_ = state_ * 6364136223846793005ull + 1442695040888963407ull; return int((state_ >> 33) % 1000) < rate.load(); }
@@ -455,6 +471,16 @@ class FakeHost {
   }
   void Datagram(uint8_t* data, size_t size, const sockaddr_in& from) {
     if (mode_ == Mode::silent) return;
+    if (second_) {
+      if (size == udp::proofBytes && std::equal(data, data + size, second_->first.begin())) {
+        ++rebinds;
+        if (!answering) return;
+        client_ = from;
+        sendto(sock_, reinterpret_cast<const char*>(second_->second.data()), int(second_->second.size()), 0, reinterpret_cast<const sockaddr*>(&from), sizeof(from));
+        return;
+      }
+      if (data[0] == 1) ++others; else if (data[0] == 3) ++afterwards;
+    }
     client_ = from;
     if (size == udp::proofBytes && data[0] == 1) {
       ++binds; { std::lock_guard<std::mutex> lock(mutex_); if (bind_.empty()) bind_.assign(data, data + size); }
@@ -500,6 +526,7 @@ class FakeHost {
   std::mutex mutex_;
   std::deque<std::function<void()>> actions_;
   std::vector<uint8_t> bind_, last_;
+  std::optional<Proofs> second_;
   uint64_t state_ = 42;
   std::optional<udp::Sealer> sealer_;
   std::optional<udp::Opener> opener_;
@@ -870,6 +897,81 @@ void lateHost() {
   require(reading.report.code == udp::probeReachable && reading.report.lossPct == 0 && host.pings.load() == 3 + 1 + 25, "A Host that binds late cost loss");
 }
 
+// udp-rebind-v1: a new ticket after a resume.
+UdpMediaLeg::Grant again(std::vector<uint16_t> ports) {
+  auto grant = grantFor(std::move(ports));
+  for (size_t n = 0; n < grant.ticket.size(); ++n) grant.ticket[n] = uint8_t(n * 5 + 1);
+  return grant;
+}
+FakeHost::Proofs secondProofs() {
+  const auto grant = again({});
+  const auto of = [&](uint8_t type, const std::string& label) {
+    std::vector<uint8_t> message(label.begin(), label.end());
+    message.insert(message.end(), grant.id.begin(), grant.id.end());
+    udp::Probe::Proof proof{};
+    proof[0] = type; std::copy(grant.id.begin(), grant.id.end(), proof.begin() + 1);
+    udp::hmacSha256(grant.ticket.data(), grant.ticket.size(), message.data(), message.size(), &proof[9]);
+    return proof;
+  };
+  return {of(1, "multitap-udp-bind-v1"), of(2, "multitap-udp-ack-v1")};
+}
+bool shown(Session& session, uint64_t pts) {
+  const auto packets = session.engine.copy();
+  return std::find(packets.begin(), packets.end(), wire(frame(pts == 1000, 1, pts, 5000))) != packets.end();
+}
+void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+// The keys and the picture go on; the new proof is repeated until it is answered, and then never again.
+void rebindInPlace() {
+  FakeHost host;
+  Session session(host);
+  host.Video(frame(true, 1, 1000, 5000), true);
+  waitFor([&] { return shown(session, 1000); }, 3000, "a picture before");
+  host.answering = false; host.Second(secondProofs());
+  auto given = again({host.port});
+  session.leg->Rebind(std::move(given));
+  require(std::all_of(given.ticket.begin(), given.ticket.end(), [](uint8_t value) { return !value; }), "The new ticket was kept");
+  waitFor([&] { return host.rebinds >= 3; }, 3000, "the proof is repeated");
+  host.answering = true;
+  waitFor([&] { const int before = host.rebinds; sleepMs(500); return host.rebinds == before; }, 5000, "the proof was answered");
+  const int reports = host.feedbacks;
+  host.Video(frame(false, 1, 2000, 5000), false);
+  waitFor([&] { return shown(session, 2000); }, 3000, "a picture after, under the same keys");
+  waitFor([&] { return host.feedbacks > reports; }, 3000, "reports go on");
+  require(host.others == 0 && host.garbled == 0, "Another proof was sent, or a report did not open");
+  // Another leg's grant is not this one's.
+  const int before = host.rebinds;
+  auto foreign = again({host.port}); foreign.id.fill(7);
+  session.leg->Rebind(std::move(foreign)); sleepMs(500);
+  require(host.rebinds == before && session.Latest().running, "A grant for another leg was used");
+}
+
+// The server has another address from this network: the leg follows the answer, and the old place hears nothing more.
+void rebindElsewhere() {
+  FakeHost old, next;
+  Session session(old);
+  old.Second(secondProofs()); next.Second(secondProofs());
+  session.leg->Rebind(again({next.port}));
+  waitFor([&] { return next.afterwards >= 3; }, 3000, "the leg goes on at the new place");
+  const int left = old.afterwards; sleepMs(500);
+  require(old.afterwards == left, "Reports still go to the old place");
+  require(old.rebinds == 0, "The proof went to a place the name no longer gives");
+  require(session.Latest().running, "The leg did not go on");
+}
+
+// A name that no longer resolves: after half a second the address used so far is asked.
+void rebindWithoutName() {
+  FakeHost host;
+  auto resolves = std::make_shared<std::atomic<bool>>(true);
+  UdpMediaLeg leg(grantFor({host.port}), std::make_shared<UdpPathGate>(), 0, [resolves](const std::string&, uint32_t& ipv4) { ipv4 = htonl(INADDR_LOOPBACK); return resolves->load(); });
+  waitFor([&] { return host.pings > 0; }, 5000, "bound");
+  *resolves = false; host.Second(secondProofs());
+  const auto began = nowUs();
+  leg.Rebind(again({host.port}));
+  waitFor([&] { return host.rebinds > 0; }, 3000, "the address used so far is asked");
+  require(nowUs() - began >= udp::rebindLookupUs, "It did not wait for the name");
+}
+
 void failures() {
   { FakeHost host(FakeHost::Mode::silent);
     UdpMediaLeg leg(grantFor({host.port}), std::make_shared<UdpPathGate>(), 0);
@@ -953,9 +1055,10 @@ int main() {
   if (WSAStartup(MAKEWORD(2, 2), &data)) return 1;
   int failed = 0;
   // Pure first, one after the other; the sockets run side by side, each burst takes 6 s.
-  for (const auto& entry : std::vector<Case>{{"probe bytes", probeBytesMatchTheRelay}, {"bind", bindSchedule}, {"failure codes", failureCodes}, {"ping", pingSchedule}, {"passed early", passedEarly}, {"waiting", waitingForTheHost}, {"path rule", pathRule}}) failed += run({entry});
+  for (const auto& entry : std::vector<Case>{{"probe bytes", probeBytesMatchTheRelay}, {"bind", bindSchedule}, {"rebind schedule", rebindSchedule}, {"failure codes", failureCodes}, {"ping", pingSchedule}, {"passed early", passedEarly}, {"waiting", waitingForTheHost}, {"path rule", pathRule}}) failed += run({entry});
   const int pure = checks;
-  failed += run({{"media with loss", mediaWithLoss}, {"idle feedback", idleFeedbackAndBind}, {"paths", pathsOverSockets}, {"hostile datagrams", hostileDatagrams}, {"announced epochs", announcedEpochs}, {"full queue", fullQueue}, {"refused switch key", refusedSwitchKey}, {"given up", givenUp}, {"given up, recovered", givenUpRecovered}, {"given up, tiles kept", givenUpKeepsTiles}, {"phase 2 only", phase2Only}, {"closed relay", firstRelayClosed}, {"late Host", lateHost}, {"failures", failures}, {"teardown", teardown}});
+  failed += run({{"media with loss", mediaWithLoss}, {"idle feedback", idleFeedbackAndBind}, {"paths", pathsOverSockets}, {"hostile datagrams", hostileDatagrams}, {"announced epochs", announcedEpochs}, {"full queue", fullQueue}, {"refused switch key", refusedSwitchKey}, {"given up", givenUp}, {"given up, recovered", givenUpRecovered}, {"given up, tiles kept", givenUpKeepsTiles}, {"phase 2 only", phase2Only}, {"closed relay", firstRelayClosed}, {"late Host", lateHost}, {"failures", failures}, {"teardown", teardown},
+                 {"a new ticket in place", rebindInPlace}, {"a new ticket elsewhere", rebindElsewhere}, {"a new ticket without a name", rebindWithoutName}});
   WSACleanup();
   std::cout << "{\"kind\":\"udp-media-leg-test\",\"pureChecks\":" << pure << ",\"loopbackChecks\":" << checks - pure << ",\"failed\":" << failed << "," << lossSummary << "\"realNetwork\":false,\"realHost\":false,\"realRelay\":false}" << std::endl;
   return failed ? 1 : 0;

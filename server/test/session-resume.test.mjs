@@ -124,14 +124,33 @@ test('session-resume-v1 is offered only where the Host restarts pictures, and gr
   for (let n = 0; n < 50 && f.server.relay.sessions.size; n++) await delay(20);
   const granted = await f.call('/desktops/pve-170/connect', { method: 'POST', token: f.alice, data: { mode: 'stream', sessionResumeProtocol: 'session-resume-v1' } });
   assert.equal(granted.status, 200, JSON.stringify(granted.body));
-  assert.equal(granted.body.sessionResumeProtocol, 'session-resume-v1'); assert.equal(granted.body.resumeGraceMs, 15000);
+  assert.equal(granted.body.sessionResumeProtocol, 'session-resume-v1'); assert.equal(granted.body.resumeGraceMs, 15000 + 2 * 200);
+});
+
+test('A client is told to ask as long as the broker can still have its session, counted from a silent loss', async t => {
+  const f = await fixture(t, { resumeGraceMs: 400, heartbeatMs: 300 });
+  const hostWs = await host(f);
+  const { url, client, connection } = await streaming(f, hostWs, { resume: true });
+  const first = await client.take(type('session.resume.token'));
+  assert.equal(connection.resumeGraceMs, 1000); assert.equal(first.graceMs, 1000);
+  // Nothing arrives from here on, and nobody says so.
+  client._socket.pause(); client.pong = () => {}; const lost = Date.now();
+  await hostWs.take(type('input.reset'), 3000); const noticed = Date.now() - lost;
+  // Later than the grace alone allowed, counted from the loss, and still within what was told.
+  assert.ok(noticed < 700, `noticed after ${noticed} ms`); await delay(Math.max(0, 500 - noticed)); assert.equal(f.server.relay.sessions.size, 1);
+  const back = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': first.token });
+  assert.equal((await back.take(type('session.resumed'))).graceMs, 1000);
+  await hostWs.none(type('session.stop')); client.terminate();
+  // Away for good: gone by the end of the time that was told.
+  back._socket.pause(); back.pong = () => {}; const again = Date.now();
+  await hostWs.take(type('session.stop'), 3000); assert.ok(Date.now() - again < 1000 + 150, `kept for ${Date.now() - again} ms`); back.terminate();
 });
 
 test('An abrupt client loss keeps the stream; the same client resumes with its token and the picture restarts at an IDR', async t => {
   const f = await fixture(t, { resumeGraceMs: 3000 });
   const hostWs = await host(f), { id, url, client } = await streaming(f, hostWs);
   const first = await client.take(type('session.resume.token'));
-  assert.match(first.token, tokenPattern); assert.equal(first.graceMs, 3000); assert.equal(first.sessionId, id);
+  assert.match(first.token, tokenPattern); assert.equal(first.udpRebindProtocol, 'udp-rebind-v1'); assert.equal(first.graceMs, 3400); assert.equal(first.sessionId, id); // 3 s of its own and two heartbeats
   client.terminate();
   assert.deepEqual(await hostWs.take(type('input.reset')), { type: 'input.reset', sessionId: id });
   hostWs.send(frame(false, 10)); // nobody to receive it
@@ -140,7 +159,7 @@ test('An abrupt client loss keeps the stream; the same client resumes with its t
   const back = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': first.token });
   const markers = received(back, []);
   const resumed = await back.take(type('session.resumed'));
-  assert.match(resumed.token, tokenPattern); assert.notEqual(resumed.token, first.token); assert.equal(resumed.graceMs, 3000);
+  assert.match(resumed.token, tokenPattern); assert.notEqual(resumed.token, first.token); assert.equal(resumed.graceMs, 3400);
   assert.equal((await hostWs.take(type('stream.keyframe'))).sessionId, id);
   hostWs.send(frame(false, 11)); hostWs.send(frame(true, 12)); hostWs.send(frame(false, 13));
   assert.deepEqual(await arrived(markers, 2), [12, 13], 'Video did not restart exactly at the IDR');

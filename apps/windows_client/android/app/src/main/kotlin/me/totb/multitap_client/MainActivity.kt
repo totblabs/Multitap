@@ -157,6 +157,8 @@ class MainActivity : FlutterActivity() {
     private var clipboard: AndroidClipboard? = null
     // phone-share-v1: files another app shared, until a desktop took them (AndroidShare.kt).
     private var share: AndroidShare? = null
+    // home-shortcuts-v1: the desktops in the app icon's menu and on the home screen (AndroidShortcuts.kt).
+    private var shortcuts: AndroidShortcuts? = null
     private var network: AndroidNetwork? = null
     private var penInput: PenInputPlugin? = null
     private var sessionForeground = false
@@ -300,6 +302,8 @@ class MainActivity : FlutterActivity() {
         val board = AndroidClipboard(this, engine, shares::files, shares::sweep)
         clipboard = board
         shares.held = board::holds
+        shortcuts?.dispose()
+        shortcuts = AndroidShortcuts(this, engine)
         network = AndroidNetwork(this, engine)
         update?.dispose()
         update = AndroidUpdate(this, engine)
@@ -449,14 +453,16 @@ class MainActivity : FlutterActivity() {
         // An install confirmation that arrived while the person was in another app.
         update?.resumed()
     }
-    // A share (ShareActivity) that began or found this activity; an activity Android makes anew gets its old intent again.
+    // A share (ShareActivity) or a desktop's shortcut that began or found this activity; an activity Android makes anew gets its old
+    // intent again.
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) share?.receive(intent)
+        if (savedInstanceState == null) { share?.receive(intent); shortcuts?.receive(intent) }
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         share?.receive(intent)
+        shortcuts?.receive(intent)
     }
     // Visible or not (onPause alone is still visible: a dialog, split screen).
     override fun onStart() {

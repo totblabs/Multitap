@@ -13,7 +13,7 @@ export const usageTabs = ['now', 'users', 'desktops', 'history'];
 const tabOf = route => usageTabs.includes(route?.id) ? route.id : usageTabs[0];
 const pad = value => String(value).padStart(2, '0');
 const dayPattern = /^\d{4}-\d\d-\d\d$/;
-const localDay = (now = Date.now()) => { const d = new Date(now); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+export const localDay = (now = Date.now()) => { const d = new Date(now); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 // Calendar arithmetic on YYYY-MM-DD (no time zone involved).
 const dayNumber = day => { const [y, m, d] = day.split('-').map(Number); return Date.UTC(y, m - 1, d) / 86400000; };
 const shiftDay = (day, count) => new Date((dayNumber(day) + count) * 86400000).toISOString().slice(0, 10);

@@ -2456,7 +2456,7 @@ class HttpBrokerApi
   final bool requestRelativeMouse;
 
   /// Ask for session-resume-v1 where the inventory advertises it (a Windows
-  /// session window; Android reconnects on its own network events).
+  /// session window; Android, which also says when its network is gone).
   final bool requestSessionResume;
 
   /// What earlier runs of the app could not say themselves (the Windows

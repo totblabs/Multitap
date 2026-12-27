@@ -229,10 +229,10 @@ function First-Use {
     # On the first screen, by name with its switch. (In a narrow window of 1.1.99 the time left opened the switch.)
     $switch = { foreach ($id in App-Ids) { $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
         foreach ($w in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { $w.FindAll([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Auto sign-out')) | Where-Object { $p = $null; $_.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$p) } | Select-Object -First 1 } } }
-    $null = Wait-For 'the time left' 10 { Find-Words $apps '^Auto sign-out in \d+:\d\d' }; $narrow = -not (& $switch); if ($narrow -and [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.100') { throw 'its switch is not on the list itself' }; if ($narrow) { $null = Click-Words $apps '^Auto sign-out in \d+:\d\d' 5 }
+    $null = Wait-For 'the time left' 10 { Find-Words $apps '^Auto sign-out in \d+(:\d\d| min)' }; $narrow = -not (& $switch); if ($narrow -and [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.100') { throw 'its switch is not on the list itself' }; if ($narrow) { $null = Click-Words $apps '^Auto sign-out in \d+(:\d\d| min)' 5 }
     $r = (Wait-For 'the switch' 5 $switch).Current.BoundingRectangle; $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2); $at = Get-Date
     Click $x $y; $null = Wait-For 'auto sign-out off' 10 { Find-Words $apps '^Auto sign-out off' }; $ms = [int]((Get-Date) - $at).TotalMilliseconds; Save-Screen 'auto-sign-out-off'
-    Click $x $y; $null = Wait-For 'auto sign-out on again' 10 { Find-Words $apps '^Auto sign-out in \d+:\d\d' }; if ($narrow) { [Probe.Keys]::Press(27, 0); Start-Sleep -Milliseconds 500 }
+    Click $x $y; $null = Wait-For 'auto sign-out on again' 10 { Find-Words $apps '^Auto sign-out in \d+(:\d\d| min)' }; if ($narrow) { [Probe.Keys]::Press(27, 0); Start-Sleep -Milliseconds 500 }
     [ordered]@{ narrow = $narrow; offMs = $ms; switch = "$($r.Width)x$($r.Height)" }
   }
 }

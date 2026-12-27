@@ -58,6 +58,7 @@ Future<_Fixture> _open(
   double textScale = 1,
   Size size = const Size(360, 800),
   Brightness brightness = Brightness.dark,
+  bool localPc = false,
 }) async {
   if (Platform.environment['ANDROID_UNSLOP_CAPTURE_DIR'] != null) {
     _captureShadows ??= debugDisableShadows;
@@ -84,6 +85,7 @@ Future<_Fixture> _open(
         home: AndroidRemoteView(
           name: '실제 연결 단계 테스트',
           token: 'fixture',
+          localPc: localPc,
           options: const StreamOptions(fps: 30, bitrate: 37000000, audio: true),
           settings: const AndroidSessionSettings(helpSeen: true),
           onSettings: h.saved.add,
@@ -406,6 +408,44 @@ void main() {
       await _end(t);
     },
   );
+  // The Proxmox console exists only for a VM: a 로컬 PC that is signed out has
+  // to be signed in at the PC, and the phone must not send people to Console.
+  for (final localPc in [true, false]) {
+    for (final during in [true, false]) {
+      testWidgets(
+        '${localPc ? 'a local PC' : 'a VM'} that is signed out names its own way in, ${during ? 'during' : 'before'} a session',
+        (t) async {
+          final h = await _open(
+            t,
+            localPc: localPc,
+            failure: during
+                ? null
+                : const BrokerException('no_interactive_session', 409),
+          );
+          if (during) {
+            h.socket.incoming.add(
+              jsonEncode({
+                'type': 'stream.unavailable',
+                'sessionId': 'feedback',
+                'reason': 'no_interactive_session',
+              }),
+            );
+            await _pump(t);
+            expect(h.sessions.single.closed, isTrue);
+          }
+          expect(
+            find.textContaining('로컬 PC에서 직접 로그인하세요.'),
+            localPc ? findsOneWidget : findsNothing,
+          );
+          expect(
+            find.textContaining('Console로 열어 로그인하세요.'),
+            localPc ? findsNothing : findsOneWidget,
+          );
+          await _end(t);
+        },
+      );
+    }
+  }
   testWidgets('retry-disabled media failure cannot open settings', (t) async {
     final h = await _open(t);
     final session = h.sessions.single;

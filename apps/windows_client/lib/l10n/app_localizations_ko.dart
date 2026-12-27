@@ -1747,10 +1747,6 @@ class AppLocalizationsKo extends AppLocalizations {
   String get backRemoteScreen => '원격 화면으로';
 
   @override
-  String get installPermissionConfirmedTapDownload =>
-      '설치 허용을 확인했어요. ‘받고 설치’를 누르세요.';
-
-  @override
   String get couldntCheckInstallPermissionDownload =>
       '설치 권한이나 다운로드 위치를 확인하지 못했어요. 다시 시도해 주세요.';
 
@@ -1787,9 +1783,6 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get later => '나중에';
-
-  @override
-  String get downloadInstall => '받고 설치';
 
   @override
   String newVersion3(Object version) {
@@ -5470,6 +5463,16 @@ class AppLocalizationsKo extends AppLocalizations {
   String get youCanConnectOnceIts => '켜진 뒤에 연결할 수 있어요.';
 
   @override
+  String get startThenConnect => '켜고 연결';
+
+  @override
+  String get startsThenConnects => '켜고 연결은 Windows가 준비되면 바로 연결해요.';
+
+  @override
+  String get startsLocalPcThenConnects =>
+      '네트워크로 로컬 PC를 켜요. 켜고 연결은 준비되면 바로 연결해요.';
+
+  @override
   String get cutsPowerRightAwayUnsaved =>
       '전원을 바로 끊어요. 저장하지 않은 작업이 사라질 수 있어요. Windows가 응답하지 않을 때만 쓰세요.';
 
@@ -5770,6 +5773,21 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get pressStartStartDesktop => '‘켜기’를 누르면 데스크톱이 켜져요.';
+
+  @override
+  String get powerStartFailed => '켜지 못했어요';
+
+  @override
+  String get powerShutdownFailed => '종료하지 못했어요';
+
+  @override
+  String get powerRestartFailed => '다시 시작하지 못했어요';
+
+  @override
+  String get powerStopFailed => '정지하지 못했어요';
+
+  @override
+  String get tellAdministratorIfItKeeps => '계속되면 관리자에게 알려 주세요.';
 
   @override
   String get paused => '일시 중지';
@@ -9864,6 +9882,11 @@ class AppLocalizationsKo extends AppLocalizations {
   }
 
   @override
+  String autoSignOutMinutes(Object minutes) {
+    return '자동 로그아웃까지 $minutes분';
+  }
+
+  @override
   String get youStaySignedWithoutInput =>
       '입력이 없어도 로그아웃하지 않아요. 다른 곳에서 로그인하거나 로그인이 만료되면 로그아웃돼요.';
 
@@ -11751,5 +11774,25 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String nextDesktopNamed(String name) {
     return '다음 데스크톱: $name';
+  }
+
+  @override
+  String get addToHomeScreen => '홈 화면에 추가';
+
+  @override
+  String get couldntAddToHomeScreen => '홈 화면에 추가하지 못했어요';
+
+  @override
+  String get shortcutNotListed => '목록에 없는 데스크톱이에요';
+
+  @override
+  String get otherDesktop => '다른 데스크톱';
+
+  @override
+  String get chooseToSwitch => '골라서 바로 연결';
+
+  @override
+  String connectionEndsForNext(String name) {
+    return '$name 연결은 끊겨요.';
   }
 }

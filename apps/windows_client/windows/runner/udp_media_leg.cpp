@@ -81,6 +81,7 @@ struct UdpMediaLeg::Impl {
     if(readable!=WSA_INVALID_EVENT){WSACloseEvent(readable);readable=WSA_INVALID_EVENT;}
     std::lock_guard<std::mutex> lock(mutex);
     shared.running = false;
+    ForgetAgain();
   }
 
   void Finish(int code) {
@@ -88,17 +89,31 @@ struct UdpMediaLeg::Impl {
     if (!shared.report.code) shared.report.code = code;
   }
 
-  void StartLookups(const std::shared_ptr<Lookups>& lookups) {
-    for (size_t relay = 0; relay < lookups->entries.size(); ++relay) {
+  using Names = std::vector<std::pair<std::string, uint16_t>>;
+  std::shared_ptr<Lookups> StartLookups(const Names& names) {
+    auto lookups = std::make_shared<Lookups>(names.size());
+    for (size_t relay = 0; relay < names.size(); ++relay) {
       try {
-        const auto& target=relay<grant.relays.size()?grant.relays[relay]:grant.stun[relay-grant.relays.size()];
-        std::thread([lookups, relay, host = target.first, resolver = lookup] {
+        std::thread([lookups, relay, host = names[relay].first, resolver = lookup] {
           auto& entry = lookups->entries[relay];
           bool found = false;
           try { found = resolver(host, entry.ipv4); } catch (...) {}
           entry.state = found ? 1 : 2;
         }).detach();
       } catch (...) { lookups->entries[relay].state = 2; }
+    }
+    return lookups;
+  }
+  // Each name resolved since the last call, once.
+  template <class Take> static void Found(const std::shared_ptr<Lookups>& lookups, const Names& names, std::vector<bool>& looked, Take&& take) {
+    for (size_t n = 0; n < looked.size(); ++n) {
+      const int state = lookups->entries[n].state;
+      if (looked[n] || !state) continue;
+      looked[n] = true;
+      if (state != 1) continue;
+      sockaddr_in address{};
+      address.sin_family = AF_INET; address.sin_port = htons(names[n].second); address.sin_addr.s_addr = lookups->entries[n].ipv4;
+      take(n, address);
     }
   }
 
@@ -144,10 +159,52 @@ struct UdpMediaLeg::Impl {
     char text[INET_ADDRSTRLEN]{};if(ok&&inet_ntop(AF_INET,&route.sin_addr,text,sizeof(text))){std::lock_guard<std::mutex> lock(mutex);shared.local={{text,ntohs(own.sin_port)}};}
   }
 
+  static bool Same(const sockaddr_in& one, const sockaddr_in& other) { return one.sin_port && one.sin_port == other.sin_port && one.sin_addr.s_addr == other.sin_addr.s_addr; }
   int RelayOf(const sockaddr_in& from) const {
     for (size_t n = 0; n < relays.size(); ++n)
-      if (relays[n].sin_port && relays[n].sin_port == from.sin_port && relays[n].sin_addr.s_addr == from.sin_addr.s_addr) return int(n);
+      if (Same(relays[n], from)) return int(n);
     return -1;
+  }
+
+  // Under the mutex.
+  void ForgetAgain() { if (again) SecureZeroMemory(again->ticket.data(), again->ticket.size()); again.reset(); }
+  void RebindOver() { rebind.reset(); rebind_lookups.reset(); rebind_names.clear(); rebind_looked.clear(); places.clear(); }
+
+  // The names are looked up again: on another network the server may have another address, and
+  // a proof goes to the old one only when nothing answers for it. All of them are asked; the
+  // relay takes the first proof it reads.
+  void Rebinding(const udp::Probe& probe, uint64_t now) {
+    std::optional<Grant> granted;
+    { std::lock_guard<std::mutex> lock(mutex); granted = again; ForgetAgain(); }
+    if (granted) {
+      // Not bound yet: the first ticket is still good wherever this leg sends from.
+      if (probe.bound() && granted->id == grant.id && granted->relays.size() == relays.size()) {
+        RebindOver();
+        rebind.emplace(ProofOf(1, "multitap-udp-bind-v1", *granted), ProofOf(2, "multitap-udp-ack-v1", *granted), now);
+        rebind_names = granted->relays; rebind_looked.assign(rebind_names.size(), false);
+        rebind_lookups = StartLookups(rebind_names);
+      }
+      SecureZeroMemory(granted->ticket.data(), granted->ticket.size());
+    }
+    if (!rebind) return;
+    if (rebind->over(now)) return RebindOver();
+    Found(rebind_lookups, rebind_names, rebind_looked, [this](size_t relay, const sockaddr_in& address) { places.push_back({relay, address}); rebind->found(); });
+    if (places.empty() && rebind->unresolved(now)) { places.push_back({probe.chosen(), relays[probe.chosen()]}); rebind->found(); }
+    if (!rebind->due(now)) return;
+    const auto& proof = rebind->bind();
+    for (const auto& place : places) sendto(sock, reinterpret_cast<const char*>(proof.data()), int(proof.size()), 0, reinterpret_cast<const sockaddr*>(&place.address), sizeof(sockaddr_in));
+  }
+
+  // The relay's answer: this leg goes on from here, to the address that answered.
+  bool Rebound(udp::Probe& probe, const sockaddr_in& from, const uint8_t* data, size_t size) {
+    if (!rebind || !rebind->answers(data, size)) return false;
+    for (const auto& place : places) {
+      if (!Same(place.address, from)) continue;
+      relays[place.relay] = place.address; probe.moved(place.relay); chosen = place.relay;
+      RebindOver();
+      break;
+    }
+    return true;
   }
 
   void Loop() {
@@ -155,21 +212,16 @@ struct UdpMediaLeg::Impl {
     SecureZeroMemory(grant.ticket.data(), grant.ticket.size());
     if (!OpenSocket()) return Finish(udp::probeSocketError);
     relays.assign(grant.relays.size(), sockaddr_in{});
-    auto lookups = std::make_shared<Lookups>(grant.relays.size()+grant.stun.size());
-    StartLookups(lookups);
-    std::vector<bool> looked(lookups->entries.size(), false);
+    Names names = grant.relays; names.insert(names.end(), grant.stun.begin(), grant.stun.end());
+    const auto lookups = StartLookups(names);
+    std::vector<bool> looked(names.size(), false);
     udp::Probe probe(grant.relays.size(), grant.id, bindProof, ackProof, SteadyUs(), [this](size_t relay, const uint8_t* data, size_t size) { return Send(relay, data, size); });
     std::array<uint8_t, udp::maxDatagram + 1> datagram;
     while (!stop) {
-      for (size_t relay = 0; relay < looked.size(); ++relay) {
-        const int state = lookups->entries[relay].state;
-        if (looked[relay] || !state) continue;
-        looked[relay] = true;
-        if (state != 1) continue;
-        if(relay>=grant.relays.size()){if(grant.direct)stun.server({lookups->entries[relay].ipv4,grant.stun[relay-grant.relays.size()].second});continue;}
-        relays[relay].sin_family = AF_INET; relays[relay].sin_port = htons(grant.relays[relay].second); relays[relay].sin_addr.s_addr = lookups->entries[relay].ipv4;
-        probe.resolved(relay);
-      }
+      Found(lookups, names, looked, [&](size_t relay, const sockaddr_in& address) {
+        if (relay < relays.size()) { relays[relay] = address; probe.resolved(relay); }
+        else if (grant.direct) stun.server(Endpoint(address));
+      });
       const HANDLE events[]{readable,wake};const DWORD signaled=WaitForMultipleObjects(2,events,FALSE,kWaitMs);
       if(signaled==WAIT_FAILED){probe.socketLost();Publish(probe);return;}
       if(stop)return;
@@ -187,6 +239,7 @@ struct UdpMediaLeg::Impl {
         Datagram(probe, from, datagram.data(), size_t(size));
       }
       const uint64_t now = SteadyUs();
+      Rebinding(probe, now);
       probe.tick(now);
       Publish(probe);
       if (probe.over()) return;
@@ -201,6 +254,7 @@ struct UdpMediaLeg::Impl {
 
   void Datagram(udp::Probe& probe, const sockaddr_in& from, const uint8_t* data, size_t size) {
     if(grant.direct)if(const auto mapped=stun.received(data,size,Endpoint(from),SteadyUs())){in_addr address{};address.s_addr=mapped->address;char name[INET_ADDRSTRLEN]{};if(inet_ntop(AF_INET,&address,name,sizeof(name))){std::lock_guard<std::mutex> lock(mutex);shared.reflexive={{name,mapped->port}};}return;}
+    if (Rebound(probe, from, data, size)) return;
     const int relay = RelayOf(from);
     const uint64_t now = SteadyUs();
     if(grant.direct && receiver){
@@ -356,6 +410,13 @@ struct UdpMediaLeg::Impl {
   uint16_t epoch = 0;
   uint64_t wss_keys = 0;
   bool key_failed = false;
+  // udp-rebind-v1: the proof under way, and where the grant's relays may be reached from this network.
+  std::optional<udp::Rebind> rebind;
+  std::shared_ptr<Lookups> rebind_lookups;
+  Names rebind_names;
+  std::vector<bool> rebind_looked;
+  struct Place { size_t relay; sockaddr_in address; };
+  std::vector<Place> places;
 
   std::mutex mutex;  // guards the two below
   Reading shared;
@@ -363,6 +424,7 @@ struct UdpMediaLeg::Impl {
   struct InputItem{uint32_t sequence;uint16_t epoch;std::vector<uint8_t> bytes;};std::deque<InputItem> inputs;
   udp::DirectPath direct;udp::StunBinding stun;std::vector<udp::DirectEndpoint> candidates;bool localReported=false;
   std::optional<udp::PublicKey> host_key;
+  std::optional<Grant> again;
 };
 
 UdpMediaLeg::UdpMediaLeg(Grant&& grant, std::shared_ptr<UdpPathGate> gate, int64_t clockUs, Lookup lookup) : impl_(std::make_unique<Impl>(std::move(grant), std::move(gate), clockUs, std::move(lookup))) {
@@ -373,6 +435,16 @@ UdpMediaLeg::~UdpMediaLeg() { Stop(); }
 void UdpMediaLeg::HostKey(const std::array<uint8_t, 32>& key) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->host_key = key;
+  SetEvent(impl_->wake);
+}
+
+void UdpMediaLeg::Rebind(Grant&& grant) {
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->ForgetAgain();
+    if (impl_->shared.running) impl_->again = grant;
+  }
+  SecureZeroMemory(grant.ticket.data(), grant.ticket.size());
   SetEvent(impl_->wake);
 }
 

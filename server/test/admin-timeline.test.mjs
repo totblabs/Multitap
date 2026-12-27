@@ -123,6 +123,16 @@ test('two-step sign-in failures and blocks read as failures with their count, mi
   assert.deepEqual(entry('mfa_locked', id + ':<b>').detail, [], 'anything else adds nothing');
 });
 
+test('A check of the registered VMs says what it found; the rows older servers wrote at every visit are bookkeeping', () => {
+  const entry = subject => auditEntry({ id: 1, created_at: 0, event: 'registered_hosts_refreshed', actor: 'owner', subject }, new Map(), new Map());
+  const read = value => [value.routine, value.failure, value.detail];
+  assert.deepEqual(read(entry('3:0')), [false, false, ['VM 3대 확인']]);
+  assert.deepEqual(read(entry('3:1')), [false, true, ['VM 3대 중 1대를 확인하지 못함']]);
+  const refused = entry('3:0:proxmox_unreachable');
+  assert.deepEqual([refused.routine, refused.failure, refused.code, refused.codeLabel], [false, true, 'proxmox_unreachable', '서버에서 Proxmox에 연결하지 못했어요. 주소와 방화벽을 확인하세요.']);
+  assert.deepEqual(read(entry('3')), [true, false, []]);
+});
+
 test('An unexpected stop of Windows says why, how long it ran and with which graphics card', () => {
   const desktops = new Map([['pve-184', { id: 'pve-184' }]]), entry = subject => auditEntry({ id: 1, created_at: '2026-12-19T00:00:00.000Z', event: 'windows_stopped', actor: 'host-1', subject }, new Map(), desktops);
   const known = entry('pve-184:900:bugcheck:0x50:4318:7032:153941');

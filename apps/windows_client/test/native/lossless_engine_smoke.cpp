@@ -35,6 +35,9 @@ namespace {
 unsigned checks = 0;
 // Parts whose own timing never stayed inside what they test (a busy machine): they prove nothing either way.
 unsigned notMeasured = 0;
+// A part that needs a graphics card, on a machine without one.
+struct NoCard : std::runtime_error { using std::runtime_error::runtime_error; };
+void needCard(bool found) { if (!found) throw NoCard("No hardware adapter on this PC"); }
 void require(bool ok, const std::string& reason) { ++checks; if (!ok) throw std::runtime_error(reason); }
 void check(HRESULT hr, const std::string& reason) { require(SUCCEEDED(hr), reason + " (0x" + [&] { char b[16]; snprintf(b, sizeof b, "%08lx", hr); return std::string(b); }() + ")"); }
 
@@ -184,7 +187,7 @@ Piped piped(const std::vector<Unit>& units, uint32_t width, uint32_t height, boo
       DXGI_ADAPTER_DESC1 desc{}; candidate->GetDesc1(&desc);
       if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.VendorId != 0x1414) { adapter = candidate; break; }
     }
-    require(bool(adapter), "No hardware adapter on this PC");
+    needCard(bool(adapter));
   }
   Registrar registrar; multitap::RemoteMediaSession owner(&registrar, {}, adapter);
   int64_t lease = 1, texture = -1;
@@ -514,7 +517,7 @@ Pace paced(const std::vector<Unit>& units, uint32_t width, uint32_t height, bool
     DXGI_ADAPTER_DESC1 desc{}; candidate->GetDesc1(&desc);
     if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.VendorId != 0x1414) { adapter = candidate; break; }
   }
-  require(bool(adapter), "No hardware adapter on this PC");
+  needCard(bool(adapter));
   Registrar registrar; multitap::RemoteMediaSession owner(&registrar, {}, adapter);
   int64_t lease = 1, texture = -1;
   check(owner.Start(lease, width, height, false, texture, {}, true), "Start");
@@ -625,7 +628,7 @@ std::string run(uint32_t width, uint32_t height, bool hardware) {
       DXGI_ADAPTER_DESC1 desc{}; candidate->GetDesc1(&desc);
       if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.VendorId != 0x1414) { adapter = candidate; break; }
     }
-    require(bool(adapter), "No hardware adapter on this PC");
+    needCard(bool(adapter));
   }
   Registrar registrar; multitap::RemoteMediaSession owner(&registrar, {}, adapter);
   int64_t lease = 1, texture = -1;
@@ -713,17 +716,22 @@ std::string run(uint32_t width, uint32_t height, bool hardware) {
 }
 }  // namespace
 
-int main() {
+// --without-card: a machine without a graphics card leaves those parts out and
+// counts them; everywhere else a card that is not found is a failure.
+int main(int argc, char** argv) {
+  const bool withoutCard = argc > 1 && !std::strcmp(argv[1], "--without-card");
   try {
     check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "COM");
     check(MFStartup(MF_VERSION), "Media Foundation");
-    int failures = 0;
+    unsigned failures = 0;
     for (const bool hardware : {false, true}) for (const auto size : {std::pair<uint32_t, uint32_t>{640, 360}, {1920, 1080}}) {
       try { run(size.first, size.second, hardware); }
+      catch (const NoCard& error) { withoutCard ? ++notMeasured : ++failures; std::cout << "{\"size\":\"" << size.first << "x" << size.second << "\",\"hardwareRequested\":true,\"left out\":\"" << error.what() << "\"}" << std::endl; }
       catch (const std::exception& error) { ++failures; std::cout << "{\"size\":\"" << size.first << "x" << size.second << "\",\"hardwareRequested\":" << (hardware ? "true" : "false") << ",\"failed\":\"" << error.what() << "\"}" << std::endl; }
     }
     for (const auto size : {std::pair<uint32_t, uint32_t>{640, 360}, {1920, 1080}}) {
       try { pipeline(size.first, size.second); pacing(size.first, size.second); }
+      catch (const NoCard& error) { withoutCard ? ++notMeasured : ++failures; std::cout << "{\"size\":\"" << size.first << "x" << size.second << "\",\"case\":\"pipeline\",\"left out\":\"" << error.what() << "\"}" << std::endl; }
       catch (const std::exception& error) { ++failures; std::cout << "{\"size\":\"" << size.first << "x" << size.second << "\",\"case\":\"pipeline\",\"failed\":\"" << error.what() << "\"}" << std::endl; }
     }
     try { stallParts(); }

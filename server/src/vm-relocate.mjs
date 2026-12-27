@@ -19,17 +19,23 @@
 // - one lookup at a time, each limited to scanMs and maxVms config reads;
 // - callers wait at most their own deadline (waitMs or their signal); a
 //   lookup they stopped waiting for still finishes and updates the row.
+// That a lookup found the VM nowhere is kept until the next one ends or the VM
+// answers at its place again: the exact read of a VM that is gone fails like
+// that of one Proxmox cannot read now, and this tells them apart (told).
 // Proxmox answers a config read of a VM that is not on the asked node with an
 // HTTP error (proxmox_request_failed); a template there reads as
 // proxmox_vm_not_found (proxmox.mjs _registeredTarget).
 export const relocatableErrors = new Set(['proxmox_request_failed', 'proxmox_vm_not_found']);
 
+// The registration a lookup was about.
+const placeOf = target => target.node + ':' + target.vmid + ':' + target.expectedUuid;
 const sleep = ms => new Promise(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 
 export class VmRelocation {
   constructor({ store, proxmox, now = Date.now, minIntervalMs = 60000, retryMs = 600000, scanMs = 15000, maxVms = 1000, actor = 'server' } = {}) {
     Object.assign(this, { store, proxmox, now, minIntervalMs, retryMs, scanMs, maxVms, actor });
     this.attempts = new Map(); // desktopId -> { at, retryAfter }
+    this.missing = new Map(); // desktopId -> placeOf the registration the last lookup that ended found nowhere
     this.running = null;
   }
   due(desktopId, now, force) {
@@ -87,8 +93,16 @@ export class VmRelocation {
       }
       // A full lookup that did not place the VM is not repeated every minute.
       if (['ambiguous', 'not_found', 'conflict'].includes(state)) this.attempts.set(target.desktopId, { at: this.now(), retryAfter: this.retryMs });
+      if (state === 'not_found') this.missing.set(target.desktopId, placeOf(target)); else this.missing.delete(target.desktopId);
       return { desktopId: target.desktopId, state, from: from(target), ...(state === 'moved' ? { to: { node: result.node, vmid: result.vmid } } : {}) };
     });
+  }
+  // One registered VM's exact read as it is kept and shown: when it failed as
+  // if the VM was not there and the last lookup found it nowhere, that is why.
+  told(target, vm) {
+    if (vm?.node !== target.node || vm.vmid !== target.vmid) return vm;
+    if (vm.powerError === undefined) { this.missing.delete(target.desktopId); return vm; }
+    return relocatableErrors.has(vm.powerError) && this.missing.get(target.desktopId) === placeOf(target) ? { ...vm, powerError: 'proxmox_vm_not_found' } : vm;
   }
   // One desktop whose exact read at `from` failed with `error`: its new place
   // when it was moved (by this lookup or one that finished meanwhile), else
@@ -111,15 +125,16 @@ export async function readRegisteredInventory({ proxmox, relocation, store, conf
   const read = list => list.length ? proxmox.inventory(config, { ...(enrich === undefined ? {} : { enrich }), ...(signal ? { signal } : {}), targets: list.map(({ node, vmid, expectedUuid }) => ({ node, vmid, expectedUuid })) }) : Promise.resolve([]);
   const vms = await read(targets);
   if (!relocation || !Array.isArray(vms) || vms.length !== targets.length) return { targets, vms, relocations: [] };
+  const told = (list, rows) => list.map((target, index) => relocation.told(target, rows[index]));
   const failed = targets.map((target, index) => ({ ...target, error: vms[index]?.node === target.node && vms[index]?.vmid === target.vmid ? vms[index].powerError : undefined }))
     .filter(target => relocatableErrors.has(target.error));
-  if (!failed.length) return { targets, vms, relocations: [] };
+  if (!failed.length) return { targets, vms: told(targets, vms), relocations: [] };
   const relocations = await relocation.relocate(config, failed, { revision, waitMs, force, ...(signal ? { signal } : {}) });
-  if (!relocations.some(result => result.state === 'moved')) return { targets, vms, relocations };
+  if (!relocations.some(result => result.state === 'moved')) return { targets, vms: told(targets, vms), relocations };
   const key = target => JSON.stringify(target), previous = new Map(targets.map((target, index) => [key(target), vms[index]]));
   const next = store.registeredVmTargets(), reread = next.filter(target => !previous.has(key(target)));
   const fresh = await read(reread);
   if (!Array.isArray(fresh) || fresh.length !== reread.length) return { targets: next, vms: fresh, relocations };
   const fetched = new Map(reread.map((target, index) => [key(target), fresh[index]]));
-  return { targets: next, vms: next.map(target => previous.get(key(target)) ?? fetched.get(key(target))), relocations };
+  return { targets: next, vms: told(next, next.map(target => previous.get(key(target)) ?? fetched.get(key(target)))), relocations };
 }

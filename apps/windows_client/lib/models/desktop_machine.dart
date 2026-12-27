@@ -53,6 +53,7 @@ class DesktopMachine {
     this.powerAction,
     this.powerTaskStatus,
     this.powerExitStatus,
+    this.powerTaskAt,
     this.vmState,
     this.vmStateReason,
     this.vmStateRevision = 0,
@@ -110,6 +111,9 @@ class DesktopMachine {
   /// end in a power cut. A broker before 1.2.71 never reports it.
   final bool powerCanCycle;
   final String? powerError, powerAction, powerTaskStatus, powerExitStatus;
+
+  /// When the broker last read that task: for one that ended, its end.
+  final DateTime? powerTaskAt;
 
   /// The broker's VM state machine (server/src/vm-state.mjs): the
   /// state this tile renders, a fixed reason code and a revision that only
@@ -313,6 +317,7 @@ class DesktopMachine {
     String? action,
     String? taskStatus,
     String? exitStatus,
+    DateTime? taskAt,
   }) => DesktopMachine(
     id: id,
     name: name,
@@ -350,6 +355,7 @@ class DesktopMachine {
     powerAction: action,
     powerTaskStatus: taskStatus,
     powerExitStatus: exitStatus,
+    powerTaskAt: taskAt,
     vmState: vmState,
     vmStateReason: vmStateReason,
     vmStateRevision: vmStateRevision,
@@ -407,6 +413,7 @@ class DesktopMachine {
     powerAction: powerAction,
     powerTaskStatus: powerTaskStatus,
     powerExitStatus: powerExitStatus,
+    powerTaskAt: powerTaskAt,
     vmState: vmState,
     vmStateReason: vmStateReason,
     vmStateRevision: vmStateRevision,
@@ -464,6 +471,7 @@ class DesktopMachine {
     powerAction: powerAction,
     powerTaskStatus: powerTaskStatus,
     powerExitStatus: powerExitStatus,
+    powerTaskAt: powerTaskAt,
     vmState: vmState,
     vmStateReason: vmStateReason,
     vmStateRevision: vmStateRevision,
@@ -521,6 +529,7 @@ class DesktopMachine {
     powerAction: powerAction,
     powerTaskStatus: powerTaskStatus,
     powerExitStatus: powerExitStatus,
+    powerTaskAt: powerTaskAt,
     vmState: vmState,
     vmStateReason: vmStateReason,
     vmStateRevision: vmStateRevision,
@@ -579,6 +588,7 @@ class DesktopMachine {
     powerAction: powerAction,
     powerTaskStatus: powerTaskStatus,
     powerExitStatus: powerExitStatus,
+    powerTaskAt: powerTaskAt,
     vmState: vmState,
     vmStateReason: vmStateReason,
     vmStateRevision: vmStateRevision,
@@ -634,6 +644,7 @@ class DesktopMachine {
     powerAction: powerAction,
     powerTaskStatus: powerTaskStatus,
     powerExitStatus: powerExitStatus,
+    powerTaskAt: powerTaskAt,
     vmState: vmState,
     vmStateReason: vmStateReason,
     vmStateRevision: vmStateRevision,

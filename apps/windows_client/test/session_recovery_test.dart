@@ -161,6 +161,20 @@ Future<void> openView(
   await t.pumpAndSettle();
 }
 
+/// The launcher connected to this desktop again while its window is open.
+Future<void> askedToConnect(WidgetTester t, {bool connect = true}) async {
+  await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .handlePlatformMessage(
+        'multitap/window/events',
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'type': 'switchedTo',
+          'connect': connect,
+        }),
+        (_) {},
+      );
+  await t.pump();
+}
+
 void main() {
   testWidgets(
     'A delayed capture acknowledgement cannot recapture input after focus loss',
@@ -407,6 +421,49 @@ void main() {
   );
 
   testWidgets(
+    'A window whose connection is over connects again when the launcher is asked to; a live one stays',
+    (t) async {
+      final socket = SessionSocket(), media = RecoveryMedia();
+      final next = session(socket, media);
+      var retries = 0;
+      final pending = Completer<RemoteSession>();
+      await openView(
+        t,
+        () => Future.error(const SocketException('fixture')),
+        retry: (_) {
+          retries++;
+          return pending.future;
+        },
+      );
+      expect(find.byKey(const Key('retry-remote-connection')), findsOneWidget);
+      // Only led to (the shortcut, the tray menu): its card waits.
+      await askedToConnect(t, connect: false);
+      expect(retries, 0);
+      await askedToConnect(t);
+      expect(retries, 1);
+      expect(find.byKey(const Key('retry-remote-connection')), findsNothing);
+      // Asked again on its way, and while it streams: nothing to do.
+      await askedToConnect(t);
+      expect(retries, 1);
+      pending.complete(next);
+      await t.pump();
+      socket.incoming.add(jsonEncode(info));
+      await t.pump();
+      socket.incoming.add(packet());
+      await t.pump();
+      await t.pump();
+      expect(find.byType(RemoteViewport), findsOneWidget);
+      await askedToConnect(t);
+      expect(retries, 1);
+      expect(next.closed, isFalse);
+      await next.close();
+      await t.pumpWidget(const SizedBox.shrink());
+      await t.pump();
+      await media.events.close();
+    },
+  );
+
+  testWidgets(
     'A busy VM card releases the exact offered connection on its one press, then reconnects',
     (t) async {
       final socket = SessionSocket(), media = RecoveryMedia();
@@ -448,6 +505,8 @@ void main() {
       expect(find.text('끊고 여기서 연결'), findsOneWidget);
       // ...and whose connection it ends. Nothing is sent before the press.
       expect(find.text('연결 중인 계정 alice'), findsOneWidget);
+      // Nor when the launcher is asked to connect again: this is the question.
+      await askedToConnect(t);
       expect(takeovers, 0);
       expect(retries, 0);
       // The card is the one question: its button releases, no dialog between.

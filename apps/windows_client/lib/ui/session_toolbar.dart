@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../data/session_bar_memory.dart';
 import 'direct_picture.dart';
 import 'session_menu.dart';
 import 'session_panels.dart' show SessionKeycaps;
@@ -79,6 +80,7 @@ class SessionToolbar extends StatefulWidget {
     this.layoutKey,
     this.touch = false,
     this.onOpenChanged,
+    this.memory,
   });
 
   /// Used by finger: the handle keeps its look but its touch area is at
@@ -163,6 +165,10 @@ class SessionToolbar extends StatefulWidget {
   /// back into the remote view closes it unless it is kept open.
   final bool pointerHeld;
 
+  /// Keeps 바 열어 두기 and the handle's place for the next connection. Without
+  /// it every connection starts with the bar folded, in the middle.
+  final SessionBarMemory? memory;
+
   /// How long a latency has to stay poor before the folded handle keeps its
   /// number up, and how long it has to stay better before the number goes.
   static const poorHold = Duration(seconds: 5);
@@ -187,7 +193,35 @@ class SessionToolbarState extends State<SessionToolbar> {
   /// a command was used. Its switch lives in the session's 설정 panel.
   bool get pinned => _pinned;
   void setPinned(bool value) {
-    if (mounted && _pinned != value) setState(() => _pinned = value);
+    if (!mounted || _pinned == value) return;
+    setState(() => _pinned = value);
+    _keep(pinned: value);
+  }
+
+  /// Chosen in this connection already: a slow read does not undo it.
+  bool _chosen = false;
+
+  void _keep({bool? pinned, double? place}) {
+    _chosen = true;
+    unawaited(
+      widget.memory
+          ?.save(pinned: pinned, place: place)
+          .catchError((Object _) {
+            // Only the next connection is without it; this one goes on.
+          }),
+    );
+  }
+
+  /// The bar as the last connection left it. Kept open it is open from the
+  /// start, but takes neither the keys nor the pointer from the picture.
+  Future<void> _restore(SessionBarMemory memory) async {
+    final left = await memory.load();
+    if (!mounted || _chosen) return;
+    setState(() {
+      _pinned = left.pinned;
+      _offset = left.place;
+      if (_pinned) _view = _View.bar;
+    });
   }
 
   /// The latency has stayed poor for [SessionToolbar.poorHold] (and has not
@@ -302,6 +336,8 @@ class SessionToolbarState extends State<SessionToolbar> {
     super.initState();
     GestureBinding.instance.pointerRouter.addGlobalRoute(_pointerSeen);
     _trackLatency();
+    final memory = widget.memory;
+    if (memory != null) unawaited(_restore(memory));
   }
 
   @override
@@ -507,17 +543,32 @@ class SessionToolbarState extends State<SessionToolbar> {
 
   /// The open bar takes the keys, so Escape folds it as its handle says, also
   /// when it was opened with the mouse. Only when nothing else has them: a
-  /// field or a panel keeps them.
+  /// field or a panel keeps them. A bar kept open does not fold, so the keys
+  /// stay with the picture. Nor does a window that was just left ask for them:
+  /// the engine would bring it back in front of the one its user went to.
   void _takeKeys() {
-    if (_view != _View.bar) return;
+    if (_view != _View.bar || _pinned) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _view != _View.bar || widget.inputCaptured) return;
+      if (!mounted ||
+          _view != _View.bar ||
+          _pinned ||
+          widget.inputCaptured ||
+          !_windowActive) {
+        return;
+      }
       final focused = FocusManager.instance.primaryFocus;
       if (focused == null || focused is FocusScopeNode) {
         _barFocus.requestFocus();
       }
     });
   }
+
+  static bool get _windowActive => switch (WidgetsBinding
+      .instance
+      .lifecycleState) {
+    null || AppLifecycleState.resumed => true,
+    _ => false,
+  };
 
   /// Folds the bar; the handle under the bar does this even while the bar
   /// is kept open (바 열어 두기 only stops it folding by itself).
@@ -549,7 +600,7 @@ class SessionToolbarState extends State<SessionToolbar> {
     if (mounted && _hovered) setState(() => _hovered = false);
   }
 
-  void _togglePin() => setState(() => _pinned = !_pinned);
+  void _togglePin() => setPinned(!_pinned);
 
   void _dragStart(DragStartDetails _) {
     widget.onInteract();
@@ -561,7 +612,10 @@ class SessionToolbarState extends State<SessionToolbar> {
   );
 
   void _dragEnd() {
-    if (mounted) setState(() => _dragging = false);
+    if (!mounted) return;
+    // A click ends here too, as a drag that never began.
+    if (_dragging) _keep(place: _offset);
+    setState(() => _dragging = false);
   }
 
   bool get _hasLatency =>

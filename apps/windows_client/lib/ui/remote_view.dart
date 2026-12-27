@@ -53,6 +53,7 @@ import '../data/initial_viewport.dart';
 import '../data/initial_viewport_entry.dart';
 import '../data/product_log.dart';
 import '../data/launcher_memory.dart';
+import '../data/session_bar_memory.dart';
 import '../data/session_guide_memory.dart';
 import '../data/relative_mouse.dart';
 import '../data/usb_game_mouse.dart';
@@ -258,8 +259,9 @@ class RemoteView extends StatefulWidget {
   final Future<void> Function()? onEndConsoles;
   final String? takeoverServer;
 
-  /// This PC's local memory (session windows only): an earlier client's
-  /// "마우스 가두기" choice is dropped from it, never read.
+  /// This PC's local memory (session windows only): how the session bar was
+  /// left. An earlier client's "마우스 가두기" choice is dropped from it, never
+  /// read.
   final LauncherMemory? pointerMemory;
   final Future<RemoteSession> Function() load;
   final Future<RemoteSession> Function(StreamOptions options)? onReconnect;
@@ -343,6 +345,23 @@ class _RemoteViewState extends State<RemoteView>
   RemoteSession? _initialKeyboardFor;
   ({RemoteSession session, int revision})? _initialKeyboardQueued;
   Timer? _initialKeyboardRetry;
+
+  /// come-back-keys-v1: the picture had the keyboard as this window left the
+  /// front, or was just being given it, and nothing here has taken it since:
+  /// it has it again with the window. [_returnUnused] until the picture is
+  /// clicked: Alt+Tab is still Windows' own there.
+  bool _comesBack = false, _returnUnused = false;
+
+  /// The picture lost the focus with its window, not to something in it.
+  /// Windows says so in this order: the capture's end, the view's focus (it
+  /// goes to the root), and only then the state of the app.
+  bool get _windowLeft {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final focus = FocusManager.instance;
+    return _session?.leftCaptured == true ||
+        identical(focus.primaryFocus, focus.rootScope) ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed);
+  }
   // A 16 ms window added ~9 ms on average to drags and map pans. 4 ms keeps
   // continuous moves at <=250/s, well inside the relay's 2000/s input limit.
   late final _pointerMoves = PointerMoveCoalescer(
@@ -2542,6 +2561,16 @@ class _RemoteViewState extends State<RemoteView>
 
   bool _settingsMenuOpen = false;
 
+  /// The bar as this account leaves it on this server.
+  SessionBarMemory? get _barMemory {
+    final memory = widget.pointerMemory;
+    return memory is SessionBarMemoryProvider
+        ? (memory as SessionBarMemoryProvider).sessionBar(
+            widget.guideAccountKey,
+          )
+        : null;
+  }
+
   /// The session bar itself (its 바 열어 두기 lives in the 설정 panel).
   SessionToolbarState? get _toolbar {
     final state = _toolbarKey.currentState;
@@ -2941,7 +2970,8 @@ class _RemoteViewState extends State<RemoteView>
       final context = _releaseInputContext;
       if (identical(context?.token, releaseContext.token)) {
         _releaseInputContext = null;
-        if (context?.preserveInitial == true && mounted) {
+        // Back in front while the release was still under way: asked again.
+        if ((context?.preserveInitial == true || _comesBack) && mounted) {
           _queueInitialKeyboard(session);
         }
       }
@@ -2956,11 +2986,19 @@ class _RemoteViewState extends State<RemoteView>
     return released;
   }
 
-  void _release({bool preserveInitialKeyboard = false}) {
+  /// [left]: the window left the front; nobody took the keyboard back.
+  void _release({bool preserveInitialKeyboard = false, bool left = false}) {
     // A pending USB hand-over must not reacquire focus after a menu, focus
     // loss, minimize or input-owner change returned control to this PC.
     _gameMouseRevision++;
     if (!preserveInitialKeyboard) {
+      _comesBack =
+          left &&
+          (_comesBack ||
+              _initialKeyboardQueued != null ||
+              _initialKeyboardRetry != null ||
+              _session?.captured == true ||
+              _session?.leftCaptured == true);
       _captureIntentRevision++;
       _initialKeyboardFor = _session;
       _viewportInputContext = null;
@@ -3188,6 +3226,7 @@ class _RemoteViewState extends State<RemoteView>
     _presentation.onMaximizeRequested = _maximizeRequested;
     _presentation.onRestoredByUser = _restoredByUser;
     _presentation.onSwitchedTo = _switchedTo;
+    _presentation.onConnectAsked = _connectAsked;
     _presentation.onSizeMove = _sizeMoveChanged;
     if (_pointerControl) unawaited(_forgetPointerConfinement());
     _fileDrop?.attach(this);
@@ -3707,11 +3746,13 @@ class _RemoteViewState extends State<RemoteView>
         _driveEndedByReconnect = true;
       }
       if (!current()) return;
-      if (reconnect && stale != null) {
-        // EOF can leave its exact old reservation alive until the relay
-        // notices the lost network. Never terminate a different session.
-        // One that cannot get through yet is sent again at every later
-        // attempt, also one the person starts, until it does.
+      // EOF can leave its exact old reservation alive until the relay
+      // notices the lost network. Never terminate a different session.
+      // One that cannot get through yet is sent again before every later
+      // question and at every later attempt, also one the person starts,
+      // until it does.
+      Future<void> releaseStale() async {
+        if (stale == null || !identical(_unreleased, stale)) return;
         try {
           await stale.releaseAgain();
           if (identical(_unreleased, stale)) _unreleased = null;
@@ -3721,6 +3762,10 @@ class _RemoteViewState extends State<RemoteView>
             rethrow;
           }
         } catch (_) {}
+      }
+
+      if (reconnect) {
+        await releaseStale();
         if (!current()) return;
       }
       stage('retireMs');
@@ -3739,6 +3784,9 @@ class _RemoteViewState extends State<RemoteView>
             checkTakeover,
             current: current,
             within: recoveryUntil.difference(DateTime.now()),
+            // While the broker still keeps the lost session, the answer to
+            // this question is that session, as if somebody else had it.
+            before: releaseStale,
           );
         }
         if (!current()) return;
@@ -4548,12 +4596,39 @@ class _RemoteViewState extends State<RemoteView>
       _initialKeyboardFor = session;
       unawaited(claim());
     });
+    // A still picture draws no frame of its own.
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   /// desktop-switch-v1: the user came here from another desktop's window with
   /// the shortcut or that window's bar. That is a request for this desktop,
   /// so its picture takes the keyboard as it does in a newly opened window.
   void _switchedTo() {
+    _comesBack = false;
+    _claimKeyboard();
+  }
+
+  /// 연결 or 켜고 연결 in the launcher, agreed to there, while this window is
+  /// still open: only one window shows a desktop, so it came to the front. A
+  /// connection that is over starts again as with 다시 연결 on its card. One
+  /// that is up or on its way stays, and what the card asks first (someone
+  /// else's connection, an open Console) is still asked.
+  void _connectAsked() {
+    final session = _session;
+    if (!mounted ||
+        _initialPreparationPending ||
+        !(_error != null || session?.closed == true) ||
+        !_retryAllowed ||
+        !(session?.canRetry ?? true) ||
+        _canTakeover ||
+        _consoleHeld ||
+        (_displayDisconnected && session == null)) {
+      return;
+    }
+    unawaited(_load(reconnect: true, newIntent: true));
+  }
+
+  void _claimKeyboard() {
     final session = _session;
     if (!mounted || session == null || session.captured) return;
     _initialKeyboardRetry?.cancel();
@@ -4637,7 +4712,7 @@ class _RemoteViewState extends State<RemoteView>
           _localLayoutVerified &&
           metrics == _verifiedMetrics;
       if (minimized || restored) {
-        if (minimized && _session?.captured == true) _release();
+        if (minimized && _session?.captured == true) _release(left: true);
         _syncPointer();
         _syncCursorView();
         return;
@@ -4744,9 +4819,14 @@ class _RemoteViewState extends State<RemoteView>
     // gamepad-v1: only the focused window's pads drive the desktop.
     _gamepads?.setActive(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
-      if (_session case final session?) _queueInitialKeyboard(session);
+      // With 마우스 잠금 the click stays: it hands over the mouse as well.
+      if (_comesBack && !_gameMouse) {
+        _claimKeyboard();
+      } else if (_session case final session?) {
+        _queueInitialKeyboard(session);
+      }
     } else {
-      _release();
+      _release(left: true);
       // A press whose release never comes back must not leave the toolbar
       // ignoring the pointer.
       _heldPointer = null;
@@ -4785,7 +4865,8 @@ class _RemoteViewState extends State<RemoteView>
       mounted &&
       !_closingWindow;
 
-  Future<void> _capture() async {
+  /// [pressed]: by a click into the picture.
+  Future<void> _capture({bool pressed = false}) async {
     if (!_captureAllowed) return;
     final session = _session;
     if (session == null) return;
@@ -4803,7 +4884,11 @@ class _RemoteViewState extends State<RemoteView>
       return;
     }
     _focus.requestFocus();
-    await session.capture(true);
+    final again = _comesBack && !_gameMouse && !pressed;
+    await session.capture(true, again: again);
+    if (!session.captured || !identical(session, _session)) return;
+    _comesBack = false;
+    _returnUnused = again;
   }
 
   bool get _trackPointerLayoutReady {
@@ -5174,9 +5259,12 @@ class _RemoteViewState extends State<RemoteView>
               if (!session.captured || !_focus.hasFocus) {
                 pending = _PendingRemotePress(session, revision, event);
                 _pendingPress = pending;
-                await _capture();
+                await _capture(pressed: true);
                 if (!identical(_pendingPress, pending)) return;
                 _pendingPress = null;
+              } else if (_returnUnused) {
+                _returnUnused = false;
+                session.captureUsed();
               }
               if (!_captureAllowed ||
                   !identical(session, _session) ||
@@ -5300,7 +5388,7 @@ class _RemoteViewState extends State<RemoteView>
             key: _pictureKey,
             focusNode: _focus,
             onFocusChange: (focused) {
-              if (!focused) _release();
+              if (!focused) _release(left: _windowLeft);
             },
             child: surface,
           );
@@ -5340,7 +5428,7 @@ class _RemoteViewState extends State<RemoteView>
       key: _pictureKey,
       focusNode: _focus,
       onFocusChange: (focused) {
-        if (!focused) _release();
+        if (!focused) _release(left: _windowLeft);
       },
       child: Stack(
         children: [
@@ -5777,6 +5865,7 @@ class _RemoteViewState extends State<RemoteView>
                       valueListenable: _pictureHeld,
                       builder: (context, held, _) => SessionToolbar(
                         key: _toolbarKey,
+                        memory: _barMemory,
                         // 마우스 잠금 holds the pointer in the picture, over the
                         // bar's grip too: the bar is reached after the key.
                         pointerHeld: held || _relativeCapturing,

@@ -652,6 +652,8 @@ class AndroidSessionBarState extends State<AndroidSessionBar> {
                   SessionTool.settings => l10n.frameRateBitrate,
                   SessionTool.gameMouse => l10n.useExternalMouse,
                   SessionTool.guide => l10n.availableFeatures,
+                  // 다른 데스크톱 (phones only).
+                  null => menu.tooltip,
                   _ => null,
                 },
           item: SessionMenuItem(
@@ -812,7 +814,13 @@ class AndroidSessionBarState extends State<AndroidSessionBar> {
           title: title,
           children: [
             for (final item in items)
-              AndroidBarMenuRow(item: item, onSelected: () => _select(item)),
+              AndroidBarMenuRow(
+                item: item,
+                description: item.onSelected == null
+                    ? item.disabledReason
+                    : null,
+                onSelected: () => _select(item),
+              ),
           ],
         ),
       ),

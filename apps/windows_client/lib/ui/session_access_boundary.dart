@@ -9,6 +9,7 @@ import '../data/broker_api.dart';
 import 'app_dialog.dart';
 import 'app_progress.dart';
 import 'app_theme.dart';
+import 'keyboard_start.dart';
 import 'korean_text.dart';
 import '../l10n/l10n.dart';
 
@@ -190,6 +191,7 @@ class SessionAccessBoundary extends StatefulWidget {
 }
 
 class _SessionAccessBoundaryState extends State<SessionAccessBoundary> {
+  final _ack = FocusNode();
   void _human() => widget.controller.human();
   bool _key(KeyEvent event) {
     if (!event.synthesized) _human();
@@ -229,6 +231,7 @@ class _SessionAccessBoundaryState extends State<SessionAccessBoundary> {
     }
     HardwareKeyboard.instance.removeHandler(_key);
     GestureBinding.instance.pointerRouter.removeGlobalRoute(_pointer);
+    _ack.dispose();
     super.dispose();
   }
 
@@ -238,13 +241,20 @@ class _SessionAccessBoundaryState extends State<SessionAccessBoundary> {
     builder: (context, _) {
       final state = widget.controller;
       final reason = state.reason;
+      final finished = state.retirementFinished && !state.retirementRecovering;
       return Stack(
         fit: StackFit.expand,
         children: [
           // Removed from paint immediately, even if native/session teardown waits.
           Offstage(
             offstage: reason != null,
-            child: ExcludeFocus(excluding: reason != null, child: widget.child),
+            child: ExcludeFocus(
+              excluding: reason != null,
+              child: KeyboardCover(
+                covered: reason != null,
+                child: widget.child,
+              ),
+            ),
           ),
           if (reason != null)
             Positioned.fill(
@@ -286,13 +296,15 @@ class _SessionAccessBoundaryState extends State<SessionAccessBoundary> {
                               ? l10n.checking5
                               : l10n.checkAgain4),
                         ),
-                      FilledButton(
-                        key: const ValueKey('session-end-ack'),
-                        onPressed: state.retirementFinished &&
-                            !state.retirementRecovering
-                            ? state.acknowledge
-                            : null,
-                        child: Text(l10n.ok),
+                      KeyboardStart(
+                        unasked: true,
+                        node: finished ? _ack : null,
+                        child: FilledButton(
+                          key: const ValueKey('session-end-ack'),
+                          focusNode: _ack,
+                          onPressed: finished ? state.acknowledge : null,
+                          child: Text(l10n.ok),
+                        ),
                       ),
                     ],
                   ),

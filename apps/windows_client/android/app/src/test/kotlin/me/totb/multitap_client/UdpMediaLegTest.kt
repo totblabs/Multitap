@@ -33,6 +33,10 @@ class UdpMediaLegTest {
         @Volatile var dropUpPerMille = 0
         val firstPingsDropped = AtomicInteger()
         @Volatile var firstBind: ByteArray? = null
+        /** A second ticket's proof and answer: counted apart, and the client's address is taken from it alone. */
+        @Volatile var second: Pair<ByteArray, ByteArray>? = null
+        val rebinds = AtomicInteger(); val others = AtomicInteger(); val afterwards = AtomicInteger()
+        @Volatile var answering = true
         /** Answers each KEYFRAME request with this key frame of the epoch it names, at once. */
         @Volatile var answer: ((Int) -> ByteArray)? = null
         private val actions = ConcurrentLinkedQueue<() -> Unit>()
@@ -110,6 +114,14 @@ class UdpMediaLegTest {
         private fun tail(now: Long) = seal(tailFor(finished, now, challenge, 0), media = false)
         private fun datagram(data: ByteArray, from: InetSocketAddress) {
             if (mode == Mode.SILENT) return
+            second?.let { (bind, ack) ->
+                if (data.contentEquals(bind)) {
+                    rebinds.incrementAndGet()
+                    if (answering) { client = from; send(ack) }
+                    return
+                }
+                if (data[0].toInt() == 1) others.incrementAndGet() else if (data[0].toInt() == 3) afterwards.incrementAndGet()
+            }
             client = from
             if (data.size == UdpProbe.PROOF_BYTES && data[0].toInt() == 1) {
                 binds.incrementAndGet(); if (firstBind == null) firstBind = data
@@ -566,6 +578,64 @@ class UdpMediaLegTest {
         }
     }
 
+    // udp-rebind-v1: a new ticket after a resume. The relay's own bytes are the reference (server/src/media-udp.mjs).
+    private val secondTicket = ByteArray(32) { (it * 5 + 1).toByte() }
+    private val secondProofs = UdpCrypto.proof(1, "multitap-udp-bind-v1", idBytes, secondTicket) to UdpCrypto.proof(2, "multitap-udp-ack-v1", idBytes, secondTicket)
+    private fun again(vararg ports: Int, id: ByteArray = idBytes.copyOf()) = UdpGrant(ports.map { "127.0.0.1" to it }, id, secondTicket.copyOf(), "loopback-session")
+
+    /** The keys and the picture go on; the new proof is repeated until it is answered, and then never again. */
+    private fun rebindInPlace() {
+        FakeHost().use { host -> Session(host).use { session ->
+            host.video(frame(true, 1, 1000, 5000), true)
+            waitFor(3000, "a picture before") { session.engine.copy().any { ptsOf(it) == 1000L } }
+            host.second = secondProofs; host.answering = false
+            val given = again(host.port)
+            session.leg.rebind(given)
+            waitFor(3000, "the proof is repeated") { host.rebinds.get() >= 3 }
+            check(given.ticket.all { it.toInt() == 0 }, "The new ticket was kept")
+            check(host.garbled.get() == 0L, "What the leg reports meanwhile did not open")
+            host.answering = true
+            waitFor(3000, "the proof was answered") { host.rebinds.get().let { Thread.sleep(500); it == host.rebinds.get() } }
+            val reports = host.feedbacks.get()
+            host.video(frame(false, 1, 2000, 5000), false)
+            waitFor(3000, "a picture after, under the same keys") { session.engine.copy().any { ptsOf(it) == 2000L } }
+            waitFor(3000, "reports go on") { host.feedbacks.get() > reports }
+            check(host.others.get() == 0, "Another proof was sent")
+            // Another leg's grant is not this one's.
+            val before = host.rebinds.get(); val foreign = again(host.port, id = ByteArray(8) { 7 })
+            session.leg.rebind(foreign); Thread.sleep(500)
+            check(host.rebinds.get() == before && foreign.ticket.all { it.toInt() == 0 }, "A grant for another leg was used")
+        } }
+    }
+
+    /** The server has another address from this network: the leg follows the answer, and the old place hears nothing more. */
+    private fun rebindElsewhere() {
+        FakeHost().use { old -> FakeHost().use { new -> Session(old).use { session ->
+            old.second = secondProofs; new.second = secondProofs
+            session.leg.rebind(again(new.port))
+            waitFor(3000, "the leg goes on at the new place") { new.afterwards.get() >= 3 }
+            val left = old.afterwards.get(); Thread.sleep(500)
+            check(old.afterwards.get() == left, "Reports still go to the old place")
+            check(old.rebinds.get() == 0, "The proof went to a place the name no longer gives")
+            check(new.garbled.get() == 0L && session.latest().running, "The leg did not go on")
+        } } }
+    }
+
+    /** A name that no longer resolves: after half a second the address used so far is asked. */
+    private fun rebindWithoutName() {
+        FakeHost().use { host ->
+            val resolves = AtomicBoolean(true)
+            val leg = UdpMediaLeg(grantFor(host.port), UdpPathGate(), TEST_LEG, 5000000, lookup = { if (resolves.get()) InetAddress.getLoopbackAddress() else null })
+            try {
+                waitFor(5000, "bound") { host.pings.get() > 0 }
+                resolves.set(false); host.second = secondProofs
+                val began = System.nanoTime(); leg.rebind(again(host.port))
+                waitFor(3000, "the address used so far is asked") { host.rebinds.get() > 0 }
+                check(System.nanoTime() - began >= UdpRebind.LOOKUP_US * 1000, "It did not wait for the name")
+            } finally { leg.stop(); leg.join(2000) }
+        }
+    }
+
     private val summary: MutableMap<String, Long> = Collections.synchronizedMap(LinkedHashMap())
 
     // On the JVM android.os.Process is a stub that throws: every loopback case runs past
@@ -590,7 +660,8 @@ class UdpMediaLegTest {
         // Side by side, as the C++ test runs them: each probe burst takes 6 s.
         val cases = listOf<Pair<String, () -> Unit>>("media with loss" to ::mediaWithLoss, "idle feedback" to ::idleFeedbackAndBind, "paths" to ::pathsOverSockets,
             "hostile datagrams" to ::hostileDatagrams, "announced epochs" to ::announcedEpochs, "full queue" to ::fullQueue, "slow decoder" to ::slowDecoder, "refused switch key" to ::refusedSwitchKey,
-            "given up" to ::givenUp, "phase 2 only" to ::phase2Only, "idle passes" to ::idlePasses, "closed relay" to ::firstRelayClosed, "late Host" to ::lateHost, "failures" to ::failures, "teardown" to ::teardown)
+            "given up" to ::givenUp, "phase 2 only" to ::phase2Only, "idle passes" to ::idlePasses, "closed relay" to ::firstRelayClosed, "late Host" to ::lateHost, "failures" to ::failures, "teardown" to ::teardown,
+            "a new ticket in place" to ::rebindInPlace, "a new ticket elsewhere" to ::rebindElsewhere, "a new ticket without a name" to ::rebindWithoutName)
         val failed = Collections.synchronizedList(ArrayList<String>())
         val threads = cases.map { (name, case) -> Thread { try { case() } catch (failure: Throwable) { failed.add("$name: $failure") } }.apply { start() } }
         threads.forEach { it.join() }

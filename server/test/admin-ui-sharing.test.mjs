@@ -375,6 +375,107 @@ test('while a save is in flight every sharing control is locked and an earlier e
   assert.match(noticeNode().textContent, /^저장했어요\./);
 });
 
+// Proxmox may take 15 s to say that it does not answer, and every visit to a user or a desktop asks it. An
+// assignment and its sharing are this server's own: neither the buttons nor "저장했어요" wait for that answer.
+function heldCheck(t, inventory) {
+  inventory.proxmox = { configured: true, state: 'ok' };
+  const check = { held: null, release: () => {}, hold() { check.held = new Promise(resolve => { check.release = () => { check.held = null; resolve(null); }; }); },
+    respond: url => url.endsWith('/proxmox/sync') ? check.held : null };
+  t.after(() => check.release());
+  return check;
+}
+const checks = f => f.writes.filter(write => write.path.endsWith('/proxmox/sync')).length;
+const busyBadge = f => f.content.querySelector('.win-busy')?.textContent ?? null;
+for (const opened of ['by its link', 'and 새로고침 pressed']) test(`a user's window opened ${opened}: assigning, sharing and 빼기 are saved, shown and said while Proxmox has not answered`, async t => {
+  const { user, member, inventory } = permissionFixture(), check = heldCheck(t, inventory);
+  const f = await loadAdmin(t, 'sharing-before-proxmox-' + opened.length, user, inventory, { respond: (url, options) => {
+    if (url.endsWith('/enabled')) member.disabled = JSON.parse(options.body).enabled ? 0 : 1;
+    return check.respond(url);
+  } });
+  if (opened === 'by its link') { check.hold(); await openUser(f, member.username); }
+  else { await openUser(f, member.username); check.hold(); await recheck(f); }
+  const asked = checks(f), controls = () => [...f.content.querySelectorAll('#assignments button[data-preset],#assignments button[data-same-preset],#assignments button[data-remove-vm]'), f.find(f.content, 'button', '데스크톱 배정')];
+  assert.equal(busyBadge(f), 'Proxmox 확인 중', 'the window still says that Proxmox is being asked');
+  assert.equal(controls().some(node => node.disabled), false);
+  fire(f, preset(f, 'pve-102', 'all')); await f.settle();
+  assert.equal(batches(f).length, 1);
+  assert.equal(noticeNode().textContent, `저장했어요.\n${member.username} · 업무 102: 모두 허용`);
+  assert.equal(preset(f, 'pve-102', 'all').getAttribute('aria-pressed'), 'true', 'the saved value is on the page');
+  assert.equal(controls().some(node => node.disabled), false, 'and the next change does not wait either');
+  f.click(f.content, '데스크톱 배정');
+  f.dialog.querySelector('input[data-vm-id="pve-103"]').checked = true;
+  await submit(f);
+  assert.equal(f.dialog.open, false); assert.equal(noticeNode().textContent, `${member.username} 님에게 데스크톱 1대 배정을 저장했어요.`);
+  fire(f, f.content.querySelector('[data-remove-vm="pve-101"]'));
+  await submit(f);
+  assert.equal(f.dialog.open, false); assert.equal(noticeNode().textContent, `${member.username} 님의 업무 101 배정을 뺐어요.`);
+  const listed = () => [...f.content.querySelectorAll('li.assigned-row')].map(node => node.getAttribute('data-desktop'));
+  assert.deepEqual(listed(), ['pve-102', 'pve-103']); assert.equal(batches(f).length, 3);
+  assert.equal(busyBadge(f), 'Proxmox 확인 중'); assert.equal(checks(f), asked, 'a save asks Proxmox nothing');
+  check.release(); await f.settle();
+  assert.equal(busyBadge(f), null);
+  assert.deepEqual(listed(), ['pve-102', 'pve-103'], 'the late answer keeps what was saved');
+  assert.equal(preset(f, 'pve-102', 'all').getAttribute('aria-pressed'), 'true');
+  // Stopping the account and turning it on again are this server's own too.
+  check.hold(); await recheck(f);
+  const state = () => f.content.querySelector('.account-head .state-dot').textContent;
+  f.click(f.content, '계정 중지'); await submit(f);
+  assert.equal(state(), '사용 중지'); f.click(f.content, '다시 켜기'); await f.settle();
+  assert.equal(state(), '사용 중'); assert.equal(f.find(f.content, 'button', '계정 중지').disabled, false); assert.equal(busyBadge(f), 'Proxmox 확인 중');
+});
+
+test("a desktop's 쓰는 사람 are changed while Proxmox has not answered", async t => {
+  const { user, member, inventory } = permissionFixture(), check = heldCheck(t, inventory);
+  inventory.users.push({ id: 'fixture-second', username: '둘째', notes: '', role: 'user', disabled: 0 });
+  const f = await loadAdmin(t, 'people-before-proxmox', user, inventory, { hash: '#/desktops/pve-101', respond: (url, options) => {
+    if (!url.endsWith('/desktops/pve-101/permissions')) return check.respond(url);
+    for (const entry of JSON.parse(options.body).permissions) Object.assign(inventory.assignments.find(a => a.username === entry.username && a.desktop_id === 'pve-101'), entry);
+    return { ok: true, status: 200, json: async () => ({ ok: true, count: 1, policiesChanged: 1 }) };
+  } });
+  check.hold(); await recheck(f);
+  const panel = () => f.content.querySelector('#desktop-people'), person = name => panel().querySelector(`li.person-row[data-person="${name}"]`);
+  assert.equal(busyBadge(f), 'Proxmox 확인 중');
+  assert.equal([...panel().querySelectorAll('button')].some(node => node.disabled), false);
+  f.click(person(member.username), '공유 바꾸기');
+  f.change(person(member.username).querySelector('[data-device-permission="printers"]'), true); await f.settle();
+  assert.equal(noticeNode().textContent, `저장했어요.\n${member.username} · 업무 101: 직접 설정`);
+  assert.equal(on(person(member.username).querySelector('[data-device-permission="printers"]')), true);
+  f.click(panel(), '사용자 배정');
+  f.change(document.querySelector('#modal-fields [name=username]'), '둘째'); await submit(f);
+  assert.equal(f.dialog.open, false); assert.ok(person('둘째'), 'the new user is listed before Proxmox answers');
+  assert.equal(busyBadge(f), 'Proxmox 확인 중');
+  check.release(); await f.settle();
+  assert.equal(busyBadge(f), null); assert.ok(person('둘째')); assert.equal(on(person(member.username).querySelector('[data-device-permission="printers"]')), true);
+});
+
+test('only an account whose desktop Proxmox did not have waits for the check: the save would leave out one that has just come back', async t => {
+  const { user, member, inventory } = permissionFixture(), check = heldCheck(t, inventory), second = { id: 'fixture-second', username: '둘째', notes: '', role: 'user', disabled: 0 };
+  inventory.users.push(second); inventory.assignments.push({ username: second.username, desktop_id: 'pve-101', clipboardPolicy: clipDenyFixture, devicePolicy: deviceDenyFixture });
+  inventory.desktops[1].pve_available = 0; // pve-102, which the member has
+  const f = await loadAdmin(t, 'sharing-unsettled-account', user, inventory, { respond: check.respond });
+  check.hold(); await openUser(f, member.username);
+  const controls = () => [...f.content.querySelectorAll('#assignments button[data-preset],#assignments button[data-remove-vm]'), f.find(f.content, 'button', '데스크톱 배정')];
+  assert.deepEqual([...f.content.querySelectorAll('li.assigned-row')].map(node => node.getAttribute('data-desktop')), ['pve-101']);
+  for (const node of controls()) { assert.equal(node.disabled, true); assert.equal(node.title, 'Proxmox 연결을 확인하는 중이에요.'); fire(f, node); }
+  await f.settle(); assert.deepEqual(batches(f), []); assert.notEqual(f.dialog.open, true);
+  f.follow(f.content.querySelector('.account-list'), second.username); await f.settle();
+  assert.equal(controls().some(node => node.disabled), false, 'the other account does not wait');
+  // The desktop's page: its row of that account waits, and so does giving that account one more desktop.
+  f.follow(f.content.querySelector('li.assigned-row'), '업무 101'); await f.settle();
+  const person = name => f.content.querySelector(`#desktop-people li.person-row[data-person="${name}"]`);
+  assert.deepEqual([member.username, second.username].map(name => f.find(person(name), 'button', '빼기').disabled), [true, false]);
+  assert.deepEqual([member.username, second.username].map(name => f.find(person(name), 'button', '공유 바꾸기').disabled), [false, false], 'sharing on one desktop names that desktop only');
+  f.pickVm('pve-103'); await f.settle();
+  f.click(f.content.querySelector('#desktop-people'), '사용자 배정');
+  f.change(document.querySelector('#modal-fields [name=username]'), member.username); await submit(f);
+  assert.equal(document.querySelector('#modal-error').textContent, 'Proxmox 연결을 확인하는 중이에요.'); assert.deepEqual(batches(f), []);
+  f.click(f.dialog, '취소');
+  inventory.desktops[1].pve_available = 1; check.release(); await f.settle();
+  await openUser(f, member.username);
+  fire(f, preset(f, 'pve-101', 'default')); await f.settle();
+  assert.deepEqual(batches(f)[0].data.assignments, [{ desktopId: 'pve-101', clipboardPolicy: clipDenyFixture, devicePolicy: deviceDenyFixture }, { desktopId: 'pve-102' }], 'the desktop that came back is named again');
+});
+
 test('a failed save shows the saved value again, says so, and sends no second request', async t => {
   const { user, member, inventory } = permissionFixture();
   const before = structuredClone(inventory.assignments);

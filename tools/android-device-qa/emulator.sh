@@ -8,8 +8,15 @@ apk=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); here=$(cd "$(dirname 
 sdk=${ANDROID_HOME:-/usr/local/lib/android/sdk}; export ANDROID_HOME=$sdk PATH="$sdk/cmdline-tools/latest/bin:$sdk/platform-tools:$sdk/emulator:$PATH"
 # avdmanager and the emulator look in different places unless told.
 export ANDROID_USER_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"; mkdir -p "$ANDROID_AVD_HOME"
-# Software drawing. Without Vulkan: with it the emulator itself ended once by a segmentation fault (12-20).
-export GPU=${GPU:-swiftshader_indirect}; args=${EMULATOR_ARGS--feature -Vulkan}
+# Drawn by the machine's own graphics library (Mesa, on the processor) for a screen that is only in memory. The emulator's own
+# software drawing (swiftshader_indirect) ended the emulator itself by a segmentation fault as soon as the list had a desktop
+# that is off (12-27, API 31, 34 and 36), and its ANGLE modes when the app opened. Without Vulkan: with it the emulator ended once (12-20).
+export GPU=${GPU:-host}; args=${EMULATOR_ARGS--feature -Vulkan}
+if [ "$GPU" = host ] && [ -z "${DISPLAY:-}" ]; then
+  command -v Xvfb > /dev/null || { echo 'Install xvfb and the Mesa libraries first.'; exit 2; }
+  Xvfb :7 -screen 0 1280x1024x24 +extension GLX > "$out/xvfb.log" 2>&1 & screen=$!
+  export DISPLAY=:7; sleep 2; kill -0 $screen 2>/dev/null || { cat "$out/xvfb.log"; exit 1; }
+fi
 package="system-images;android-$api;$image;x86_64"
 # `yes` ends with a broken pipe when sdkmanager has its answers.
 (yes 2>/dev/null || true) | sdkmanager --licenses > /dev/null
@@ -18,7 +25,7 @@ echo no | avdmanager create avd --force --name probe --package "$package" --devi
 ulimit -c unlimited; sudo sysctl -q -w kernel.core_pattern=/tmp/core.%e.%p || true
 emulator -avd probe -no-window -no-audio -no-boot-anim -no-snapshot -gpu "$GPU" $args -memory 4096 -cores 4 > "$out/emulator.log" 2>&1 &
 emulator=$!
-trap 'kill $emulator ${host:-} 2>/dev/null || true' EXIT
+trap 'kill $emulator ${host:-} ${screen:-} 2>/dev/null || true' EXIT
 sleep 5; kill -0 $emulator 2>/dev/null || { echo 'the emulator ended:'; cat "$out/emulator.log"; exit 1; }
 timeout 300 adb wait-for-device
 for _ in $(seq 1 150); do [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break; kill -0 $emulator || { tail -30 "$out/emulator.log"; exit 1; }; sleep 2; done

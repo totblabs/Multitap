@@ -49,6 +49,13 @@ struct RemoteInputTestPeer {
     RemoteInput::Lock lock;
     input.Begin(outside, carried);
   }
+  // come-back-keys-v1: the window is in front again, and had the keyboard.
+  static void ComeBack(RemoteInput& input, const KeysDown& outside = {}) {
+    RemoteInput::Lock lock;
+    input.came_back_ = true;
+    input.Begin(outside, {});
+    input.came_back_ = false;
+  }
   static bool InvalidMessage(RemoteInput& input) {
     KBDLLHOOKSTRUCT key{};
     key.vkCode = VK_HANGUL;
@@ -86,6 +93,11 @@ int Number(const Event& event, const char* name) {
 }
 bool Extended(const Event& event) {
   return std::get<bool>(event.at(V("extended")));
+}
+// The end of a capture, because its window is no longer in front.
+bool Left(const Event& event) {
+  const auto left = event.find(V("left"));
+  return left != event.end() && std::get<bool>(left->second);
 }
 void WireKey(const Event& event, UINT vk, UINT scan, bool down, bool extended) {
   Check(std::get<std::string>(event.at(V("type"))) == "input" &&
@@ -556,6 +568,7 @@ void KeysThatWait() {
   Peer::Deliver(input);
   Check(events.size() == 3 && type(0) == "input" && type(1) == "input.reset" && type(2) == "capture.released",
         "The end of a capture did not follow its keys");
+  Check(Left(events[2]), "A window behind another did not say why its capture ended");
   input.Capture(nullptr, false);
   Check(events.size() == 3, "The end of a capture was told twice");
 
@@ -566,6 +579,20 @@ void KeysThatWait() {
   input.Capture(nullptr, false);
   Check(events.size() == 3 && type(0) == "input" && type(1) == "input.reset" && type(2) == "capture.released",
         "A key typed before the capture ended was lost");
+  Check(!Left(events[2]), "A keyboard given back was told as a window left");
+  events.clear();
+  Peer::Begin(input);
+  input.Leave();
+  Check(events.size() == 2 && Left(events[1]) && !input.captured(), "The window that was left did not say so");
+  events.clear();
+  Peer::Begin(input);
+  Peer::Late(input, VK_LCONTROL, 0x1d, true);
+  Peer::Late(input, VK_LMENU, 0x38, true);
+  Peer::Late(input, VK_LSHIFT, 0x2a, true);
+  Peer::Late(input, VK_F12, 0x58, true);
+  Peer::Deliver(input);
+  Check(!input.captured() && type(events.size() - 1) == "capture.released" && !Left(events.back()),
+        "The release key was told as a window left");
 
   // Ended by what a key led to: the keys after it are nobody's, the end is told once.
   events.clear();
@@ -584,6 +611,109 @@ void KeysThatWait() {
   Peer::Deliver(input);
   Check(events.size() == 3 && type(1) == "input.reset" && type(2) == "capture.released", "An end was lost or told twice");
   Check(!input.captured(), "Memory test acquired an OS hook");
+}
+
+// come-back-keys-v1: a window in front again, before anything was meant for it.
+void KeysAfterComingBack() {
+  std::vector<Event> events;
+  RemoteInput input([&](auto event) { events.push_back(std::move(event)); });
+  struct Alt { UINT vk; DWORD flags; };
+  for (const auto& alt : {Alt{VK_LMENU, 0}, Alt{VK_RMENU, LLKHF_EXTENDED}}) {
+    const auto key = [&](bool down) { return Peer::Dispatch(input, alt.vk, 0x38, down, alt.flags, true, true); };
+    const auto tab = [&](bool down) { return Peer::Dispatch(input, VK_TAB, 0x0f, down, 0, true, true); };
+    // Alt+Tab, twice, with the Alt repeating, a Shift for the way back and an
+    // arrow in Windows' own list: all of it Windows'.
+    Peer::ComeBack(input);
+    events.clear();
+    for (int i = 0; i < 2; ++i) {
+      Check(!key(true) && !key(true) && !tab(true) && !tab(false) && !Peer::Dispatch(input, VK_LSHIFT, 0x2a, true) &&
+            !tab(true) && !tab(false) && !Peer::Dispatch(input, VK_LSHIFT, 0x2a, false) &&
+            !Peer::Dispatch(input, VK_LEFT, 0x4b, true, LLKHF_EXTENDED) && !Peer::Dispatch(input, VK_LEFT, 0x4b, false, LLKHF_EXTENDED) &&
+            !key(false), "Alt+Tab did not lead away again");
+      Check(events.empty() && input.captured(), "The desktop heard of an Alt+Tab that led away");
+    }
+    // A key for the desktop: from here on Alt+Tab is the desktop's too.
+    Check(Peer::Dispatch(input, 'A', 0x1e, true) && Peer::Dispatch(input, 'A', 0x1e, false) && events.size() == 2,
+          "The first key did not reach the desktop");
+    Check(key(true) && tab(true) && tab(false) && key(false) && events.size() == 6, "Alt+Tab after a key was not the desktop's");
+    input.Capture(nullptr, false);
+
+    // Alt by itself opens a menu there: its press is told with its release.
+    Peer::ComeBack(input);
+    events.clear();
+    Check(!key(true) && events.empty(), "Alt alone was told before it was clear what it is for");
+    Check(!key(false) && events.size() == 2, "Alt alone did not reach the desktop");
+    WireKey(events[0], alt.vk, 0x38, true, alt.flags != 0);
+    WireKey(events[1], alt.vk, 0x38, false, alt.flags != 0);
+    Check(!Peer::Held(input, alt.vk) && key(true) && tab(true) && tab(false) && key(false), "Alt alone did not count as a key for the desktop");
+    input.Capture(nullptr, false);
+
+    // Alt+F: the desktop hears Alt first, and Windows gets the release it waits for.
+    Peer::ComeBack(input);
+    events.clear();
+    Check(!key(true) && Peer::Dispatch(input, 'F', 0x21, true, 0, true, true) && events.size() == 2, "Alt+F did not reach the desktop");
+    WireKey(events[0], alt.vk, 0x38, true, alt.flags != 0);
+    WireKey(events[1], 'F', 0x21, true, false);
+    Check(Peer::Dispatch(input, 'F', 0x21, false, 0, true, true) && !key(false) && events.size() == 4 && !Peer::Held(input, alt.vk),
+          "Alt+F left Alt down");
+    input.Capture(nullptr, false);
+
+    // The Alt that led here, or closed the window before this one, is still
+    // down: what is pressed with it stays Windows'.
+    multitap::KeysDown down{};
+    down[alt.vk] = true;
+    Peer::ComeBack(input, down);
+    events.clear();
+    for (const auto [vk, scan] : {std::pair<UINT, UINT>{VK_ESCAPE, 0x01}, std::pair<UINT, UINT>{VK_F4, 0x3e}})
+      Check(!Peer::Dispatch(input, vk, scan, true, 0, true, true) && !Peer::Dispatch(input, vk, scan, false, 0, true, true),
+            "A key with the Alt that led here went to the desktop");
+    Check(!key(false) && events.empty(), "The desktop heard of the Alt that led here");
+    Check(Peer::Dispatch(input, 'A', 0x1e, true) && events.size() == 1, "The first key after it did not reach the desktop");
+    Peer::Dispatch(input, 'A', 0x1e, false);
+    input.Capture(nullptr, false);
+
+    // A click into the picture, or a claim made by one: Alt+Tab is the desktop's.
+    for (const bool click : {true, false}) {
+      Peer::ComeBack(input);
+      if (click) input.Used();
+      else Check(input.Capture(nullptr, true), "A captured window did not stay so");
+      events.clear();
+      Check(key(true) && tab(true) && tab(false) && key(false) && events.size() == 4, "Alt+Tab after a click was not the desktop's");
+      input.Capture(nullptr, false);
+    }
+
+    // Not a window that came back: as before.
+    Peer::Begin(input);
+    events.clear();
+    Check(key(true) && tab(true) && tab(false) && key(false) && events.size() == 4, "Alt+Tab in a clicked window was kept from the desktop");
+    input.Capture(nullptr, false);
+  }
+  // The Korean key in Right Alt's place is no Alt.
+  Peer::ComeBack(input);
+  events.clear();
+  Check(Peer::Dispatch(input, VK_HANGUL, 0x38, true, LLKHF_EXTENDED, true, true) && events.size() == 1, "The Korean key was taken for Alt");
+  Peer::Dispatch(input, VK_HANGUL, 0x38, false, LLKHF_EXTENDED, true, true);
+  Check(Peer::Dispatch(input, VK_LMENU, 0x38, true, 0, true, true), "The Korean key did not count as a key for the desktop");
+  input.Capture(nullptr, false);
+  // Committed text counts as well.
+  Peer::ComeBack(input);
+  input.SetTextInputEnabled(true);
+  Peer::Dispatch(input, VK_PACKET, 0xac00, true);
+  Check(Peer::Dispatch(input, VK_LMENU, 0x38, true, 0, true, true), "Text did not count as a key for the desktop");
+  input.Capture(nullptr, false);
+  // The shortcut to the next desktop, with Alt pressed first.
+  while (true) {
+    MSG message{};
+    if (!PeekMessageW(&message, reinterpret_cast<HWND>(-1), multitap::kNextDesktopMessage, multitap::kNextDesktopMessage, PM_REMOVE)) break;
+  }
+  Peer::ComeBack(input);
+  Peer::Dispatch(input, VK_LMENU, 0x38, true, 0, true, true);
+  Peer::Dispatch(input, VK_LCONTROL, 0x1d, true);
+  Peer::Dispatch(input, VK_LSHIFT, 0x2a, true);
+  Check(Peer::Dispatch(input, VK_TAB, 0x0f, true) && !input.captured(), "The shortcut did not work in a window that came back");
+  MSG message{};
+  Check(PeekMessageW(&message, reinterpret_cast<HWND>(-1), multitap::kNextDesktopMessage, multitap::kNextDesktopMessage, PM_REMOVE) != FALSE,
+        "The shortcut was not told");
 }
 
 multitap::KeysDown Keys(std::initializer_list<int> down) {
@@ -736,6 +866,7 @@ int main() {
     ReentrantCaptureReturn();
     KeysDownBeforeCapture();
     KeysThatWait();
+    KeysAfterComingBack();
     NextDesktopKeys();
     KeysBetweenWindows();
     NextInOrder();

@@ -226,6 +226,36 @@ test('rate limit: once per desktop a minute, and a lookup that found nothing wai
   await f.adminSync(); assert.equal(f.pve.listings(), 4);
 });
 
+test('a VM that is nowhere in Proxmox any more is told as not found, between two lookups and after an outage too, until it answers again', async t => {
+  const f = fixture(t), reason = () => f.row().pve_power_error;
+  // A failed read alone says the same for every VM Proxmox cannot read now; the lookup knows that there is none.
+  f.pve.vms.delete(710); await f.adminSync();
+  assert.equal(f.row().pve_power_status, 'unknown'); assert.equal(reason(), 'proxmox_vm_not_found');
+  assert.equal(f.row().pve_available, 1, 'nothing is taken from the desktop'); assert.equal(f.store.authenticateHost(f.hostToken)?.id, f.host.hostId);
+  for (let n = 0; n < 3; n++) { f.advance(5000); await f.refresh(); assert.equal(reason(), 'proxmox_vm_not_found'); }
+  assert.equal(f.pve.listings(), 1, 'known without looking again');
+  // Proxmox away for a moment is told as that.
+  f.api.call = async () => { throw new HttpError(502, 'proxmox_unreachable'); }; f.advance(5000); await f.refresh(); assert.equal(reason(), 'proxmox_unreachable');
+  f.api.call = f.pve.call; f.advance(5000); await f.refresh(); assert.equal(reason(), 'proxmox_vm_not_found'); assert.equal(f.pve.listings(), 1);
+  // Its backup is restored under the same number, and later its node goes down: the VM is there, whatever the lookup before found.
+  f.pve.vms.set(710, { node: 'node-a', uuid: UUID, name: 'desk' }); f.advance(5000); await f.refresh();
+  assert.equal(f.row().pve_power_status, 'running'); assert.equal(reason(), null);
+  f.pve.down.add('node-a'); f.advance(5000); await f.refresh(); assert.equal(reason(), 'proxmox_request_failed'); assert.equal(f.pve.listings(), 1);
+});
+
+test('each lookup that ends decides what is told: one that finds the VM again, one whose answer came too late for its refresh', async t => {
+  const f = fixture(t), reason = () => f.row().pve_power_error;
+  f.pve.vms.delete(710); await f.adminSync(); assert.equal(reason(), 'proxmox_vm_not_found');
+  // Listed again on its node, which cannot be read.
+  f.pve.vms.set(710, { node: 'node-a', uuid: UUID, name: 'desk' }); f.pve.down.add('node-a');
+  f.advance(65000); await f.adminSync(); assert.equal(f.pve.listings(), 2); assert.equal(reason(), 'proxmox_request_failed');
+  // A lookup that takes longer than the refresh waits is told by the next one.
+  f.power.relocationWaitMs = 20; let release; f.pve.holdListing(new Promise(resolve => { release = resolve; }));
+  f.pve.down.delete('node-a'); f.pve.vms.delete(710); f.advance(65000); await f.refresh(); assert.equal(reason(), 'proxmox_request_failed');
+  const running = f.relocation.running.promise; release(); await running;
+  await f.refresh(); assert.equal(reason(), 'proxmox_vm_not_found'); assert.equal(f.pve.listings(), 3);
+});
+
 test('no recorded Proxmox UUID: no lookup', async t => {
   const f = fixture(t);
   f.store.db.prepare("UPDATE desktops SET pve_machine_uuid=NULL WHERE id='pve-710'").run();

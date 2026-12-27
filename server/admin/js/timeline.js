@@ -3,13 +3,14 @@
 // diagnostics events. Each entry keeps its source; times are as reported by
 // that source (client/Host PCs use their own clocks).
 import { el, button, stateDot, facts, board, detailWindow, clock, day, date, emptyState, fixed, integer, ms } from './dom.js';
-import { own, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, endReasons, eventLabel, windowsStopDetail, auditFailures, hostUpdateCodeText, serverUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, consoleProofCodeText } from './labels.js';
+import { own, messages, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, endReasons, eventLabel, windowsStopDetail, auditFailures, hostUpdateCodeText, serverUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, consoleProofCodeText } from './labels.js';
 import { t } from './i18n.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const powerActions = { start: t('common.150'), shutdown: t('timeline.1'), reboot: t('common.46'), 'power-cycle': t('common.46'), stop: t('timeline.2') };
-// Automatic bookkeeping of every Proxmox synchronisation; hidden by default.
-export const routineAudit = e => e.event === 'proxmox_synchronized' || (e.event === 'integration_updated' && ['proxmox_sync', 'proxmox_token_status'].includes(e.subject));
+// Automatic bookkeeping of every Proxmox synchronisation; hidden by default. A check of the registered VMs is that when
+// its record holds a number alone: servers up to 1.2.115 wrote one each time a page was opened, whatever was found.
+export const routineAudit = e => e.event === 'proxmox_synchronized' || (e.event === 'registered_hosts_refreshed' && !String(e.subject ?? '').includes(':')) || (e.event === 'integration_updated' && ['proxmox_sync', 'proxmox_token_status'].includes(e.subject));
 const settingNames = { proxmox: t('timeline.3'), proxmox_sync: t('timeline.4'), proxmox_token_status: t('timeline.5'), proxmox_initialized: t('timeline.6') };
 
 export function auditEntry(e, usersById, desktopsById) {
@@ -60,6 +61,13 @@ export function auditEntry(e, usersById, desktopsById) {
   else if (e.event === 'pc_awake_failed' && ['on', 'off'].includes(rest[0])) { entry.detail.push(t(rest[0] === 'on' ? 'timeline.awakeOn' : 'timeline.awakeOff')); if (/^[a-z_]{1,31}$/.test(rest[1] ?? '')) { entry.code = rest[1]; entry.codeLabel = t(rest[1] === 'no_answer' ? 'timeline.awakeNoAnswer' : rest[1] === 'request_failed' ? 'timeline.awakeRequestFailed' : rest[1] === 'save_failed' ? 'timeline.awakeSaveFailed' : 'timeline.awakeUnknown'); } }
   // desktopId:host:relayDesktopId (wake-relay-v1): the desktop whose Host sent the packet (a server that can send has a row of its own).
   else if (e.event === 'pc_wake_sent' && rest[0] === 'host' && desktopsById.has(rest[1])) entry.detail.push(t('timeline.wakeVia', { name: desktopsById.get(rest[1]).name }));
+  // VMs:not readable:code (server/src/store.mjs keepVmCheck): a check that found something else than the one before it.
+  else if (e.event === 'registered_hosts_refreshed' && /^\d+$/.test(rest[0] ?? '')) {
+    const count = Number(tokens[0]), missed = Number(rest[0]);
+    if (rest[1]) { entry.code = rest[1]; entry.codeLabel = own(messages, rest[1]) ?? null; }
+    else entry.detail.push(missed ? t('timeline.vmsMissed', { count, missed }) : t('timeline.vmsChecked', { count }));
+    entry.failure = !!rest[1] || missed > 0;
+  }
   else if (e.event === 'integration_updated') entry.detail.push(own(settingNames, e.subject) ?? e.subject);
   else if (e.event === 'proxmox_synchronized') entry.detail.push(t('timeline.16', { subject: e.subject }));
   // threshold:expiry date:fingerprint prefix (certificate-expiry.mjs).
@@ -483,8 +491,8 @@ export function desktopHostList(ctx, desktopId) {
   return Array.isArray(history) && history.length ? [{ desktopId, diagnostics: { version: null, events: history } }] : (ctx.value('hosts')?.hosts ?? []).filter(row => row.desktopId === desktopId);
 }
 // All entries newest first. `clientRows` may be the global or a per-VM list.
-export function collect(ctx, { clientRows = ctx.value('clientDiagnostics')?.events ?? [], hostList = ctx.value('hosts')?.hosts ?? [] } = {}) {
-  const { users, desktops, audit } = ctx.state.data;
+export function collect(ctx, { clientRows = ctx.value('clientDiagnostics')?.events ?? [], hostList = ctx.value('hosts')?.hosts ?? [], audit = ctx.state.data.audit } = {}) {
+  const { users, desktops } = ctx.state.data;
   const usersById = new Map(users.map(u => [u.id, u])), desktopsById = new Map(desktops.map(d => [d.id, d]));
   return [...(audit ?? []).map(e => auditEntry(e, usersById, desktopsById)), ...clientRows.map(clientEntry), ...hostEntries(hostList)]
     .filter(entry => Number.isFinite(entry.time)).sort((a, b) => b.time - a.time);

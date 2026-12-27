@@ -51,7 +51,9 @@ const clientHoldBounds = Object.freeze({ wlanAnswerMs: 3600000, gpuPrepareMs: 36
 // direct-present-v1 (apps/windows_client/windows/runner/direct_picture.h): pictures handed straight to Windows in the window, the times that
 // began, the times Flutter did not draw in time at its end; the Windows code and the step of a window that gave it up.
 const directBounds = Object.freeze({ directFrames: 1000000, directEntered: 100000, directLate: 100000, directFailure: 0xffffffff, directStep: 99 });
-const diagnosticBounds = { ...observabilityDiagnosticBounds, ...udpProbeBounds, ...gamepadBounds, ...wlanBounds, ...clientHoldBounds, ...directBounds };
+// How long the Windows app took from its start to its first screen, in this run's appStarted row (lib/data/app_opening.dart).
+const openingBounds = Object.freeze({ openMs: 3600000 });
+const diagnosticBounds = { ...observabilityDiagnosticBounds, ...udpProbeBounds, ...gamepadBounds, ...wlanBounds, ...clientHoldBounds, ...directBounds, ...openingBounds };
 // Host capture loop fields of streamStats rows and (summed or the largest over the covering windows) streamStall rows.
 const hostLoopNumeric = ['hostBackgroundTicks', 'hostBackgroundMs', 'hostSecureHoldTicks', 'hostSecureHoldMs', 'hostSecureNoticeTicks', 'hostSecureNoticeMs',
   'hostSecureHelperTicks', 'hostSecureHelperMs', 'hostFollows', 'hostFollowMs', 'hostOvershootMaxUs', 'hostTailMaxUs', 'hostPipeWriteMaxUs',
@@ -88,7 +90,7 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   // wlan-watch-v1 (see wlanBounds): the link while a Wi-Fi adapter is connected and what went with the window's scans.
   'wlanChannel', 'wlanNegDbm', 'wlanLinkMbps', 'wlanLinks', 'wlanHops', 'wlanRearms', 'wlanScanSet', 'wlanScanLocation', 'wlanScanLocationMs',
   // See clientHoldBounds.
-  'wlanAnswerMs', 'gpuPrepareMs', 'keyWaitMs', 'heldCallMs', 'heldCall', 'heldMessage', ...Object.keys(directBounds),
+  'wlanAnswerMs', 'gpuPrepareMs', 'keyWaitMs', 'heldCallMs', 'heldCall', 'heldMessage', ...Object.keys(directBounds), ...Object.keys(openingBounds),
   // Per-stage maxima of the host pipeline (which stage a slow frame spent its time in).
   'topologyMaxUs', 'captureMaxUs', 'convertMaxUs', 'encodeMaxUs',
   // Backpressure that does not end the stream (video packets

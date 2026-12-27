@@ -16,6 +16,7 @@ import 'launcher_scenes.dart';
 import '../models/desktop_machine.dart';
 import 'app_progress.dart';
 import 'app_theme.dart';
+import 'app_toast.dart' show noticeBar;
 import 'components.dart';
 import 'session_preview.dart';
 import 'app_info_dialog.dart';
@@ -63,6 +64,10 @@ class _StartFlow {
   int seconds = 0;
   bool powered = false, connecting = false;
 
+  /// How many of them, up to now, the started desktop has waited for a person
+  /// ([startNeedsPerson]).
+  int needsPerson = 0;
+
   /// Waits only for the previous connection's cleanup (no power request).
   bool settle = false;
 
@@ -91,6 +96,7 @@ class WorkspaceShell extends StatefulWidget {
     required this.onSignOut,
     required this.onRefresh,
     this.onRecheck,
+    this.onStartWaits,
     required this.machines,
     this.isDemo = false,
     required this.displayName,
@@ -221,6 +227,12 @@ class WorkspaceShell extends StatefulWidget {
   /// (자세히, a wait for cleanup or for a Console to end). Unlike [onRefresh]
   /// nobody asked for the list: its failure keeps the list. Null: [onRefresh].
   final VoidCallback? onRecheck;
+
+  /// True from the moment a desktop is waited for to be connected by itself
+  /// (켜고 연결, a cleanup, a Console that ends) until none is: the list has to
+  /// be followed for it also while this window is minimised or in the tray.
+  /// May be called while this widget is built.
+  final ValueChanged<bool>? onStartWaits;
   final List<DesktopMachine> machines;
   final bool isDemo, busy;
 
@@ -614,12 +626,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     } catch (error) {
       if (messenger.mounted) {
         messenger.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              error is BrokerException && error.status == 404
-                  ? l10n.desktopNoLongerAssignedYou
-                  : l10n.couldntChangeFavoritesTryAgain,
-            ),
+          noticeBar(
+            error is BrokerException && error.status == 404
+                ? l10n.desktopNoLongerAssignedYou
+                : l10n.couldntChangeFavoritesTryAgain,
           ),
         );
       }
@@ -663,7 +673,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (messenger.mounted) {
       messenger
         ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: KeepAllText(message)));
+        ..showSnackBar(noticeBar(message));
     }
   }
 
@@ -751,9 +761,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   void _groupFailed(Object error) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: KeepAllText(desktopGroupFailureText(error))),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(noticeBar(desktopGroupFailureText(error)));
   }
 
   /// Puts [machine] in [group] (null: in none); the card moves at once and
@@ -770,9 +780,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       await send(machine.id, group);
     } catch (error) {
       if (messenger.mounted) {
-        messenger.showSnackBar(
-          SnackBar(content: KeepAllText(desktopGroupFailureText(error))),
-        );
+        messenger.showSnackBar(noticeBar(desktopGroupFailureText(error)));
       }
     } finally {
       if (mounted) {
@@ -849,7 +857,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (!mounted) return;
     void say(String text) => ScaffoldMessenger.maybeOf(
       context,
-    )?.showSnackBar(SnackBar(content: KeepAllText(text)));
+    )?.showSnackBar(noticeBar(text));
     // The question about this very desktop is on screen already.
     if (_streamConnectPromptFor == desktopId) return;
     if (_confirming ||
@@ -1255,20 +1263,20 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     for (final id in _focus.keys.toList()) {
       if (!ids.contains(id)) _focus.remove(id)!.dispose();
     }
-    _flows.removeWhere((id, _) => !ids.contains(id));
+    final listed = !identical(widget.machines, oldWidget.machines);
+    // A real list read, never a pushed CPU/RAM sample or the emptied list of a
+    // failed read, which says nothing about a desktop that is waited for.
+    final read = widget.listGeneration == 0
+        ? listed && widget.error == null
+        : widget.listGeneration != oldWidget.listGeneration;
+    if (read) _flows.removeWhere((id, _) => !ids.contains(id));
     _favoriteOverride.removeWhere((id, _) => !ids.contains(id));
     _favoriteSending.removeWhere((id) => !ids.contains(id));
     _groupOverride.removeWhere((id, _) => !ids.contains(id));
     _groupSending.removeWhere((id) => !ids.contains(id));
     _normalizeChip();
-    final listed = !identical(widget.machines, oldWidget.machines);
-    // The time of the last successful check: a real list read, never a
-    // pushed CPU/RAM sample or the emptied list of a failed read.
-    if (widget.listGeneration == 0
-        ? listed && widget.error == null
-        : widget.listGeneration != oldWidget.listGeneration) {
-      _listReceived = DateTime.now();
-    }
+    // The time of the last successful check.
+    if (read) _listReceived = DateTime.now();
     if (listed ||
         widget.busy != oldWidget.busy ||
         widget.error != oldWidget.error) {
@@ -1339,6 +1347,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     AppMenu.closed(_viewMenu);
     _evictThumbnails();
     _ticker?.cancel();
+    if (_startWaits) widget.onStartWaits?.call(false);
     for (final node in _focus.values) {
       node.dispose();
     }
@@ -1347,7 +1356,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   // --- power on, then connect -------------------------------------------
 
+  bool _startWaits = false;
+
   void _syncTicker() {
+    if (_startWaits != _flows.isNotEmpty) {
+      _startWaits = !_startWaits;
+      widget.onStartWaits?.call(_startWaits);
+    }
     if (_flows.isEmpty) {
       _ticker?.cancel();
       _ticker = null;
@@ -1358,6 +1373,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       for (final flow in _flows.values) {
         flow.seconds++;
       }
+      // Minimised or in the tray this window builds nothing by itself, and a
+      // desktop that got ready is opened as the new list is built.
+      final binding = WidgetsBinding.instance;
+      if (!binding.framesEnabled) binding.scheduleForcedFrame();
       // A cleanup normally clears in a second or two: look again soon.
       if (_flows.values.any(
         (f) => f.settle && !f.connecting && f.seconds.isEven,
@@ -1374,15 +1393,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         for (final id in expired) {
           _flows.remove(id);
         }
+        // The tile now says what to do instead.
+        _flows.removeWhere((id, flow) => _waitsForPerson(id, flow));
       });
       if (expired.isNotEmpty) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              l10n.autoConnectStoppedBecauseConnection,
-            ),
-          ),
-        );
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(noticeBar(l10n.autoConnectStoppedBecauseConnection));
       }
       _syncTicker();
     });
@@ -1448,19 +1465,17 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         () => open(current),
       );
       if (mounted && result?.opened == false) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(l10n.broughtDesktopsOpenWindowFront),
-          ),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(noticeBar(l10n.broughtDesktopsOpenWindowFront));
       }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              error is BrokerException ? error.message : l10n.couldntOpenConsoleWindow,
-            ),
+          noticeBar(
+            error is BrokerException
+                ? error.message
+                : l10n.couldntOpenConsoleWindow,
           ),
         );
       }
@@ -1504,9 +1519,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
     if (!eligible(current)) {
       widget.onConnectRefused?.call(current.id, 4);
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(content: KeepAllText(l10n.connectionReadinessChangedCheckList)),
-      );
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(noticeBar(l10n.connectionReadinessChangedCheckList));
       return;
     }
     if (widget.isDemo) {
@@ -1586,7 +1601,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       leaveNoneBehind();
       widget.onConnectRefused?.call(current.id, 4);
       messenger?.showSnackBar(
-        SnackBar(content: KeepAllText(l10n.connectionReadinessChangedCheckList)),
+        noticeBar(l10n.connectionReadinessChangedCheckList),
       );
       return;
     }
@@ -1645,10 +1660,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              error is BrokerException ? error.message : l10n.couldntEndConsoleConnection,
-            ),
+          noticeBar(
+            error is BrokerException
+                ? error.message
+                : l10n.couldntEndConsoleConnection,
           ),
         );
       }
@@ -1676,20 +1691,44 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     _advanceFlows();
   }
 
+  /// Counted once a second: a start that was to connect by itself and whose
+  /// desktop has needed a person for some seconds.
+  bool _waitsForPerson(String id, _StartFlow flow) {
+    if (!flow.powered || flow.settle || flow.console || flow.connecting) {
+      return false;
+    }
+    final machine = widget.machines.where((m) => m.id == id).firstOrNull;
+    flow.needsPerson =
+        machine != null && startNeedsPerson(machine, _readiness(machine))
+        ? flow.needsPerson + 1
+        : 0;
+    return flow.needsPerson >= startNeedsPersonSeconds;
+  }
+
   void _cancelFlow(String id) {
     if (_flows.remove(id) == null) return;
     setState(() {});
     _syncTicker();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: KeepAllText(l10n.autoConnectCanceled)),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(noticeBar(l10n.autoConnectCanceled));
+  }
+
+  /// Ends a wait without a word: what ended it says why itself.
+  void _dropFlow(String id, [_StartFlow? flow]) {
+    final waiting = _flows[id];
+    if (!mounted || waiting == null || (flow != null && waiting != flow)) {
+      return;
+    }
+    setState(() => _flows.remove(id));
+    _syncTicker();
   }
 
   void _advanceFlows() {
     if (_streamConnectPromptOpen) return;
     for (final entry in _flows.entries.toList()) {
       final flow = entry.value;
-      if (flow.connecting) continue;
+      if (flow.connecting || !flow.powered) continue;
       final match = widget.machines.where((m) => m.id == entry.key);
       if (match.isEmpty) continue;
       final machine = match.first;
@@ -1768,12 +1807,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              error is BrokerException
-                  ? error.message
-                  : l10n.couldntOpenRemoteWindowTry,
-            ),
+          noticeBar(
+            error is BrokerException
+                ? error.message
+                : l10n.couldntOpenRemoteWindowTry,
           ),
         );
       }
@@ -1816,35 +1853,56 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
     // The same words as the tile menu and the attention button.
     final label = powerActionLabel(action);
-    if (!await confirmPowerAction(
-          context,
-          action: action,
-          desktopId: machine.id,
-          name: machine.name,
-          pc: pc,
-          unreachable: machine.unreachable,
-        ) ||
-        !mounted) {
-      return;
+    final answer = await confirmPowerAction(
+      context,
+      action: action,
+      desktopId: machine.id,
+      name: machine.name,
+      pc: pc,
+      unreachable: machine.unreachable,
+      connects:
+          !machine.samePc &&
+          (!pc || machine.localPcApproved) &&
+          (widget.onConnect != null || widget.onOpenWindow != null),
+    );
+    if (answer == PowerAnswer.no || !mounted) return;
+    // Another power action of this desktop is not the way to the connection
+    // that was being waited for.
+    if (action != 'start') _dropFlow(machine.id);
+    // 켜고 연결: agreed to here, so the wait's own card and its 취소 take over
+    // from the first second, and no question follows.
+    final flow =
+        answer == PowerAnswer.actThenConnect && !_flows.containsKey(machine.id)
+        ? _StartFlow(_modeFor(machine))
+        : null;
+    if (flow != null) {
+      setState(() => _flows[machine.id] = flow);
+      _syncTicker();
     }
     final messenger = ScaffoldMessenger.of(context);
     try {
       await widget.onPower!(machine.id, action);
+      if (flow != null) {
+        // Its card says how far it is; canceled meanwhile, 켜기 alone is done.
+        if (!mounted || _flows[machine.id] != flow) return;
+        setState(() => flow.powered = true);
+        _advanceFlows();
+        return;
+      }
       if (messenger.mounted) {
         messenger.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              pc && action == 'start'
-                  ? l10n.localPc4(machine.name)
-                  // Accepted is not done: Windows still closes its apps.
-                  : pc
-                  ? l10n.windowsReceivedRequest(machine.name, label)
-                  : l10n.finished(machine.name, label),
-            ),
+          noticeBar(
+            pc && action == 'start'
+                ? l10n.localPc4(machine.name)
+                // Accepted is not done: Windows still closes its apps.
+                : pc
+                ? l10n.windowsReceivedRequest(machine.name, label)
+                : l10n.finished(machine.name, label),
           ),
         );
       }
     } catch (error) {
+      if (flow != null) _dropFlow(machine.id, flow);
       if (error is BrokerException && error.code == 'power_superseded') return;
       // 켜기 that did not bring the PC up: one line and what WOL needs.
       final wake = error is BrokerException ? pcWakeFailure(error.code) : null;
@@ -1866,7 +1924,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           // Runtime text of another error is not a message for a person.
           : l10n.couldntProcessRequestTryAgain3(label);
       if (messenger.mounted) {
-        messenger.showSnackBar(SnackBar(content: KeepAllText(message)));
+        messenger.showSnackBar(noticeBar(message));
       }
     }
   }
@@ -1911,24 +1969,20 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       );
       if (messenger.mounted) {
         messenger.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              update.sessionActive && choice == HostUpdateChoice.update
-                  ? l10n.hostUpdateStartsWhenConnection(machine.name, '${update.latestVersion}')
-                  : l10n.hostUpdateRequested(machine.name, '${update.latestVersion}'),
-            ),
+          noticeBar(
+            update.sessionActive && choice == HostUpdateChoice.update
+                ? l10n.hostUpdateStartsWhenConnection(machine.name, '${update.latestVersion}')
+                : l10n.hostUpdateRequested(machine.name, '${update.latestVersion}'),
           ),
         );
       }
     } catch (error) {
       if (messenger.mounted) {
         messenger.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              error is BrokerException
-                  ? error.toString()
-                  : l10n.couldntRequestHostUpdateTry,
-            ),
+          noticeBar(
+            error is BrokerException
+                ? error.toString()
+                : l10n.couldntRequestHostUpdateTry,
           ),
         );
       }
@@ -1962,13 +2016,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         (widget.localMonitors != 2 ||
             !target.independentDisplayStreaming ||
             (widget.onOpenWindow == null && widget.onConnectTracks == null))) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: KeepAllText(
-            l10n.allMonitorsWorksOnlyWhen,
-          ),
-        ),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(noticeBar(l10n.allMonitorsWorksOnlyWhen));
       return;
     }
     if (!isDemo) _remember(target, mode);

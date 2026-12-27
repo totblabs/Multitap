@@ -14,6 +14,7 @@ import { sessionAccessSchema } from './session-access-store.mjs';
 import { installUsage, noteLoginEnd } from './usage.mjs';
 import { installNotices } from './notices.mjs';
 import { hostMachineTag } from './same-pc.mjs';
+import { latestAudit } from './audit-log.mjs';
 import { readFileSync } from 'node:fs';
 
 // Registered is not the same as online. Keep approved offline VM records, but
@@ -40,6 +41,12 @@ function reusable(db, sql) {
   let statement = statements.get(sql);
   if (!statement) statements.set(sql, statement = db.prepare(sql));
   return statement;
+}
+
+// What a check of Proxmox found, without the times it was made at (keepFinding below).
+const checkTimes = ['checkedAt', 'attemptedAt', 'expiryCheckedAt'];
+function findingOf(stored) {
+  try { return JSON.stringify(Object.entries(JSON.parse(stored)).filter(([name]) => !checkTimes.includes(name)).sort(([a], [b]) => a < b ? -1 : 1)); } catch { return null; }
 }
 
 // Batch assignment input: a legacy desktop id string, or one entry carrying
@@ -696,9 +703,11 @@ export class Store {
         }
       }
       const result = { state: 'ok', checkedAt: new Date(now).toISOString(), count: targets.length, added: 0, updated: targets.length, unavailable };
-      this.db.prepare("INSERT INTO settings(key,value) VALUES('proxmox_sync',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(result));
+      // Every registered VM failed on the certificate: the connection itself is refused (a pinned certificate was
+      // replaced, for one). The rows stay as recorded above; the connection says why.
+      const refused = observations.length > 0 && observations.every(row => row.powerError === 'proxmox_certificate_error');
+      this.keepVmCheck(refused ? { ...result, state: 'error', attemptedAt: result.checkedAt, errorCode: 'proxmox_certificate_error' } : result, actor, now);
       this.db.prepare("INSERT INTO settings(key,value) VALUES('proxmox_initialized','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
-      this.audit('registered_hosts_refreshed',actor,String(targets.length),now);
       return result;
     });
   }
@@ -1151,12 +1160,20 @@ export class Store {
   saveSetting(key, value, actor) {
     this.transaction(() => { this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value); this.audit('integration_updated', actor, key); });
   }
-  // The newest 100 and, whatever came after them, the stops of Windows (host-diagnostics.mjs windowsStopSubject): a
-  // desktop that stops twice a month is seen only in months of records, and 100 rows are a day or two.
-  auditLog() {
-    return this.db.prepare(`SELECT * FROM audit_events WHERE id IN (SELECT id FROM (SELECT id FROM audit_events ORDER BY id DESC LIMIT 100)
-      UNION SELECT id FROM (SELECT id FROM audit_events WHERE event='windows_stopped' ORDER BY id DESC LIMIT 200)) ORDER BY id DESC`).all();
+  // What a check found. Every page that shows it checks again when it is opened, so an audit row is written only when the
+  // check found something else than the last one; the setting itself always has the time of the last check.
+  keepFinding(key, finding, actor, event = 'integration_updated', subject = key, now = Date.now()) {
+    this.transaction(() => {
+      const before = this.setting(key), value = JSON.stringify(finding);
+      this.keepSetting(key, value);
+      if (findingOf(before) !== findingOf(value)) this.audit(event, actor, subject, now);
+    });
   }
+  // The check of the registered VMs, as VMs:not readable, with the code when Proxmox itself refused or did not answer.
+  keepVmCheck(check, actor, now = Date.now()) {
+    this.keepFinding('proxmox_sync', check, actor, 'registered_hosts_refreshed', `${check.count ?? 0}:${check.unavailable ?? 0}${check.errorCode ? ':' + check.errorCode : ''}`, now);
+  }
+  auditLog(now) { return latestAudit(this, now); }
   logout(hash) { this.db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash); noteLoginEnd(this, hash, 'logout'); }
   inventory() {
     return {

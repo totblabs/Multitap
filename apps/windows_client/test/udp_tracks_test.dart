@@ -41,6 +41,8 @@ class Leg implements UdpLeg {
   @override
   Future<void> peer(List<(String, int)> candidates) async {}
   @override
+  Future<void> rebind(UdpGrant grant, String sessionId) async {}
+  @override
   Future<void> stop() async {
     stops++;
   }

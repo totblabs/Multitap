@@ -32,8 +32,11 @@ const windowsCapable = desktop => !['linux', 'other'].includes(desktop.pve_os_fa
 
 // One word for a registered desktop, read the same way by the list, the home
 // page and 지금 할 일: bad (nobody can connect and the operator can fix it),
-// live (someone is connected), ok, off. A local PC that does not answer is
-// most likely switched off, and Proxmox does not report its power.
+// check (no Host, and Proxmox did not tell whether the VM is on: it may simply
+// be off), live (someone is connected), ok, off. A local PC that does not
+// answer is most likely switched off, and Proxmox does not report its power.
+// A VM that Proxmox does not have any more, or whose number another VM has, is
+// bad by its own cause: nothing hangs there, and no restart helps.
 export function desktopStatus(ctx, desktop) {
   const state = hostState(ctx, desktop), host = state.host, connected = hostConnected(ctx, desktop);
   const display = host?.connected ? host.diagnostics?.display : null;
@@ -43,9 +46,12 @@ export function desktopStatus(ctx, desktop) {
   if (connected) return live.length ? { ...base, key: 'live', label: t('common.49'), tone: 'green' } : { ...base, key: 'ok', label: t('common.95'), tone: 'blue' };
   if (desktop.kind === 'pc') return { ...base, key: 'off', label: t('common.23'), tone: '', cause: 'pc-silent', why: t('hosts.8') };
   if (desktop.pve_power_status === 'stopped') return { ...base, key: 'off', label: t('common.96'), tone: '' };
+  const gone = desktop.pve_power_error === 'proxmox_vm_not_found' ? { cause: 'missing', why: t('hosts.vmMissing') } : desktop.pve_power_error === 'proxmox_machine_uuid_mismatch' ? { cause: 'replaced', why: t('hosts.vmReplaced') } : null;
+  if (gone) return { ...base, key: 'bad', label: t('common.94'), tone: 'red', ...gone };
+  if (desktop.pve_power_status === 'unknown') return { ...base, key: 'check', label: t('common.17'), tone: 'amber', cause: 'power', why: t('hosts.powerUnknown') };
   return { ...base, key: 'bad', label: t('common.94'), tone: 'red', cause: 'silent', why: t('common.23') + (host?.lastSeenAt ? t('hosts.9', { relative: relative(host.lastSeenAt) }) : '') };
 }
-export const statusOrder = { bad: 0, live: 1, ok: 2, off: 3 };
+export const statusOrder = { bad: 0, check: 1, live: 2, ok: 3, off: 4 };
 
 // online · outdated (a newer Host is published) · offline (enrolled, not
 // connected) · none (never enrolled) · unknown (enrollment list not loaded).

@@ -17,15 +17,16 @@ export const vmAudioProtocol = 'vm-audio-v1';
 // vm_audio_permission_denied, after the same account and assignment checks as
 // before. The stored per-assignment sound_card_add flag is kept and not read.
 export class VmAudioControl {
-  constructor({ store, vault, proxmox, relay, now = Date.now, onChange = () => {}, stateTtlMs = 600000, dueMs = 120000 }) {
-    Object.assign(this, { store, vault, proxmox, relay, now, onChange, stateTtlMs, dueMs });
+  constructor({ store, vault, proxmox, relay, now = Date.now, onChange = () => {}, stateTtlMs = 600000, dueMs = 120000, retryMs = 60000 }) {
+    Object.assign(this, { store, vault, proxmox, relay, now, onChange, stateTtlMs, dueMs, retryMs });
     // No VM configuration is changed any more. Both stay empty, in the shape
     // the relay's busy checks and the activity snapshot read.
     this.operations = new Map(); this.uncertain = new Set();
     // Each VM's sound-card state for the client list: desktop id → { state,
     // locked, digest, checkedAt }. `due` holds VMs to re-read soon (a power
-    // action) until its time passes.
-    this.states = new Map(); this.due = new Map(); this.refreshing = null;
+    // action) until its time passes. `failed` holds when a VM's config could
+    // not be read (it is gone, or Proxmox does not answer).
+    this.states = new Map(); this.due = new Map(); this.failed = new Map(); this.refreshing = null;
   }
   // The list entry (vm-audio-v1 shape) for an account the VM is assigned to,
   // or undefined when the state is unknown. Nothing can be added from a client.
@@ -36,7 +37,7 @@ export class VmAudioControl {
   }
   record(desktopId, value) {
     const previous = this.states.get(desktopId);
-    this.states.set(desktopId, { ...value, checkedAt: this.now() });
+    this.states.set(desktopId, { ...value, checkedAt: this.now() }); this.failed.delete(desktopId);
     if (previous?.state !== value.state || previous?.locked !== value.locked) this.onChange();
   }
   // From one VM's effective config (pending values applied): audio0 there is
@@ -62,7 +63,9 @@ export class VmAudioControl {
   }
   markDue(desktopId) { this.due.set(desktopId, this.now() + this.dueMs); }
   // Background refresh of stale or due VMs, one at a time per broker; at most
-  // `limit` config reads per run. Never awaited by a client request.
+  // `limit` config reads per run. Never awaited by a client request. An open
+  // list asks for it every second: a VM that could not be read waits retryMs,
+  // and does not take the place of the others in a run.
   refreshStale({ limit = 8 } = {}) {
     if (this.refreshing) return this.refreshing;
     let config;
@@ -70,11 +73,15 @@ export class VmAudioControl {
     const now = this.now();
     for (const [id, until] of this.due) if (until < now) this.due.delete(id);
     const rows = this.store.db.prepare("SELECT id,pve_node,pve_vmid FROM desktops WHERE kind='vm' AND pve_vmid IS NOT NULL AND pve_available=1 ORDER BY pve_vmid").all()
-      .filter(row => { const value = this.states.get(row.id); return !value || now - value.checkedAt >= this.stateTtlMs || (this.due.has(row.id) && now - value.checkedAt >= 5000); }).slice(0, limit);
+      .filter(row => {
+        const value = this.states.get(row.id), due = this.due.has(row.id);
+        if (now - (this.failed.get(row.id) ?? -Infinity) < (due ? 5000 : this.retryMs)) return false;
+        return !value || now - value.checkedAt >= this.stateTtlMs || (due && now - value.checkedAt >= 5000);
+      }).slice(0, limit);
     this.refreshing = (async () => {
       for (const row of rows) {
         try { await this.classify(config.value, row.id, row.pve_node, row.pve_vmid, await this.proxmox.vmConfig(config.value, row.pve_node, row.pve_vmid)); }
-        catch { /* unknown stays unknown; the next run retries */ }
+        catch { this.failed.set(row.id, this.now()); /* unknown stays unknown */ }
       }
     })().finally(() => { this.refreshing = null; });
     return this.refreshing;

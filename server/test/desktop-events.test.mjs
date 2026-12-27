@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { spawnSync } from 'node:child_process';
@@ -133,6 +134,36 @@ test('Event upgrades reject missing/wrong origins, query credentials, wrong-purp
   await assert.rejects(f.open('alice',{},'/api/v1/unknown-events'),error=>error.status===401);
   const watch=await f.open();await watch.take();await assert.rejects(f.open(),error=>error.status===409);watch.close();await watch.closed;await delay(20);
   const replacement=await f.open();assert.deepEqual(await replacement.take(),{type:'desktops.ready'});
+});
+
+// After a change of network the app dials again while the broker still holds its
+// earlier channel, whose end nobody told it. The heartbeat is an hour away here,
+// so that only the dial can end that channel; the limit ends a run in which the
+// earlier channel is never asked.
+test('A dial takes the place of its sign-in\'s earlier channel only when that one no longer answers',{timeout:20000},async t=>{
+  const quiet={autoPong:false},held=async(sub,eventOptions={},options=quiet)=>{const f=await fixture(sub,{standalone:true,eventOptions:{heartbeatMs:3600000,...eventOptions}}),earlier=await f.open('alice',options);await earlier.take();return{f,earlier};};
+  await t.test('a silent channel gives way to the first dial, also when every place is taken',async sub=>{
+    const {f,earlier}=await held(sub,{maxClients:1}),next=await f.open();assert.deepEqual(await next.take(),{type:'desktops.ready'});
+    // No close reason: with 1008 the app would sign the person out (desktop_watch.dart).
+    assert.deepEqual(await earlier.closed,{code:1006,reason:''});assert.equal(f.events.clients.size,1);assert.equal(f.events.wss.clients.size,1);
+    f.store.revoke('alice','pve-710','fixture');await changed(next);f.store.logout(tokenHash(f.tokens.alice));assert.equal((await next.closed).code,1008);
+  });
+  await t.test('a channel that answers stays, however often its sign-in dials',async sub=>{
+    const {f,earlier}=await held(sub,{redialMs:3600000},{});for(let i=0;i<5;i++)await assert.rejects(f.open(),error=>error.status===409);
+    f.store.revoke('alice','pve-710','fixture');await changed(earlier);assert.equal(f.events.clients.size,1);
+  });
+  await t.test('one dial waits at a time, and goes on as soon as the earlier channel ends',async sub=>{
+    const {f,earlier}=await held(sub,{redialMs:3600000}),asked=once(earlier,'ping'),first=f.open();await asked;await assert.rejects(f.open(),error=>error.status===409);
+    earlier.terminate();assert.deepEqual(await(await first).take(),{type:'desktops.ready'});
+  });
+  await t.test('the sign-in and the broker are looked at again after the wait',async sub=>{
+    const ended=await held(sub),asked=once(ended.earlier,'ping'),dial=assert.rejects(ended.f.open(),error=>error.status===401);await asked;ended.f.store.logout(tokenHash(ended.f.tokens.alice));await dial;
+    const stopped=await held(sub),heard=once(stopped.earlier,'ping'),late=assert.rejects(stopped.f.open(),error=>error.status===503);await heard;stopped.f.events.close();await late;
+  });
+  await t.test('a dial that is cut off while it waits harms nothing',async sub=>{
+    const {f,earlier}=await held(sub),asked=once(earlier,'ping'),cut=new WebSocket(f.url(),{headers:{Authorization:'Bearer '+f.tokens.alice,Origin:origin},perMessageDeflate:false});cut.on('error',()=>{});
+    await asked;cut._req.socket.resetAndDestroy();await earlier.closed;const next=await f.open();assert.deepEqual(await next.take(),{type:'desktops.ready'});assert.equal(f.events.clients.size,1);
+  });
 });
 
 test('Disabled accounts, revoked sessions, password-change revocation and credential-setup gates close watchers with 1008',async t=>{

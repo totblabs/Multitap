@@ -60,6 +60,8 @@ class UdpMediaLeg {
   UdpMediaLeg& operator=(const UdpMediaLeg&) = delete;
 
   void HostKey(const std::array<uint8_t, 32>& key);
+  // udp-rebind-v1: this leg's grant again, with the ticket of a resume (udp_probe_core.h, Rebind).
+  void Rebind(Grant&& grant);
   void Peer(const std::vector<std::pair<std::string,uint16_t>>& candidates);
   void Input(uint32_t sequence,uint16_t epoch,std::vector<uint8_t> bytes);
   Reading Read();

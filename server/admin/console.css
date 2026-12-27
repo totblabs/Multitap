@@ -644,6 +644,7 @@ html:not([lang^="ko"]) .log-board th.col-result{width:76px}html:not([lang^="ko"]
   .query-box label{flex:1 1 140px}
   .query-box label>:is(input,select),.query-box label>input[type=search]{flex:1;width:auto;min-width:0}
   .query-box label.is-search{flex-basis:100%}
+  .query-box label.is-day{flex-basis:200px}
   .query-box label.toggle{flex:0 1 auto}.query-box label.toggle>input{flex:none}
   .query-actions{flex:1 1 100%}.query-actions>button{flex:1}
   .list-actions{flex:1 1 100%;margin-left:0}

@@ -84,7 +84,7 @@ function todoParts(ctx) {
   if (certificate?.failure) now.push(todoItem('bad', 'shield', certificate.title, certificate.text, [go(ctx, t('overview.9'), 'proxmox', null, 'tonal')]));
   else if (proxmox.configured && (proxmox.state === 'error' || ctx.state.pveError)) now.push(todoItem('bad', 'cube', t('overview.7'), messages[proxmox.errorCode] ?? ctx.state.pveError ?? t('overview.8'), [go(ctx, t('overview.9'), 'proxmox', null, 'tonal')]));
   // Desktops nobody can connect to (hosts.js desktopStatus): a Host that does
-  // not answer, or one that reports its virtual display needs a restart or recovery.
+  // not answer, one that reports its virtual display needs a restart or recovery, or a VM that is gone.
   const users = id => assignments.filter(a => a.desktop_id === id).map(a => a.username).join(', ');
   const unreachable = states.filter(({ status }) => status.key === 'bad').map(({ d, status }) => {
     const display = status.cause !== 'silent', running = d.kind !== 'pc' && d.pve_power_status === 'running';
@@ -94,6 +94,9 @@ function todoParts(ctx) {
     return [d.name, [status.why, users(d.id)].filter(Boolean).join(' · '), [restart, ctx.link(t('common.136'), 'desktop', d.id, { class: 'button ' + (display && running ? 'secondary' : 'tonal') })]];
   });
   if (unreachable.length) now.push(todoGroup('unreachable', 'bad', 'alert', t('overview.10', { unreachableCount: unreachable.length }), null, unreachable, { unit: t('common.93'), pair: true, link: go(ctx, t('overview.12'), 'desktops', desktopsView(ctx, 'bad'), 'quiet') }));
+  // A VM without a Host whose power Proxmox did not tell. Not while Proxmox itself fails, which is said above for all of them.
+  const unread = certificate?.failure || proxmox.state === 'error' || ctx.state.pveError ? [] : states.filter(({ status }) => status.key === 'check').map(({ d, status }) => [d.name, [status.why, users(d.id)].filter(Boolean).join(' · '), [ctx.link(t('common.136'), 'desktop', d.id, { class: 'button tonal' })]]);
+  if (unread.length) now.push(todoGroup('check', 'warn', 'alert', t('overview.check', { checkCount: unread.length }), null, unread, { unit: t('common.93'), link: go(ctx, t('overview.12'), 'desktops', desktopsView(ctx, 'check'), 'quiet') }));
   if (requests.length) now.push(todoGroup('requests', 'warn', 'link', t('overview.13', { requestsCount: requests.length }), t('overview.14'), requestRows(ctx, requests), { unit: t('overview.15'), link: go(ctx, t('overview.16'), 'desktops', null, 'quiet') }));
   // With 서버 자동 업데이트 on the server does it itself, which is nothing to do now, and neither is a version that
   // somebody took the server back from. That it has stopped otherwise is, and that it waits for somebody.

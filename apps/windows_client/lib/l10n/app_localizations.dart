@@ -3126,12 +3126,6 @@ abstract class AppLocalizations {
   /// **'원격 화면으로'**
   String get backRemoteScreen;
 
-  /// No description provided for @installPermissionConfirmedTapDownload.
-  ///
-  /// In ko, this message translates to:
-  /// **'설치 허용을 확인했어요. ‘받고 설치’를 누르세요.'**
-  String get installPermissionConfirmedTapDownload;
-
   /// No description provided for @couldntCheckInstallPermissionDownload.
   ///
   /// In ko, this message translates to:
@@ -3191,12 +3185,6 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'나중에'**
   String get later;
-
-  /// No description provided for @downloadInstall.
-  ///
-  /// In ko, this message translates to:
-  /// **'받고 설치'**
-  String get downloadInstall;
 
   /// No description provided for @newVersion3.
   ///
@@ -9372,6 +9360,24 @@ abstract class AppLocalizations {
   /// **'켜진 뒤에 연결할 수 있어요.'**
   String get youCanConnectOnceIts;
 
+  /// No description provided for @startThenConnect.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜고 연결'**
+  String get startThenConnect;
+
+  /// No description provided for @startsThenConnects.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜고 연결은 Windows가 준비되면 바로 연결해요.'**
+  String get startsThenConnects;
+
+  /// No description provided for @startsLocalPcThenConnects.
+  ///
+  /// In ko, this message translates to:
+  /// **'네트워크로 로컬 PC를 켜요. 켜고 연결은 준비되면 바로 연결해요.'**
+  String get startsLocalPcThenConnects;
+
   /// No description provided for @cutsPowerRightAwayUnsaved.
   ///
   /// In ko, this message translates to:
@@ -9935,6 +9941,36 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'‘켜기’를 누르면 데스크톱이 켜져요.'**
   String get pressStartStartDesktop;
+
+  /// No description provided for @powerStartFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜지 못했어요'**
+  String get powerStartFailed;
+
+  /// No description provided for @powerShutdownFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'종료하지 못했어요'**
+  String get powerShutdownFailed;
+
+  /// No description provided for @powerRestartFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'다시 시작하지 못했어요'**
+  String get powerRestartFailed;
+
+  /// No description provided for @powerStopFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'정지하지 못했어요'**
+  String get powerStopFailed;
+
+  /// No description provided for @tellAdministratorIfItKeeps.
+  ///
+  /// In ko, this message translates to:
+  /// **'계속되면 관리자에게 알려 주세요.'**
+  String get tellAdministratorIfItKeeps;
 
   /// No description provided for @paused.
   ///
@@ -17095,6 +17131,12 @@ abstract class AppLocalizations {
   /// **'자동 로그아웃 {left}'**
   String autoSignOut(Object left);
 
+  /// Read by a screen reader in place of the running time.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동 로그아웃까지 {minutes}분'**
+  String autoSignOutMinutes(Object minutes);
+
   /// No description provided for @youStaySignedWithoutInput.
   ///
   /// In ko, this message translates to:
@@ -20306,6 +20348,42 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'다음 데스크톱: {name}'**
   String nextDesktopNamed(String name);
+
+  /// No description provided for @addToHomeScreen.
+  ///
+  /// In ko, this message translates to:
+  /// **'홈 화면에 추가'**
+  String get addToHomeScreen;
+
+  /// No description provided for @couldntAddToHomeScreen.
+  ///
+  /// In ko, this message translates to:
+  /// **'홈 화면에 추가하지 못했어요'**
+  String get couldntAddToHomeScreen;
+
+  /// No description provided for @shortcutNotListed.
+  ///
+  /// In ko, this message translates to:
+  /// **'목록에 없는 데스크톱이에요'**
+  String get shortcutNotListed;
+
+  /// No description provided for @otherDesktop.
+  ///
+  /// In ko, this message translates to:
+  /// **'다른 데스크톱'**
+  String get otherDesktop;
+
+  /// No description provided for @chooseToSwitch.
+  ///
+  /// In ko, this message translates to:
+  /// **'골라서 바로 연결'**
+  String get chooseToSwitch;
+
+  /// No description provided for @connectionEndsForNext.
+  ///
+  /// In ko, this message translates to:
+  /// **'{name} 연결은 끊겨요.'**
+  String connectionEndsForNext(String name);
 }
 
 class _AppLocalizationsDelegate

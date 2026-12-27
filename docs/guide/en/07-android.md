@@ -76,9 +76,11 @@ If you tap **Cancel** in the confirmation window, no request is sent.
 On a small screen it shows a preview icon instead of text.
 
 Use **⏻** on the card to choose an allowed power action (**Start**, **Shut down**, **Restart**, **Stop**).
+When you start a desktop, **Start and connect** connects you as soon as it is ready. Keep the app open until then.
 A local PC that is on also has **Keep awake**. While it is on, the PC does not go to sleep by itself.
 **▾** has **Streaming settings…** and **Console**, and **⋯** has Host update and more.
 If you **Stop** a VM, unsaved work can be lost.
+When an action does not work, the card keeps a note such as **Couldn't start**. Tap **Details** beside it for the reason.
 
 When a card says **Windows seems frozen**, tap **Restart**. If Windows does not shut down within a minute, its power is cut and turned back on. If it is still working, for example installing updates, Multitap waits up to 5 minutes.
 
@@ -89,6 +91,21 @@ The resolution is set automatically to fit the device screen.
 If the list is empty, ask your administrator for a desktop assignment. If you see a readiness error, follow the notice on the card.
 
 ![My desktops list on Android](../images/en/android-launcher.webp)
+
+### Open a desktop from the Home screen
+
+Press and hold the app's icon to see up to four of your desktops: your favourites first, then the ones used last. Choose one and the app opens with the same question as the connect button on its card.
+
+You can also put a single desktop on the Home screen as an icon of its own.
+
+1. Tap **⋯** on the card.
+2. Tap **Add to Home screen**.
+3. Confirm in the window Android shows.
+
+If you are signed out, the question comes after you sign in. If you are connected to another desktop, you are asked once whether to disconnect it and connect.
+If a Console is open, choosing a desktop closes the Console screen. Windows stays on.
+With **Remember password** off, the list on the app's icon is emptied when you sign out. Icons on the Home screen stay.
+If your Home app does not take icons from apps, **Add to Home screen** is not shown.
 
 ## Three amber buttons
 
@@ -118,6 +135,7 @@ Tap a row to open its panel in the same place, and tap **Back** at the top to re
 | **Screen** | **Whole screen** and **Pan**, Windows **Scale** (five steps from 100 to 200%), **Resolution** (**Auto (recommended)**, **A bit sharper**, **Sharp** or a fixed size) |
 | **Shared folder** | Connects a folder on this device to the desktop. It appears only on connections that allow it. See [Shared folders](#shared-folders). |
 | **Settings** | **Picture quality**, **Mouse lock**, **Input mode** (including pointer speed), **Guide** |
+| **Another desktop** | Your other desktops by name. Choose one and, after one question, this connection ends and the other one opens. A desktop you cannot connect to right now is listed with the reason. Not shown if you have only one desktop. |
 | **Disconnect** | Ends the connection. |
 
 The Android menu has **Shared folder**, but no USB devices.

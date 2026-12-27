@@ -184,10 +184,16 @@ double androidTileScaleFor(
 /// name, status and buttons keep their proportions; at the top of its slot,
 /// centred. Taps, focus, menus and the screen reader follow the drawn card.
 /// At scale 1 it is [child].
+///
+/// The slot has the drawn size; [child], a [DesktopTile], draws its card
+/// smaller by itself ([_TileDrawing]) and keeps its menus outside of that:
+/// Flutter tells the screen reader a wrong place for a menu that hangs on
+/// something drawn smaller (SemanticsNode._computeTraversalTransform, 3.47):
+/// half a row and more away from where its rows are drawn.
 class DesktopTileScale extends StatelessWidget {
   const DesktopTileScale({super.key, required this.grid, required this.child});
   final DesktopTileGrid grid;
-  final Widget child;
+  final DesktopTile child;
 
   @override
   Widget build(BuildContext context) {
@@ -197,14 +203,31 @@ class DesktopTileScale extends StatelessWidget {
       child: SizedBox(
         width: grid.width * grid.scale,
         height: grid.extent,
-        child: FittedBox(
-          fit: BoxFit.fill,
-          alignment: Alignment.topLeft,
-          child: SizedBox(width: grid.width, height: grid.height, child: child),
-        ),
+        child: _TileDrawing(grid: grid, child: child),
       ),
     );
   }
+}
+
+/// How large the [DesktopTile] below draws its card.
+class _TileDrawing extends InheritedWidget {
+  const _TileDrawing({required this.grid, required super.child});
+  final DesktopTileGrid grid;
+
+  static Widget of(BuildContext context, Widget card) {
+    final grid = context
+        .dependOnInheritedWidgetOfExactType<_TileDrawing>()
+        ?.grid;
+    if (grid == null) return card;
+    return FittedBox(
+      fit: BoxFit.fill,
+      alignment: Alignment.topLeft,
+      child: SizedBox(width: grid.width, height: grid.height, child: card),
+    );
+  }
+
+  @override
+  bool updateShouldNotify(_TileDrawing old) => old.grid != grid;
 }
 
 Color _phaseDot(AppPalette p, TilePhase phase) => switch (phase) {
@@ -572,7 +595,7 @@ class _DesktopTileState extends State<DesktopTile> {
           kind: _menuKind,
           anchorRect: _menuAnchor ?? Rect.zero,
           touch: touch,
-          child: tile,
+          child: _TileDrawing.of(context, tile),
         ),
       ),
     );
@@ -995,6 +1018,7 @@ class DesktopStatusArea extends StatelessWidget {
           detailOverride ??
           (r.phase == TilePhase.ready && !preview && !r.console
               ? machine.use.labelFor(machine.useAccount) ??
+                    r.powerFailure?.headline ??
                     (mode == null
                         ? r.detail
                         : l10n.defaultStreaming(streamModeLabel(mode!)))
@@ -1028,7 +1052,11 @@ class DesktopStatusArea extends StatelessWidget {
         : working != null
         ? p.amberInk
         : !hostUpdateLine
-        ? (warn ? p.ink.withValues(alpha: .85) : p.muted)
+        ? (warn
+              ? p.ink.withValues(alpha: .85)
+              : detail == r.powerFailure?.headline
+              ? p.warn
+              : p.muted)
         : machine.hostUpdate.failed
         ? p.red
         : machine.hostUpdate.completed
@@ -1036,8 +1064,8 @@ class DesktopStatusArea extends StatelessWidget {
         : p.amberInk;
     final hasDetails =
         progress == null &&
-        r.phase != TilePhase.ready &&
-        r.phase != TilePhase.off &&
+        (r.powerFailure != null ||
+            r.phase != TilePhase.ready && r.phase != TilePhase.off) &&
         onDetails != null;
     final detailsLabel = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -2254,6 +2282,11 @@ class _DesktopRowState extends State<DesktopRow> {
     final hot = _hovered || _focused || _menu.isOpen;
     final phase = progress == null ? r.phase : TilePhase.power;
     final working = progress == null ? a.working : null;
+    // An off or ready one says it here, the others only in 자세히.
+    final failed =
+        progress == null &&
+        r.powerFailure != null &&
+        (phase == TilePhase.ready || phase == TilePhase.off);
     final headline = progress != null
         ? '${progress.waiting} · ${progress.clock}'
         : r.phase == TilePhase.ready && !r.console
@@ -2276,7 +2309,8 @@ class _DesktopRowState extends State<DesktopRow> {
       headline,
       if (uptime != null) uptimeText(uptime),
       if (!r.hostUpdating && !r.hostMissing) ?m.hostUpdate.tileStatus(),
-      if (!dense && r.phase != TilePhase.ready && progress == null) r.detail,
+      if (!dense && progress == null)
+        ?(r.phase == TilePhase.ready ? r.powerFailure?.headline : r.detail),
     ].join(' · ');
     final info = Column(
       mainAxisSize: MainAxisSize.min,
@@ -2326,13 +2360,15 @@ class _DesktopRowState extends State<DesktopRow> {
                   overflow: TextOverflow.ellipsis,
                   style: uiText(
                     size: 12,
-                    color: phase == TilePhase.attention ? p.warn : p.muted,
+                    color: phase == TilePhase.attention || failed
+                        ? p.warn
+                        : p.muted,
                   ),
                 ),
               ),
             ),
-            if (phase != TilePhase.ready &&
-                phase != TilePhase.off &&
+            if ((failed ||
+                    phase != TilePhase.ready && phase != TilePhase.off) &&
                 progress == null &&
                 a.details != null)
               IconButton(

@@ -12,7 +12,7 @@ import 'package:multitap_client/data/login_memory.dart';
 import 'package:multitap_client/ui/password_input_scope.dart';
 import 'package:multitap_client/ui/sign_in_screen.dart';
 
-import 'auth_flow_test.dart' show TestBroker, fixtureOrigin;
+import 'auth_flow_test.dart' show TestBroker, TestLoginMemory, fixtureOrigin;
 import 'client_diagnostics_test.dart' show DiagnosticClient;
 import 'helpers/pump_work.dart';
 
@@ -45,10 +45,14 @@ List<String> _runner(Object? Function() state) {
 int _asked(List<String> calls) =>
     calls.where((call) => call == 'inputMethodState').length;
 
-Widget _screen({String? error, ValueChanged<int>? onState}) => MaterialApp(
+Widget _screen({
+  String? error,
+  ValueChanged<int>? onState,
+  LoginMemory memory = const NoopLoginMemory(),
+}) => MaterialApp(
   home: SignInScreen(
     serverOrigin: fixtureOrigin,
-    loginMemory: const NoopLoginMemory(),
+    loginMemory: memory,
     onServerChanged: (_) async {},
     onLogin: (_, _) async => SignInResult.failed,
     error: error,
@@ -103,14 +107,15 @@ void main() {
     ) async {
       final calls = _runner(() => _healthy), seen = <int>[];
       await tester.pumpWidget(_screen(onState: seen.add));
-      await tester.pumpAndSettle();
       expect(_asked(calls), 0, reason: 'Nothing is asked before the focus.');
-
+      // No ID is saved, so typing starts in the field (KeyboardStart).
+      await tester.pumpAndSettle();
+      expect(_asked(calls), 1);
+      expect(seen, [_healthy]);
+      // A click, typing and repainting there are not focus gains.
       await tester.tap(find.byKey(const Key('sign-in-id')));
       await tester.pump();
       expect(_asked(calls), 1);
-      expect(seen, [_healthy]);
-      // Typing and repainting are not focus gains.
       await tester.enterText(find.byKey(const Key('sign-in-id')), '한글아이디');
       await tester.pump();
       await tester.tap(find.byKey(const Key('sign-in-id')));
@@ -134,6 +139,29 @@ void main() {
         'inputMethodState',
       ]);
       expect(seen, [_healthy, _healthy]);
+    }, variant: _windows);
+
+    // As it opens for who signed in here before, a sign-out by the server
+    // included: the IME is held away for the password, not for the ID.
+    testWidgets('a screen that opens in the password asks at the first click '
+        'into the ID, after password mode', (tester) async {
+      final calls = _runner(() => _healthy), seen = <int>[];
+      final memory = TestLoginMemory()
+        ..entries[fixtureOrigin.origin] = const RememberedLogin(
+          username: '한글아이디',
+        );
+      await tester.pumpWidget(_screen(onState: seen.add, memory: memory));
+      await tester.pumpAndSettle();
+      expect(calls.last, 'passwordMode:true');
+      expect(_asked(calls), 0);
+      await tester.tap(find.byKey(const Key('sign-in-id')));
+      await tester.pump();
+      expect(calls.sublist(calls.length - 3), [
+        'passwordMode:true',
+        'passwordMode:false',
+        'inputMethodState',
+      ]);
+      expect(seen, [_healthy]);
     }, variant: _windows);
 
     testWidgets('marks an observation made under an error line', (
@@ -409,11 +437,9 @@ void main() {
           InputMethodObservation(broken, earlier),
         ]);
         final broker = _Broker();
-        await start(tester, broker, memory);
-
         final before = DateTime.now().toUtc();
-        await tester.tap(find.byKey(const Key('sign-in-id')));
-        await tester.pump();
+        // The ID field has the focus as the screen opens.
+        await start(tester, broker, memory);
         // Saved when it is made: a restart before the sign-in keeps it.
         final waiting = await memory.loadInputMethodObservations();
         expect([for (final item in waiting) item.bits], [broken, _healthy]);

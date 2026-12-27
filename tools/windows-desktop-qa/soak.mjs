@@ -2,7 +2,8 @@
 // and new connections, in an order drawn from a seed. Every action must give pictures again in its time; a stream that
 // ends by itself, a picture that stands still and a process that keeps growing (samples.csv of run.ps1) are faults.
 // With names of actions ("again", "size,drag") only these are drawn: many more of a thing that goes wrong rarely.
-// "count", "soon", "twice", "two", "welcome" and "states" are drawn only when they are named.
+// "count", "soon", "twice", "two", "welcome" and "states" are drawn only when they are named. "first" beside the names ends
+// the run at its first failure: the Host keeps its last rows only, and these are then the ones of that failure.
 //   node soak.mjs <origin> <control> <out folder> <minutes> [seed] [names]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -101,7 +102,7 @@ const actions = {
     stream = await start(); return { fields: 'ms cleanup online canStream streaming control displayReady interactive reason monitors supported count stale busy', states: seen, firstPictureMs: stream.firstPictureMs };
   }],
 };
-const only = (process.argv[7] ?? '').split(',').filter(Boolean); for (const name of only) if (!actions[name]) throw Error(`no action ${name}`);
+const named = (process.argv[7] ?? '').split(',').filter(Boolean), only = named.filter(name => name !== 'first'), first = named.length > only.length; for (const name of only) if (!actions[name]) throw Error(`no action ${name}`);
 const draw = Object.entries(actions).flatMap(([name, [weight]]) => Array(only.includes(name) ? weight || 1 : only.length ? 0 : weight).fill(name));
 async function start() {
   const [w, h] = sizes[roll(sizes.length)].map(even);
@@ -128,7 +129,7 @@ let nextLine = now() + 600_000, nextInput = now() + 600_000;
 while (now() < end) {
   const name = draw[roll(draw.length)], at = now(), row = { at: new Date().toISOString(), name, ok: true };
   try { row.value = await actions[name][1](); } catch (error) { row.ok = false; row.error = String(error.message ?? error).slice(0, 1200); row.closed = stream.closed; row.messages = stream.messages.slice(-8); }
-  row.ms = Math.round(now() - at); note(row); if (last) break;
+  row.ms = Math.round(now() - at); note(row); if (last || first && !row.ok) break;
   if (!row.ok) { // Not tried again: the next action starts from a new connection.
     try { stream.ws?.terminate(); await sleep(2000); await until('the session to be gone', 60_000, async () => (await state()).sessions.length === 0, 500).catch(() => act('cut')); stream = await start(); }
     // Only what follows a new connection counts: three times without one ends the run.

@@ -23,8 +23,8 @@ export function kernelSocket(port, read = process.platform === 'linux' ? () => r
   } catch { }
   return null;
 }
-function newLeg() {
-  const id = randomBytes(ID_BYTES), ticket = randomBytes(TICKET_BYTES);
+function newLeg(id = randomBytes(ID_BYTES)) {
+  const ticket = randomBytes(TICKET_BYTES);
   // Copied out of Buffer's shared pool, so the message carries only these bytes.
   return { id, ticket, wire: { id: id.toString('latin1'), bind: Uint8Array.from(bindDatagram(ticket, id)), ack: Uint8Array.from(ackDatagram(ticket, id)) } };
 }
@@ -118,6 +118,16 @@ export class UdpRelay {
     if(tracks)return {port:this.port,expiresAt,tracks:pairs.map(row=>({...row.scope,client:secret(row.client),host:secret(row.host)}))};
     return {port:this.port,expiresAt,client:secret(pairs[0].client),host:secret(pairs[0].host)};
   }
+  // udp-rebind-v1: one more ticket for the client's leg of a session whose client came back, perhaps from another
+  // network (udp-relay-worker.mjs rebind). The leg, its keys and the Host's leg stay as they are. Null where there is
+  // no such leg; independent outputs are granted anew instead (relay.mjs retireUdpTracks).
+  rebind(sessionId) {
+    const id = this.pinned.get(sessionId)?.keys().next().value; // the client's leg is the first of the two
+    if (id === undefined || !this.allowed(sessionId)) return null;
+    const leg = newLeg(Buffer.from(id, 'latin1')), expiresAt = Date.now() + this.ticketMs;
+    this.worker.postMessage({ type: 'rebind', session: sessionId, ...leg.wire, expiresAt });
+    return { expiresAt, client: { id: leg.id, ticket: leg.ticket } };
+  }
   // restart-resume-v1 (session-carry.mjs): both legs of a session and the address each is bound to, client first; null
   // where one is not bound. A leg's id routes its datagrams, and only from that address: no proof is needed, or given.
   carried(sessionId) {
@@ -132,8 +142,8 @@ export class UdpRelay {
     return true;
   }
   revoke(sessionId) { this.direct.delete(sessionId); this.pinned.delete(sessionId); if (this.grants.delete(sessionId)) this.worker.postMessage({ type: 'revoke', session: sessionId }); }
-  bound({ session, id, address, port }) {
-    const legs = this.pinned.get(session); if (legs?.has(id)) legs.set(id, { address, port });
+  bound({ session, id, address, port, moved }) {
+    const legs = this.pinned.get(session); if (legs?.has(id)) { legs.set(id, { address, port }); if (moved) this.onMoved?.(session); }
     if (!udpPeerDirectAllowed(this)) return;
     const pair = this.direct.get(session)?.find(row=>row.client.id===id||row.host.id===id);
     if (!pair || !this.allowed(session)) return;

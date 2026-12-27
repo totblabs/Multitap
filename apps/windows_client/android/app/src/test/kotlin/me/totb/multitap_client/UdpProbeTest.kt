@@ -2,6 +2,7 @@ package me.totb.multitap_client
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.TreeMap
@@ -77,6 +78,19 @@ class UdpProbeTest {
         val ping = sent.last()
         pingBytes.copyInto(ping, 17, 17, 25)
         assertArrayEquals("PING differs from the relay's reference", pingBytes, ping)
+    }
+
+    @Test fun rebindSchedule() {
+        val rebind = UdpRebind(bindBytes, ackBytes, 1000)
+        assertTrue("At once", rebind.due(1000))
+        assertFalse(rebind.due(1000 + UdpProbe.BIND_INTERVAL_US - 1))
+        assertTrue(rebind.due(1000 + UdpProbe.BIND_INTERVAL_US))
+        rebind.found()
+        assertTrue("A place that was found is asked with the next pass", rebind.due(1000 + UdpProbe.BIND_INTERVAL_US + 1))
+        assertFalse(rebind.unresolved(1000 + UdpRebind.LOOKUP_US - 1)); assertTrue(rebind.unresolved(1000 + UdpRebind.LOOKUP_US))
+        assertFalse(rebind.over(1000 + UdpRebind.BUDGET_US - 1)); assertTrue(rebind.over(1000 + UdpRebind.BUDGET_US))
+        assertTrue(rebind.answers(ackBytes, ackBytes.size))
+        assertFalse(rebind.answers(ackBytes, ackBytes.size - 1)); assertFalse(rebind.answers(bindBytes, bindBytes.size))
     }
 
     @Test fun bindSchedule() {

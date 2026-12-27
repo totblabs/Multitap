@@ -2,6 +2,7 @@
 // fixtures, so this is neither physical-key nor real-VM latency acceptance.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show ViewFocusDirection, ViewFocusEvent, ViewFocusState;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -18,13 +19,28 @@ import 'display_remote_test.dart' show machine;
 import 'remote_session_test.dart' show SessionSocket, SessionMedia, packet;
 import 'viewport_session_test.dart' show startInfo;
 
-class _PointerMedia extends SessionMedia {
+class _PointerMedia extends SessionMedia implements ReturningCaptureMedia {
   Completer<bool>? repeatedClaim;
   final claimReplies = <bool>[];
   Completer<void>? releaseReply;
   bool deferReleaseEvents = false;
   bool nativeHeld = false;
   int nativeGeneration = 0;
+  int again = 0, used = 0;
+  @override
+  Future<bool> captureAgain() {
+    again++;
+    return capture(true);
+  }
+  @override
+  Future<void> captureUsed() async => used++;
+  // Windows' word that the window is no longer in front ends the capture.
+  void leave() {
+    nativeHeld = false;
+    nativeGeneration++;
+    events.add({'type': 'input.reset'});
+    events.add({'type': 'capture.released', 'left': true});
+  }
   @override
   Future<bool> capture(bool enabled) {
     final generation = ++nativeGeneration;
@@ -460,13 +476,171 @@ void main() {
           tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
           await tester.pump();
           await tester.pump(const Duration(seconds: 1));
-          expect(fixture.media.captures.where((enabled) => enabled), hasLength(1));
+          expect(fixture.media.captures.where((enabled) => enabled), hasLength(2), reason: 'in front again, and nobody gave the keyboard back');
+          expect(fixture.session.captured, isTrue);
         }
       } finally {
         await fixture.close(tester);
       }
     });
   }
+
+  // come-back-keys-v1.
+  int claims(PointerFixture fixture) => fixture.media.captures.where((enabled) => enabled).length;
+  void lifecycle(WidgetTester tester, List<AppLifecycleState> states) => states.forEach(tester.binding.handleAppLifecycleStateChanged);
+  void viewFocus(WidgetTester tester, ViewFocusState state) => tester.binding.handleViewFocusChanged(
+    ViewFocusEvent(viewId: tester.view.viewId, state: state, direction: ViewFocusDirection.undefined));
+  for (final way in ['as Windows tells it', 'told by the app state first', 'minimized']) {
+    testWidgets('A window in front again has the keyboard it was left with: $way', (tester) async {
+      final fixture = PointerFixture();
+      try {
+        await fixture.mount(tester, claim: false, childWindow: true);
+        await tester.pump();
+        expect(fixture.session.captured, isTrue);
+        final before = claims(fixture);
+        // The end of the capture, the focus of the view, and in a later turn the app's state.
+        Future<void> leave() async {
+          fixture.media.leave();
+          await tester.pump(Duration.zero);
+          expect(fixture.session.captured, isFalse);
+          viewFocus(tester, ViewFocusState.unfocused);
+          await tester.pump(Duration.zero);
+        }
+        if (way == 'as Windows tells it') await leave();
+        lifecycle(tester, [AppLifecycleState.inactive, if (way == 'minimized') AppLifecycleState.hidden]);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 5));
+        expect(fixture.session.captured, isFalse);
+        expect(claims(fixture), before, reason: 'nothing is taken from the program in front');
+        if (way == 'as Windows tells it') {
+          viewFocus(tester, ViewFocusState.focused);
+          await tester.pump(Duration.zero);
+        }
+        lifecycle(tester, [if (way == 'minimized') AppLifecycleState.inactive, AppLifecycleState.resumed]);
+        await tester.pump();
+        // Restored, the state goes through inactive: that release settles first.
+        await tester.pump(Duration.zero);
+        await tester.pump();
+        expect(fixture.session.captured, isTrue);
+        expect([claims(fixture), fixture.media.again, fixture.media.used], [before + 1, 1, 0]);
+        fixture.socket.sent.clear();
+        fixture.media.events.add({'type': 'input', 'event': 'key', 'vk': 0x41, 'scan': 30, 'down': true, 'extended': false});
+        await tester.pump();
+        expect(fixture.inputs.map((event) => event['vk']), [0x41]);
+        // The first click tells Windows that the desktop is in use; it needs no claim of its own.
+        for (var click = 0; click < 2; click++) {
+          await fixture.mouse.down(fixture.point(tester, .4, .6));
+          await tester.pump();
+          await fixture.mouse.up();
+          await tester.pump();
+        }
+        expect(fixture.inputs.where((event) => event['event'] == 'button').map((event) => event['down']), [true, false, true, false]);
+        expect([claims(fixture), fixture.media.again, fixture.media.used], [before + 1, 1, 1]);
+        // And again, each time.
+        if (way == 'as Windows tells it') await leave();
+        lifecycle(tester, [AppLifecycleState.inactive]);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        if (way == 'as Windows tells it') viewFocus(tester, ViewFocusState.focused);
+        lifecycle(tester, [AppLifecycleState.resumed]);
+        await tester.pump();
+        await tester.pump();
+        expect(fixture.session.captured, isTrue);
+        expect(fixture.media.again, 2);
+      } finally {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await fixture.close(tester);
+      }
+    });
+  }
+
+  for (final how in ['the release key', 'a dialog']) {
+    testWidgets('A keyboard the user took back with $how stays with this PC when the window comes back', (tester) async {
+      final fixture = PointerFixture();
+      try {
+        await fixture.mount(tester, claim: false, childWindow: true);
+        await tester.pump();
+        expect(fixture.session.captured, isTrue);
+        final context = tester.element(find.byType(RemoteView));
+        if (how == 'the release key') {
+          fixture.media.events.add({'type': 'capture.released'});
+        } else {
+          FocusManager.instance.primaryFocus?.unfocus();
+          unawaited(showDialog<void>(context: context, builder: (_) => const AlertDialog(title: Text('Local settings'))));
+        }
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(fixture.session.captured, isFalse);
+        final before = claims(fixture);
+        lifecycle(tester, [AppLifecycleState.inactive]);
+        await tester.pump();
+        lifecycle(tester, [AppLifecycleState.resumed]);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(claims(fixture), before);
+        if (how == 'a dialog') Navigator.of(context).pop();
+        await tester.pumpAndSettle();
+        expect(claims(fixture), before);
+        await fixture.mouse.down(fixture.point(tester, .4, .6));
+        await tester.pump();
+        await fixture.mouse.up();
+        await tester.pump();
+        expect(fixture.session.captured, isTrue);
+        expect([claims(fixture), fixture.media.again], [before + 1, 0]);
+      } finally {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await fixture.close(tester);
+      }
+    });
+  }
+
+  testWidgets('The window comes back a moment before Windows allows its keyboard', (tester) async {
+    final fixture = PointerFixture();
+    try {
+      await fixture.mount(tester, claim: false, childWindow: true);
+      await tester.pump();
+      lifecycle(tester, [AppLifecycleState.inactive]);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      fixture.media.claimReplies.addAll([false, true]);
+      lifecycle(tester, [AppLifecycleState.resumed]);
+      await tester.pump();
+      await tester.pump();
+      expect(fixture.session.captured, isFalse);
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pump();
+      expect(fixture.session.captured, isTrue);
+      expect(fixture.media.again, 2);
+    } finally {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await fixture.close(tester);
+    }
+  });
+
+  testWidgets('A click into the picture that brings its window back takes the keyboard as any click does', (tester) async {
+    final fixture = PointerFixture();
+    try {
+      await fixture.mount(tester, claim: false, childWindow: true);
+      await tester.pump();
+      lifecycle(tester, [AppLifecycleState.inactive]);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      final before = claims(fixture);
+      fixture.socket.sent.clear();
+      lifecycle(tester, [AppLifecycleState.resumed]);
+      await fixture.mouse.down(fixture.point(tester, .4, .6));
+      await tester.pump();
+      await fixture.mouse.up();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(fixture.session.captured, isTrue);
+      expect([claims(fixture), fixture.media.again], [before + 1, 0]);
+      expect(fixture.inputs.where((event) => event['event'] == 'button').map((event) => event['down']), [true, false]);
+    } finally {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await fixture.close(tester);
+    }
+  });
 
   // desktop-switch-v1: Ctrl+Alt+Shift+Tab, or another window's bar, led here.
   Future<void> switchedTo(WidgetTester tester) => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
@@ -478,6 +652,9 @@ void main() {
         await fixture.mount(tester, claim: false, childWindow: true);
         await tester.pump();
         expect(fixture.session.captured, isTrue);
+        // The user took the keyboard back before the window was left.
+        fixture.media.events.add({'type': 'capture.released'});
+        await tester.pump();
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
         await tester.pump();
         await tester.pump(const Duration(seconds: 1));
@@ -491,13 +668,14 @@ void main() {
         } else {
           tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
           await tester.pump();
-          expect(fixture.session.captured, isFalse, reason: 'coming back with the mouse still needs a click');
+          expect(fixture.session.captured, isFalse, reason: 'it was outside as the window was left');
           await switchedTo(tester);
         }
         await tester.pump();
         await tester.pump();
         expect(fixture.session.captured, isTrue);
         expect(fixture.media.captures.where((enabled) => enabled), hasLength(claims + 1));
+        expect(fixture.media.again, 0, reason: 'asked for by name: every key is the desktop\'s');
         // Told again while it has the keyboard: nothing to do.
         await switchedTo(tester);
         await tester.pump();

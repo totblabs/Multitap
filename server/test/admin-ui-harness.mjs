@@ -70,6 +70,13 @@ export async function loadAdmin(t, suffix, user, inventory, { origin = 'https://
       if (kind === 'summary') return ok({ ...zone, from, to, days: [from], truncated: false, recordingSince: null, retentionDays: 730, totals: { logins: 0, connections: 0, connectedMs: 0, firstAt: null, lastAt: null, daily: [0], dailyConnections: [0], activeMs: null }, users: [], desktops: [] });
       return ok({ ...zone, from, to, page: 1, pageSize: 200, more: false, counts: { logins: 0, connections: 0 }, accounts: [], events: [] });
     }
+    // 기록 › 관리 작업 (server/src/audit-log.mjs auditPage): the fixture's own records in the asked range, 200 a page.
+    const audit = /^\/audit\/(\d+)\/(\d+)(\/routine)?(?:\/page\/(\d+))?$/.exec(path);
+    if (audit) {
+      const [from, to, page] = [Number(audit[1]), Number(audit[2]), Number(audit[4] ?? 1)], { routineAudit } = await import('../admin/js/timeline.js');
+      const rows = (monitor.audit ?? inventory.audit ?? []).filter(row => row.created_at >= from && row.created_at < to && (audit[3] || !routineAudit(row))).sort((a, b) => b.created_at - a.created_at || b.id - a.id);
+      return ok({ page, pageSize: 200, more: rows.length > page * 200, audit: rows.slice((page - 1) * 200, page * 200) });
+    }
     // 공지 (server/src/notices.mjs): `monitor.notices` is the answer of GET /notices; otherwise nobody is signed in and nothing was sent.
     if (path === '/notices' && (!options.method || options.method === 'GET')) return ok(monitor.notices ?? { protocol: 'notice-v1', limits: { title: 60, body: 500, bodyLines: 12, generalHours: 24, maintenanceDays: 30, sendsPerMinute: 10, retentionDays: 180 }, audience: { people: 0, apps: 0, logins: [], connections: [] }, notices: [] });
     // 일괄 Host 업데이트, the server contract (admin-http.mjs): one row for EVERY registered desktop, started only where the Host can take the update.

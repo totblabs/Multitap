@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
+import 'package:multitap_client/data/session_bar_memory.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
 import 'package:multitap_client/ui/remote_view.dart';
@@ -103,7 +104,104 @@ Future<void> openBar(WidgetTester tester) async {
   expect(find.byKey(_bar), findsOneWidget);
 }
 
+/// What is kept of the bar, read when the test says so.
+class _Kept implements SessionBarMemory {
+  _Kept(this.left);
+  final SessionBarPreference left;
+  final read = Completer<void>();
+  final saved = <(bool?, double?)>[];
+  @override
+  Future<SessionBarPreference> load() async {
+    await read.future;
+    return left;
+  }
+
+  @override
+  Future<void> save({bool? pinned, double? place}) async {
+    saved.add((pinned, place));
+    throw const FormatException('A disk that takes nothing.');
+  }
+}
+
 void main() {
+  group('the bar as the last connection left it', () {
+    var interactions = 0;
+    Widget bar(SessionBarMemory? memory, {double? width}) => MaterialApp(
+      home: Scaffold(
+        body: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: width,
+            child: Focus(
+              autofocus: true,
+              debugLabel: 'picture',
+              child: SessionToolbar(
+                key: const Key('bar'),
+                title: 'TESTER',
+                connected: true,
+                memory: memory,
+                onInteract: () => interactions++,
+                onDisconnect: () {},
+                actions: [_menu('화면')],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    setUp(() => interactions = 0);
+
+    testWidgets('kept open it is open, and the picture keeps the input', (
+      tester,
+    ) async {
+      final kept = _Kept(const SessionBarPreference(pinned: true, place: 90));
+      await tester.pumpWidget(bar(kept));
+      await tester.pump();
+      expect(_state(tester).isOpen, isFalse);
+      kept.read.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(_state(tester).isOpen, isTrue);
+      expect(_state(tester).pinned, isTrue);
+      expect(tester.getCenter(find.byKey(_bar)).dx, 490);
+      expect(interactions, 0);
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'picture');
+      expect(kept.saved, isEmpty);
+    });
+
+    testWidgets('what was done before it was read stays', (tester) async {
+      final kept = _Kept(const SessionBarPreference(pinned: true, place: 90));
+      await tester.pumpWidget(bar(kept));
+      await tester.drag(find.byKey(_handle), const Offset(-200, 0));
+      await tester.pump();
+      final place = tester.getCenter(find.byKey(_handle)).dx;
+      expect(place, lessThan(250));
+      kept.read.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(tester.getCenter(find.byKey(_handle)).dx, place);
+      expect(kept.saved, [(null, place - 400)]);
+    });
+
+    testWidgets('a click saves nothing, a smaller window neither', (
+      tester,
+    ) async {
+      final kept = _Kept(const SessionBarPreference(place: 300))
+        ..read.complete();
+      await tester.pumpWidget(bar(kept));
+      await tester.pump();
+      expect(tester.getCenter(find.byKey(_handle)).dx, 700);
+      await openBar(tester);
+      await tester.tap(find.byKey(_fold));
+      await tester.pump();
+      // At the edge of the narrow window: that is not where it was put.
+      await tester.pumpWidget(bar(kept, width: 400));
+      await tester.pump();
+      expect(tester.getRect(find.byKey(_tab)).right, 400);
+      expect(kept.saved, isEmpty);
+    });
+  });
+
   testWidgets(
     'commands follow the shared order, then the window buttons, then disconnect',
     (tester) async {
@@ -1737,6 +1835,58 @@ void main() {
     expect(other.hasFocus, isTrue);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  // A window that asks for the focus is brought back to the front, over the
+  // one its user has just gone to.
+  for (final (name, kept, state) in [
+    ('A bar kept open', true, AppLifecycleState.resumed),
+    ('An open bar whose window was left', false, AppLifecycleState.inactive),
+  ]) {
+    testWidgets('$name asks for no keys when the input comes back', (
+      tester,
+    ) async {
+      final memory = _Kept(SessionBarPreference(pinned: kept))..read.complete();
+      var captured = !kept;
+      late StateSetter update;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                update = setState;
+                return SessionToolbar(
+                  title: 'TESTER',
+                  memory: memory,
+                  inputCaptured: captured,
+                  onInteract: () {},
+                  actions: const [],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      if (!kept) {
+        await tester.tap(find.byKey(_handle), kind: PointerDeviceKind.mouse);
+      }
+      await tester.pump();
+      expect(find.byKey(_bar), findsOneWidget);
+      update(() => captured = true);
+      await tester.pump();
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus, isA<FocusScopeNode>());
+      tester.binding.handleAppLifecycleStateChanged(state);
+      update(() => captured = false);
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(_bar), findsOneWidget);
+      expect(FocusManager.instance.primaryFocus, isA<FocusScopeNode>());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets(
     'Keyboard focus and a native popup keep the bar open; Escape folds it',

@@ -61,6 +61,14 @@ test('Proxmox adapter uses actual verified HTTPS and the API token header agains
   assert.equal(requests.filter(req => req.method === 'POST').length, 3);
 });
 
+test('A Proxmox task that ended with warnings is done, as Proxmox itself lists it', async () => {
+  const adapter = new Proxmox(); let exitstatus;
+  adapter.call = async () => ({ status: 'stopped', exitstatus });
+  const read = async text => { exitstatus = text; return (await adapter.task({}, 'pve-a', 'UPID:pve-a:1:2:3:qmstart:710:test@pve:')).exitStatus; };
+  for (const done of ['OK', 'WARNINGS: 1', 'WARNINGS: 12']) assert.equal(await read(done), 'OK', done);
+  for (const failed of ['start failed: QEMU exited with code 1', 'WARNINGS: 1 and an error', 'unexpected status']) assert.equal(await read(failed), failed);
+});
+
 test('Stop adapter constructs only the documented exact endpoint and optional overrule form', async () => {
   const adapter=new Proxmox(),calls=[];
   const expectedUuid='12345678-1234-1234-1234-123456789abc',scope={node:'pve-fixture',expectedUuid};

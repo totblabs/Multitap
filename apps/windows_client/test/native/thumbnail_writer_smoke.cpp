@@ -2,6 +2,7 @@
 // replacement (links refused) under a temporary folder. Synthetic frames: this measures thumbnail cost and
 // file behaviour, not VM capture, decode or relay behaviour.
 #include "thumbnail_writer.h"
+#include "own_folder.h"
 #include <winioctl.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -128,6 +129,7 @@ int main() {
   int code = 0;
   try {
     std::filesystem::create_directories(root);
+    require(OwnFolder(root), "The folder's owner");
     ComPtr<IWICImagingFactory> factory;
     require(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))),
             "WIC unavailable");

@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/data/broker_probe.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/session_failure.dart';
 import 'package:multitap_client/models/stream_options.dart';
@@ -149,6 +150,51 @@ void main() {
       expect(SessionFailure.transientTransportEnd(code), isFalse, reason: code);
     }
   });
+
+  // The first dial has no socket to lose yet, but its way is cut like one:
+  // by a proxy that reloads, or by a phone between two networks. What the
+  // server itself says stays an end: its certificate, no upgrade.
+  for (final (Object failure, cut) in [
+    (const SocketException('PRIVATE_TEXT'), true),
+    (const HandshakeException('Connection terminated during handshake'), true),
+    (const HttpException('Connection reset by peer'), true),
+    (const BrokerProbeException('connection_refused'), true),
+    (
+      const HandshakeException(
+        'Handshake error in client',
+        OSError('CERTIFICATE_VERIFY_FAILED: certificate has expired'),
+      ),
+      false,
+    ),
+    (const WebSocketException('PRIVATE_TEXT', 403), false),
+    (const BrokerProbeException('wrong_server'), false),
+  ]) {
+    testWidgets(
+      'A first dial that ends with $failure ${cut ? 'is cut by the network' : 'stays an end'}',
+      (t) async {
+        final media = RecoveryMedia();
+        final current = RemoteSession(
+          connection: BrokerConnection(
+            sessionId: 'qa-session',
+            webSocketUrl: Uri.parse('wss://fixture.invalid/sessions/qa'),
+            options: const StreamOptions(),
+          ),
+          token: 'fixture-only',
+          media: media,
+          dialer: (_, _) async => throw failure,
+        );
+        unawaited(current.start());
+        await t.pump();
+        await t.pump();
+        expect(current.closed, isTrue);
+        expect(current.canAutomaticallyReconnect, cut);
+        expect(current.diagnosticCode == 'network_error', cut);
+        expect(current.endedByHostLoss, isFalse);
+        expect(current.error, isNot(contains('PRIVATE_TEXT')));
+        await media.events.close();
+      },
+    );
+  }
 
   for (final code in [1002, 1003, 1007, 1008, 1010]) {
     testWidgets(
@@ -515,7 +561,7 @@ void main() {
       addTearDown(t.view.reset);
       await mockWindow(t);
       final fixtures = <ViewFixture>[], steps = <String>[];
-      var releaseFailures = 0, reconnects = 0;
+      var releaseFailures = 0, checkFailures = 0, reconnects = 0;
       ViewFixture create() {
         final socket = SessionSocket(), media = ResizeMedia();
         final id = 'unreleased-${fixtures.length}';
@@ -551,7 +597,14 @@ void main() {
             machine: machine(1),
             load: () async => first.session,
             onRefreshDesktop: () async => machine(1),
-            onCheckTakeover: () async => steps.add('takeover check'),
+            onCheckTakeover: () async {
+              if (checkFailures > 0) {
+                checkFailures--;
+                steps.add('takeover check failed');
+                throw const BrokerException('network_error', 0, 'dns');
+              }
+              steps.add('takeover check');
+            },
             onReconnect: (_) async {
               if (++reconnects == 1) {
                 steps.add('reconnect failed');
@@ -595,6 +648,34 @@ void main() {
           'takeover check',
           'reconnect',
         ], reason: 'Released before the takeover check asks.');
+        await t.pump();
+        await fixtures.last.initialFrame(t);
+        steps.clear();
+        // Lost again within the minute: 재연결 asks. The network is back
+        // only after some questions: the release goes ahead of each of
+        // them, and the one that gets an answer finds the lost session gone
+        // instead of "connected somewhere else".
+        final second = fixtures.last;
+        releaseFailures = 4;
+        checkFailures = 2;
+        second.socket.incoming.addError(const SocketException('PRIVATE_TEXT'));
+        for (var pass = 0; pass < 20 && retry.evaluate().isEmpty; pass++) {
+          await t.pump(const Duration(milliseconds: 100));
+        }
+        await t.tap(retry);
+        for (var pass = 0; pass < 60 && reconnects == 2; pass++) {
+          await t.pump(const Duration(milliseconds: 100));
+        }
+        expect(steps, [
+          'release failed unreleased-1',
+          'release failed unreleased-1',
+          'takeover check failed',
+          'release failed unreleased-1',
+          'takeover check failed',
+          'release failed unreleased-1',
+          'takeover check',
+          'reconnect',
+        ]);
         await t.pump();
         await fixtures.last.initialFrame(t);
         steps.clear();

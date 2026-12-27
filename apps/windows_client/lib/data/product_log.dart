@@ -158,6 +158,8 @@ const logFields = <String>{
   // earlier-ends-v1 (earlier_ends.dart), an appStarted record about an earlier
   // run: how long ago (ms), its version (logVersion), the exception code, the
   // faulting module (kind, hash of its name, build stamp) and the offset in it.
+  // From the start of this run to its first screen (app_opening.dart).
+  'openMs',
   'endAgoMs',
   'endVersion',
   'endCode',

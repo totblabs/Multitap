@@ -70,6 +70,9 @@ internal class UdpProbe(
         if (relay == chosen()) pong(data, size, nowUs)
     }
 
+    /** The relay answers from another of the grant's endpoints now (UdpRebind). */
+    fun moved(relay: Int) { if (bound()) report.relay = relay }
+
     /** The socket is gone: what was measured stays. */
     fun socketLost() {
         if (stage == Stage.OVER) return
@@ -179,5 +182,35 @@ internal class UdpProbe(
         const val BURST_INTERVAL_US = 200000L
         const val PONG_WINDOW_US = 1000000L
         const val KEEPALIVE_INTERVAL_US = 20000000L
+    }
+}
+
+/**
+ * udp-rebind-v1 (windows/runner/udp_probe_core.h, Rebind): the connection came
+ * back, perhaps over another network, and the relay must learn where this leg's
+ * datagrams come from now. A proof with the resume's own ticket goes out every
+ * 200 ms until the relay answers it. The keys, the sequences and the Host's leg
+ * stay as they are; without an answer the session goes on over WSS.
+ */
+internal class UdpRebind(val bind: ByteArray, private val ack: ByteArray, private val nowUs: Long) {
+    private var timerAt = nowUs
+
+    /** A place to ask was found: it is asked with the next pass. */
+    fun found() { timerAt = nowUs }
+    fun due(now: Long): Boolean { if (now < timerAt) return false; timerAt = now + UdpProbe.BIND_INTERVAL_US; return true }
+    /** The name gave no answer for this long: the address used so far is asked too. */
+    fun unresolved(now: Long) = now - nowUs >= LOOKUP_US
+    fun over(now: Long) = now - nowUs >= BUDGET_US
+    fun nextUs() = timerAt
+    fun answers(data: ByteArray, size: Int): Boolean {
+        if (size != ack.size) return false
+        var difference = 0
+        for (n in ack.indices) difference = difference or (data[n].toInt() xor ack[n].toInt())
+        return difference == 0
+    }
+
+    companion object {
+        const val LOOKUP_US = 500000L
+        const val BUDGET_US = 10000000L
     }
 }

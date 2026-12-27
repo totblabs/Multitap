@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/launcher_memory.dart';
+import 'package:multitap_client/data/session_guide_memory.dart';
 import 'package:multitap_client/models/session_display_mode.dart';
 
 void main() {
@@ -300,6 +301,55 @@ void main() {
       expect(many.modes, hasLength(LauncherPreferences.mostModes));
       expect(many.modeFor('pve-1000'), SessionDisplayMode.fullscreen);
       expect(many.modeFor('pve-1399'), SessionDisplayMode.windowed);
+    });
+
+    test('The session bar is kept for each account and server, apart from what the launcher writes', () async {
+      String key(String server, String account) =>
+          sessionGuideAccountKey(Uri.parse(server), account)!;
+      final one = key('https://one.example', 'a');
+      // Every session window reads and writes on its own.
+      FileLauncherMemory window() => FileLauncherMemory(file);
+      final fresh = await window().sessionBar(one)!.load();
+      expect((fresh.pinned, fresh.place), (false, 0));
+      await window().sessionBar(one)!.save(pinned: true);
+      await window().sessionBar(one)!.save(place: -120.5);
+      await window().save('https://one.example', const LauncherPreferences());
+      final left = await window().sessionBar(one)!.load();
+      expect((left.pinned, left.place), (true, -120.5));
+      for (final other in [
+        key('https://one.example', 'b'),
+        key('https://two.example', 'a'),
+      ]) {
+        final bar = await window().sessionBar(other)!.load();
+        expect((bar.pinned, bar.place), (false, 0));
+      }
+      // Without an account key, or with what is none, nothing is kept.
+      for (final none in [null, '', '../launcher', 'tester']) {
+        expect(window().sessionBar(none), isNull);
+      }
+      expect(await file.readAsString(), isNot(contains(one)));
+    });
+
+    test('A damaged session bar file reads as folded in the middle', () async {
+      final account = sessionGuideAccountKey(
+        Uri.parse('https://one.example'),
+        'a',
+      )!;
+      final bar = FileLauncherMemory(file).sessionBar(account)!;
+      await bar.save(pinned: true, place: 40);
+      final saved = File('${directory.path}/session-bars/$account.json');
+      for (final raw in [
+        '',
+        '[]',
+        '{"pinned": "true", "place": "40"}',
+        '{"pinned": 1, "place": 1e999}',
+      ]) {
+        await saved.writeAsString(raw);
+        final read = await bar.load();
+        expect((read.pinned, read.place), (false, 0), reason: raw);
+      }
+      await bar.save(place: 12);
+      expect((await bar.load()).place, 12);
     });
 
     test('Older or invalid values retain the default card view and visible previews', () async {

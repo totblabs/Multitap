@@ -11,6 +11,7 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/android/android_print.dart';
 import 'package:multitap_client/data/broker_api.dart';
@@ -18,6 +19,7 @@ import 'package:multitap_client/data/native_print.dart';
 import 'package:multitap_client/data/print_session.dart';
 import 'package:multitap_client/models/stream_options.dart';
 import 'package:multitap_client/ui/app_theme.dart';
+import 'package:multitap_client/ui/keyboard_start.dart';
 import 'package:multitap_client/ui/print_dialog.dart';
 import 'package:multitap_client/ui/print_progress_notice.dart';
 
@@ -1113,8 +1115,11 @@ void main() {
       LocalPrintResult saveResult = const LocalPrintResult(true),
       Map<String, String> statuses = const {},
       int waiting = 0,
+      Completer<void>? listing,
+      bool paused = true,
     }) async {
       final bridge = FakeLocalPrint(printers, printResult, saveResult)
+        ..listing = listing
         ..statuses.addAll(statuses);
       final memory = FakeMemory(remembered);
       late Future<PrintOutcome> outcome;
@@ -1144,9 +1149,169 @@ void main() {
         ),
       );
       await tester.tap(find.text('open'));
-      await tester.pumpAndSettle();
+      // The bar of printers still being listed never comes to rest.
+      await (listing == null
+          ? tester.pumpAndSettle()
+          : tester.pump(const Duration(milliseconds: 300)));
+      if (paused) await tester.pump(KeyboardStart.pause);
       return (outcome, bridge);
     }
+
+    // The dialog comes up by itself, a moment after printing on the desktop:
+    // nobody has clicked in it yet.
+    final windows = TargetPlatformVariant.only(TargetPlatform.windows);
+    // An outcome is awaited only once the dialog is gone: with it still open
+    // the wait would never end.
+    void closed() =>
+        expect(find.byKey(const Key('print-dialog')), findsNothing);
+    testWidgets('Enter prints without a click before it', (tester) async {
+      final (outcome, bridge) = await show(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      closed();
+      expect(await outcome, PrintOutcome.printed);
+      expect(bridge.printed.single.$1, 'Laser');
+    }, variant: windows);
+
+    // Someone prints and goes on writing: the words after it are the
+    // document's, not an answer to a window that has just come up.
+    testWidgets('typing on as the dialog comes up presses nothing in it', (
+      tester,
+    ) async {
+      final (outcome, bridge) = await show(tester, paused: false);
+      for (final key in [
+        LogicalKeyboardKey.keyA,
+        LogicalKeyboardKey.space,
+        LogicalKeyboardKey.enter,
+        LogicalKeyboardKey.escape,
+        LogicalKeyboardKey.enter,
+      ]) {
+        await tester.sendKeyEvent(key);
+        await tester.pump(const Duration(milliseconds: 400));
+      }
+      expect(find.byKey(const Key('print-dialog')), findsOneWidget);
+      expect(bridge.printed, isEmpty);
+      await tester.pump(KeyboardStart.pause);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      closed();
+      expect(await outcome, PrintOutcome.printed);
+      expect(bridge.printed, hasLength(1));
+    }, variant: windows);
+
+    testWidgets('Esc cancels without a click before it, also while the '
+        'printers are listed', (tester) async {
+      for (final listing in [null, Completer<void>()]) {
+        final (outcome, bridge) = await show(tester, listing: listing);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        closed();
+        expect(await outcome, PrintOutcome.cancelled);
+        expect(bridge.printed, isEmpty);
+        listing?.complete();
+      }
+    }, variant: windows);
+
+    testWidgets('Enter saves where no printer is installed', (tester) async {
+      final (outcome, bridge) = await show(tester, printers: const []);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      closed();
+      expect(await outcome, PrintOutcome.saved);
+      expect(bridge.saved, hasLength(1));
+    }, variant: windows);
+
+    testWidgets('after a print that failed Enter tries again', (tester) async {
+      final (outcome, bridge) = await show(
+        tester,
+        printResult: const LocalPrintResult(false, code: 'print_failed'),
+      );
+      bridge.hold = Completer<void>();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      // Under way: neither key does anything.
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(bridge.printed, hasLength(1));
+      expect(find.byKey(const Key('print-dialog')), findsOneWidget);
+      bridge.hold!.complete();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('print-error')), findsOneWidget);
+      bridge.printResult = const LocalPrintResult(true, pages: 2);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      closed();
+      expect(await outcome, PrintOutcome.printed);
+      expect(bridge.printed, hasLength(2));
+    }, variant: windows);
+
+    testWidgets('a button the user went to keeps the keyboard', (tester) async {
+      final listing = Completer<void>();
+      final (outcome, bridge) = await show(tester, listing: listing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      final chosen = FocusManager.instance.primaryFocus;
+      listing.complete();
+      await tester.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus, same(chosen));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      closed();
+      // PDF로 저장: the first of the stacked buttons that is on by then.
+      expect(await outcome, PrintOutcome.saved);
+      expect(bridge.printed, isEmpty);
+    }, variant: windows);
+
+    testWidgets('after a closed save window Enter does not print', (
+      tester,
+    ) async {
+      final (outcome, bridge) = await show(
+        tester,
+        saveResult: const LocalPrintResult(false, code: 'print_cancelled'),
+      );
+      bridge.hold = Completer<void>();
+      await tester.tap(find.byKey(const Key('print-save')));
+      await tester.pump();
+      bridge.hold!.complete();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('print-dialog')), findsOneWidget);
+      bridge.saveResult = const LocalPrintResult(true);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      closed();
+      expect(await outcome, PrintOutcome.saved);
+      expect(bridge.printed, isEmpty);
+    }, variant: windows);
+
+    // A focus in a window behind another one would bring that window up over
+    // what the user is typing in.
+    testWidgets('behind another window the keyboard waits', (tester) async {
+      final binding = tester.binding;
+      addTearDown(
+        () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+      );
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      final (outcome, _) = await show(tester);
+      final dialog = tester.element(find.byKey(const Key('print-dialog')));
+      bool inDialog() {
+        final focused = FocusManager.instance.primaryFocus?.context;
+        var found = false;
+        focused?.visitAncestorElements((e) => !(found = identical(e, dialog)));
+        return found;
+      }
+
+      expect(inDialog(), isFalse);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(KeyboardStart.pause);
+      await tester.pumpAndSettle();
+      expect(inDialog(), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      closed();
+      expect(await outcome, PrintOutcome.printed);
+    }, variant: windows);
 
     testWidgets(
       'an offline or paused printer is named, never blocks printing, and the warning follows the choice',
@@ -1465,13 +1630,20 @@ class FakeLocalPrint implements LocalPrintBridge {
   @override
   Future<String> status(String printer) async => statuses[printer] ?? '';
 
-  /// When set, print() waits for it; progress() answers [shown].
+  /// When set, print() and save() wait for it; progress() answers [shown].
   Completer<void>? hold;
   LocalPrintProgress? shown;
   @override
   Future<LocalPrintProgress?> progress() async => shown;
+
+  /// When set, printers() waits for it.
+  Completer<void>? listing;
   @override
-  Future<List<LocalPrinter>> printers() async => list;
+  Future<List<LocalPrinter>> printers() async {
+    await listing?.future;
+    return list;
+  }
+
   @override
   Future<int?> pages(String path) async => 2;
   @override
@@ -1492,6 +1664,7 @@ class FakeLocalPrint implements LocalPrintBridge {
     required String suggestedName,
   }) async {
     saved.add(suggestedName);
+    await hold?.future;
     return saveResult;
   }
 }

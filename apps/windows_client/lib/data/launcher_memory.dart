@@ -4,6 +4,7 @@ import 'dart:io';
 import '../models/session_display_mode.dart';
 import 'input_method_state.dart';
 import 'user_data_path.dart';
+import 'session_bar_memory.dart';
 import 'session_guide_memory.dart';
 
 /// Local presentation only; never part of broker authentication or VM policy.
@@ -216,10 +217,16 @@ class SessionLauncherMemory
     implements
         LauncherMemory,
         SessionGuideStoreProvider,
+        SessionBarMemoryProvider,
         InputMethodObservationStore {
   SessionLauncherMemory();
   @override
   final SessionGuideStore sessionGuideStore = MemorySessionGuideStore();
+  final _bars = <String, SessionBarMemory>{};
+  @override
+  SessionBarMemory? sessionBar(String? accountKey) => accountKey == null
+      ? null
+      : _bars[accountKey] ??= ProcessSessionBarMemory();
   final _values = <String, LauncherPreferences>{};
   bool _trayNoticeShown = false;
   var _inputMethods = const <InputMethodObservation>[];
@@ -259,6 +266,7 @@ class FileLauncherMemory
     implements
         LauncherMemory,
         SessionGuideStoreProvider,
+        SessionBarMemoryProvider,
         InputMethodObservationStore {
   FileLauncherMemory(this.file, {File? sessionFile})
     : sessionFile = sessionFile ?? File('${file.parent.path}/session.json');
@@ -267,6 +275,13 @@ class FileLauncherMemory
   late final SessionGuideStore sessionGuideStore = FileSessionGuideStore(
     Directory('${file.parent.path}/session-guides'),
   );
+  @override
+  SessionBarMemory? sessionBar(String? accountKey) =>
+      isSessionGuideAccountKey(accountKey)
+      ? FileSessionBarMemory(
+          File('${file.parent.path}/session-bars/$accountKey.json'),
+        )
+      : null;
 
   factory FileLauncherMemory.windows() {
     final root = Platform.environment['LOCALAPPDATA'];

@@ -120,6 +120,17 @@ test('configured registered VM: stopped is only counted; running without a Host 
   assert.deepEqual(f.calls, [], 'opening the confirmation sends nothing');
 });
 
+test('a VM whose power Proxmox did not tell is neither reachable nor 접속 불가; while Proxmox itself fails, only that is said', t => {
+  const unknown = { ...vm, pve_power_status: 'unknown' };
+  const f = fixture(t, { desktops: [unknown, pc], configured: true });
+  assert.equal(f.tile('접속할 수 있는 데스크톱'), '1 / 2'); assert.equal(f.tile('접속 불가'), '0');
+  assert.deepEqual([...f.root.querySelectorAll('.todo-panel .todo-title')].map(node => node.textContent), ['확인이 필요한 데스크톱 1대']); assert.equal(todoCount(f.ctx), 1);
+  assert.equal(f.root.querySelector('[data-todo=check] a[href="#/desktop/registered-vm"]').textContent, '데스크톱 열기');
+  const failing = fixture(t, { desktops: [unknown, pc], configured: true, pveError: 'fixture Proxmox unavailable' });
+  assert.deepEqual([...failing.root.querySelectorAll('.todo-panel .todo-title')].map(node => node.textContent), ['Proxmox 연결 오류'], 'one cause, one line');
+  assert.deepEqual([...f.calls, ...failing.calls], []);
+});
+
 test('an unknown Host list leaves the counts unknown instead of counting every desktop', t => {
   const f = fixture(t, { desktops: [vm, pc], configured: true, hostsError: 'fixture hosts unavailable' });
   assert.equal(f.tile('접속할 수 있는 데스크톱'), '—');

@@ -20,7 +20,7 @@ import 'package:multitap_client/models/stream_options.dart';
 import 'audio_stats_test.dart' show AudioMedia;
 import 'power_api_test.dart' show ApiClient;
 import 'remote_session_test.dart'
-    show SessionMedia, SessionSocket, flush, info, packet;
+    show SessionSocket, flush, info, packet;
 import 'session_recovery_test.dart' show ManualClock, RecoveryMedia;
 
 const _origin = 'https://fixture.invalid';
