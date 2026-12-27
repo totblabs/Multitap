@@ -125,7 +125,7 @@ try {
     $before = State; Act refuse; Act cut; Start-Sleep 6; Act accept; $at = Get-Date; $p = Moving 'after 6 s without a server' 25 { $true } 25
     $s = State; if ($s.starts -ne $before.starts) { throw 'a new session instead of the same one' }; $p.backAfterMs = [int]((Get-Date) - $at).TotalMilliseconds; $p
   }
-  App-Step 'close' { $before = State; $script:left = [ProbeView]::Frame((Session-Window)); [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; Save-Screen 'close-question'; [Probe.Keys]::Press(13, 0); $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $before.stops }; $null = Wait-For 'the desktop list' 10 { Find-Words $apps '^Stream$' }; 'the desktop list is back' }
+  App-Step 'close' { $before = State; $script:left = [ProbeView]::Frame((Session-Window)); [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $null = Wait-For 'the question' 15 { Find-Words $apps '^Disconnect\?' }; Start-Sleep 1; Save-Screen 'close-question'; [Probe.Keys]::Press(13, 0); $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $before.stops }; $null = Wait-For 'the desktop list' 10 { Find-Words $apps '^Stream$' }; 'the desktop list is back' }
   # From 1.1.79 on the desktop's window opens where it was left, and the stream starts at that size.
   App-Step 'again' {
     $sizes = @((State).resizes).Count; $c = Connect; $c.left = $script:left; $c.place = [ProbeView]::Frame((Session-Window)); $c.sizes = @((State).resizes).Count - $sizes
@@ -171,6 +171,24 @@ try {
       [ordered]@{ pause = $pause; earlierStillThere = $there; signInMs = $seen }
     }
   }
+  # A desktop icon that its user deleted stays away after an update, one that the app makes by itself and one with the installer's window
+  # ("/MultitapManual"), and an icon under another name stays the only one. A setup file run by hand makes it again. Every update here is
+  # this same version once more. Apps before 1.1.106 make the icon each time.
+  if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.106') { App-Step 'iconGone' {
+    $icon = Test-Icons; $renamed = Join-Path (Split-Path $icon) 'My desktops.lnk'; $menu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Multitap.lnk'; $staged = Stage-Setup $Installer
+    $icons = { @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory') | ForEach-Object { Get-ChildItem $_ -Filter *.lnk } | Where-Object { (Link-Target $_.FullName) -eq $app } | ForEach-Object Name) -join ', ' }
+    $after = { param($what, $want) $null = Wait-For "$what`: the app opened by the setup" 20 { App-Ids }; $now = & $icons; if ($now -ne $want) { throw "$what`: on the desktop: `"$now`", not `"$want`"" }; if ((Link-Target $menu) -ne $app) { throw "$what`: the Start menu opens $(Link-Target $menu)" }; $now }
+    $update = { $setup = Start-Approved $staged '/MultitapUpdate'; if (-not $setup.WaitForExit(180000)) { Save-Screen 'icon-gone-update'; throw 'the update did not end within 3 minutes' }; if ($setup.ExitCode -ne 0) { throw "the update ended with exit $($setup.ExitCode)" } }
+    $v = [ordered]@{}
+    Remove-Item -LiteralPath $icon; & $update; $v.updated = & $after 'an update' ''
+    $null = Run-Setup $staged '/MultitapManual' 'icon-gone'; $v.updatedWithWindow = & $after 'an update with the window' ''
+    $null = Run-Setup $Installer; $v.byHand = & $after 'a setup run by hand' 'Multitap.lnk'
+    Rename-Item -LiteralPath $icon (Split-Path -Leaf $renamed); & $update; $v.renamed = & $after 'an update beside a renamed icon' 'My desktops.lnk'; Rename-Item -LiteralPath $renamed (Split-Path -Leaf $icon)
+    # The setups open the app for the owner of the Windows desktop. Signed in again, as the step before left it.
+    if ($ordinary) { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 2; Start-App }
+    $v.calmAfter = Wait-Calm; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In; $null = Wait-For 'the desktop list' 30 { Find-Words $apps '^Stream$' }
+    $v.log = @(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'desktop icon' } | ForEach-Object { $_ -replace '^\S+ ' }); $v
+  } }
   App-Step 'afterKill' { Connect }
   # From 1.1.87 on a desktop opens the way its window was left: in full screen after full screen, with the stream started
   # at that size (one size asked for, not the window's and then the screen's), and in a window again after its user went
@@ -179,7 +197,7 @@ try {
     if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -lt [version]'1.1.87') { return 'an app before 1.1.87' }
     $window = Session-Window; if (-not $window) { throw 'no window of the desktop' }; $placed = [ProbeView]::Frame($window); $across = [Windows.Forms.Screen]::FromHandle($window).Bounds.Width
     $wide = { param($p) $p.width -gt $across * 0.9 }
-    $shut = { $was = State; [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; [Probe.Keys]::Press(13, 0); $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $was.stops } }
+    $shut = { $was = State; [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $null = Wait-For 'the question' 15 { Find-Words $apps '^Disconnect\?' }; Start-Sleep 1; [Probe.Keys]::Press(13, 0); $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $was.stops } }
     $before = State; [void][ProbeView]::ShowWindow($window, 3); $null = Wait-For 'the whole screen' 10 { [ProbeView]::FullScreen((Session-Window)) }
     $entered = Moving 'full screen' 15 $wide; if ((State).starts -ne $before.starts) { throw 'a new session instead of the same one' }
     & $shut; $null = Wait-For 'a card that opens in full screen' 10 { Find-Words $apps '^Streaming . full screen$' }; Save-Screen 'full-screen-card'

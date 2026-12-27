@@ -426,6 +426,38 @@ const steps = {
     } finally { await act('move'); }
     return { ...seen, ...await moving('still open', 15_000) };
   },
+  // A folder of this phone, shared the way a person does it: from Android 11 on in the app's own list, once Android's page has allowed all
+  // files. Then the desktop asks what its file system asks while a window shows the folder: its time again and again, and its names once
+  // that has moved. So a picture that another app saves through the phone's list of pictures, as its camera does, has to move the time as
+  // well: Android tells the old one to whoever asks by path, and up to 1.1.70 the app passed that on.
+  async folder() {
+    if (Number(device.api) < 30) return 'Android has a list of its own before 11'; if (!since('1.1.71') && !only) return 'from 1.1.71';
+    const home = '/sdcard/DCIM/probe', seen = {}, ask = async op => { const m = await (await fetch(`${control}/drive/${op}/`)).json(); if (!m.ok) throw Error(`${op}: ${m.error}`); return m; };
+    const time = async () => (await ask('stat')).entry.modified, media = 'content://media/external/images/media';
+    const save = name => sh(`content insert --uri ${media} --bind _display_name:s:${name} --bind relative_path:s:DCIM/probe/ --bind mime_type:s:image/jpeg; id=$(content query --uri ${media} --projection _id --where "_display_name='${name}'" | sed -n 's/.*_id=\\([0-9]*\\).*/\\1/p' | head -1); echo picture | content write --uri ${media}/$id`);
+    const moves = async (what, change) => {
+      const was = await time(); await sleep(1100); if (await time() !== was) throw Error("the folder's time moves by itself"); change();
+      try { seen[what] = (await until(what, 10_000, async () => await time() !== was)).ms; } catch { throw Error(`the folder's time stands still: ${what}; ${JSON.stringify(seen)}`); }
+    };
+    sh('mkdir', '-p', home); await act('hold');
+    try {
+      await press(/^Open menu/); await press(/^Shared folder/); await press(/^Add folder/); await press(/^Open settings$/);
+      await press(/^Allow access to manage all files/i); await sleep(700); writeFileSync(join(out, 'folder-allowed.png'), adb('exec-out', 'screencap', '-p')); sh('input', 'keyevent', '4');
+      await press(/^DCIM$/); await press(/^probe$/); await see(/^No folders inside/); await sleep(700); writeFileSync(join(out, 'folder-list.png'), adb('exec-out', 'screencap', '-p')); await press(/^Share this folder$/);
+      seen.sharedMs = (await until('the folder at the desktop', 15_000, async () => (await state()).shares.length === 1)).ms; writeFileSync(join(out, 'folder-shared.png'), adb('exec-out', 'screencap', '-p'));
+      await moves('made', () => sh(`echo x > ${home}/made.txt`)); await moves('saved', () => save('saved-1.jpg')); await moves('savedAgain', () => save('saved-2.jpg'));
+      await moves('renamed', () => sh('mv', `${home}/made.txt`, `${home}/named.txt`)); await moves('deleted', () => sh('rm', `${home}/named.txt`));
+      const names = (await ask('list')).entries.map(e => `${e.name} ${e.size}`).sort().join(', '); if (names !== 'saved-1.jpg 8, saved-2.jpg 8') throw Error('in the folder: ' + names);
+      const at = performance.now(); for (let n = 0; n < 20; n++) await time(); seen.askMs = +((performance.now() - at) / 20).toFixed(1);
+      await press(/^Stop sharing$/); await see(/^Stop sharing\?/); await press(/^Stop sharing$/); await until('the end of the sharing', 10_000, async () => !(await state()).shares.length);
+    } finally {
+      // Back out of whatever is still open: the steps after this one find the picture and the closed menu.
+      if (!front()) start();
+      for (let n = 0; n < 5 && nodes().some(v => /^(Close menu|Add folder|Stop sharing|Share this folder|Open settings)/.test(v.label)); n++) { sh('input', 'keyevent', '4'); await sleep(900); }
+      await act('move');
+    }
+    return { ...seen, ...await moving('still open', 15_000) };
+  },
   // The desktops beside this one, in the session menu. One without a Host cannot be chosen and says why. Once it has one: a
   // question, then its picture; and back the same way.
   async others() {

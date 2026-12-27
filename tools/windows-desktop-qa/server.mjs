@@ -4,6 +4,8 @@
 //   node server.mjs <public origin> <this machine's SMBIOS UUID> [control port] [line]
 // The control port (loopback only) answers GET /state, GET /events (what the app reported), POST /approve, POST /cut (every client socket), POST /cut-host, POST /cut-tracks
 // and POST /restart?away=<ms>: the server stops as a process told to, is away for so long, and the next one starts (restart-resume-v1).
+// With "line" the address goes on taking connections meanwhile and ends them, as a proxy without its server does. With &closed=1 nothing
+// is there: Windows refuses the connection, as for a server without a proxy.
 // PROBE_DOWNLOADS: a folder with releases.json and the Host installer in it. POST /update?version=<x.y.z> asks for the update of every
 // Host as the administrator's button does, GET /update says how far it is and when it got there. With &via=app the request is the one
 // the apps send from "Host 일괄 업데이트": an administrator signed in to the app names the desktops in one request (host-update-batch-v1).
@@ -15,6 +17,7 @@
 // POST /second (desktop-drag-v1): a second desktop, a stand-in (second-desktop.mjs), for the same account; GET /second says what was dropped
 // on it and what its own drags carry.
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
+// POST /away?ms=<ms>: the app's PC has no network for so long; the server and the Host go on, and nobody is told.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:http';
@@ -42,7 +45,7 @@ store.syncProxmox([vm], admin);
 store.saveSetting('proxmox', vault.seal({ endpoint: 'https://synthetic.invalid', tokenId: 'probe@pve!qa', secret: 'not-a-secret' }), admin);
 store.assign('probe', 'pve-60000');
 const devices = (process.env.PROBE_DEVICES ?? '').split(',');
-store.updateAssignmentPolicy('probe', 'pve-60000', { ...(devices.includes('drops') || devices.includes('drags') ? { clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: true, filesToLocal: true } } : {}), devicePolicy: { drives: devices.includes('folders'), printers: devices.includes('printing') || devices.includes('defaults'), usbDevices: false, smartCards: false, serialPorts: false } });
+store.updateAssignmentPolicy('probe', 'pve-60000', { ...(devices.includes('drops') || devices.includes('drags') ? { clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: true, filesToLocal: true } } : {}), devicePolicy: { drives: devices.includes('folders') || devices.includes('drags'), printers: devices.includes('printing') || devices.includes('defaults'), usbDevices: false, smartCards: false, serialPorts: false } });
 // The app refuses the desktop of the PC it runs on (same-pc-v1), as it should. Here both are one machine on purpose (run.ps1 -App).
 const listDesktops = store.listDesktops.bind(store);
 store.listDesktops = id => listDesktops(id).map(({ hostMachineTag, ...row }) => row);
@@ -59,12 +62,15 @@ next.prependListener('upgrade', q => say('upgrade', q.url.split('?')[0].replace(
 next.listen(inner, '127.0.0.1'); await once(next, 'listening'); server = next;
 }
 await start();
-async function restart(away) {
+let door = null;
+const open = async () => { door = line.tcp(port, inner, first => /^[A-Z]+ \/api\/v1\/(hosts|admin)\//.test(first)); await once(door, 'listening'); };
+async function restart(away, closed) {
+  if (closed) door?.close();
   const old = server, began = performance.now(), since = () => Math.round(performance.now() - began); server = null; say('the server stops');
   const streams = old.relay.carry(value => saveCarried(directory, value)); await new Promise(done => old.close(done)); const stoppedMs = since();
-  await new Promise(done => setTimeout(done, away)); await start(); say('the next server runs'); return { streams, taken: server.relay.carriedSessions, stoppedMs, awayMs: since() };
+  await new Promise(done => setTimeout(done, away)); await start(); if (closed && line) await open(); say('the next server runs'); return { streams, taken: server.relay.carriedSessions, stoppedMs, awayMs: since() };
 }
-if (line) { line.udp(port + 3, port + 2); await once(line.tcp(port, inner, first => /^[A-Z]+ \/api\/v1\/(hosts|admin)\//.test(first)), 'listening'); }
+if (line) { line.udp(port + 3, port + 2); await open(); }
 say('broker', VERSION, 'ready on', publicOrigin);
 
 const call = async (path, options = {}) => {
@@ -209,9 +215,10 @@ createServer(async (q, r) => {
     if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }
     // Two monitors: the Host's own socket for their pictures.
     if (q.method === 'POST' && q.url === '/cut-tracks') { let n = 0; for (const s of server.relay.sessions.values()) if (s.trackTunnel) { s.trackTunnel._socket?.destroy(); n++; } return answer(200, { cut: n }); }
-    if (q.method === 'POST' && q.url.startsWith('/restart')) return answer(200, await restart(Number(new URL(q.url, publicOrigin).searchParams.get('away') ?? 3000)));
+    if (q.method === 'POST' && q.url.startsWith('/restart')) { const asks = new URL(q.url, publicOrigin).searchParams; return answer(200, await restart(Number(asks.get('away') ?? 3000), asks.get('closed') === '1')); }
     if (line && q.method === 'POST' && q.url.startsWith('/line/')) { line.use(q.url.slice(6)); return answer(200, line.state()); }
     if (line && q.method === 'GET' && q.url === '/line') return answer(200, line.state());
+    if (line && q.method === 'POST' && q.url.startsWith('/away')) { const ms = Number(new URL(q.url, publicOrigin).searchParams.get('ms') ?? 180000); say('the network of the app is away for', ms); line.away(ms); return answer(200, { ms }); }
     answer(404, {});
   } catch (error) { say('control', error); answer(500, { error: String(error?.message ?? error) }); }
 }).listen(Number(controlPort), '127.0.0.1');

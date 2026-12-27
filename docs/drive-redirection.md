@@ -285,7 +285,10 @@ sharing ended.
   session only**, as a temporary link that disappears with the volume handle
   when the helper exits or is killed. Other users of the VM do not see the
   drive; elevated programs of the same user (the split token's other logon
-  session) do not either, exactly like mapped network drives.
+  session) do not either, exactly like mapped network drives. The stream worker
+  of an administrator is one of them, but it opens the files a person copies
+  with the ordinary token (remote-session-protocol.md, "Integrity levels"), so a
+  file copied on this drive can be pasted on the PC.
 * The volume is a network volume (`WinFsp.Net`, UNC prefix
   `\multitap\Multitap-<43 base64url characters>`, a 256-bit secret). Explorer
   treats it like a redirected drive and does not index it; deleting is
@@ -302,7 +305,8 @@ sharing ended.
   [u32 id][u32 header length][header JSON][data]`, kinds call / result /
   control; controls `ready`/`unavailable`, `mount {token,id,label,readOnly}` →
   `mounted {letter}` | `failed {error,status}`, `readOnly`, `unmount` →
-  `unmounted`, `stop`.
+  `unmounted`, `stop`. A `stat` or `list` that no program waits for says `look`
+  (Folders that are open); the service keeps that word to itself.
 
 ### How WinFsp operations map
 
@@ -319,7 +323,7 @@ sharing ended.
 | SetBasicInfo | one `touch` with the last write time, the creation time and the marks the program set (r2); a mark that is so already is not sent. READONLY given to a file that a program of the desktop still has open for writing goes to the PC when the last of them closes it, because the PC opens the file anew for each write; the desktop shows it at once. The times of the last access and the last change are accepted and ignored, and so are a folder's times. Without r2 only the last write time is sent, to the millisecond |
 | Rename | `rename` with `replace` (also case-only) |
 | SetDelete / CanDelete + Cleanup | `deletable`, whose answer the deleting program gets as Windows' own error (open in a program on the PC, no right to it, a folder with something in it), then `delete` at cleanup, which has no way to say that it failed. Once the PC has agreed the program does not wait for that one (at most 8 are on their way), so the question adds no waiting. What asks for the name, for a folder above it or for something in it does wait, and so does whatever makes a name. With a client that does not answer it: `list` (empty-folder check), and a `delete` that is waited for |
-| ReadDirectory | all `list` pages (≤ 20,000 entries) into WinFsp's directory buffer |
+| ReadDirectory | all `list` pages (≤ 20,000 entries) into WinFsp's directory buffer. What changes on the PC while the folder stays open: Folders that are open |
 | GetVolumeInfo | root `stat` space (unknown: 1 TiB, so Explorer never refuses a copy); label `<name> (PC)` |
 
 Volume: 4 KiB sectors, names ≤ 255, paths ≤ 1,024 units / 64 levels,
@@ -342,6 +346,50 @@ on the PC. When a file is replaced through this volume, handles still open on
 the old file get `STATUS_FILE_DELETED` rather than touching the replacement. A
 write that times out is not cancelled on the PC, so a failed multi-chunk write
 can leave later chunks applied.
+
+### Folders that are open
+
+Windows tells a folder's window by itself what the desktop changes in it. What
+happens on the PC it cannot know, so the file system finds that out and tells it
+(`lookOn` in `drive_winfsp_fs.hpp`, one thread for each share). The app takes no
+part in this: it gets ordinary `stat` and `list` requests, whatever its version,
+on a PC and on a phone.
+
+* **Which folders.** Those that a program has open to list or to watch
+  (`FILE_LIST_DIRECTORY`; an Explorer window keeps its folder open), and only the
+  folder itself, not what lies below it. The eight opened last are looked at; an
+  older one catches up when its turn comes. While no folder is open the thread
+  sleeps and nothing is asked.
+* **A look** is one `stat` past the cache, every 2 s, one question after the
+  other. NTFS moves a folder's own time with every name that comes, goes or
+  changes in it. When it has moved the folder is listed and compared with what
+  Windows knows of it: the first whole listing a program got, then what it was
+  told. After news the folder is listed once more. The looks take a fifth of the
+  time at most, so a slow PC or a long folder makes the pauses longer, up to 30 s.
+  Android 11+ tells whoever asks by path a remembered time for a folder, and a
+  picture or a download that another app saves through the media list does not
+  renew it; reading in the folder does. So the app reads one name of a folder
+  before it tells its time (`FileDriveStore.stat`, 1 to 10 ms; measured on
+  Android 12, 14 and 16).
+* **What Windows is told** (`FspFileSystemNotifyBegin`, `Notify`, `NotifyEnd`):
+  names that came and went (a rename is both, the old name first), and of files
+  that are still there another size, time or marks. The answers remembered here go
+  first, because a window asks for a new name as soon as it hears of it; the
+  driver forgets its own with the notice. While a rename of the desktop is on its
+  way `Begin` refuses instead of waiting, and the next look tells the same.
+* **What the desktop does itself is no news.** A name it creates, renames or
+  deletes is known as soon as the PC has answered. One that crosses a listing is
+  left for the next, because that listing may be from before it or after it. Such
+  a listing says of no name that it is gone: the PC's list moved between two of
+  its pages, and a name at their border may be in neither. While programs work in
+  the folder only one look in six lists it.
+* **Pages never mix.** The app keeps one list of a folder for the later pages, so
+  a look lists nothing while a program reads them, and a program waits for the
+  pages of a look, which are its own answer then.
+* **The channel and the end.** A look is not kept over a lost channel
+  (drive-hold-v1): it is refused at once and the next one asks anew. A folder the
+  PC refuses to look at (it is gone, its disk is) rests for 15 looks. Taking the
+  drive away waits for no answer of the PC.
 
 ### Packaging and licence
 
@@ -661,7 +709,10 @@ or a deletion; a provider that keeps data only on close reports a failure
 there to nobody. A program's own flush (`driveFs` only) closes it at once
 and its failure reaches the program in the desktop.
 
-Not tried on a device: the mapping is tested against a fake provider only.
+Tried on emulators only (`tools/android-device-qa`, step `folder`, Android 12, 14
+and 16): Android's page for all files, the app's own list, a folder shared from it,
+its time and its names as the desktop's file system asks for them. The mapping of a
+documents provider (Android 10 and older) is tested against a fake one.
 
 ## Cases
 
@@ -680,6 +731,7 @@ Messages are the Korean strings of `lib/l10n/app_ko.arb` that `lib/ui/drive_pane
 | The window connects again to the same desktop | What was shared is shared again; a folder that cannot be opened, or is another one, stays in the panel with 다시 시도 | none, or `폴더를 다시 열지 못했어요. 폴더·USB에서 다시 시도하세요.` |
 | The same, but another account used the desktop meanwhile, or the new connection may not share folders | Nothing is shared | `다시 연결하면서 폴더 공유를 끝냈어요. 폴더·USB에서 다시 추가하세요.` |
 | The folder is deleted on the PC while shared | The share ends and the VM drive is removed | `‘<name>’ 폴더가 삭제돼서 공유를 끝냈어요` |
+| A file comes, goes or gets another name on the PC while a window on the desktop shows its folder | The window shows it by itself after about 3 s (WinFsp; Folders that are open) | none |
 | A listing above 20,000 entries | Cut at 20,000 | `파일이 20,000개를 넘는 폴더는 데스크톱에서 처음 20,000개만 보여요. …` |
 | No free drive letter in the VM | `drive_letter_unavailable` | `데스크톱에 남은 드라이브 문자가 없어요. …` |
 | No signed-in Windows user in the VM | drive-v1 is not advertised; a session lost mid-way fails `no_interactive_session` | `데스크톱에 로그인돼 있지 않아요. …` |
@@ -697,6 +749,12 @@ Messages are the Korean strings of `lib/l10n/app_ko.arb` that `lib/ui/drive_pane
 
 ## Known limits
 
+* A folder that is open on the desktop shows what came, went or got another name
+  on the PC after about 3 s, by itself. A file that is only saved again there
+  keeps its old size and time in the window until some name changes in the folder
+  or the person presses F5: NTFS does not move the folder's time for it. F5 is
+  needed for everything where the disk keeps no such time for folders (FAT,
+  exFAT), in a folder of 20,000 entries or more, and on the WebDAV fallback.
 * The time of the last access, a folder's times (they stay the PC's), other
   attributes than the marks above, ACLs, streams, hard links and reparse points
   are not carried. The WebDAV fallback carries neither marks nor creation times.
@@ -717,4 +775,5 @@ Messages are the Korean strings of `lib/l10n/app_ko.arb` that `lib/ui/drive_pane
   mapping, at the latest on close.
 * Antivirus or other scanners running as SYSTEM in the VM may read files
   through the share.
-* Elevated programs of the same VM user do not see the drive.
+* Elevated programs of the same VM user do not see the drive (files copied on it
+  can be pasted on the PC all the same).

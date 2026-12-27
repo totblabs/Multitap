@@ -22,6 +22,8 @@
   X(InstallConfirmTitle, L"설치 내용 확인", L"Confirm installation") \
   X(InstallConfirmHeadingClient, L"Multitap을 설치할까요?", L"Install Multitap?") \
   X(InstallConfirmBodyClient, L"Multitap을 설치하고 바탕 화면과 시작 메뉴에 추가해요.\n서버 주소와 로그인 설정은 그대로예요.", L"Installs Multitap and adds it to the desktop and the Start menu.\nYour server address and sign-in settings stay as they are.") \
+  /* The "MenuOnly" rows: this setup makes no icon on the desktop (setup_payload.hpp placeIcon). */ \
+  X(InstallConfirmBodyClientMenuOnly, L"Multitap을 설치하고 시작 메뉴에 추가해요.\n서버 주소와 로그인 설정은 그대로예요.", L"Installs Multitap and adds it to the Start menu.\nYour server address and sign-in settings stay as they are.") \
   X(InstallConfirmFooterPreview, L"화면 미리보기예요. 실제로 설치하지 않아요.", L"This is a preview. Nothing is installed.") \
   X(InstallConfirmFooterClient, L"열려 있는 Multitap은 닫히고, 데스크톱 연결도 끊겨요.", L"Open Multitap windows close, and desktop connections end.") \
   X(InstallAction, L"설치", L"Install") \
@@ -67,7 +69,7 @@
   X(PreviewProgress, L"서버 등록 정보 보존 완료 · 가상 화면을 준비하고 있어요.", L"Server registration kept · Preparing the virtual display.") \
   X(PreviewFailure, L"설치 대상 파일을 다른 프로그램이 쓰고 있어요.\r\n열려 있는 Multitap 설정 창을 닫은 뒤 다시 시도하세요.\r\n기존 등록 정보는 그대로예요.", L"Another program is using a file this setup has to replace.\r\nClose open Multitap settings windows, then try again.\r\nThe existing registration stays as it is.") \
   /* Results */ \
-  X(RelaunchFailedClient, L"Multitap {0} 업데이트했어요.\r\n새 버전을 자동으로 열지 못했어요. 바탕 화면에서 Multitap을 여세요.", L"Updated Multitap to {0}.\r\nThe new version did not open by itself. Open Multitap from the desktop.") \
+  X(RelaunchFailedClient, L"Multitap {0} 업데이트했어요.\r\n새 버전을 자동으로 열지 못했어요. 시작 메뉴에서 Multitap을 여세요.", L"Updated Multitap to {0}.\r\nThe new version did not open by itself. Open Multitap from the Start menu.") \
   X(NoteRelaunchFailed, L"새 버전을 자동으로 열지 못했어요", L"The new version did not open by itself") \
   X(NoteInterrupted, L"설치 프로그램이 결과 없이 끝났어요", L"The installer ended without a result") \
   X(NoteInterruptedDetail, L"{0}/{1}단계 ‘{2}’에서 멈췄어요. 보안 프로그램이 중단했을 수 있으니 차단 기록을 확인해 보세요.", L"It stopped at step {0}/{1}, ‘{2}’. A security program may have stopped it; check its blocking history.") \
@@ -78,9 +80,9 @@
   X(HeadingFailedNext, L"아래 내용을 확인한 뒤 다시 시도하세요.", L"Check the details below, then try again.") \
   X(HeadingUpdateDone, L"업데이트를 마쳤어요", L"Update complete") \
   X(HeadingInstallDone, L"설치를 마쳤어요", L"Installation complete") \
-  X(NextOpenClient, L"바탕 화면에서 Multitap을 직접 여세요.", L"Open Multitap from the desktop yourself.") \
+  X(NextOpenClient, L"시작 메뉴에서 Multitap을 직접 여세요.", L"Open Multitap from the Start menu yourself.") \
   X(NextSignIn, L"Multitap에서 로그인하세요.", L"Sign in from Multitap.") \
-  X(DetailClientDone, L"바탕 화면의 Multitap을 실행하세요. 기존 서버 주소와 로그인 기억 설정은 그대로예요.", L"Start Multitap from the desktop. Your server address and remembered sign-in stay as they are.") \
+  X(DetailClientDone, L"시작 메뉴에서 Multitap을 실행하세요. 기존 서버 주소와 로그인 기억 설정은 그대로예요.", L"Open Multitap from the Start menu. Your server address and remembered sign-in stay as they are.") \
   X(Copied, L"복사됨", L"Copied") \
   X(CopyAgain, L"다시 복사", L"Copy again") \
   X(CopyDiagnostic, L"진단 복사", L"Copy report") \
@@ -93,12 +95,14 @@
   X(PreviewBadge, L"화면 미리보기", L"Preview") \
   X(WelcomeTitleClient, L"Multitap 클라이언트 설치", L"Install Multitap Client") \
   X(WelcomeSubtitleClient, L"Multitap을 설치하고 바탕 화면과 시작 메뉴에 추가해요.", L"Installs Multitap and adds it to the desktop and the Start menu.") \
+  X(WelcomeSubtitleClientMenuOnly, L"Multitap을 설치하고 시작 메뉴에 추가해요.", L"Installs Multitap and adds it to the Start menu.") \
   X(CardClient1, L"클라이언트 파일", L"Client files") \
   X(CardClient2, L"서버·로그인 설정", L"Server and sign-in settings") \
   X(CardClient3, L"바로가기", L"Shortcuts") \
   X(CardClientDetail1, L"필요한 구성 요소를 함께 설치", L"Installed with the components it needs") \
   X(CardClientDetail2, L"기존 설정을 그대로 유지", L"Your existing settings stay") \
   X(CardClientDetail3, L"바탕 화면과 시작 메뉴에 추가", L"Added to the desktop and the Start menu") \
+  X(CardClientDetail3MenuOnly, L"시작 메뉴에 추가", L"Added to the Start menu") \
   X(WelcomeNoteClient, L"설치할 때 열려 있는 Multitap은 닫혀요.", L"Open Multitap windows close when it installs.") \
   X(WelcomeFooterClient, L"Windows를 다시 시작하지 않아요", L"Windows does not restart") \
   X(WorkingTitleUpdate, L"업데이트하고 있어요", L"Updating") \
@@ -116,7 +120,7 @@
   X(SetupFileMissing, L"설치에 필요한 파일이 없어요. 설치 파일을 다시 받아 실행하세요.", L"A file the setup needs is missing. Download the setup file again and run it.") \
   X(PrepareFailed, L"설치를 준비하지 못했어요.", L"Could not prepare the installation.") \
   X(StartFailed, L"설치를 시작하지 못했어요.", L"Could not start the installation.") \
-  X(ClientOpenFailed, L"\r\n클라이언트를 자동으로 열지 못했어요. 바탕 화면의 Multitap을 실행하세요.", L"\r\nMultitap did not open by itself. Start Multitap from the desktop.") \
+  X(ClientOpenFailed, L"\r\n클라이언트를 자동으로 열지 못했어요. 시작 메뉴에서 Multitap을 실행하세요.", L"\r\nMultitap did not open by itself. Open Multitap from the Start menu.") \
   /* Shortcut (its tooltip) */ \
   X(ClientShortcutDescription, L"Multitap 데스크톱 연결", L"Multitap desktop connection") \
   /* Removal window */ \

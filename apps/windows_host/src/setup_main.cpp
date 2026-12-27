@@ -399,9 +399,9 @@ class Confirmation {
 };
 struct Progress {int completed;std::wstring message;};
 enum class View {Welcome,Working,Complete,Failed};
-// The Install click's question.
-bool confirmInstall(HWND parent,bool preview){
-  return Confirmation::show(parent,tx(S::InstallConfirmTitle),tx(S::InstallConfirmHeadingClient),tx(S::InstallConfirmBodyClient),tx(preview?S::InstallConfirmFooterPreview:S::InstallConfirmFooterClient),tx(S::InstallAction));
+// The Install click's question. [desktopIcon]: this setup makes one (setup_payload.hpp placeIcon).
+bool confirmInstall(HWND parent,bool preview,bool desktopIcon){
+  return Confirmation::show(parent,tx(S::InstallConfirmTitle),tx(S::InstallConfirmHeadingClient),tx(desktopIcon?S::InstallConfirmBodyClient:S::InstallConfirmBodyClientMenuOnly),tx(preview?S::InstallConfirmFooterPreview:S::InstallConfirmFooterClient),tx(S::InstallAction));
 }
 inline const wchar_t* InstallingTitle(){return tx(S::InstallingTitle);}
 inline const wchar_t* InstallingNotice(){return tx(S::InstallingNotice);}
@@ -487,9 +487,11 @@ bool approvedByAnotherAccount(){
 // %LOCALAPPDATA% the script reads and the desktop folder it used. QA binary:
 // every root lies under the isolated harness directory (MULTITAP_SETUP_QA_ROOT);
 // without it every request is refused, so it never reaches an installation.
-multitap::payload::Roots setupRoots(){
+// [update]: the installed app started this setup (placeIcon).
+multitap::payload::Roots setupRoots(bool update=false){
   multitap::payload::Roots roots;
 #ifdef MULTITAP_SETUP_QA
+  (void)update;
   const auto base=environmentPath(L"MULTITAP_SETUP_QA_ROOT");
   if(!multitap::payload::canonicalPath(base))return roots;
   roots.qa=true;roots.source=base+L"\\payload\\bin";roots.programFiles=base+L"\\ProgramFiles";roots.localAppData=base+L"\\LocalAppData";
@@ -507,7 +509,7 @@ multitap::payload::Roots setupRoots(){
   CoTaskMemFree(ownDesktop);
   if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_CommonPrograms))roots.startMenu=folder->wstring();
   if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_PublicDesktop))roots.publicDesktop=folder->wstring();
-  multitap::payload::placeIcon(roots,approvedByAnotherAccount());
+  multitap::payload::placeIcon(roots,approvedByAnotherAccount(),update);
 #endif
   return roots;
 }
@@ -521,8 +523,8 @@ struct SetupChannel {
   multitap::payload::Server files;
   // A seamless update: the running client was asked to close and ends its remote windows first.
   DWORD clientStopGraceMs=0;
-  SetupChannel():files(setupRoots(),setupVersion()){
-    files.extension=[this](const std::vector<std::string>& fields,std::string& reply){
+  explicit SetupChannel(bool update=false):files(setupRoots(update),setupVersion()){
+    files.extension=[this,update](const std::vector<std::string>& fields,std::string& reply){
       if(fields.size()>=2&&fields[1]=="client-stop-v1"){
         try{if(fields.size()!=4||fields[2]!="client"||fields[3]!=setupVersion())throw multitap::payload::Failure{"payload_request_invalid"};
 #ifdef MULTITAP_SETUP_QA
@@ -539,7 +541,7 @@ struct SetupChannel {
           // QA cannot write a real Apps & Features key or install a remover.
           throw multitap::payload::Failure{"registration_qa_refused"};
 #else
-          const auto roots=setupRoots();
+          const auto roots=setupRoots(update);
           multitap::installation::registerInstalled(roots,setupVersion(),multitap::installation::modulePath(),multitap::installation::registration());
           try{multitap::installation::removeOwnIcon(roots);}catch(...){}  // a second icon is no reason to fail the installation
           reply="payload-v1|ok\n";
@@ -896,10 +898,12 @@ std::wstring installLocationLine(){
 }
 class Setup {
  public:
-  int run(int selfTest,int preview,bool updateMode=false,std::optional<multitap::relaunch::Record> handoff={}) {
+  // [update]: the installed app started this setup, in update mode or with the installer window.
+  int run(int selfTest,int preview,bool updateMode=false,std::optional<multitap::relaunch::Record> handoff={},bool update=false) {
     // Update mode (a verified staged installer): no Install click and no
     // confirmation.
     autoUpdate_=updateMode&&selfTest==0&&preview<0;
+    update_=update;
     qaUpdate_=selfTest==5;if(qaUpdate_)autoUpdate_=true;
     // Seamless update (update-handoff-v1): the app that started this update
     // wrote a record and waits for this setup's answer. Only a splash shows.
@@ -936,6 +940,8 @@ class Setup {
     if(preview==20){preview_=false;qaCapture_=true;}
 #endif
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);scale_=double(GetDpiForSystem())/96.;
+    // The welcome page and its question say where the app will be found.
+    if(!autoUpdate_&&selfTest==0&&preview<0){const auto roots=setupRoots(update_);desktopIcon_=!roots.desktop.empty()||roots.icon.empty();}
     Gdiplus::GdiplusStartupInput input;if(Gdiplus::GdiplusStartup(&graphics_,&input,nullptr)!=Gdiplus::Ok)return 1;
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_PROGRESS_CLASS};InitCommonControlsEx(&controls);
     WNDCLASSW type{};type.hInstance=GetModuleHandleW(nullptr);type.lpfnWndProc=procedure;type.lpszClassName=L"MultitapProductSetup028";type.hCursor=LoadCursorW(nullptr,IDC_ARROW);type.hIcon=LoadIconW(type.hInstance,MAKEINTRESOURCEW(1));RegisterClassW(&type);
@@ -998,7 +1004,7 @@ class Setup {
   int qaStart_=0,qaStartTicks_=0;bool qaStartLine_=true,qaStartClosed_=false,qaStartAbandonedEnded_=false;std::atomic<bool> qaStartAnswered_{false};
 #endif
   double scale_=1;View view_=View::Welcome;bool selfTest_=false,preview_=false,failureReported_=false,expectedFailure_=false,previewConfirm_=false,previewNotice_=false;std::atomic<bool> readerDone_{true};ULONGLONG exitObserved_=0;
-  int completed_=0,result_=0,progressCount_=0,dpiChecks_=0;bool dpiGood_=true,detailsExpanded_=false,autoUpdate_=false;std::wstring message_;
+  int completed_=0,result_=0,progressCount_=0,dpiChecks_=0;bool dpiGood_=true,detailsExpanded_=false,autoUpdate_=false,update_=false,desktopIcon_=true;std::wstring message_;
   // Update-mode QA and evidence: confirmations shown and whether a successful
   // update closed itself without a click.
   bool qaUpdate_=false,autoClosed_=false;int confirmations_=0;
@@ -1222,7 +1228,10 @@ class Setup {
   void runCapture(){
     // Texts are the installer script's own.
     qaState(View::Welcome,0,L"");qaShoot(L"01-welcome",false,true);
-    qaDialog(L"02-confirm-install",[&]{return confirmInstall(window_,false);});
+    qaDialog(L"02-confirm-install",[&]{return confirmInstall(window_,false,true);});
+    // Started by the app where the desktop has no icon of it.
+    desktopIcon_=false;qaState(View::Welcome,0,L"");qaShoot(L"01-welcome-menu-only");desktopIcon_=true;
+    qaDialog(L"02-confirm-install-menu-only",[&]{return confirmInstall(window_,false,false);});
     qaState(View::Working,2,qa(L"설치 정보를 확인하고 있어요.",L"Checking the installation details."));qaShoot(L"03-working");
     qaDialog(L"04-notice-installing",[&]{Confirmation::notice(window_,InstallingTitle(),InstallingNotice());return false;});
     qaState(View::Complete,6,qa(L"Multitap 설치를 마쳤어요.",L"Multitap is installed."));qaShoot(L"05-complete",false,true);
@@ -1323,10 +1332,10 @@ class Setup {
     if(view_==View::Welcome){
       const int card=compact?146:174;
       p.text(tx(S::WelcomeTitleClient),28,heading,content,32,titleSize,Ink,Bold|Single|CenterV);
-      p.text(tx(S::WelcomeSubtitleClient),28,subtitle,content,22,13,Muted,Single|CenterV);
+      p.text(tx(desktopIcon_?S::WelcomeSubtitleClient:S::WelcomeSubtitleClientMenuOnly),28,subtitle,content,22,13,Muted,Single|CenterV);
       const int cardHeight=compact?118:156;roundRect(g,s,28,card,content,cardHeight,14,Surface,&Line);
       const wchar_t* names[3]={tx(S::CardClient1),tx(S::CardClient2),tx(S::CardClient3)};
-      const wchar_t* details[3]={tx(S::CardClientDetail1),tx(S::CardClientDetail2),tx(S::CardClientDetail3)};
+      const wchar_t* details[3]={tx(S::CardClientDetail1),tx(S::CardClientDetail2),tx(desktopIcon_?S::CardClientDetail3:S::CardClientDetail3MenuOnly)};
       // What gets installed, as a plain list: these are parts, not steps, so
       // no numbers and no amber tiles.
       const double row=compact?35:46;
@@ -1453,7 +1462,7 @@ class Setup {
   }
   bool confirm(){
     ++confirmations_;
-    return confirmInstall(window_,preview_);
+    return confirmInstall(window_,preview_,desktopIcon_);
   }
   bool waitIo(OVERLAPPED& overlap){HANDLE events[]{stop_,overlap.hEvent};return WaitForMultipleObjects(2,events,FALSE,INFINITE)==WAIT_OBJECT_0+1;}
   void fail(const std::wstring& message){message_=message;view_=View::Failed;result_=1;update();}
@@ -1533,7 +1542,7 @@ class Setup {
     readerDone_=false;reader_=std::thread([this]{
       struct Done {std::atomic<bool>& flag;HWND window;~Done(){flag=true;PostMessageW(window,ReaderFinishedMessage,0,0);}} done{readerDone_,window_};
       // payload-v1: this setup, not the script, writes the files it requests.
-      SetupChannel server;
+      SetupChannel server(update_);
       if(autoUpdate_)server.clientStopGraceMs=20000;
       OVERLAPPED overlap{};overlap.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);bool connected=ConnectNamedPipe(pipe_,&overlap)!=FALSE;const DWORD error=GetLastError();if(!connected&&error==ERROR_IO_PENDING)connected=waitIo(overlap);else if(!connected&&error==ERROR_PIPE_CONNECTED)connected=true;
       ULONG client=0;if(!connected||!GetNamedPipeClientProcessId(pipe_,&client)||client!=GetProcessId(process_)){CloseHandle(overlap.hEvent);return;}
@@ -1743,7 +1752,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
 #endif
   (void)uninstall;
   (void)uninstallCheck;
-  std::optional<multitap::relaunch::Record> handoff;
+  std::optional<multitap::relaunch::Record> handoff;bool update=false;
 #ifdef MULTITAP_SETUP_QA
   // This unprivileged QA target cannot enter a real installation flow.
   if(!selfTest&&preview<0&&!payloadSelfTest&&!payloadProtocolSelfTest)return ERROR_ACCESS_DENIED;
@@ -1760,16 +1769,16 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
   if(uninstallCheck){try{namespace install=multitap::installation;const auto roots=setupRoots();install::ensure(multitap::payload::sameText(install::modulePath(),install::rootPath(roots)+L"\\Uninstall.exe"),"uninstall_installed_entry_required");const auto plan=install::preflight(roots,install::registration(),setupVersion());std::printf("{\"kind\":\"native-uninstall-files-registration-preflight\",\"product\":\"client\",\"version\":\"%s\",\"ownedVersions\":%zu,\"changes\":0,\"serviceStops\":0}\n",setupVersion().c_str(),plan.versions.size());return 0;}catch(...){return ERROR_INVALID_DATA;}}
   if(uninstall||uninstallWorker)return runProductRemoval(uninstallWorker,uninstallParent,uninstallReady);
   if(uninstallPreview)return ERROR_ACCESS_DENIED;
-  // Released clients started the staged installer without a flag. "--manual"
-  // (from /MultitapManual) has two arguments and keeps the graphical installer.
-  if(!updateMode&&count==1)updateMode=multitap::verifiedUpdateParent(L"Multitap-" MULTITAP_CLIENT_VERSION L"-windows-x64.exe");
-  // An update skips the Install click only when started from a verified
-  // protected stage; "--update" from a download folder keeps every confirmation.
-  else if(updateMode){
-    // The unelevated client reaches this stage through its own protected EXE
-    // (product_update.hpp); there is no recognition of a user-writable folder.
-    updateMode=multitap::verifiedUpdateParent(L"Multitap-" MULTITAP_CLIENT_VERSION L"-windows-x64.exe");
-  }
+  // The app starts each of its updates from a verified protected stage, the one
+  // with the installer window ("--manual", from /MultitapManual) as well.
+  // Released clients started the staged installer without a flag.
+  // The unelevated client reaches this stage through its own protected EXE
+  // (product_update.hpp); there is no recognition of a user-writable folder.
+  const bool manual=first==L"--manual";
+  update=(count==1||updateMode||manual)&&multitap::verifiedUpdateParent(L"Multitap-" MULTITAP_CLIENT_VERSION L"-windows-x64.exe");
+  // An update skips the Install click only when started from there:
+  // "--update" from a download folder keeps every confirmation, "--manual" always.
+  updateMode=update&&!manual;
   // The app that started this update waits for its answer (update-handoff-v1).
   if(updateMode){
     const multitap::relaunch::Store store;
@@ -1778,6 +1787,6 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     if(record&&own&&record->toVersion==*own&&record->outcome.empty()&&multitap::relaunch::Fresh(*record,multitap::relaunch::NowFileTime()))handoff=std::move(record);
   }
 #endif
-  Setup setup;return setup.run(selfTest,preview,updateMode,std::move(handoff));
+  Setup setup;return setup.run(selfTest,preview,updateMode,std::move(handoff),update);
 }
 

@@ -12,6 +12,10 @@ import 'broker_api.dart';
 /// itself, as it would have within the recovery's time. [limit] counts from
 /// the first such wait until a picture is back or the person connects
 /// ([renew]), also across connections that fail again.
+///
+/// It also waits for a server that stays away longer than
+/// [ServerRestartWait] does: then a closed port, or a proxy that answers for
+/// the server, is no answer yet.
 class NetworkReturn {
   static const limit = Duration(minutes: 30);
   static const every = Duration(seconds: 5);
@@ -26,21 +30,37 @@ class NetworkReturn {
   Future<void> Function()? _ask;
   void Function()? _back, _over;
   Timer? _next, _end;
-  bool _asking = false, _paused = false, _spent = false;
+  bool _asking = false, _paused = false, _spent = false, _server = false;
+  bool _early = false;
   int _run = 0;
 
   /// The window connects again by itself once the network is back.
   bool get waiting => _ask != null;
 
+  /// A server that was away answers before this wait began: the window may
+  /// begin its recovery anew for that, once until [renew]. A server that
+  /// answers a question and then gives no connection would otherwise be asked
+  /// for one without end.
+  bool backEarly() {
+    if (_early) return false;
+    return _early = true;
+  }
+
+  /// It waits for the server, not for the network.
+  bool get waitingForServer => waiting && _server;
+
   /// [ask] is the question, [back] is called once when it is answered, [over]
-  /// when [limit] has passed without an answer.
+  /// when [limit] has passed without an answer. [server]: the server itself
+  /// is away.
   void start({
     required Future<void> Function() ask,
     required void Function() back,
     required void Function() over,
+    bool server = false,
   }) {
     stop();
     if (_spent) return;
+    _server = server;
     _ask = ask;
     _back = back;
     _over = over;
@@ -83,7 +103,7 @@ class NetworkReturn {
     stop();
     _end?.cancel();
     _end = null;
-    _spent = false;
+    _spent = _early = false;
   }
 
   Future<void> _question() async {
@@ -94,7 +114,11 @@ class NetworkReturn {
     try {
       await ask().timeout(answer);
     } catch (error) {
-      gone = away(error);
+      gone =
+          away(error) ||
+          (waitingForServer &&
+              error is BrokerException &&
+              error.serverRestarting);
     }
     // Stopped meanwhile, or started anew for a later loss.
     if (run != _run) return;

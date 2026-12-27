@@ -108,8 +108,8 @@ function markSaved(ctx, keys) {
 }
 // Saves `entries` ([{ owner, desktop, before, after }]) through `request`. It
 // asks first only when something is turned off for someone connected (or the
-// session list is unknown): a clipboard item ends that connection, a device
-// only leaves it.
+// session list is unknown). The connection stays either way: a clipboard item
+// ends all copying until the next connection, a device only leaves.
 function saveSharing(ctx, entries, request, text) {
   if (ctx.state.assignmentSaving) return;
   entries = entries.filter(entry => !samePermissions(entry.before, entry.after));
@@ -134,8 +134,8 @@ function saveSharing(ctx, entries, request, text) {
   ctx.render();
   ctx.modal(clipboard && !devices.length ? t('permissions.28') : clipboard ? t('permissions.29') : t('permissions.30', { join: devices.join('·') }), [
     { node: el('p', { class: 'confirm-who' }, icon('user'), el('span', {}, known ? t('permissions.31', { value: [...new Set(live.map(entry => entry.owner.username))].join(', '), value2: [...new Set(live.map(entry => entry.desktop.name))].join(', ') }) : t('common.44'))) },
-    { node: el('p', { class: 'modal-description' }, clipboard ? t('permissions.32') : t('permissions.33')) },
-  ], work, { save: clipboard ? t('permissions.34') : t('common.45'), danger: true, safeFocus: true, reload: false });
+    { node: el('p', { class: 'modal-description' }, clipboard ? devices.length ? t('permissions.53') : t('permissions.32') : t('permissions.33')) },
+  ], work, { save: t('permissions.34'), danger: true, safeFocus: true, reload: false });
 }
 // Several accounts of one desktop in one atomic request (PUT /desktops/:id/permissions).
 export function saveDesktopSharing(ctx, desktop, changes, { everyone = false } = {}) {

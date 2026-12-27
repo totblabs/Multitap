@@ -25,6 +25,9 @@ inline std::string streamPreparationPacket(const std::string& session,uint32_t s
   return "{\"type\":\"worker.stream.failure\",\"sessionId\":"+jsonQuote(session)+",\"stage\":"+std::to_string(stage)+",\"error\":"+std::to_string(error)+'}';
 }
 inline constexpr uint32_t displayScaleSlowStage=55,slowCommandStage=56,trackSettledStage=59;
+// 64: the worker of an administrator has no ordinary token to open copied files with (worker_service_binding.hpp workerSelectionToken,
+// whose `failure` is the error). A failure: no file can be copied out of the desktop during this stream, which goes on.
+inline constexpr uint32_t personTokenStage=64;
 // The worker sends observations through the same packet as failures: stage 41 (the capture followed a new
 // mode), 42 (the GPU priority that was applied) and 43 (the GPU path that was chosen, gpu_capture.hpp). Those
 // are ok records; only a GPU path that broke (reasons 5-8) and every other stage are failures. Recorded

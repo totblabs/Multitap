@@ -15,6 +15,8 @@
 //     folder, or a file that is still empty;
 //   * a rename whose source is gone is done when the target is there.
 // The last two ask the PC once more (a stat) before they answer.
+// A look at an open folder (Call::look) is not kept: no program waits for it
+// and the next look asks anew. While no channel is there it is refused at once.
 #include "drive_dav.hpp"
 
 namespace host::drive {
@@ -80,8 +82,9 @@ class Requests final : public Backend {
   std::future<Result> submit(Call call) override {
     const auto asked = std::chrono::steady_clock::now();  // its program waits from here on, also for a free place
     std::unique_lock lock(mutex_);
-    if (!slots_.wait_for(lock, slotWait_, [this] { return closed_ || refusing_ || pending_.size() < maxInFlight; })) return readyResult("drive_timeout");
-    if (closed_ || refusing_ || lastId_ == 0xffffffffu) return readyResult("drive_unavailable");
+    const auto refused = [&] { return closed_ || refusing_ || (parked_ && call.look); };
+    if (!slots_.wait_for(lock, slotWait_, [&] { return refused() || pending_.size() < maxInFlight; })) return readyResult("drive_timeout");
+    if (refused() || lastId_ == 0xffffffffu) return readyResult("drive_unavailable");
     Pending pending; pending.call = std::move(call); pending.since = asked;
     auto future = pending.promise.get_future();
     if (parked_) pending_.emplace(++lastId_, std::move(pending)); else dispatch(std::move(pending));
@@ -130,7 +133,15 @@ class Requests final : public Backend {
   // drive-hold-v1. Whether a call that cannot be sent waits for the next channel.
   void keep(bool value, std::chrono::milliseconds limit = resendLimit) { std::lock_guard lock(mutex_); keeps_ = value; limit_ = limit; }
   // The channel is lost: calls wait from here on.
-  void park() { std::lock_guard lock(mutex_); if (!closed_ && !refusing_) parked_ = true; }
+  void park() {
+    std::lock_guard lock(mutex_); if (closed_ || refusing_) return;
+    parked_ = true;
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      if (!it->second.call.look) { ++it; continue; }
+      Result result; result.error = "drive_unavailable"; it->second.promise.set_value(std::move(result)); it = pending_.erase(it);
+    }
+    slots_.notify_all();
+  }
   // The wait is over without a channel: what waits fails, and so does every call until resume().
   void refuse() { std::lock_guard lock(mutex_); if (closed_) return; refusing_ = true; parked_ = false; failAll(); }
   // The next channel takes requests: what waits is sent, in the order it was asked. How many had been sent before.
@@ -162,8 +173,8 @@ class Requests final : public Backend {
     const uint32_t id = ++lastId_; const auto& call = pending.call; bool sent;
     if (pending.question != Question::none) { Call stat; stat.op = Op::stat; stat.share = call.share; stat.path = pending.question == Question::target && call.op == Op::rename ? call.to : call.path; sent = text_(requestJson(id, stat)); }
     else sent = call.op == Op::write ? binary_(writeFrame(id, call)) : text_(requestJson(id, call));
-    if (!sent && !keeps_) { Result result; result.error = "drive_unavailable"; pending.promise.set_value(std::move(result)); slots_.notify_all(); return; }
-    if (sent) pending.sent = true; else parked_ = true;
+    if (sent) pending.sent = true; else if (keeps_) parked_ = true;
+    if (!sent && (!keeps_ || call.look)) { Result result; result.error = "drive_unavailable"; pending.promise.set_value(std::move(result)); slots_.notify_all(); return; }
     pending_.emplace(id, std::move(pending));
   }
   void settle(std::map<uint32_t, Pending>::iterator found, Result result) {

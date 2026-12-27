@@ -37,6 +37,10 @@ int main() {
   // Leaving fullscreen gives the normal window back, never the maximized one a maximize request came from.
   WINDOWPLACEMENT after{sizeof(after)}; GetWindowPlacement(window, &after);
   passed = passed && before.showCmd == SW_SHOWMAXIMIZED && after.showCmd == SW_SHOWNORMAL && EqualRect(&before.rcNormalPosition, &after.rcNormalPosition);
+  // The release key asks which of the two it is: over every monitor it leaves the window alone.
+  passed = passed && !presentation.all_monitors() && presentation.Set(window, true, true) && presentation.all_monitors();
+  passed = passed && presentation.Set(window, true) && presentation.fullscreen() && !presentation.all_monitors();
+  passed = passed && presentation.Set(window, true, true) && presentation.Set(window, false) && !presentation.all_monitors();
   DestroyWindow(window);
   std::printf("{\"fullscreenRestoreCycles\":4,\"physicalMonitorBounds\":%s,\"normalWindowAfterMaximized\":%s,\"keysInjected\":0}\n", passed ? "true" : "false", passed ? "true" : "false");
   return passed ? 0 : 2;

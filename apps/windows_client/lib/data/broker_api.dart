@@ -674,6 +674,8 @@ class BrokerDesktop {
     required this.status,
     required this.canConnect,
     this.consoleInUse = false,
+    this.consoleUse = DesktopUse.idle,
+    this.consoleAccount,
     this.qemuAgentOff = false,
     this.hostMachineTag,
     bool? canStream,
@@ -750,6 +752,13 @@ class BrokerDesktop {
 
   /// A console connection holds this VM.
   final bool consoleInUse;
+
+  /// Whose it is (broker `activeConsole`, in the words of `activeSession`);
+  /// idle from a broker up to 1.2.118, which says only that there is one.
+  final DesktopUse consoleUse;
+
+  /// The other account of that console, when the broker names it.
+  final String? consoleAccount;
   final bool qemuAgentOff;
 
   /// same-pc-v1: the broker's tag of this desktop's Host machine; null from
@@ -940,6 +949,8 @@ class BrokerDesktop {
     status: data['status'] as String,
     canConnect: data['canConnect'] as bool,
     consoleInUse: data['consoleInUse'] == true,
+    consoleUse: desktopUseFromJson(data['activeConsole'], null),
+    consoleAccount: desktopUseAccountFromJson(data['activeConsole']),
     qemuAgentOff: data['qemuAgentOff'] == true,
     hostMachineTag: SamePc.parseTag(data['hostMachineTag']),
     consoleBrowserProtocol:

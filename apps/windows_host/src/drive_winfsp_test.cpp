@@ -29,13 +29,16 @@ class Mem final : public Backend {
   std::vector<Call> calls; std::map<std::string, std::string> fail;  // op name -> error code
   std::set<std::string> held; bool second = true;  // lower-case paths a program on the PC has open; false: an older app or server, revision 2 does not hold
   bool keeps = true;  // false: a store that keeps the times and marks it has, whatever it is asked (a phone's documents)
+  bool folderTimes = false;  // as on NTFS: a folder's own time moves with every name that comes, goes or changes in it
   uint32_t page = 3; std::chrono::milliseconds delay{0}; std::atomic<int> inflight{0}, peak{0}, together{0}; std::atomic<bool> hold{false};
   std::atomic<size_t> reads{0}, readBytes{0}, flushes{0}; bool space = true; std::mutex threadsMutex_; std::vector<std::thread> threads_;
   Mem() { nodes[""] = Node{"", true}; }
   static std::string leaf(const std::string& p) { const auto s = p.rfind('/'); return s == std::string::npos ? p : p.substr(s + 1); }
   static std::string parent(const std::string& p) { const auto s = p.rfind('/'); return s == std::string::npos ? std::string() : p.substr(0, s); }
-  void file(const std::string& path, const std::string& text) { std::lock_guard lock(mutex); Node n; n.name = leaf(path); n.size = text.size(); store(n, 0, reinterpret_cast<const uint8_t*>(text.data()), text.size()); nodes[lowerKey(path)] = std::move(n); }
-  void dir(const std::string& path) { std::lock_guard lock(mutex); Node n; n.name = leaf(path); n.dir = true; nodes[lowerKey(path)] = n; }
+  void file(const std::string& path, const std::string& text) { std::lock_guard lock(mutex); Node n; n.name = leaf(path); n.size = text.size(); store(n, 0, reinterpret_cast<const uint8_t*>(text.data()), text.size()); if (!nodes.count(lowerKey(path))) bump(path); nodes[lowerKey(path)] = std::move(n); }
+  void dir(const std::string& path) { std::lock_guard lock(mutex); Node n; n.name = leaf(path); n.dir = true; if (!nodes.count(lowerKey(path))) bump(path); nodes[lowerKey(path)] = n; }
+  void gone(const std::string& path) { std::lock_guard lock(mutex); nodes.erase(lowerKey(path)); bump(path); }
+  void renamed(const std::string& from, const std::string& to) { std::lock_guard lock(mutex); Node n = nodes[lowerKey(from)]; n.name = leaf(to); nodes.erase(lowerKey(from)); nodes[lowerKey(to)] = std::move(n); bump(from); bump(to); }
   void sparse(const std::string& path, uint64_t size) { std::lock_guard lock(mutex); Node n; n.name = leaf(path); n.size = size; nodes[lowerKey(path)] = std::move(n); }
   bool exists(const std::string& path) { std::lock_guard lock(mutex); return nodes.count(lowerKey(path)) != 0; }
   uint64_t sizeOf(const std::string& path) { std::lock_guard lock(mutex); return nodes[lowerKey(path)].size; }
@@ -59,6 +62,7 @@ class Mem final : public Backend {
   }
   ~Mem() override { hold = false; std::lock_guard lock(threadsMutex_); for (auto& t : threads_) if (t.joinable()) t.join(); }
  private:
+  void bump(const std::string& path) { if (folderTimes) if (const auto up = nodes.find(lowerKey(parent(path))); up != nodes.end()) up->second.modified += 1000; }
   static void store(Node& n, uint64_t offset, const uint8_t* data, size_t size) { for (size_t i = 0; i < size;) { const uint64_t at = offset + i, page = at / 4096; const size_t inPage = size_t(at % 4096), take = std::min<size_t>(4096 - inPage, size - i); auto& p = n.pages[page]; memcpy(p.data() + inPage, data + i, take); i += take; } }
   static void load(const Node& n, uint64_t offset, uint8_t* out, size_t size) { memset(out, 0, size); for (size_t i = 0; i < size;) { const uint64_t at = offset + i, page = at / 4096; const size_t inPage = size_t(at % 4096), take = std::min<size_t>(4096 - inPage, size - i); const auto found = n.pages.find(page); if (found != n.pages.end()) memcpy(out + i, found->second.data() + inPage, take); i += take; } }
   Entry entry(const Node& n) const {
@@ -94,7 +98,7 @@ class Mem final : public Backend {
       case Op::create: {
         if (found != nodes.end()) return err("drive_exists");
         const auto p = nodes.find(lowerKey(parent(call.path))); if (p == nodes.end()) return err("drive_not_found"); if (!p->second.dir) return err("drive_not_directory");
-        Node n; n.name = leaf(call.path); n.dir = call.dir; if (keeps) n.marks = call.attributes; nodes[key] = n; return r; }
+        Node n; n.name = leaf(call.path); n.dir = call.dir; if (keeps) n.marks = call.attributes; nodes[key] = n; bump(call.path); return r; }
       case Op::rename: {
         if (found == nodes.end()) return err("drive_not_found");
         const std::string target = lowerKey(call.to); const auto dest = nodes.find(target);
@@ -102,11 +106,11 @@ class Mem final : public Backend {
         const auto p = nodes.find(lowerKey(parent(call.to))); if (p == nodes.end()) return err("drive_not_found");
         std::map<std::string, Node> moved; Node self = found->second; self.name = leaf(call.to);
         for (auto it = nodes.begin(); it != nodes.end();) { if (it->first.rfind(key + "/", 0) == 0) { Node child = it->second; moved[target + it->first.substr(key.size())] = child; it = nodes.erase(it); } else ++it; }
-        nodes.erase(key); nodes[target] = self; for (auto& [k, v] : moved) nodes[k] = v; return r; }
+        nodes.erase(key); nodes[target] = self; for (auto& [k, v] : moved) nodes[k] = v; bump(call.path); bump(call.to); return r; }
       case Op::remove: case Op::deletable: {
         if (found == nodes.end()) return err("drive_not_found"); if (held.count(key)) return err("drive_busy"); if (found->second.locked()) return err("drive_denied");
         if (found->second.dir) for (const auto& [k, n] : nodes) { (void)n; if (k.rfind(key + "/", 0) == 0) return err("drive_not_empty"); }
-        if (call.op == Op::remove) nodes.erase(found);
+        if (call.op == Op::remove) { nodes.erase(found); bump(call.path); }
         return r; }
       case Op::touch: {
         if (found == nodes.end()) return err("drive_not_found"); auto& n = found->second; if (n.dir && (call.modified >= 0 || call.created >= 0)) return err("drive_is_directory");
@@ -156,6 +160,31 @@ struct FakeFsp {
     return a;
   }
   std::vector<std::string> log() { std::lock_guard lock(mutex); return events; }
+  // The notices, as the real ones take them: records of 8 bytes' steps between Begin and End, by the whole name on the volume.
+  struct Told { std::wstring name; DWORD action, filter; int part; };
+  std::vector<Told> told; size_t said = 0; int begins = 0, ends = 0, parts = 0; bool open = false, misused = false; NTSTATUS beginStatus = 0, endStatus = 0;
+  static void notifies(fs::Api& a) {
+    a.notifyBegin = [](FSP_FILE_SYSTEM* f, ULONG timeout) -> NTSTATUS { auto& s = *current(); std::lock_guard lock(s.mutex); if (s.beginStatus) return s.beginStatus; s.misused = s.misused || s.open || f != s.fs || timeout; s.open = true; ++s.begins; return 0; };
+    a.notify = [](FSP_FILE_SYSTEM* f, FSP_FSCTL_NOTIFY_INFO* info, SIZE_T size) -> NTSTATUS {
+      auto& s = *current(); std::lock_guard lock(s.mutex); s.misused = s.misused || !s.open || f != s.fs || !size || size > 65535; ++s.parts;
+      for (size_t at = 0; at < size;) {
+        const auto* one = reinterpret_cast<const FSP_FSCTL_NOTIFY_INFO*>(reinterpret_cast<const uint8_t*>(info) + at); const size_t step = (one->Size + 7) & ~size_t(7);
+        if (one->Size <= sizeof(FSP_FSCTL_NOTIFY_INFO) || at + step > size || one->FileNameBuf[0] != L'\\') { s.misused = true; break; }
+        s.told.push_back({std::wstring(one->FileNameBuf, (one->Size - sizeof(FSP_FSCTL_NOTIFY_INFO)) / sizeof(WCHAR)), one->Action, one->Filter, s.parts}); at += step;
+      }
+      return 0; };
+    a.notifyEnd = [](FSP_FILE_SYSTEM* f) -> NTSTATUS { auto& s = *current(); std::lock_guard lock(s.mutex); s.misused = s.misused || !s.open || f != s.fs; if (s.endStatus) return s.endStatus; s.open = false; ++s.ends; return 0; };
+  }
+  // What was told since the last time: + came, - went, * changed; of a file or a folder (f, d), its marks, size or time (a, s, t).
+  std::string heard() {
+    std::lock_guard lock(mutex); std::string out;
+    for (; said < told.size(); ++said) {
+      const auto& one = told[said]; out += one.action == FILE_ACTION_ADDED ? '+' : one.action == FILE_ACTION_REMOVED ? '-' : one.action == FILE_ACTION_MODIFIED ? '*' : '?';
+      for (const auto& [bit, sign] : {std::pair{FILE_NOTIFY_CHANGE_FILE_NAME, 'f'}, std::pair{FILE_NOTIFY_CHANGE_DIR_NAME, 'd'}, std::pair{FILE_NOTIFY_CHANGE_ATTRIBUTES, 'a'}, std::pair{FILE_NOTIFY_CHANGE_SIZE, 's'}, std::pair{FILE_NOTIFY_CHANGE_LAST_WRITE, 't'}}) if (one.filter & DWORD(bit)) out += sign;
+      out += ' ' + utf8(one.name) + ';';
+    }
+    return out;
+  }
 };
 // Calls through the interface table WinFsp would use.
 struct Vol {
@@ -236,7 +265,7 @@ void wireChecks() {
   std::vector<Call> calls;
   { Call c; c.op = Op::stat; c.share = "a1"; c.path = ""; calls.push_back(c); }
   { Call c; c.op = Op::stat; c.share = "a1"; c.path = "n"; c.write = true; calls.push_back(c); }
-  { Call c; c.op = Op::list; c.share = "a1"; c.path = "d"; c.cursor = 7; calls.push_back(c); }
+  { Call c; c.op = Op::list; c.share = "a1"; c.path = "d"; c.cursor = 7; calls.push_back(c); c.look = true; calls.push_back(c); c.op = Op::stat; c.path = ""; c.cursor = 0; calls.push_back(c); }
   { Call c; c.op = Op::read; c.share = "a1"; c.path = "f/g.bin"; c.offset = 5368709120ULL; c.length = 262144; calls.push_back(c); }
   { Call c; c.op = Op::write; c.share = "a1"; c.path = "f"; c.offset = 4294967296ULL; c.truncate = false; c.data = {1, 2, 3}; calls.push_back(c); }
   { Call c; c.op = Op::write; c.share = "a1"; c.path = "f"; c.truncate = true; c.data = {9}; calls.push_back(c); }
@@ -256,7 +285,7 @@ void wireChecks() {
     CHECK(readFrame([&](uint8_t* b, size_t n) { const size_t take = std::min(n, bytes.size() - at); memcpy(b, bytes.data() + at, take); at += take; return take; }, frame));
     Call parsed; CHECK(callParse(frame, parsed));
     CHECK(parsed.op == call.op && parsed.share == call.share && parsed.path == call.path && parsed.to == call.to && parsed.offset == call.offset && parsed.length == call.length && parsed.cursor == call.cursor && parsed.dir == call.dir && parsed.truncate == call.truncate && parsed.replace == call.replace && parsed.modified == call.modified && parsed.size == call.size && parsed.data == call.data);
-    CHECK(parsed.created == call.created && parsed.modifiedTicks == call.modifiedTicks && parsed.createdTicks == call.createdTicks && parsed.attributes == call.attributes && parsed.write == call.write && parsed.second() == call.second());
+    CHECK(parsed.created == call.created && parsed.modifiedTicks == call.modifiedTicks && parsed.createdTicks == call.createdTicks && parsed.attributes == call.attributes && parsed.write == call.write && parsed.look == call.look && parsed.second() == call.second());
     CHECK_EQ(frame.id, id); ++id;
   }
   // The service never trusts the helper beyond drive-v1.
@@ -268,6 +297,7 @@ void wireChecks() {
   CHECK(reject("{\"op\":\"stat\",\"share\":\"a\",\"path\":\"\"}", {1}));                         // data only on write
   CHECK(reject("{\"op\":\"stat\",\"share\":\"a\",\"path\":\"\"}", {}, 0));                       // id 0 is control
   for (const char* rest : {"\"\",\"write\":true", "\"f\",\"write\":false", "\"f\",\"write\":1", "\"f\",\"write\":\"true\"", "\"f\",\"write\":null"}) CHECK(reject("{\"op\":\"stat\",\"share\":\"a\",\"path\":" + std::string(rest) + "}"));
+  for (const char* bad : {"\"stat\",\"look\":false", "\"list\",\"cursor\":0,\"look\":1", "\"flush\",\"look\":true", "\"read\",\"offset\":0,\"length\":1,\"look\":true"}) CHECK(reject("{\"share\":\"a\",\"path\":\"f\",\"op\":" + std::string(bad) + "}"));
   CHECK(reject("{\"op\":\"read\",\"share\":\"a\",\"path\":\"f\",\"offset\":0,\"length\":262145}"));
   CHECK(reject("{\"op\":\"read\",\"share\":\"a\",\"path\":\"f\",\"offset\":0,\"length\":0}"));
   CHECK(reject("{\"op\":\"read\",\"share\":\"a\",\"path\":\"f\",\"offset\":-1,\"length\":1}"));
@@ -881,8 +911,12 @@ class Delayed final : public Backend {
  public:
   explicit Delayed(Mem& pc) : pc_(pc) {}
   std::map<Op, size_t> holdNext;
+  void holding(Op op) { std::lock_guard lock(mutex_); holdNext[op] = 1; }  // while other threads ask
+  std::function<void(const Call&)> before;  // what happens on the desktop between a question and the PC's answer
+  std::function<void(const Call&, Result&)> after;  // another answer than the PC's
   std::future<Result> submit(Call call) override {
-    Result result = pc_.submit(call).get(); auto promise = std::make_shared<std::promise<Result>>(); auto future = promise->get_future();
+    if (before) before(call);
+    Result result = pc_.submit(call).get(); auto promise = std::make_shared<std::promise<Result>>(); auto future = promise->get_future(); if (after) after(call, result);
     std::lock_guard lock(mutex_);
     if (auto found = holdNext.find(call.op); found != holdNext.end() && found->second) { --found->second; held_.push_back({promise, std::move(result)}); }
     else promise->set_value(std::move(result));
@@ -940,6 +974,185 @@ void listingCaches() {
   }
 }
 
+// Folders that are open: what the PC adds, renames and deletes in them is told to Windows, what the desktop does itself is not, and
+// nothing is asked while no folder is open.
+void openFolders() {
+  struct Rig {
+    Mem mem; Delayed link{mem}; FakeFsp fsp; fs::Api api = fsp.api(); std::unique_ptr<fs::ShareFs> share; std::unique_ptr<Vol> v; FSP_FSCTL_FILE_INFO info{};
+    explicit Rig(int every = 20, bool slow = false, bool notifies = true) {
+      if (notifies) fsp.notifies(api);
+      mem.folderTimes = true; mem.page = 256; auto o = options(); o.lookEvery = std::chrono::milliseconds(every); o.fileInfoTimeoutMs = 60000;
+      share = std::make_unique<fs::ShareFs>(api, slow ? static_cast<Backend&>(mem) : link, o); std::wstring letter; CHECK_EQ(share->mount(letter), 0); v = std::make_unique<Vol>(fsp);
+      mem.dir("Docs"); mem.file("Docs/a.txt", "1"); mem.file("Docs/b.txt", "2");
+    }
+    PVOID folder(const wchar_t* name, bool lists = true) { v->access = FILE_LIST_DIRECTORY; PVOID c = nullptr; CHECK_EQ(v->open(name, &c, &info), 0); v->access = 0; if (lists) (void)list(c); return c; }
+    std::vector<std::wstring> list(PVOID c) { bool ok = false; auto names = v->list(c, &ok); CHECK(ok); return names; }
+    void shut(PVOID c, const wchar_t* name, ULONG flags = 0) { v->cleanup(c, name, flags); v->close(c); }
+    size_t looks(Op op = Op::stat, const char* path = nullptr) { std::lock_guard lock(mem.mutex); size_t n = 0; for (const auto& c : mem.calls) n += c.look && c.op == op && (!path || c.path == path); return n; }
+    bool later(size_t rounds = 10) { const auto from = looks(); return eventually([&] { return looks() >= from + rounds; }); }
+    bool hears(const std::string& what) { std::string all; (void)eventually([&] { all += fsp.heard(); return all.size() >= what.size(); }); if (all != what) std::cerr << "heard \"" << all << "\"\n"; return all == what; }
+    bool silent(size_t rounds = 10) { return later(rounds) && hears(""); }
+  };
+  // The PC's changes, by the names Windows knows: a folder keeps the PC's letters, whatever the program used.
+  {
+    Rig r; const auto window = r.folder(L"\\DOCS"); const auto lists = r.looks(Op::list); CHECK(r.silent() && r.looks(Op::list) == lists);  // its time stands still: it is not listed
+    r.mem.file("Docs/New.txt", "3"); CHECK(r.hears("+f \\Docs\\New.txt;")); CHECK(r.silent() && r.looks(Op::list) == lists + 2);  // listed once more after news, then not again
+    r.mem.gone("Docs/New.txt"); CHECK(r.hears("-f \\Docs\\New.txt;"));
+    r.mem.renamed("Docs/a.txt", "Docs/c.txt"); CHECK(r.hears("-f \\Docs\\a.txt;+f \\Docs\\c.txt;"));
+    r.mem.dir("Docs/Sub"); CHECK(r.hears("+d \\Docs\\Sub;"));
+    r.mem.renamed("Docs/b.txt", "Docs/B.TXT"); CHECK(r.hears("-f \\Docs\\b.txt;+f \\Docs\\B.TXT;"));      // only the letters, and in this order
+    { std::lock_guard lock(r.mem.mutex); r.mem.nodes.erase("docs/c.txt"); } r.mem.dir("Docs/c.txt"); CHECK(r.hears("-f \\Docs\\c.txt;+d \\Docs\\c.txt;")); CHECK(r.silent());
+    // Saved in place: the folder's time does not move, so it is told with the next name that comes or goes. A folder's time says nothing.
+    { std::lock_guard lock(r.mem.mutex); auto& file = r.mem.nodes["docs/b.txt"]; file.size += 5; file.modified += 5; r.mem.nodes["docs/sub"].modified += 5; } CHECK(r.silent());
+    { std::lock_guard lock(r.mem.mutex); r.mem.nodes["docs/sub"].marks = FILE_ATTRIBUTE_HIDDEN; } r.mem.file("Docs/z.txt", "");
+    CHECK(r.hears("*st \\Docs\\B.TXT;*a \\Docs\\Sub;+f \\Docs\\z.txt;")); CHECK(r.silent());
+    CHECK(r.fsp.begins == r.fsp.ends && !r.fsp.misused); r.shut(window, L"\\Docs");
+  }
+  // The desktop's own changes move the folder's time as well. They are no news, and the PC's between them are.
+  {
+    Rig r; const auto window = r.folder(L"\\Docs"); PVOID c = nullptr, d = nullptr; const auto lists = r.looks(Op::list);
+    CHECK_EQ(r.v->create(L"\\Docs\\own.txt", false, &c, &r.info), 0); CHECK_EQ(r.v->write(c, "123", 0, &r.info), 0);
+    CHECK(r.silent(20) && r.looks(Op::list) > lists);
+    CHECK_EQ(r.v->write(c, "123456", 0, &r.info), 0); CHECK_EQ(r.v->t->SetBasicInfo(r.fsp.fs, c, FILE_ATTRIBUTE_HIDDEN, 0, 0, fs::toFileTime(1700000000000), 0, &r.info), 0);
+    r.mem.file("Docs/pc.txt", ""); CHECK(r.hears("+f \\Docs\\pc.txt;")); CHECK(r.silent());                 // and nothing about what was written here
+    { std::lock_guard lock(r.mem.mutex); r.mem.nodes["docs/own.txt"].modified += 5; } r.mem.file("Docs/pc2.txt", ""); CHECK(r.hears("*t \\Docs\\own.txt;+f \\Docs\\pc2.txt;"));  // the PC wrote to it later
+    CHECK_EQ(r.v->t->Rename(r.fsp.fs, c, const_cast<PWSTR>(L"\\Docs\\own.txt"), const_cast<PWSTR>(L"\\Docs\\Own.txt"), FALSE), 0); CHECK(r.silent(20));
+    CHECK_EQ(r.v->t->Rename(r.fsp.fs, c, const_cast<PWSTR>(L"\\Docs\\Own.txt"), const_cast<PWSTR>(L"\\Docs\\a.txt"), TRUE), 0); CHECK(r.silent(20));
+    r.shut(c, L"\\Docs\\a.txt", FspCleanupDelete); CHECK(!r.mem.exists("Docs/a.txt")); CHECK(r.silent(20));
+    CHECK_EQ(r.v->create(L"\\Docs\\Sub", true, &c, &r.info), 0); r.shut(c, L"\\Docs\\Sub"); CHECK(r.silent(20));
+    r.mem.gone("Docs/b.txt"); r.mem.gone("Docs/Sub"); CHECK(r.hears("-f \\Docs\\b.txt;-d \\Docs\\Sub;"));  // what the PC does with them later is
+    // The PC refuses a deletion, and Windows believes in it: the file comes back by itself. It refuses a new file, and makes it itself later.
+    r.mem.held.insert("docs/pc.txt"); CHECK_EQ(r.v->open(L"\\Docs\\pc.txt", &c, &r.info), 0); r.shut(c, L"\\Docs\\pc.txt", FspCleanupDelete); CHECK(r.hears("+f \\Docs\\pc.txt;"));
+    { std::lock_guard lock(r.mem.mutex); r.mem.fail["create"] = "drive_denied"; } CHECK_EQ(r.v->create(L"\\Docs\\not.txt", false, &d, &r.info), STATUS_ACCESS_DENIED); r.mem.file("Docs/not.txt", ""); CHECK(r.hears("+f \\Docs\\not.txt;"));
+    CHECK(r.silent() && !r.fsp.misused); r.shut(window, L"\\Docs");
+  }
+  // They cross a listing: one that is from before them, and one from after them whose own answer is still on its way.
+  {
+    Rig r; const auto window = r.folder(L"\\Docs"); PVOID c = nullptr, d = nullptr; r.link.holding(Op::list); r.mem.file("Docs/pc.txt", ""); CHECK(eventually([&] { return r.link.held() == 1; }));
+    CHECK_EQ(r.v->create(L"\\Docs\\own.txt", false, &c, &r.info), 0); CHECK_EQ(r.v->open(L"\\Docs\\a.txt", &d, &r.info), 0); r.shut(d, L"\\Docs\\a.txt", FspCleanupDelete);
+    CHECK_EQ(r.v->open(L"\\Docs\\b.txt", &d, &r.info), 0); CHECK_EQ(r.v->write(d, "own words", 0, &r.info), 0); r.shut(d, L"\\Docs\\b.txt"); r.link.release();
+    CHECK(r.hears("+f \\Docs\\pc.txt;")); CHECK(r.silent(20)); r.shut(c, L"\\Docs\\own.txt");
+    r.link.holding(Op::create); NTSTATUS made = -1; PVOID m = nullptr;
+    std::thread making([&] { FSP_FSCTL_OPEN_FILE_INFO all{}; made = r.v->t->Create(r.fsp.fs, const_cast<PWSTR>(L"\\Docs\\slow.txt"), 0, 0, 0, nullptr, 0, &m, &all.FileInfo); });
+    CHECK(eventually([&] { return r.link.held() == 1; })); const auto lists = r.looks(Op::list); CHECK(eventually([&] { return r.looks(Op::list) > lists; })); CHECK(r.silent()); r.link.release(); making.join(); CHECK_EQ(made, 0); CHECK(r.silent(20));
+    // A deletion that no program waits for: the folder is listed when it is over.
+    CHECK_EQ(r.v->t->SetDelete(r.fsp.fs, m, const_cast<PWSTR>(L"\\Docs\\slow.txt"), TRUE), 0); r.link.holding(Op::remove); r.shut(m, L"\\Docs\\slow.txt", FspCleanupDelete);
+    const auto before = r.looks(Op::list); CHECK(r.silent(20) && r.looks(Op::list) == before); r.link.release(); CHECK(r.silent(20) && r.looks(Op::list) > before);
+    CHECK(!r.fsp.misused); r.shut(window, L"\\Docs");
+  }
+  // Between two pages of a look the desktop deletes a file, and so does the PC. The PC's list moves up: two files that are still there are in
+  // neither page. Nothing is said of them, and what the PC deleted is told by the next listing.
+  {
+    Rig r; r.mem.page = 2; r.mem.file("Docs/c.txt", "3"); r.mem.file("Docs/d.txt", "4"); std::atomic<bool> between{false}; std::atomic<int> opened{-1};
+    r.link.before = [&](const Call& c) {
+      if (!c.look || c.op != Op::list || c.cursor != 2 || !between.exchange(false)) return;
+      PVOID a = nullptr; FSP_FSCTL_FILE_INFO info{}; opened = r.v->open(L"\\Docs\\a.txt", &a, &info); if (!opened) r.shut(a, L"\\Docs\\a.txt", FspCleanupDelete);
+      r.mem.gone("Docs/b.txt"); };
+    const auto window = r.folder(L"\\Docs"); CHECK(r.silent()); between = true; r.mem.file("Docs/pc.txt", "");
+    CHECK(r.hears("+f \\Docs\\pc.txt;-f \\Docs\\b.txt;")); CHECK_EQ(opened.load(), 0); CHECK(r.silent(20) && !r.mem.exists("Docs/a.txt")); r.shut(window, L"\\Docs");
+  }
+  // While the desktop fills the folder, one look in six lists it.
+  {
+    Rig r; std::atomic<bool> fills{false}; std::atomic<int> made{0}, refused{0};
+    r.link.before = [&](const Call& c) {
+      if (!fills || !c.look || c.op != Op::stat) return;
+      PVOID m = nullptr; FSP_FSCTL_OPEN_FILE_INFO all{}; const auto name = L"\\Docs\\f" + std::to_wstring(made);
+      if (r.v->t->Create(r.fsp.fs, const_cast<PWSTR>(name.c_str()), 0, 0, 0, nullptr, 0, &m, &all.FileInfo)) ++refused; else r.v->close(m);
+      if (++made == 24) fills = false; };
+    const auto window = r.folder(L"\\Docs"); CHECK(r.silent()); const auto lists = r.looks(Op::list); fills = true; CHECK(eventually([&] { return !fills; })); CHECK(r.silent());
+    CHECK_EQ(r.looks(Op::list) - lists, 4u); CHECK_EQ(refused.load(), 0); r.shut(window, L"\\Docs");
+  }
+  // Nothing is asked without an open folder, nor for one that a program only asks about. A closed one is forgotten.
+  {
+    Rig r; PVOID c = nullptr, d = nullptr; CHECK_EQ(r.v->open(L"\\Docs", &c, &r.info), 0); CHECK_EQ(r.v->open(L"\\Docs\\a.txt", &d, &r.info), 0); Sleep(200); CHECK(r.looks() == 0); r.v->close(c); r.v->close(d);
+    const auto window = r.folder(L"\\Docs"); CHECK(r.silent()); r.shut(window, L"\\Docs"); Sleep(200); const auto calls = r.looks(); r.mem.file("Docs/late.txt", ""); Sleep(200); CHECK(r.looks() == calls && r.hears(""));
+    // Opened again: what came meanwhile is in its listing, and no news.
+    r.share->setReadOnly(false); const auto again = r.folder(L"\\Docs"); CHECK(r.silent()); r.mem.gone("Docs/late.txt"); CHECK(r.hears("-f \\Docs\\late.txt;")); r.shut(again, L"\\Docs");
+  }
+  // A window lists with one handle and watches with another one, and a second window lists before the first has heard: both hear.
+  {
+    Rig r(150); r.shut(r.folder(L"\\Docs"), L"\\Docs"); r.mem.file("Docs/one.txt", ""); const auto watch = r.folder(L"\\Docs", false); CHECK(r.hears("+f \\Docs\\one.txt;"));
+    r.mem.file("Docs/two.txt", ""); r.share->setReadOnly(false); const auto second = r.folder(L"\\docs"); CHECK(r.hears("+f \\Docs\\two.txt;")); r.shut(watch, L"\\Docs"); r.shut(second, L"\\Docs");
+  }
+  // A phone has two names that differ in their letters only, and lists them in any order: that is no news.
+  {
+    Rig r; std::atomic<int> turn{0}; r.link.after = [&](const Call& c, Result& answer) { if (c.op != Op::list || answer.entries.empty()) return; Entry twin = answer.entries.back(); twin.name = "B.TXT"; answer.entries.insert(turn++ % 2 ? answer.entries.begin() : answer.entries.end(), twin); };
+    const auto window = r.folder(L"\\Docs"); CHECK(r.silent()); r.mem.file("Docs/0.txt", ""); CHECK(r.hears("+f \\Docs\\0.txt;")); CHECK(r.silent()); r.mem.gone("Docs/0.txt"); CHECK(r.hears("-f \\Docs\\0.txt;")); CHECK(r.silent() && turn >= 5); r.shut(window, L"\\Docs");
+  }
+  // Closed, or renamed from here, while it is looked at.
+  {
+    Rig r; const auto window = r.folder(L"\\Docs"); r.link.holding(Op::list); r.mem.file("Docs/pc.txt", ""); CHECK(eventually([&] { return r.link.held() == 1; })); r.shut(window, L"\\Docs"); r.link.release(); Sleep(200); CHECK(r.hears("")); }
+  {
+    Rig r; const auto window = r.folder(L"\\Docs"); r.link.holding(Op::list); r.mem.file("Docs/pc.txt", ""); CHECK(eventually([&] { return r.link.held() == 1; }));
+    CHECK_EQ(r.v->t->Rename(r.fsp.fs, window, const_cast<PWSTR>(L"\\Docs"), const_cast<PWSTR>(L"\\Papers"), FALSE), 0); r.link.release();
+    CHECK(r.hears("+f \\Papers\\pc.txt;")); CHECK(r.silent()); r.shut(window, L"\\Papers");
+  }
+  // Never between two pages that a program reads, and a program waits for the pages of a look: a list has no gaps then.
+  {
+    Rig r; r.mem.page = 1; const auto window = r.folder(L"\\Docs"); r.share->setReadOnly(false); r.link.holding(Op::list); std::vector<std::wstring> names;
+    std::thread reads([&] { names = r.v->list(window); }); CHECK(eventually([&] { return r.link.held() == 1; })); r.mem.file("Docs/0.txt", ""); const auto lists = r.looks(Op::list); CHECK(r.silent() && r.looks(Op::list) == lists);
+    r.link.release(); reads.join(); CHECK(r.hears("+f \\Docs\\0.txt;")); CHECK(r.silent());
+    r.share->setReadOnly(false); r.link.holding(Op::list); r.mem.file("Docs/1.txt", ""); CHECK(eventually([&] { return r.link.held() == 1; }));
+    std::atomic<bool> done{false}; std::thread waits([&] { names = r.v->list(window); done = true; }); Sleep(100); CHECK(!done); r.link.release(); waits.join(); CHECK(names.size() == 6); CHECK(r.hears("+f \\Docs\\1.txt;")); r.shut(window, L"\\Docs");
+  }
+  // The answer "not there" that is remembered here goes before Windows hears of the name.
+  {
+    Rig r; const auto window = r.folder(L"\\Docs"); UINT32 attributes = 0; CHECK_EQ(r.v->sec(L"\\Docs\\soon.txt", &attributes), STATUS_OBJECT_NAME_NOT_FOUND); CHECK_EQ(r.v->sec(L"\\Docs\\soon.txt", &attributes), STATUS_OBJECT_NAME_NOT_FOUND);
+    const auto asked = r.share->statCalls.load(); r.mem.file("Docs/soon.txt", ""); CHECK(r.hears("+f \\Docs\\soon.txt;")); CHECK_EQ(r.v->sec(L"\\Docs\\soon.txt", &attributes), 0); CHECK(r.share->statCalls == asked); r.shut(window, L"\\Docs");
+  }
+  // A rename of the desktop is on its way: nothing is told then, and all of it afterwards. The drive's top is a folder like any other.
+  {
+    Rig r; const auto window = r.folder(L"\\"); { std::lock_guard lock(r.fsp.mutex); r.fsp.beginStatus = STATUS_CANT_WAIT; } r.mem.file("top.txt", ""); CHECK(r.silent());
+    { std::lock_guard lock(r.fsp.mutex); r.fsp.beginStatus = 0; } CHECK(r.hears("+f \\top.txt;")); CHECK(r.silent() && r.fsp.begins == r.fsp.ends && !r.fsp.misused); r.shut(window, L"\\");
+  }
+  // Many at once: several parts, and a name that only changes its letters stays in one.
+  {
+    Rig r; const auto name = [](const char* first, int i) { return std::string("Docs/") + first + "ome file with a longer name " + std::to_string(i); }; for (int i = 0; i < 1500; ++i) r.mem.file(name("s", i), "");
+    const auto window = r.folder(L"\\Docs"); CHECK(r.silent());
+    { std::lock_guard lock(r.mem.mutex); r.mem.folderTimes = false; } for (int i = 0; i < 1499; ++i) r.mem.renamed(name("s", i), name("S", i));
+    { std::lock_guard lock(r.mem.mutex); r.mem.folderTimes = true; } r.mem.gone(name("s", 1499)); CHECK(eventually([&] { std::lock_guard lock(r.fsp.mutex); return r.fsp.ends == 1; }));
+    { std::lock_guard lock(r.fsp.mutex); CHECK(r.fsp.told.size() == 2999 && r.fsp.parts > 3 && r.fsp.begins == 1 && !r.fsp.misused); std::map<std::string, int> gone; size_t pairs = 0;
+      for (const auto& one : r.fsp.told) { const auto key = lowerKey(utf8(one.name)); if (one.action == FILE_ACTION_REMOVED) gone[key] = one.part; else pairs += gone.count(key) && gone[key] == one.part; } CHECK_EQ(pairs, 1499u); }
+    r.shut(window, L"\\Docs");
+  }
+  // A folder of 20,000 names is not listed whole anywhere: it is left alone, whoever finds that out.
+  {
+    Rig r; r.mem.page = 10000; r.mem.dir("Big"); { std::lock_guard lock(r.mem.mutex); for (int i = 0; i < 20000; ++i) { Mem::Node n; n.name = std::to_string(i); r.mem.nodes["big/" + n.name] = n; } }
+    const auto watch = r.folder(L"\\Big", false), other = r.folder(L"\\Docs"); CHECK(eventually([&] { return r.looks(Op::list, "Big") == 2; })); CHECK(r.later()); const auto asked = r.looks(Op::stat, "Big");
+    const auto window = r.folder(L"\\Big"); r.mem.file("Big/a", ""); CHECK(r.silent() && r.looks(Op::stat, "Big") == asked && r.looks(Op::list, "Big") == 2); r.shut(watch, L"\\Big"); r.shut(window, L"\\Big"); r.shut(other, L"\\Docs");
+  }
+  // The eight newest are looked at. An older one catches up when its turn comes.
+  {
+    Rig r; std::vector<PVOID> windows; for (int i = 0; i < 9; ++i) { r.mem.dir("d" + std::to_string(i)); windows.push_back(r.folder((L"\\d" + std::to_wstring(i)).c_str())); }
+    CHECK(r.later(40)); const auto oldest = r.looks(Op::stat, "d0"), newest = r.looks(Op::stat, "d8"); r.mem.file("d0/x", ""); CHECK(r.silent(40)); CHECK(r.looks(Op::stat, "d0") == oldest && r.looks(Op::stat, "d8") > newest);
+    r.shut(windows[8], L"\\d8"); CHECK(r.hears("+f \\d0\\x;")); for (int i = 0; i < 8; ++i) r.shut(windows[size_t(i)], L"");
+  }
+  // A slow PC: one question at a time for all folders, and a pause that grows with the answers.
+  {
+    Rig r(10, true); r.mem.dir("Two"); r.mem.dir("Three"); r.mem.delay = std::chrono::milliseconds(50); const PVOID windows[]{r.folder(L"\\Docs"), r.folder(L"\\Two"), r.folder(L"\\Three")}; CHECK(r.later(3)); r.mem.peak = 0; const auto from = r.looks(); Sleep(2000);
+    const auto asked = r.looks() - from; CHECK(r.mem.peak == 1 && asked >= 3 && asked <= 12); r.mem.file("Docs/slow.txt", ""); CHECK(r.hears("+f \\Docs\\slow.txt;")); for (const auto c : windows) r.shut(c, L"");
+  }
+  // A PC that fails: nothing is told. Without a channel the round is over at the first answer; what is refused for one folder is asked again much later.
+  {
+    Rig r(5); r.mem.dir("Two"); const auto old = r.folder(L"\\Docs"), window = r.folder(L"\\Two"); const auto fails = [&](const char* op, const char* code) { std::lock_guard lock(r.mem.mutex); r.mem.fail.clear(); if (*op) r.mem.fail[op] = code; };
+    fails("stat", "drive_unavailable"); CHECK(r.later(3)); const auto first = r.looks(Op::stat, "Docs"); CHECK(r.later() && r.looks(Op::stat, "Docs") == first);
+    r.mem.file("Docs/x.txt", ""); r.mem.gone("Docs/a.txt"); CHECK(r.silent()); const auto lists = r.looks(Op::list); fails("list", "drive_io_failed"); CHECK(eventually([&] { return r.looks(Op::list) > lists; }));
+    const auto failed = r.looks(Op::stat, "Docs"), others = r.looks(Op::stat, "Two"); CHECK(eventually([&] { return r.looks(Op::stat, "Two") >= others + 10; })); CHECK(r.looks(Op::stat, "Docs") == failed && r.hears(""));
+    fails("", ""); CHECK(r.hears("-f \\Docs\\a.txt;+f \\Docs\\x.txt;")); r.shut(old, L""); r.shut(window, L"");
+  }
+  // The drive is taken away while the PC does not answer a look, and while Windows has no room for the end of the notices: at once, and
+  // nothing is told afterwards.
+  {
+    Rig r(5, true); const auto window = r.folder(L"\\Docs"); r.mem.hold = true; CHECK(eventually([&] { return r.mem.inflight == 1; })); const auto at = GetTickCount64(); r.share->unmount(); CHECK(GetTickCount64() - at < 1000);
+    const auto log = r.fsp.log(); CHECK(log.size() == 6 && log[3] == "unmount" && log[4] == "stop" && log[5] == "delete"); r.mem.hold = false; Sleep(50); CHECK(r.fsp.begins == 0 && !r.fsp.misused); r.share->close(static_cast<fs::ShareFs::File*>(window));
+  }
+  {
+    Rig r(5); const auto window = r.folder(L"\\Docs"); { std::lock_guard lock(r.fsp.mutex); r.fsp.endStatus = STATUS_INSUFFICIENT_RESOURCES; } r.mem.file("Docs/x.txt", ""); CHECK(r.hears("+f \\Docs\\x.txt;")); Sleep(50); CHECK(r.fsp.ends == 0);
+    const auto at = GetTickCount64(); r.share->unmount(); CHECK(GetTickCount64() - at < 1000 && !r.fsp.misused); r.share->close(static_cast<fs::ShareFs::File*>(window));
+  }
+  // A WinFsp without these functions: the drive works as it always did.
+  { Rig r(5, false, false); const auto window = r.folder(L"\\Docs"); r.mem.file("Docs/x.txt", ""); Sleep(100); CHECK(r.looks() == 0 && r.fsp.told.empty()); r.shut(window, L"\\Docs"); }
+}
 void openDescriptorsStayCurrent() {
   Mem mem; FakeFsp fsp; const auto api = fsp.api(); auto o = options(); o.fileInfoTimeoutMs = 10;
   fs::ShareFs share(api, mem, o); std::wstring letter; CHECK_EQ(share.mount(letter), 0); Vol v(fsp);
@@ -1014,7 +1227,7 @@ class Pipe {
 struct Link2 { Pipe toHelper, toService; };
 
 void bridgeAndHelper() {
-  Mem pc; FakeFsp fsp; const auto api = fsp.api(); Link2 link; std::atomic<bool> lost{false};
+  Mem pc; FakeFsp fsp; auto api = fsp.api(); fsp.notifies(api); pc.folderTimes = true; Link2 link; std::atomic<bool> lost{false};
   fs::Helper helper(api, {[&](uint8_t* b, size_t n) { return link.toHelper.read(b, n); }, [&](const std::vector<uint8_t>& bytes) { link.toService.write(bytes.data(), bytes.size()); return true; }}, currentSid());
   std::atomic<int> code{-1}; std::thread helperThread([&] { code = helper.run(); });
   fs::FsBridge bridge(pc, [&](uint8_t* b, size_t n) { return link.toService.read(b, n); }, [&](const std::vector<uint8_t>& bytes) { link.toHelper.write(bytes.data(), bytes.size()); return true; }, [&] { link.toHelper.close(); }, [&] { lost = true; });
@@ -1030,6 +1243,10 @@ void bridgeAndHelper() {
   CHECK_EQ(v.open(L"\\docs\\a.txt", &ctx, &info), 0); CHECK_EQ(v.read(ctx, text, 0, 64), 0); CHECK(text == "from the pc");
   CHECK_EQ(v.write(ctx, "X", 0, &info), 0); CHECK(pc.content("docs/a.txt") == "Xrom the pc"); CHECK_EQ(v.t->Flush(fsp.fs, ctx, &info), 0); v.cleanup(ctx, L"\\docs\\a.txt", 0); CHECK_EQ(pc.flushes.load(), 1u); v.close(ctx);
   CHECK(bridge.served() >= 4);                                                                          // stat, read, write, flush
+  // A folder that is open: what the PC adds is told within 3 s, at the pace of a real drive, and the service knows a look from a program's question.
+  v.access = FILE_LIST_DIRECTORY; CHECK_EQ(v.open(L"\\docs", &ctx, &info), 0); v.access = 0; bool ok = false; CHECK(v.list(ctx, &ok).size() == 3 && ok); pc.file("docs/b.txt", ""); const auto added = GetTickCount64();
+  CHECK(eventually([&] { std::lock_guard lock(fsp.mutex); return fsp.told.size() == 1; }) && GetTickCount64() - added < 3000 && fsp.heard() == "+f \\docs\\b.txt;");
+  { std::lock_guard lock(pc.mutex); size_t looks = 0, others = 0; for (const auto& c : pc.calls) if (c.path == "docs") ++(c.look ? looks : others); CHECK(looks >= 2 && others >= 2); } v.cleanup(ctx, L"\\docs", 0); v.close(ctx);
   const auto countOf = [&](const char* name) { const auto log = fsp.log(); return std::count(log.begin(), log.end(), std::string(name)); };
   // A second share with a failing mount (no letter) is reported and forgotten.
   fsp.mountStatus = STATUS_NO_SUCH_DEVICE;
@@ -1778,7 +1995,7 @@ void realWinFsp() {
 
 int main() {
   WSADATA data{}; WSAStartup(MAKEWORD(2, 2), &data);
-  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"marks", marksAndTimes}, {"older-marks", olderMarksAndTimes}, {"names", trueNames}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", [] { officePatterns(0); }}, {"office-access", [] { officePatterns(FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | DELETE); }}, {"in-use", filesInUse}, {"refused-deletions", refusedDeletions}, {"deletions-behind", deletionsLeftBehind}, {"directories", directories}, {"readonly", readOnlyShare}, {"refused-writes", refusedWrites}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"queued-bridge", queuedBridgeCalls}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"holds", holds}, {"installer", installer}, {"real", realWinFsp}};
+  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"marks", marksAndTimes}, {"older-marks", olderMarksAndTimes}, {"names", trueNames}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", [] { officePatterns(0); }}, {"office-access", [] { officePatterns(FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | DELETE); }}, {"in-use", filesInUse}, {"refused-deletions", refusedDeletions}, {"deletions-behind", deletionsLeftBehind}, {"directories", directories}, {"readonly", readOnlyShare}, {"refused-writes", refusedWrites}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"open-folders", openFolders}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"queued-bridge", queuedBridgeCalls}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"holds", holds}, {"installer", installer}, {"real", realWinFsp}};
   try { for (const auto& [name, run] : sections) { try { std::cerr << "[" << name << "]\n"; run(); } catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception in " << name << ": " << error.what() << "\n"; } } }
   catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception: " << error.what() << "\n"; }
   std::cout << "winfsp drive backend checks: " << checks << ", failures: " << failures << "\n";

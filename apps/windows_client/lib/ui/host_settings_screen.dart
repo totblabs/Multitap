@@ -3375,7 +3375,9 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
         );
       case HostProblem.loginAttention:
         return banner(
-          l10n.autoSignNeedsCheckingSave,
+          _windowsLogin.passwordChanged
+              ? l10n.windowsPasswordChangedAutoSign
+              : l10n.autoSignNeedsCheckingSave,
           action: l10n.signSettings,
           run: () => open(5),
         );
@@ -4262,7 +4264,10 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
         'off' => l10n.offTurnsWhenYouSave,
         'configured' => l10n.setAppliesFromNextWindows,
         'observed' => l10n.windowsSignSetAccountConfirmed,
-        'needs_update' => l10n.accountCheckNeededSaveAccount,
+        'needs_update' =>
+          status.passwordChanged
+              ? l10n.windowsPasswordChangedSaveNew
+              : l10n.accountCheckNeededSaveAccount,
         'external' => l10n.windowsHasExistingAutoSign,
         'policy_blocked' => l10n.windowsPolicyPreventsTurning,
         'failed' =>
@@ -4282,6 +4287,7 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
     'account_restricted' ||
     'account_invalid' ||
     'account_changed' => l10n.accountChangedRestrictedCheckAccount,
+    'password_changed' => l10n.savedPasswordOldNoAutoSign,
     'policy_restricted' => l10n.windowsPolicyBlocksAutoSign,
     'foreign_configuration' ||
     'configuration_changed' => l10n.windowsSettingsChangedDuringCheck,
@@ -4672,6 +4678,8 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
                 ? _autologonUnavailable(status)
                 : on
                 ? l10n.savingAlsoSwitchesAutoSign
+                : status.passwordChanged
+                ? l10n.enterCurrentWindowsPassword
                 : saved
                 ? l10n.enterPasswordOnceMoreTurn
                 : null,
@@ -4687,7 +4695,11 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
                   key: const Key('host-edit-account'),
                   onPressed: enabled ? _openAccountForm : null,
                   icon: const Icon(Icons.login_rounded, size: 18),
-                  label: KeepAllText(l10n.turnAutoSign),
+                  label: KeepAllText(
+                    status.passwordChanged
+                        ? l10n.saveNewPassword
+                        : l10n.turnAutoSign,
+                  ),
                 )
               else
                 OutlinedButton.icon(
@@ -4745,8 +4757,16 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
           _windowsDetail(l10n.signChecked, status.observedAt!),
         const SizedBox(height: 8),
         // No in-stream sign-in screen: a signed-out or locked
-        // Windows is reached through the Proxmox console or a restart.
-        KeepAllText(_forMachine(l10n.ifWindowsSignsOutLocks), style: note),
+        // Windows is reached through the Proxmox console or a restart. A
+        // restart does not sign in with an account that needs a look.
+        KeepAllText(
+          _forMachine(
+            status.state == 'needs_update'
+                ? l10n.ifWindowsSignsOutLocksConsole
+                : l10n.ifWindowsSignsOutLocks,
+          ),
+          style: note,
+        ),
       ],
     );
   }

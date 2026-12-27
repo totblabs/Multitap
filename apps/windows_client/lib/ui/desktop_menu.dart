@@ -66,7 +66,8 @@ enum PowerAnswer {
 /// [unreachable]: the desktop does not answer ([DesktopMachine.unreachable]),
 /// so "save your work first" is not said; a 'power-cycle' also says that the
 /// power may be cut. [connects]: this list can also connect to the desktop,
-/// so 켜기 comes with 켜고 연결 beside it (its main button).
+/// so 켜기 comes with 켜고 연결 beside it (its main button). [cutsOff]: whose
+/// connection ends with it ([DesktopMachine.cutsOff]), said first.
 Future<PowerAnswer> confirmPowerAction(
   BuildContext context, {
   required String action,
@@ -75,6 +76,7 @@ Future<PowerAnswer> confirmPowerAction(
   bool pc = false,
   bool unreachable = false,
   bool connects = false,
+  String? cutsOff,
 }) async {
   final label = powerActionLabel(action);
   final noun = pc ? l10n.localPc2 : l10n.desktop3;
@@ -102,15 +104,21 @@ Future<PowerAnswer> confirmPowerAction(
     tone: action == 'stop' ? AppTone.danger : AppTone.accent,
     title: action == 'start' ? l10n.start2(noun) : l10n.the(noun, label),
     subtitle: name,
-    message: switch (action) {
-      'start' when pc => l10n.startsLocalPcOverNetwork,
-      'start' => l10n.youCanConnectOnceIts,
-      'stop' => l10n.cutsPowerRightAwayUnsaved,
-      'power-cycle' => l10n.frozenWindowsPowerIsCutIfNeeded,
-      'reboot' when unreachable => l10n.getsVirtualDisplayReadyUnsaved,
-      'reboot' => l10n.saveAnyUnsavedWorkFirst,
-      _ => l10n.asksWindowsShutDownNormally,
-    },
+    message: [
+      if (action != 'start' && cutsOff != null) cutsOff,
+      switch (action) {
+        'start' when pc => l10n.startsLocalPcOverNetwork,
+        'start' => l10n.youCanConnectOnceIts,
+        // (Three lines at most on a phone, with the one above.)
+        'stop' when cutsOff != null => l10n.cutsPowerRightAwayInUse,
+        'stop' => l10n.cutsPowerRightAwayUnsaved,
+        'power-cycle' when cutsOff != null => l10n.frozenWindowsPowerCutInUse,
+        'power-cycle' => l10n.frozenWindowsPowerIsCutIfNeeded,
+        'reboot' when unreachable => l10n.getsVirtualDisplayReadyUnsaved,
+        'reboot' => l10n.saveAnyUnsavedWorkFirst,
+        _ => l10n.asksWindowsShutDownNormally,
+      },
+    ].join('\n'),
     confirmLabel: label,
     confirmKey: Key('confirm-power-$action-$desktopId'),
     cancelKey: Key('cancel-power-$action-$desktopId'),

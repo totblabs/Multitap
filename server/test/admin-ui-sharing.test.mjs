@@ -136,7 +136,7 @@ test('the desktop page gives several users one value in one atomic request', asy
   // Turning it off again while one of them is connected asks once, naming who is connected.
   monitor.sessions = [session(member.username, 'pve-101')]; await recheck(f);
   fire(f, panel().querySelector('.same-for-all [data-same-preset="default"]')); await f.settle();
-  assert.equal(f.dialog.open, true); assert.equal(dialogTitle(), '공유를 끌까요?'); assert.equal(dialogSave(), '끄고 연결 끊기');
+  assert.equal(f.dialog.open, true); assert.equal(dialogTitle(), '공유를 끌까요?'); assert.equal(dialogSave(), '끄기');
   assert.equal(f.dialog.querySelector('p.confirm-who').textContent, `${member.username} 님이 지금 업무 101에 접속 중이에요`);
   assert.equal(sent().length, 1, 'nothing is sent before the answer');
   f.click(f.dialog, '취소'); await f.settle();
@@ -515,11 +515,12 @@ test('turning sharing off for a connected account asks first; turning on, or off
   // On, for the connected account: at once.
   f.change(toggle(f, 'pve-101', 'filesToRemote'), true); await f.settle();
   assert.notEqual(f.dialog.open, true); assert.equal(batches(f).length, 1);
-  // A clipboard item off: the connection ends, so it asks and names who is connected.
+  // A clipboard item off: that connection copies nothing any more, so it asks and names who is connected.
   f.change(toggle(f, 'pve-101', 'textToRemote'), false); await f.settle();
-  assert.equal(f.dialog.open, true); assert.equal(dialogTitle(), '복사·붙여넣기를 끌까요?'); assert.equal(dialogSave(), '끄고 연결 끊기');
+  assert.equal(f.dialog.open, true); assert.equal(dialogTitle(), '복사·붙여넣기를 끌까요?'); assert.equal(dialogSave(), '끄기');
   assert.equal(f.dialog.querySelector('p.confirm-who').textContent, `${member.username} 님이 지금 업무 101에 접속 중이에요`);
-  assert.match(f.dialog.textContent, /끄면 지금 연결이 끊겨요/);
+  assert.match(f.dialog.textContent, /화면과 소리는 그대로예요\. 이 연결의 복사·붙여넣기는 모두 멈춰요/);
+  assert.doesNotMatch(f.dialog.textContent, /끊/, 'the connection stays: the relay ends the clipboard only');
   assert.equal(on(toggle(f, 'pve-101', 'textToRemote')), true, 'the switch goes back until the answer');
   assert.equal(batches(f).length, 1, 'nothing is sent before the answer');
   f.click(f.dialog, '취소'); await f.settle();
@@ -540,7 +541,8 @@ test('turning sharing off for a connected account asks first; turning on, or off
   assert.equal(batches(f).length, 2);
   // A named choice that turns both kinds off.
   fire(f, preset(f, 'pve-101', 'default')); await f.settle();
-  assert.equal(f.dialog.open, true); assert.equal(dialogTitle(), '공유를 끌까요?'); assert.equal(dialogSave(), '끄고 연결 끊기');
+  assert.equal(f.dialog.open, true); assert.equal(dialogTitle(), '공유를 끌까요?'); assert.equal(dialogSave(), '끄기');
+  assert.match(f.dialog.textContent, /끈 장치는 바로 빠지고, 이 연결의 복사·붙여넣기는 모두 멈춰요/);
   f.click(f.dialog, '취소'); await f.settle();
   assert.equal(batches(f).length, 2);
   // Off for the desktop this account is not connected to: at once.
@@ -689,7 +691,7 @@ test('each assigned desktop edits its own clipboard and device sharing in place,
   assert.match(panel().textContent, /PC → 데스크톱/); assert.match(panel().textContent, /데스크톱 → PC/);
   for (const label of ['글·그림 PC → 데스크톱', '글·그림 데스크톱 → PC', '파일 PC → 데스크톱', '파일 데스크톱 → PC']) assert.ok([...panel().querySelectorAll('[data-clipboard-permission]')].some(input => input.getAttribute('aria-label') === label + ' 허용'), label);
   for (const label of ['공유 폴더', '프린터', 'USB 장치', '스마트 카드', '직렬(COM) 포트']) assert.ok([...panel().querySelectorAll('[data-device-permission]')].some(input => input.getAttribute('aria-label') === label + ' 허용'), label);
-  assert.match(panel().textContent, /복사·붙여넣기를 켜면 연결 중에도 바로 적용돼요\(앱 1\.1\.13부터\)\. 그 밖에 켠 것은 다음 접속부터예요\./); assert.match(panel().textContent, /복사·붙여넣기를 끄면 그 데스크톱의 진행 중인 연결과 전송이 끝나요\./);
+  assert.match(panel().textContent, /복사·붙여넣기를 켜면 연결 중에도 바로 적용돼요\. 모두 꺼진 채 시작한 연결과 그 밖에 켠 것은 다음 접속부터예요\./); assert.match(panel().textContent, /복사·붙여넣기를 끄면 화면은 그대로고, 그 연결의 복사·붙여넣기와 하던 전송이 모두 멈춰요\./);
   assert.match(content.querySelector('#assignments .note').textContent, /바꾸면 바로 저장돼요\./);
   assert.equal(panel().querySelector('input[type=password]'), null);
   assert.deepEqual(writes, [], 'opening and reading sends nothing');

@@ -3248,7 +3248,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         title: l10n.disconnectConsoleConnect,
         subtitle: desktop.name,
         icon: Icons.swap_horiz_rounded,
-        message: l10n.openConsoleConnectionWillEnd,
+        message:
+            '${desktop.consoleUse.endsConsole(desktop.consoleAccount)}\n'
+            '${l10n.desktopAndWorkStayAsIs}',
         confirmLabel: l10n.disconnectConnect,
         confirmKey: Key('confirm-end-console-${desktop.id}'),
       );
@@ -4015,6 +4017,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       name: desktop.name,
       pc: pc,
       unreachable: _machine(desktop).unreachable,
+      cutsOff: _machine(desktop).cutsOff,
       connects: !_machine(desktop).samePc,
     );
     if (answer == PowerAnswer.no || !current()) return;

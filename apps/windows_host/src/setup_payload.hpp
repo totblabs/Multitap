@@ -925,11 +925,21 @@ inline std::string clientShortcutPreflight(const Roots& roots){
     return {};
   }catch(const Failure& failure){return failure.code;}catch(...){return "shortcut_unavailable";}
 }
+// This program's own icon is on [desktop]. A file of that name which cannot be read is not taken for it.
+inline bool iconThere(const Roots& roots,const std::wstring& desktop){
+  if(desktopRefused(desktop).empty())try{
+    const auto icon=shortcutBytes(desktop+L"\\Multitap.lnk");return icon&&ownedClientTarget(shortcutTarget(*icon),clientShortcutRoots(roots));
+  }catch(...){}
+  return false;
+}
 // The icon goes where the person at the screen sees it: on their own desktop, or on everyone's, which Windows shows on every
 // account's desktop too, when another account approved the installation or the setup cannot use the folder of their own. Once
 // it is on everyone's desktop it stays there. A file of another program under its name there is left alone: the icon then
 // stays on this account's own desktop, or there is none. [Roots::icon] says why it is not simply on the own one.
-inline void placeIcon(Roots& roots,bool approvedByAnotherAccount){
+// An update ([update]: the installed app started this setup) puts one only where one is. Without any, the person deleted it and
+// would have to do that again after every update, or gave it another name, under which it still opens the app.
+inline void placeIcon(Roots& roots,bool approvedByAnotherAccount,bool update=false){
+  if(update&&!iconThere(roots,roots.ownDesktop)&&!iconThere(roots,roots.publicDesktop)){roots.desktop.clear();roots.icon="none_before_update";return;}
   const auto refused=desktopRefused(roots.ownDesktop);
   if(desktopRefused(roots.publicDesktop).empty())try{
     const auto icon=shortcutBytes(roots.publicDesktop+L"\\Multitap.lnk");

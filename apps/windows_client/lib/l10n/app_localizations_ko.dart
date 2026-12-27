@@ -100,8 +100,7 @@ class AppLocalizationsKo extends AppLocalizations {
   String get disconnectConsoleConnect => 'Console을 끊고 연결할까요?';
 
   @override
-  String get openConsoleConnectionWillEnd =>
-      '지금 열려 있는 Console 연결이 끊겨요.\n데스크톱과 실행 중인 작업은 그대로예요.';
+  String get desktopAndWorkStayAsIs => '데스크톱과 실행 중인 작업은 그대로예요.';
 
   @override
   String get disconnectConnect => '끊고 연결';
@@ -2834,11 +2833,11 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get cantReadCopiedFileCheck =>
-      '복사한 파일을 읽을 수 없어요. 파일이 있는지, 이름이 올바른지 확인한 뒤 다시 복사하세요.';
+      '복사한 파일을 읽을 수 없어요. 파일이 그대로 있는지, 읽을 권한이 있는지 확인한 뒤 다시 복사하세요.';
 
   @override
   String get anotherProgramUsingFileSo =>
-      '다른 프로그램이 파일을 사용 중이라 읽을 수 없어요. 그 프로그램에서 파일을 닫은 뒤 다시 복사하세요.';
+      '읽을 권한이 없거나 다른 프로그램이 사용 중인 파일이나 폴더가 있어요. 닫거나 빼고 다시 복사하세요.';
 
   @override
   String get notEnoughDiskSpaceReceiving =>
@@ -4645,6 +4644,31 @@ class AppLocalizationsKo extends AppLocalizations {
   String get desktopAlreadyHasOpenConnection => '이 데스크톱에 이미 열린 연결이 있어요.';
 
   @override
+  String endsConnectionOf(Object account) {
+    return '사용 중인 $account 님의 연결이 끊겨요.';
+  }
+
+  @override
+  String get endsAnotherUsersConnection => '다른 사용자의 연결이 끊겨요.';
+
+  @override
+  String get endsOpenConnection => '지금 열려 있는 연결이 끊겨요.';
+
+  @override
+  String get endsOwnConnection => '지금 열려 있는 내 연결이 끊겨요.';
+
+  @override
+  String endsConsoleOf(Object account) {
+    return '$account 님의 Console 연결이 끊겨요.';
+  }
+
+  @override
+  String get endsOpenConsole => '지금 열려 있는 Console 연결이 끊겨요.';
+
+  @override
+  String get endsOwnConsole => '지금 열려 있는 내 Console 연결이 끊겨요.';
+
+  @override
   String hostUpdate2(Object version, Object latestVersion) {
     return 'Host 업데이트 · $version → $latestVersion';
   }
@@ -5518,6 +5542,9 @@ class AppLocalizationsKo extends AppLocalizations {
       '전원을 바로 끊어요. 저장하지 않은 작업이 사라질 수 있어요. Windows가 응답하지 않을 때만 쓰세요.';
 
   @override
+  String get cutsPowerRightAwayInUse => '전원을 바로 끊어요. 저장하지 않은 작업이 사라질 수 있어요.';
+
+  @override
   String get saveAnyUnsavedWorkFirst => '저장하지 않은 작업이 있으면 먼저 저장하세요.';
 
   @override
@@ -5903,6 +5930,10 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get frozenWindowsPowerIsCutIfNeeded =>
       'Windows가 1분 안에 꺼지지 않으면 전원을 끊고 다시 켜요.\n저장하지 않은 작업은 사라질 수 있어요.';
+
+  @override
+  String get frozenWindowsPowerCutInUse =>
+      'Windows가 꺼지지 않으면 전원을 끊고 켜요. 저장하지 않은 작업은 사라질 수 있어요.';
 
   @override
   String get noAnswerOverThreeMinutes => '3분 넘게 응답이 없어요';
@@ -7652,6 +7683,10 @@ class AppLocalizationsKo extends AppLocalizations {
       '자동 로그인 설정을 확인해야 해요. Windows 로그인에서 계정을 다시 저장하세요.';
 
   @override
+  String get windowsPasswordChangedAutoSign =>
+      'Windows 비밀번호가 바뀌어서 자동 로그인이 안 돼요. Windows 로그인에서 새 비밀번호를 저장하세요.';
+
+  @override
   String get someDeviceFeaturesNotReady => '바로 쓸 수 없는 장치 기능이 있어요. 장치에서 확인하세요.';
 
   @override
@@ -7966,6 +8001,10 @@ class AppLocalizationsKo extends AppLocalizations {
   String get accountCheckNeededSaveAccount => '계정 확인 필요 · 계정 정보를 다시 저장하세요';
 
   @override
+  String get windowsPasswordChangedSaveNew =>
+      'Windows 비밀번호가 바뀜 · 새 비밀번호를 저장하세요';
+
+  @override
   String get windowsHasExistingAutoSign => 'Windows에 기존 자동 로그인 설정이 있어요';
 
   @override
@@ -7998,6 +8037,9 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get accountChangedRestrictedCheckAccount =>
       '계정이 변경됐거나 사용이 제한돼 있어요. Windows에서 계정 상태를 확인하세요.';
+
+  @override
+  String get savedPasswordOldNoAutoSign => '저장된 비밀번호는 예전 것이라 자동 로그인이 안 돼요.';
 
   @override
   String get windowsPolicyBlocksAutoSign =>
@@ -8135,7 +8177,14 @@ class AppLocalizationsKo extends AppLocalizations {
       '비밀번호를 한 번 더 입력하면 자동 로그인이 켜져요. 비밀번호가 없는 계정은 비워 두세요.';
 
   @override
+  String get enterCurrentWindowsPassword =>
+      '지금 쓰는 Windows 비밀번호를 입력하세요. 비밀번호가 없는 계정은 비워 두세요.';
+
+  @override
   String get turnAutoSign => '자동 로그인 켜기';
+
+  @override
+  String get saveNewPassword => '새 비밀번호 저장';
 
   @override
   String get changeAccount => '계정 변경';
@@ -8172,6 +8221,10 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get ifWindowsSignsOutLocks =>
       'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.\n다시 시작하면 자동으로 로그인돼요.';
+
+  @override
+  String get ifWindowsSignsOutLocksConsole =>
+      'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.';
 
   @override
   String get localUserNameComputerName =>
@@ -9726,8 +9779,11 @@ class AppLocalizationsKo extends AppLocalizations {
   String get couldNotChangeScreenSize => '화면 크기를 바꾸지 못해 다시 연결하고 있어요';
 
   @override
-  String get monitorSetupChangedDisconnectThen =>
-      '모니터 구성이 변경됐어요. 연결을 끊은 뒤 화면 모드를 다시 선택하세요.';
+  String get monitorSetupChangedPutBack =>
+      '모니터 구성이 바뀌었어요.\n원래대로 되돌리거나 전체 화면으로 계속하세요.';
+
+  @override
+  String get continueInFullScreen => '전체 화면으로 계속';
 
   @override
   String get cantShowScreenOnMonitors => '화면을 표시할 수 없어요';

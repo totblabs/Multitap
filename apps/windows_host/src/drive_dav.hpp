@@ -38,6 +38,7 @@ struct Call {
   // What `touch` gives a file, and the marks `create` makes one with; -1 is not said. All but `modified` alone is revision 2.
   int64_t modified = -1, created = -1, attributes = -1; int modifiedTicks = 0, createdTicks = 0;
   bool write = false;  // of a `stat`: fails as a write would (revision 2)
+  bool look = false;  // a `stat` or a `list` that no program waits for (a folder that is open is looked at); known to this Host only
   bool second() const { return op == Op::deletable || write || attributes >= 0 || created >= 0 || modifiedTicks || (op == Op::touch && modified < 0); }
 };
 struct Result { std::string error; Entry entry; std::vector<Entry> entries; std::optional<uint32_t> next; std::vector<uint8_t> data; bool ok() const { return error.empty(); } };

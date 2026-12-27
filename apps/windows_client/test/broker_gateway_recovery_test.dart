@@ -183,6 +183,27 @@ void main() {
     }
   });
 
+  test('A broker whose port is closed is a restart too, in this system\'s own words', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final api = HttpBrokerApi(
+      origin: Uri.parse('https://127.0.0.1:${server.port}'),
+    );
+    await server.close();
+    try {
+      await expectLater(
+        api.desktops('fixture-only'),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.code, 'code', 'network_error')
+              .having((e) => e.reason, 'reason', 'connection_refused')
+              .having((e) => e.serverRestarting, 'restarting', isTrue),
+        ),
+      );
+    } finally {
+      api.close();
+    }
+  });
+
   test('A reset while the answer is awaited is waited out like a lost network', () async {
     // A real reset on this Windows reads as connection_reset; whatever
     // form it takes, it stays one the recovery waits out.

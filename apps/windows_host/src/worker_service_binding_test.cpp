@@ -44,7 +44,7 @@ void sealedProcessProof(){
   require(nativeStreamLaunchWorkerProofFailure(changed,mismatched,serviceIdentity.pid,self,false,query.value)==7,"Bounded diagnostic lost delegated lifetime mismatch");
   WorkerServiceBinding binding{serviceIdentity,self.pid,uint64_t(reinterpret_cast<uintptr_t>(query.value)),std::string(64,'c')};
   const auto original=JsonParser::parse(workerServiceBindingPacket(binding));
-  for(int n=0;n<7;n++){
+  for(int n=0;n<8;n++){
     auto bad=original;auto& fields=std::get<Json::Object>(bad.value);
     if(n==0)fields["servicePid"].value=double(self.pid);
     if(n==1)fields["serviceCreated"].value=nativeStreamU64(serviceIdentity.created+1);
@@ -53,6 +53,7 @@ void sealedProcessProof(){
     if(n==4)fields["nonce"].value=std::string("unknown");
     if(n==5)fields["unexpected"].value=true;
     if(n==6)fields["type"].value=std::string("worker.probe");
+    if(n==7)fields.erase("person");
     bool refused=false;try{std::string nonce;auto value=acceptWorkerServiceBinding(bad,serviceIdentity.pid,nonce);}catch(...){refused=true;}
     require(refused&&nativeStreamProcessIdentity(query.value)==serviceIdentity,"Malformed binding adopted/closed an unrelated valid handle");
   }
@@ -63,13 +64,55 @@ void sealedProcessProof(){
   require(SetEvent(release.value),"Own child release failed");service.successfulExit();
   require(!nativeStreamLaunchWorkerProof(launch,held,serviceIdentity.pid,self,false,accepted.value),"Signalled delegated service handle remained a live proof");
 }
+WinHandle ownProcessToken(){HANDLE raw=nullptr;require(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_DUPLICATE,&raw),"Own token unavailable");return WinHandle(raw);}
+// Whether this program runs with the ordinary half of a split token (an administrator's, where Windows asks before it gives the full one).
+bool splitToken(){return workerTokenValue<TOKEN_ELEVATION_TYPE>(ownProcessToken().value,TokenElevationType)==TokenElevationTypeLimited;}
+bool impersonating(){HANDLE raw=nullptr;if(!OpenThreadToken(GetCurrentThread(),TOKEN_QUERY,TRUE,&raw))return false;CloseHandle(raw);return true;}
+// The person's ordinary token out of the packet: only the ordinary half of this very sign-in, fit to be put on a thread. Anything else is
+// refused and stays open.
+void personToken(){
+  const auto own=ownProcessToken();const bool split=splitToken();
+  const auto packet=[](HANDLE token){return JsonParser::parse("{\"person\":"+jsonQuote(nativeStreamU64(uint64_t(reinterpret_cast<uintptr_t>(token))))+'}');};
+  const auto copy=[&](TOKEN_TYPE type,SECURITY_IMPERSONATION_LEVEL level,BOOL inherit=FALSE){
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes),nullptr,inherit};HANDLE made=nullptr;require(DuplicateTokenEx(own.value,TOKEN_QUERY|TOKEN_IMPERSONATE,&attributes,level,type,&made),"Own token copy unavailable");return WinHandle(made);};
+  require(!acceptWorkerPersonToken(packet(nullptr)).value,"A worker that was given no token got one");
+  auto made=ordinaryWorkerToken(own.value);require((made.value!=nullptr)==split,"The ordinary token is for an administrator's worker, and only for that");
+  if(split){
+    const auto taken=acceptWorkerPersonToken(packet(made.value));require(taken.value==made.value,"The ordinary token was not taken");made.value=nullptr;
+    require(SetThreadToken(nullptr,taken.value)&&impersonating()&&SetThreadToken(nullptr,nullptr),"The ordinary token cannot be put on a thread");
+  }
+  std::vector<WinHandle> bad;bad.push_back(copy(TokenPrimary,SecurityImpersonation));bad.push_back(copy(TokenImpersonation,SecurityIdentification));
+  bad.push_back(copy(TokenImpersonation,SecurityImpersonation,TRUE));bad.push_back(WinHandle(CreateEventW(nullptr,TRUE,FALSE,nullptr)));
+  if(!split)bad.push_back(copy(TokenImpersonation,SecurityImpersonation));  // no half of a split token
+  // Without the right token a worker goes on, and has none that a thread could put on: no copied file is opened with the full one.
+  const auto refuses=[](HANDLE token){const bool put=SetThreadToken(nullptr,token)!=FALSE;if(put)SetThreadToken(nullptr,nullptr);return !put&&!impersonating();};uint32_t failure=9;
+  for(const auto& handle:bad){
+    bool refused=false;try{(void)acceptWorkerPersonToken(packet(handle.value));}catch(...){refused=true;}
+    DWORD flags=0;require(refused&&GetHandleInformation(handle.value,&flags),"A token that is not the ordinary one was taken, or closed");
+    require(refuses(workerSelectionToken(packet(handle.value),failure))&&failure==2,"A worker goes on with a token that is not the ordinary one, or keeps silent about it");
+  }
+  require(refuses(workerSelectionToken(packet(INVALID_HANDLE_VALUE),failure))&&failure==1,"A worker that could not be given its token does not say so");
+  require(refuses(workerSelectionToken(JsonParser::parse("{}"),failure))&&failure==2,"A packet without the token's place was taken");
+  require(!workerSelectionToken(packet(nullptr),failure)&&!failure,"A worker that needs no token was given something");
+  // The service's side of it: a token that could not be made, and one that Windows does not hand over, reach the child as all ones.
+  const auto eventName=L"Local\\Multitap.Binding.Release."+randomName();const WinHandle release(CreateEventW(nullptr,TRUE,FALSE,eventName.c_str()));Child child(L"--idle "+eventName);
+  const auto given=[&](HANDLE person){return createWorkerServiceBinding(child.process.value,person).person;};const HANDLE nothing=reinterpret_cast<HANDLE>(uintptr_t(0x0ffffff4));
+  require(given(INVALID_HANDLE_VALUE)==UINT64_MAX&&given(nothing)==UINT64_MAX&&!given(nullptr),"The service does not say that the worker's token is missing");
+  require(SetEvent(release.value),"Own child release failed");child.successfulExit();
+}
 int boundChild(const std::wstring& pipeName,DWORD parent){
   require(WaitNamedPipeW(pipeName.c_str(),5000),"Own binding pipe missing");
   WinHandle pipe(CreateFileW(pipeName.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr));
   require(pipe.value!=INVALID_HANDLE_VALUE,"Own binding pipe open failed");ULONG peer=0;require(GetNamedPipeServerProcessId(pipe.value,&peer)&&peer==parent,"Own binding peer differs");
   std::atomic<bool> stopped{false};std::mutex write;bool text=false;std::vector<uint8_t> data;
   require(readPipePacket(pipe.value,text,data,stopped,std::chrono::seconds(5))&&text&&data.size()<4096,"Own binding packet missing");
-  std::string nonce;auto service=acceptWorkerServiceBinding(JsonParser::parse(std::string(data.begin(),data.end())),peer,nonce);
+  const auto packet=JsonParser::parse(std::string(data.begin(),data.end()));std::string nonce;auto service=acceptWorkerServiceBinding(packet,peer,nonce);
+  // The ordinary token has crossed with it, to be asked about and put on a thread, nothing else.
+  const auto person=acceptWorkerPersonToken(packet);require((person.value!=nullptr)==splitToken(),"The ordinary token did not cross with the binding");
+  if(person.value){
+    require(SetThreadToken(nullptr,person.value)&&impersonating()&&SetThreadToken(nullptr,nullptr),"The ordinary token that crossed cannot be put on a thread");
+    HANDLE more=nullptr;require(!DuplicateTokenEx(person.value,TOKEN_ALL_ACCESS,nullptr,SecurityImpersonation,TokenPrimary,&more)&&GetLastError()==ERROR_ACCESS_DENIED,"The ordinary token that crossed can be copied");
+  }
   const auto identity=nativeStreamProcessIdentity(service.value),self=nativeStreamProcessIdentity(GetCurrentProcess());const auto launch=receipt(identity,self);
   require(nativeStreamLaunchWorkerProof(launch,profile(launch),peer,self,false,service.value),"Cross-process delegated handle failed exact launch proof");
   require(!TerminateProcess(service.value,1)&&GetLastError()==ERROR_ACCESS_DENIED,"Query-only delegation included process termination rights");
@@ -79,7 +122,7 @@ void actualBindingPipe(){
   const auto name=L"\\\\.\\pipe\\Multitap.Binding.QA."+randomName();
   WinHandle pipe(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr));require(pipe.value!=INVALID_HANDLE_VALUE,"Own binding listener failed");
   Child child(L"--bound "+name+L" "+std::to_wstring(GetCurrentProcessId()));
-  const auto binding=createWorkerServiceBinding(child.process.value);
+  const auto binding=createWorkerServiceBinding(child.process.value,ordinaryWorkerToken(ownProcessToken().value).value);
   WinHandle event(CreateEventW(nullptr,TRUE,FALSE,nullptr));OVERLAPPED operation{};operation.hEvent=event.value;
   BOOL connected=ConnectNamedPipe(pipe.value,&operation);const auto error=GetLastError();
   if(!connected&&error==ERROR_IO_PENDING){require(WaitForSingleObject(event.value,5000)==WAIT_OBJECT_0,"Own child pipe connection timed out");DWORD bytes=0;connected=GetOverlappedResult(pipe.value,&operation,&bytes,FALSE);}
@@ -95,7 +138,7 @@ int wmain(int argc,wchar_t** argv){
   try{
     if(argc==3&&std::wstring(argv[1])==L"--idle"){WinHandle release(OpenEventW(SYNCHRONIZE,FALSE,argv[2]));return release.value&&WaitForSingleObject(release.value,20000)==WAIT_OBJECT_0?0:2;}
     if(argc==4&&std::wstring(argv[1])==L"--bound")return boundChild(argv[2],DWORD(_wtol(argv[3])));
-    sealedProcessProof();actualBindingPipe();
-    std::cout<<"{\"kind\":\"owned-worker-service-binding\",\"checks\":"<<checks<<",\"actualDeniedProcessReopen\":true,\"actualDuplicateHandle\":true,\"actualPrivatePipeHandshake\":true,\"terminationRightDenied\":true,\"installedServicesChanged\":false,\"windowsPolicyChanged\":false,\"crossSessionRuntimeTested\":false}\n";return 0;
+    sealedProcessProof();personToken();actualBindingPipe();
+    std::cout<<"{\"kind\":\"owned-worker-service-binding\",\"checks\":"<<checks<<",\"ordinaryTokenCrossed\":"<<(splitToken()?"true":"false")<<",\"actualDeniedProcessReopen\":true,\"actualDuplicateHandle\":true,\"actualPrivatePipeHandshake\":true,\"terminationRightDenied\":true,\"installedServicesChanged\":false,\"windowsPolicyChanged\":false,\"crossSessionRuntimeTested\":false}\n";return 0;
   }catch(const std::exception& e){std::cerr<<"Worker service binding failed: "<<e.what()<<'\n';return 1;}
 }

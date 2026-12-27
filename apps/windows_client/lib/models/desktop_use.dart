@@ -49,6 +49,27 @@ extension DesktopUseAccount on DesktopUse {
       this == DesktopUse.other && account != null ? l10n.accountUsingItWhenYou(account) : hint;
 }
 
+/// The line of a question about something that ends the connection: whose it
+/// is, when that is known.
+extension DesktopUseEnds on DesktopUse {
+  /// Null when nobody is connected.
+  String? endsConnection(String? account) => switch (this) {
+    DesktopUse.idle => null,
+    DesktopUse.mine => l10n.endsOwnConnection,
+    DesktopUse.other when account != null => l10n.endsConnectionOf(account),
+    DesktopUse.other => l10n.endsAnotherUsersConnection,
+    DesktopUse.someone => l10n.endsOpenConnection,
+  };
+
+  /// The same of a console that is open: without a name where the broker
+  /// gives none.
+  String endsConsole(String? account) => switch (this) {
+    DesktopUse.mine => l10n.endsOwnConsole,
+    DesktopUse.other when account != null => l10n.endsConsoleOf(account),
+    _ => l10n.endsOpenConsole,
+  };
+}
+
 /// The account another person is connected as (broker `activeSession.account`;
 /// an older server sends none): plain text up to 64 characters, else null.
 String? desktopUseAccountFromJson(dynamic activeSession) {

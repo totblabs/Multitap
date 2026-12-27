@@ -90,6 +90,8 @@ inline std::wstring accountLabel(const Value& value) {
 struct Account {
   std::wstring name, domain, sid;
   bool usable = false;
+  // When the password was set, in seconds since 1970; 0 when Windows names no time (localAccount).
+  int64_t passwordSet = 0;
 };
 struct Observation { bool loggedIn = false; std::string observedAt; };
 struct Record {
@@ -98,7 +100,21 @@ struct Record {
   Account account;
   Snapshot baseline, expected, next;
   bool intent = false;
+  // When the file of this record was written, in seconds since 1970; only load knows it.
+  int64_t written = 0;
 };
+// Whether the account has another password than the one saved with this record. Told by when it was set, never
+// by trying the saved one: a wrong try is a failed sign-in, and ten of those lock the account.
+inline bool passwordChanged(const Record& record, const Account& now) {
+  if (!now.passwordSet) return false;
+  // Windows gives the password's age in whole seconds: the same password can read a few seconds apart.
+  if (const auto saved = record.account.passwordSet) return now.passwordSet > saved + 5 || now.passwordSet < saved - 5;
+  // No time was kept: saved by a Host before 1.1.110, or Windows named none then. The record itself was written
+  // after its password was accepted, so a later password is another one. Later by more than 26 hours, because
+  // a Windows that is being set up may not know its time zone yet (UTC-12 to UTC+14): its clock can go back by
+  // that much between the two, and the same password would then look like a later one.
+  return record.written && now.passwordSet > record.written + 26 * 3600;
+}
 struct Status {
   bool supported = true, administrator = false;
   std::string state = "unknown", reason = "state_unavailable", revision;
@@ -205,6 +221,7 @@ class Controller {
       if (current.policyBlocked) { out.state = "policy_blocked"; out.reason = "policy_restricted"; return out; }
       const auto actual = access_.inspectAccount(record->account);
       if (!actual.usable || actual.sid != record->account.sid) { out.state = "needs_update"; out.reason = "account_changed"; return out; }
+      if (passwordChanged(*record, actual)) { out.state = "needs_update"; out.reason = "password_changed"; return out; }
       out.state = "configured"; out.reason = "none";
       const auto login = access_.observeLogin(record->account);
       out.loggedIn = login.loggedIn; out.observedAt = login.observedAt;

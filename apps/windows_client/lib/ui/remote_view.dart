@@ -214,8 +214,13 @@ class RemoteView extends StatefulWidget {
     this.relativeMouseNative,
     this.usbGameMouseNative,
     this.coachStore,
+    this.clock = DateTime.now,
   });
   final DesktopMachine machine;
+
+  /// The time source of the waits for a lost connection (tests substitute a
+  /// virtual one).
+  final DateTime Function() clock;
 
   /// Where "the bar's first-connection hint was shown" is remembered (a test
   /// supplies one; session windows use this PC's guide store, other views
@@ -416,7 +421,7 @@ class _RemoteViewState extends State<RemoteView>
   int _connectionIntent = 0;
 
   /// A broker update restarting the server: a connect waits through it.
-  final _serverRestart = ServerRestartWait();
+  late final _serverRestart = ServerRestartWait(clock: widget.clock);
   Timer? _serverRestartRetry;
   bool _intentHasStreamed = false, _initialPreparationRetryUsed = false;
   RemoteSession? _initialPreparationSource;
@@ -1028,6 +1033,12 @@ class _RemoteViewState extends State<RemoteView>
   Future<void> _useAllMonitors() =>
       _transitionDisplayMode(SessionDisplayMode.allMonitors);
 
+  /// The card's "전체 화면으로 계속", where this PC's monitors cannot show both
+  /// outputs: one output, on the monitor the window is on. A copy that runs
+  /// keeps its connection, as with every other change of the mode.
+  void _continueInFullScreen() =>
+      unawaited(_transitionDisplayMode(SessionDisplayMode.fullscreen));
+
   void _transitionStage(ScreenTransitionStage stage) {
     if (mounted && _screenTransitionStage != null) {
       setState(() => _screenTransitionStage = stage);
@@ -1117,6 +1128,11 @@ class _RemoteViewState extends State<RemoteView>
       }
       _displayMode = target;
       widget.onDisplayMode?.call(target);
+      // The first presentation of this window, after a connection that failed
+      // before it: it treats maximize as fullscreen from here (see [_load]).
+      if (!_presentationReady && widget.windowActions != null) {
+        unawaited(_presentation.maximizeToFullscreen(true));
+      }
       _presentationReady = true;
       _entryDisplaysPrepared = false;
       if (!dual) {
@@ -2679,7 +2695,7 @@ class _RemoteViewState extends State<RemoteView>
   RemoteSession? _plannedRestartFrom;
   static const plannedRestartWait = Duration(minutes: 3);
   bool get _plannedRestart =>
-      _plannedRestartUntil?.isAfter(DateTime.now()) == true;
+      _plannedRestartUntil?.isAfter(widget.clock()) == true;
 
   /// The wait above began because the Host went away with the VM running
   /// (Windows restarting from inside), not from this window's own restart.
@@ -2700,7 +2716,7 @@ class _RemoteViewState extends State<RemoteView>
       hostUpdateWait,
       () => _stopHostUpdateWait(cancelled: false),
     );
-    _hostLossRecoveryUntil = DateTime.now().add(hostUpdateWait);
+    _hostLossRecoveryUntil = widget.clock().add(hostUpdateWait);
   }
 
   void _endHostUpdateWait() {
@@ -3297,6 +3313,7 @@ class _RemoteViewState extends State<RemoteView>
     _presentation.addListener(_presentationChanged);
     _presentation.onMaximizeRequested = _maximizeRequested;
     _presentation.onRestoredByUser = _restoredByUser;
+    _presentation.onKeyboardReleased = _keyboardReleased;
     _presentation.onSwitchedTo = _switchedTo;
     _presentation.onConnectAsked = _connectAsked;
     _presentation.onSizeMove = _sizeMoveChanged;
@@ -3859,13 +3876,20 @@ class _RemoteViewState extends State<RemoteView>
           await askWhileRecovering(
             checkTakeover,
             current: current,
-            within: recoveryUntil.difference(DateTime.now()),
+            within: recoveryUntil.difference(widget.clock()),
             // While the broker still keeps the lost session, the answer to
             // this question is that session, as if somebody else had it.
             before: releaseStale,
           );
         }
         if (!current()) return;
+        // The server answers a try made after the recovery's time.
+        if (_hasShown &&
+            _serverRestart.waiting &&
+            recoveryUntil == null &&
+            _networkReturn.backEarly()) {
+          _recoverAnew();
+        }
       }
       final readDesktop = widget.onRefreshDesktop;
       final refresh = readDesktop == null
@@ -3881,7 +3905,7 @@ class _RemoteViewState extends State<RemoteView>
         final transportRecovery = _hostLossRecovery;
         final recovering = transportRecovery || initialPreparationRetry;
         final recoveryWait = transportRecovery
-            ? _hostLossRecoveryUntil!.difference(DateTime.now())
+            ? _hostLossRecoveryUntil!.difference(widget.clock())
             : null;
         var fresh = transportRecovery
             ? _machine
@@ -3926,7 +3950,7 @@ class _RemoteViewState extends State<RemoteView>
             onHostAway: () {
               if (!mounted || !current()) return;
               setState(() {
-                _plannedRestartUntil = DateTime.now().add(plannedRestartWait);
+                _plannedRestartUntil = widget.clock().add(plannedRestartWait);
                 _plannedRestartFrom = previous;
                 _hostLossRecoveryUntil = _plannedRestartUntil;
                 _hostAwayRestart = true;
@@ -4340,8 +4364,9 @@ class _RemoteViewState extends State<RemoteView>
   /// yet (see [_load]).
   BrokerConnection? _unreleased;
 
-  /// The network stayed away longer than a lost stream is recovered for: the
-  /// card says so and this window connects again once it is back.
+  /// The network, or the server, stayed away longer than a lost stream is
+  /// recovered for: the card says so and this window connects again once it is
+  /// back.
   final _networkReturn = NetworkReturn();
 
   /// Only for a window that has shown this desktop: whoever opens one without
@@ -4352,15 +4377,18 @@ class _RemoteViewState extends State<RemoteView>
     // The takeover check leaves no record of its own; a list read does, and
     // so many would push out why the stream ended.
     final ask = widget.onCheckTakeover ?? widget.onRefreshDesktop;
+    // Longer than [ServerRestartWait] waits: a server that is really off.
+    final server = error is BrokerException && error.serverRestarting;
     if (!_hasShown ||
         ask == null ||
         widget.onReconnect == null ||
-        !NetworkReturn.away(error)) {
+        !(server || NetworkReturn.away(error))) {
       return;
     }
     final attempt = _connectionAttempt, intent = _connectionIntent;
     _networkReturn.start(
       ask: ask,
+      server: server,
       back: () {
         if (!mounted ||
             _closingWindow ||
@@ -4368,11 +4396,7 @@ class _RemoteViewState extends State<RemoteView>
             intent != _connectionIntent) {
           return;
         }
-        // As after a loss: what is asked next may still meet a network that
-        // only just came back.
-        _hostLossRecoveryUntil = DateTime.now().add(
-          const Duration(seconds: 30),
-        );
+        _recoverAnew();
         unawaited(_load(reconnect: true));
       },
       over: () {
@@ -4381,10 +4405,19 @@ class _RemoteViewState extends State<RemoteView>
     );
   }
 
+  /// The server answers again after more than a recovery's time. As after a
+  /// loss: what is asked next may still meet a network that only just came
+  /// back, and the Hosts reach a server that was away a moment after it, or
+  /// minutes after it when they were off with it.
+  void _recoverAnew() {
+    _serverRestart.reset();
+    _hostLossRecoveryUntil = widget.clock().add(const Duration(seconds: 30));
+  }
+
   /// Within 30 s of losing the Host's connection a (re)connection waits
   /// quietly while the Host returns and restores its display.
   bool get _hostLossRecovery =>
-      _hostLossRecoveryUntil?.isAfter(DateTime.now()) == true;
+      _hostLossRecoveryUntil?.isAfter(widget.clock()) == true;
 
   /// An explicit initial Host-preparation end gets one read-only wait and one
   /// normal connection request. Internal reloads cannot replenish this budget.
@@ -4499,7 +4532,7 @@ class _RemoteViewState extends State<RemoteView>
       return;
     }
     _hostLossHandled = session;
-    final now = DateTime.now(), last = _hostLossReconnectAt;
+    final now = widget.clock(), last = _hostLossReconnectAt;
     _hostLossRecoveryUntil = now.add(const Duration(seconds: 30));
     if (!_retryAllowed ||
         !session.canRetry ||
@@ -4806,6 +4839,15 @@ class _RemoteViewState extends State<RemoteView>
     widget.onDisplayMode?.call(SessionDisplayMode.windowed);
   }
 
+  /// 모든 모니터: the same key only gave the keyboard back, and the window
+  /// still covers both monitors. The user goes on in another program from
+  /// here, so the way back is the one after switching away: the picture has
+  /// the keyboard again with the window (come-back-keys-v1).
+  void _keyboardReleased() {
+    if (!mounted || _closingWindow) return;
+    _comesBack = true;
+  }
+
   void _presentationChanged() {
     if (_displayRevision != _presentation.displayRevision) {
       _displayRevision = _presentation.displayRevision;
@@ -4844,8 +4886,8 @@ class _RemoteViewState extends State<RemoteView>
       final minimized = metrics?.$1.isEmpty ?? false;
       // Minimized, the window reports an empty view; restored, it comes back
       // with the size and scale its layout was verified at. Neither changes a
-      // monitor: re-reading then would put "모니터 구성이 변경됐어요 … 다시
-      // 선택하세요" over a live stream.
+      // monitor: re-reading then would put "모니터 구성이 바뀌었어요" over a
+      // live stream.
       final restored =
           metrics != null &&
           _localLayoutVerified &&
@@ -5583,8 +5625,9 @@ class _RemoteViewState extends State<RemoteView>
           // Still connected: never the "not connected" headline.
           title: l10n.cantShowScreenOnMonitors,
           icon: Icons.desktop_access_disabled_outlined,
-          message: l10n.monitorSetupChangedDisconnectThen,
+          message: l10n.monitorSetupChangedPutBack,
           onBack: _back,
+          onFullScreen: _continueInFullScreen,
         ),
         ratio,
       );
@@ -5627,10 +5670,15 @@ class _RemoteViewState extends State<RemoteView>
 
   /// The primary local monitor's part of this view (logical pixels) while
   /// the window spans the monitors (모든 모니터 사용); null otherwise, or
-  /// while the local layout is unknown.
+  /// while the local layout is unknown. Null too while the window is not the
+  /// one that layout was measured for: with a monitor gone it covers the one
+  /// that is left, and the part the primary had can lie outside it.
   Rect? _primaryRegion(double ratio) {
-    final layout = _localLayout;
-    if (_displayMode != SessionDisplayMode.allMonitors || layout == null) {
+    final layout = _localLayout, window = MediaQuery.sizeOf(context);
+    if (_displayMode != SessionDisplayMode.allMonitors ||
+        layout == null ||
+        // (Minimized, the view is empty; no monitor has changed.)
+        (!window.isEmpty && !layout.matchesViewport(window, ratio))) {
       return null;
     }
     final primary = layout.surfaces.first.bounds;
@@ -5842,6 +5890,8 @@ class _RemoteViewState extends State<RemoteView>
                             ? streamTakeoverUnavailableMessage
                             : _consoleHeld
                             ? l10n.youCanDisconnectConsoleConnect
+                            : _networkReturn.waitingForServer
+                            ? serverRestartingMessage
                             : _networkReturn.waiting
                             ? l10n.networkAwayReconnects
                             : failure ?? session!.status,
@@ -5865,10 +5915,27 @@ class _RemoteViewState extends State<RemoteView>
                             : () => unawaited(widget.onOpenConsole!()),
                         alternativeLabel: l10n.openConsole2,
                         onBack: _back,
+                        // Connecting to both monitors again fails for as long
+                        // as this PC does not have the two.
+                        onFullScreen:
+                            _displayMode == SessionDisplayMode.allMonitors &&
+                                const {
+                                  'local_display_layout_unavailable',
+                                  'local_display_layout_unsupported',
+                                }.contains(_requestErrorCode)
+                            ? _continueInFullScreen
+                            : null,
                         // The one question before a takeover: whose
                         // connections the button ends, and since when.
+                        // The same of a Console, where the broker says whose.
                         details: _canTakeover
                             ? streamTakeoverSessionLines(_takeoverOffer!)
+                            : _consoleHeld && _machine.consoleUse.active
+                            ? [
+                                _machine.consoleUse.endsConsole(
+                                  _machine.consoleAccount,
+                                ),
+                              ]
                             : const [],
                         onRetry: _retryAllowed && (session?.canRetry ?? true)
                             ? _canTakeover

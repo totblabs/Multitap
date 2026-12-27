@@ -442,6 +442,20 @@ class ClipboardPulls {
       _manifestWaiting.isEmpty &&
       _manifestServe == null;
 
+  /// What somebody waits for ([userWaiting]) is not all over yet: a file or a list is on its way or asked for, or the next one is still
+  /// to come. False once all was read and only the wait after it is left (Explorer finishes writing, the Host calls its paste waiting
+  /// for a moment longer), and after a cancel or a failure.
+  bool get unfinished {
+    if (!userWaiting) return false;
+    if (active && !resting) return true;
+    bool missing(_Received? offer) => offer != null && offer.finished < offer.pulledFiles;
+    final served = _lastServedOfferId;
+    return _operations.keys.any((id) => _operationPulled.contains(id) && missing(_offers[id])) ||
+        (_lingering && missing(_between?.offer)) ||
+        // The Host's paste has yet to ask for its list or its first file.
+        (onPaste != null && _pasteWaiting && !(served != null && _servedNow(served)));
+  }
+
   String? get _progressOfferId {
     final pull = _active ?? (_queue.isEmpty ? null : _queue.first);
     if (pull != null) return pull.offerId;

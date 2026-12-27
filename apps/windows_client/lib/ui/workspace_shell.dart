@@ -1664,7 +1664,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         title: l10n.disconnectConsoleConnect,
         subtitle: machine.name,
         icon: Icons.swap_horiz_rounded,
-        message: l10n.openConsoleConnectionWillEnd,
+        message:
+            '${machine.consoleUse.endsConsole(machine.consoleAccount)}\n'
+            '${l10n.desktopAndWorkStayAsIs}',
         confirmLabel: l10n.disconnectConnect,
         confirmKey: Key('confirm-end-console-${machine.id}'),
       );
@@ -1877,6 +1879,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       name: machine.name,
       pc: pc,
       unreachable: machine.unreachable,
+      cutsOff: machine.cutsOff,
       connects:
           !machine.samePc &&
           (!pc || machine.localPcApproved) &&

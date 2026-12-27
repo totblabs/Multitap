@@ -12,13 +12,14 @@ class _Window {
   Future<void> Function() server = () async => throw _away;
   int asked = 0, back = 0, over = 0;
 
-  void lose() => wait.start(
+  void lose({bool itsServer = false}) => wait.start(
     ask: () {
       asked++;
       return server();
     },
     back: () => back++,
     over: () => over++,
+    server: itsServer,
   );
 }
 
@@ -57,6 +58,31 @@ void main() {
       w.wait.renew();
     });
   }
+
+  testWidgets('a server that stays away is waited for until it answers for '
+      'itself', (t) async {
+    final w = _Window();
+    w.server = () async =>
+        throw const BrokerException('network_error', 0, 'connection_refused');
+    w.lose(itsServer: true);
+    expect(w.wait.waitingForServer, isTrue);
+    await t.pump(const Duration(minutes: 3));
+    expect((w.asked, w.back), (36, 0), reason: 'every 5 s');
+    // Its proxy is up first, and the network is gone for a moment.
+    for (final other in const [
+      BrokerException('server_restarting', 502),
+      _away,
+    ]) {
+      w.server = () async => throw other;
+      await t.pump(const Duration(minutes: 1));
+      expect(w.back, 0);
+    }
+    w.server = () async => throw const BrokerException('desktop_busy', 409);
+    await t.pump(const Duration(seconds: 5));
+    expect((w.asked, w.back, w.over), (61, 1, 0));
+    expect(w.wait.waitingForServer, isFalse);
+    w.wait.renew();
+  });
 
   testWidgets('a server that says nothing at all is away', (t) async {
     final w = _Window()..server = () => Completer<void>().future;

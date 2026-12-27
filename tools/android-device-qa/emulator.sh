@@ -36,7 +36,7 @@ adb shell settings put system screen_off_timeout 1800000
 # cover the app. The app's own crashes and hangs are read from the system's log.
 adb shell settings put global hide_error_dialogs 1
 adb shell input keyevent 82
-node "$here/host.mjs" "$out" http://10.0.2.2:8080 > "$out/host.log" 2>&1 & host=$!
+PROBE_DRIVES=yes node "$here/host.mjs" "$out" http://10.0.2.2:8080 > "$out/host.log" 2>&1 & host=$!
 for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8081/state > /dev/null 2>&1 && break; sleep 0.2; done
 node "$here/run.mjs" "$apk" "$out" ${STEPS:+--only=$STEPS} || {
   failed=$?

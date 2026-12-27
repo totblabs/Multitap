@@ -50,8 +50,9 @@ struct TreeWalker {
     require(depth <= bounds.depth, "clipboard_depth_limit");
     add({relative, source, true, 0, attributes & transferableAttributes});
     struct Child { std::wstring name; WIN32_FIND_DATAW data; };
-    std::vector<Child> children; WIN32_FIND_DATAW data{};
-    const HANDLE find = FindFirstFileExW(longPath(source / L"*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    std::vector<Child> children; WIN32_FIND_DATAW data{}; HANDLE find;
+    // (Only the opening: the folder is read on from its handle, so that the callbacks below run as this process.)
+    { const SelectionScope scope(scan.ours); find = FindFirstFileExW(longPath(source / L"*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH); }
     if (find == INVALID_HANDLE_VALUE) {
       const DWORD error = GetLastError();
       require(error == ERROR_FILE_NOT_FOUND, error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED ? "clipboard_file_locked" : "clipboard_selected_file_unavailable");
@@ -90,15 +91,14 @@ TreeScan scanTree(const std::vector<std::filesystem::path>& roots, const Bounds&
 bool treeFitsWithin(const std::vector<std::filesystem::path>& roots, const Bounds& bounds, size_t entries, uint64_t bytes) {
   TreeScanControl control; control.stopAboveEntries = entries; control.stopAboveBytes = bytes;
   try { const auto scan = scanTree(roots, bounds, control); return scan.entries.size() <= entries && scan.bytes <= bytes; }
-  catch (const TreeExceeds&) { return false; }
-  catch (...) { return true; }
+  catch (...) { return false; }  // more than that (TreeExceeds), or it cannot be walked
 }
 TreeScan scanTree(const std::vector<std::filesystem::path>& roots, const Bounds& bounds, const TreeScanControl& control) {
   require(!roots.empty(), "clipboard_empty");
-  TreeWalker walker(bounds, &control); std::set<std::wstring> tops;
+  TreeWalker walker(bounds, &control); std::set<std::wstring> tops; walker.scan.ours = control.ours;
   for (const auto& root : roots) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
-    require(root.is_absolute() && GetFileAttributesExW(longPath(root).c_str(), GetFileExInfoStandard, &data), "clipboard_selected_file_unavailable");
+    { const SelectionScope scope(control.ours); require(root.is_absolute() && GetFileAttributesExW(longPath(root).c_str(), GetFileExInfoStandard, &data), "clipboard_selected_file_unavailable"); }
     if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { ++walker.scan.skipped; continue; }
     auto name = root.filename().wstring();
     if (!safeLeaf(name)) { ++walker.scan.skipped; continue; }
@@ -316,10 +316,10 @@ std::unique_ptr<Outgoing> Outgoing::capture(const Snapshot& snapshot, const Boun
   std::unique_ptr<Outgoing> out(new Outgoing()); auto& s = *out->state_;
   s.keep = snapshot.staged;
   if (!snapshot.files.empty()) {
-    bool hasFolder = false;
-    for (const auto& path : snapshot.files) { const DWORD flags = GetFileAttributesW(longPath(path).c_str()); if (flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_DIRECTORY)) hasFolder = true; }
+    bool hasFolder = false; TreeScanControl control; control.ours = snapshot.staged != nullptr;
+    for (const auto& path : snapshot.files) { const SelectionScope scope(control.ours); const DWORD flags = GetFileAttributesW(longPath(path).c_str()); if (flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_DIRECTORY)) hasFolder = true; }
     if (!hasFolder) return nullptr;
-    auto scan = scanTree(snapshot.files, bounds);
+    auto scan = scanTree(snapshot.files, bounds, control);
     s.format = "tree"; s.tops = scan.tops; s.skipped = scan.skipped; s.total = scan.bytes;
     for (auto& entry : scan.entries) {
       Item item; item.kind = entry.directory ? "dir" : "file"; item.size = entry.size; item.name = entry.relative; item.attributes = entry.attributes;
@@ -362,7 +362,7 @@ std::vector<uint8_t> Outgoing::read(size_t ordinal, uint64_t offset, size_t leng
   }
   if (s.openOrdinal != ordinal) {
     require(offset == 0, "clipboard_chunk_out_of_order_or_bounds");
-    s.open.reset(); s.open.emplace(s.tree[s.files[ordinal]].source); s.openOrdinal = ordinal;
+    s.open.reset(); s.open.emplace(s.tree[s.files[ordinal]].source, s.keep != nullptr); s.openOrdinal = ordinal;
     require(s.open->description().size == data(ordinal).size, "clipboard_selected_file_changed");
   }
   require(offset == s.open->position(), "clipboard_chunk_out_of_order_or_bounds");
@@ -372,7 +372,7 @@ std::string Outgoing::digest(size_t ordinal) {
   auto& s = *state_; require(ordinal < dataCount(), "clipboard_transfer_not_active");
   if (s.format != "tree") { require(s.position[ordinal] == s.blobs[ordinal].size(), "clipboard_file_not_complete"); return s.hashes[ordinal]->finish(); }
   if (s.openOrdinal != ordinal) {  // an empty file is never read
-    s.open.reset(); s.open.emplace(s.tree[s.files[ordinal]].source); s.openOrdinal = ordinal;
+    s.open.reset(); s.open.emplace(s.tree[s.files[ordinal]].source, s.keep != nullptr); s.openOrdinal = ordinal;
     require(s.open->description().size == data(ordinal).size, "clipboard_selected_file_changed");
   }
   const auto digest = s.open->digest(); s.open.reset(); s.openOrdinal = SIZE_MAX; return digest;

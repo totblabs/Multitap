@@ -166,6 +166,15 @@ void main() {
     _Fit('shareFolderDesktopAsDrive', 17, 240, bold: true, sample: 'Documents'),
     _Fit('signOutElsewhereSignHere', 17, 240, bold: true, sample: 'Documents'),
     _Fit('disconnectConsoleConnect', 17, 240, bold: true, sample: 'Documents'),
+    // Whose connection a power action or 'Console 끊고 연결' ends: the one
+    // line of a dialog above the two of what it does.
+    _Fit('endsConnectionOf', 13.5, 286, sample: 'hong.gildong'),
+    _Fit('endsAnotherUsersConnection', 13.5, 286),
+    _Fit('endsOpenConnection', 13.5, 286),
+    _Fit('endsOwnConnection', 13.5, 286),
+    _Fit('endsConsoleOf', 13.5, 286, sample: 'hong.gildong'),
+    _Fit('endsOpenConsole', 13.5, 286),
+    _Fit('endsOwnConsole', 13.5, 286),
     _Fit('noDesktopsMatch2', 16, 236, sample: 'no match'),
     _Fit('serverIsntRespondingTryAgain', 13, 188, bold: true),
     _Fit('serverCantCheckUpdatePermission', 12, 214, sample: 'Documents'),

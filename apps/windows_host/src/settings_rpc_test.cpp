@@ -103,16 +103,17 @@ namespace fakenet {
 std::wstring name=L"fixture",machineName=L"FIXTURE-PC",sidDomain=L"FIXTURE-PC";
 SID_NAME_USE use=SidTypeUser;BOOL linked=FALSE;DWORD flags=UF_NORMAL_ACCOUNT|UF_DONT_EXPIRE_PASSWD;PSID sid=nullptr;int reads=0;
 USER_INFO_4 info4{};USER_INFO_24 info24{};
+DWORD age=0;int64_t now=0,answerTakes=0;  // of the password in seconds; the clock, and what an answer takes on it
 int changes=0;std::wstring changeServer,changeName,oldPassword,newPassword;
 std::function<NET_API_STATUS(LPCWSTR,LPCWSTR,LPCWSTR,LPCWSTR)> onChange;
-void reset(){name=L"fixture";machineName=sidDomain=L"FIXTURE-PC";use=SidTypeUser;linked=FALSE;flags=UF_NORMAL_ACCOUNT|UF_DONT_EXPIRE_PASSWD;reads=changes=0;changeServer.clear();changeName.clear();oldPassword.clear();newPassword.clear();onChange={};}
+void reset(){name=L"fixture";machineName=sidDomain=L"FIXTURE-PC";use=SidTypeUser;linked=FALSE;flags=UF_NORMAL_ACCOUNT|UF_DONT_EXPIRE_PASSWD;reads=changes=0;changeServer.clear();changeName.clear();oldPassword.clear();newPassword.clear();onChange={};age=0;now=answerTakes=0;}
 NET_API_STATUS NET_API_FUNCTION change(LPCWSTR server,LPCWSTR user,LPCWSTR oldValue,LPCWSTR newValue){
   ++changes;changeServer=server?server:L"";changeName=user?user:L"";oldPassword=oldValue?oldValue:L"NULL";newPassword=newValue?newValue:L"";
   return onChange?onChange(server,user,oldValue,newValue):ERROR_INVALID_FUNCTION;
 }
 NET_API_STATUS NET_API_FUNCTION getInfo(LPCWSTR server,LPCWSTR user,DWORD level,LPBYTE* out){
   ++reads;if(server||_wcsicmp(user,name.c_str()))return NERR_UserNotFound;
-  if(level==4){info4={};info4.usri4_name=name.data();info4.usri4_user_sid=sid;info4.usri4_flags=flags;info4.usri4_acct_expires=TIMEQ_FOREVER;*out=reinterpret_cast<LPBYTE>(&info4);return NERR_Success;}
+  if(level==4){now+=answerTakes;info4={};info4.usri4_password_age=age;info4.usri4_name=name.data();info4.usri4_user_sid=sid;info4.usri4_flags=flags;info4.usri4_acct_expires=TIMEQ_FOREVER;*out=reinterpret_cast<LPBYTE>(&info4);return NERR_Success;}
   if(level==24){info24={};info24.usri24_internet_identity=linked;*out=reinterpret_cast<LPBYTE>(&info24);return NERR_Success;}
   return ERROR_INVALID_LEVEL;
 }
@@ -123,7 +124,8 @@ BOOL WINAPI lookupSid(LPCWSTR,PSID,LPWSTR user,LPDWORD userLength,LPWSTR domain,
   wcscpy_s(user,*userLength,name.c_str());wcscpy_s(domain,*domainLength,sidDomain.c_str());*sidUse=use;return TRUE;
 }
 std::wstring machine(){return machineName;}
-const autologon::AccountLookup lookup{getInfo,modals,release,lookupSid,machine};
+int64_t clock(){return now;}
+const autologon::AccountLookup lookup{getInfo,modals,release,lookupSid,machine,clock};
 }
 int accountPasswordSet(){
   int cases=0;const std::wstring fixtureSid=L"S-1-5-21-1000-2000-3000-1001";
@@ -209,6 +211,37 @@ int accountPasswordSet(){
   for(const auto& text:responses)require(text.find("PRIVATE_SENTINEL")==std::string::npos&&text.find("Pw1")==std::string::npos,"A password or exception text reached a response");
   ++cases;
   return cases;
+}
+// Automatic sign-in after the Windows password was changed: when the password was set, as Windows tells it, kept
+// beside the sealed record and compared later (windows_autologon.hpp has the rule). The accounts are the fakes
+// above; the sealing is the real one of this Windows, in memory only. No password is tried anywhere.
+int savedPasswordTime(){
+  using namespace autologon;int cases=0;constexpr int64_t set=1800000000;constexpr DWORD month=30*86400;
+  const std::wstring fixtureSid=L"S-1-5-21-1000-2000-3000-1001";
+  require(ConvertStringSidToSidW(fixtureSid.c_str(),&fakenet::sid)!=FALSE,"Fixture SID could not be built");
+  struct Cleanup{~Cleanup(){LocalFree(fakenet::sid);fakenet::sid=nullptr;}}cleanup;
+  const auto read=[](int64_t now,DWORD age,int64_t answerTakes=0){fakenet::reset();fakenet::now=now;fakenet::age=age;fakenet::answerTakes=answerTakes;const auto account=localAccount(L"fixture",fakenet::lookup);require(account.usable,"The fixture account was not usable");return account;};
+  require(read(set+month,month).passwordSet==set&&read(set+month,month,2).passwordSet==set+2,"The time the password was set is now minus its age");++cases;
+  require(!read(set,0).passwordSet,"An age of 0 (never set, or later than the clock) was taken for a time");++cases;
+  require(!read(set+month,month,3).passwordSet&&!read(set+month,month,-1).passwordSet,"An answer that was long on its way, or a clock put back meanwhile, moved the time");++cases;
+  require(!read(set,DWORD(-1)).passwordSet&&!read(set,DWORD(set)).passwordSet,"An age that reaches back before 1970 was taken for a time");++cases;
+  Record record;record.schema=1;record.operationId="11111111-1111-4111-8111-111111111111";record.action="apply";record.phase="owned";record.account=read(set+month,month);
+  record.baseline.values[0]=textValue(L"0");record.expected=record.baseline;record.expected.values[0]=textValue(L"1");record.expected.values[1]=textValue(L"fixture");record.expected.values[2]=textValue(L"FIXTURE-PC");
+  record.expected.secretExists=true;record.expected.secret=Secret{L"PRIVATE_SENTINEL-Pw1!"};record.next=record.expected;
+  const auto same=[&](const Record& other){return other.operationId==record.operationId&&other.phase==record.phase&&other.account.sid==record.account.sid&&other.account.usable&&other.expected==record.expected&&other.baseline==record.baseline;};
+  auto sealed=sealRecord(record);const auto opened=openRecord(sealed);
+  require(same(opened)&&opened.account.passwordSet==set,"The sealed record lost the time of its password");++cases;
+  require(!passwordChanged(opened,read(set+3*month,3*month))&&passwordChanged(opened,read(set+3*month,60)),"A password set after the saving was not told from the saved one");++cases;
+  // What an older Host does with a record of this one: it asks for no description, and its bytes are what they were.
+  {DATA_BLOB source{DWORD(sealed.size()),sealed.data()},plain{};require(CryptUnprotectData(&source,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&plain)!=FALSE,"An older Host could not open the record");
+   std::string bytes(reinterpret_cast<const char*>(plain.pbData),plain.cbData);SecureZeroMemory(plain.pbData,plain.cbData);LocalFree(plain.pbData);
+   auto untimed=record;untimed.account.passwordSet=0;Bytes before;encodeRecord(before,untimed);require(bytes==before.data,"The record's own bytes changed: an older Host refuses it");Decoder decoder{bytes};require(same(decoder.record()),"An older Host read another record");++cases;
+   // And the other way: its own description, without a time.
+   auto older=sealRecord(untimed);const auto from=openRecord(older);require(same(from)&&!from.account.passwordSet&&recordDescription(untimed)==L"Multitap Windows automatic login recovery v1","A record without a time was given one");++cases;}
+  const std::wstring described=recordDescription(record);require(describedPasswordSet(described)==set,"The description does not say what was put in");
+  for(const auto& other:{std::wstring(),std::wstring(L"Multitap Windows automatic login recovery v1, password set "),described+L"0000",described+L" ",std::wstring(L"Multitap Windows automatic login recovery v1, password set -1800000000"),L"x"+described})
+    require(!describedPasswordSet(other),"Another description was taken for a time");
+  ++cases;return cases;
 }
 // host-awake-v1 from Host settings: the status tells an administrator the saved choice and anybody else nothing;
 // a change writes first and tells the service after, and a written choice stands when the service could not be told.
@@ -463,6 +496,6 @@ int main(){try{
   DisplayHelperOutput plan;plan.exitCode=0;plan.value=JsonParser::parse("{\"planId\":\""+std::string(64,'a')+"\",\"canRepair\":true,\"items\":[{\"kind\":\"device\",\"name\":\"QA virtual adapter\"}]}");auto output=JsonParser::parse(displayRepairRpcResponse(plan,true));require(output.get("ok").boolean()&&output.get("plan").get("planId").string()==std::string(64,'a')&&output.get("helperExitCode").number(-1)==0&&!output.get("timedOut").boolean(),"Read-only repair plan envelope lost helper result");
   DisplayHelperOutput partial;partial.exitCode=1;partial.value=JsonParser::parse(R"({"repairInstalled":false,"cleanupCompleted":false,"partialRemoval":true,"removedDeviceCount":1,"reason":"device_remove_failed","rebootRequired":true})");output=JsonParser::parse(displayRepairRpcResponse(partial,false));require(output.get("ok").boolean()&&output.get("helperExitCode").number()==1&&!output.get("result").get("repairInstalled").boolean()&&output.get("result").get("partialRemoval").boolean()&&output.get("result").get("removedDeviceCount").number()==1&&output.get("result").get("rebootRequired").boolean()&&output.get("result").get("reason").string()=="device_remove_failed","Partial repair was hidden or mislabeled successful");
   DisplayHelperOutput timeout;timeout.timedOut=true;timeout.exitCode=ERROR_TIMEOUT;output=JsonParser::parse(displayRepairRpcResponse(timeout,false));require(output.get("timedOut").boolean()&&output.get("helperExitCode").number()==ERROR_TIMEOUT&&std::holds_alternative<std::nullptr_t>(output.get("result").value),"Unknown timed-out result was fabricated");
-  credentialRefreshAcknowledgement();keepAwakeFromSettings();displayIdleGuards();realMutexGuard();const int deviceCases=deviceStatusVocabulary(),winfspCases=winfspInstallFromSettings(),spoolerCases=spoolerStartFromSettings(),adapterCases=displayAdapterOwnership()+displayAdapterCleanupRequest(),usbReplaceCases=usbControllerReplacement(),passwordCases=accountPasswordSet(),restartCases=serviceRestartEnvelopes();const int trustCases=installedPathTrust();require(trustCases==14,"Installed path trust cases were skipped");const int recoveryToolCases=installedRecoveryToolLookup();require(recoveryToolCases==26,"Installed recovery tool cases were skipped");
-  std::cout<<"{\"kind\":\"host-settings-rpc-result-envelope\",\"fixtureCases\":21,\"deviceStatusCases\":"<<deviceCases<<",\"winfspInstallCases\":"<<winfspCases<<",\"spoolerStartCases\":"<<spoolerCases<<",\"displayAdapterCases\":"<<adapterCases<<",\"usbReplaceCases\":"<<usbReplaceCases<<",\"accountPasswordCases\":"<<passwordCases<<",\"serviceRestartEnvelopeCases\":"<<restartCases<<",\"installedPathTrustCases\":"<<trustCases<<",\"installedRecoveryToolCases\":"<<recoveryToolCases<<",\"windowsPasswordChanged\":false,\"devicesRemoved\":0,\"msiexecRun\":false,\"spoolerStarted\":false,\"credentialRefreshAcknowledgedSeparately\":true,\"committedCredentialsSurviveRefreshFailure\":true,\"realPrivateMutexContention\":true,\"untrustedLockRejected\":true,\"busyRecoveryFailureNoReload\":true,\"partialHelperFailurePreserved\":true,\"timeoutUncertaintyPreserved\":true,\"helperExecuted\":false,\"windowsDeviceOrRegistryChanged\":false}\n";return 0;
+  credentialRefreshAcknowledgement();keepAwakeFromSettings();displayIdleGuards();realMutexGuard();const int deviceCases=deviceStatusVocabulary(),winfspCases=winfspInstallFromSettings(),spoolerCases=spoolerStartFromSettings(),adapterCases=displayAdapterOwnership()+displayAdapterCleanupRequest(),usbReplaceCases=usbControllerReplacement(),passwordCases=accountPasswordSet(),passwordTimeCases=savedPasswordTime(),restartCases=serviceRestartEnvelopes();require(passwordTimeCases==9,"Saved password time cases were skipped");const int trustCases=installedPathTrust();require(trustCases==14,"Installed path trust cases were skipped");const int recoveryToolCases=installedRecoveryToolLookup();require(recoveryToolCases==26,"Installed recovery tool cases were skipped");
+  std::cout<<"{\"kind\":\"host-settings-rpc-result-envelope\",\"fixtureCases\":21,\"deviceStatusCases\":"<<deviceCases<<",\"winfspInstallCases\":"<<winfspCases<<",\"spoolerStartCases\":"<<spoolerCases<<",\"displayAdapterCases\":"<<adapterCases<<",\"usbReplaceCases\":"<<usbReplaceCases<<",\"accountPasswordCases\":"<<passwordCases<<",\"savedPasswordTimeCases\":"<<passwordTimeCases<<",\"serviceRestartEnvelopeCases\":"<<restartCases<<",\"installedPathTrustCases\":"<<trustCases<<",\"installedRecoveryToolCases\":"<<recoveryToolCases<<",\"windowsPasswordChanged\":false,\"devicesRemoved\":0,\"msiexecRun\":false,\"spoolerStarted\":false,\"credentialRefreshAcknowledgedSeparately\":true,\"committedCredentialsSurviveRefreshFailure\":true,\"realPrivateMutexContention\":true,\"untrustedLockRejected\":true,\"busyRecoveryFailureNoReload\":true,\"partialHelperFailurePreserved\":true,\"timeoutUncertaintyPreserved\":true,\"helperExecuted\":false,\"windowsDeviceOrRegistryChanged\":false}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

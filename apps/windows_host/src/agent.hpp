@@ -98,7 +98,7 @@ static_assert([] {
   constexpr uint32_t stages[]{streamStartCheckStage, workerLoopExceptionStage, 41, 42, gpucapture::gpuPathStage, secureDesktopNoticeStage, 45,
                               secure::inputRecordStage, audioCaptureRecordStage, cursor::cursorRecordStage, speakerMuteRecordStage,
                               captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage, arrivalRateRecordStage, displayScaleSlowStage, slowCommandStage,
-                              trackCaptureStartStage, trackCaptureRunStage, trackSettledStage, layoutKeepRecordStage, captureDeviceLostStage, displayCallStage, displayArrivedStage};
+                              trackCaptureStartStage, trackCaptureRunStage, trackSettledStage, layoutKeepRecordStage, captureDeviceLostStage, displayCallStage, displayArrivedStage, personTokenStage};
   for (size_t i = 0; i < std::size(stages); ++i) for (size_t j = i + 1; j < std::size(stages); ++j) if (stages[i] == stages[j]) return false;
   return true;
 }(), "two worker records share a stage");

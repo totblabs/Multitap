@@ -107,8 +107,8 @@ class AppLocalizationsEn extends AppLocalizations {
   String get disconnectConsoleConnect => 'End Console and connect?';
 
   @override
-  String get openConsoleConnectionWillEnd =>
-      'The open Console connection will end.\nThe desktop and running work stay as they are.';
+  String get desktopAndWorkStayAsIs =>
+      'The desktop and running work stay as they are.';
 
   @override
   String get disconnectConnect => 'Disconnect and connect';
@@ -3024,11 +3024,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get cantReadCopiedFileCheck =>
-      'Can\'t read the copied file. Check that it exists and its name is valid, then copy again.';
+      'Can\'t read the copied file. Check that it is still there and that you have permission to read it, then copy again.';
 
   @override
   String get anotherProgramUsingFileSo =>
-      'Another program is using the file, so it can\'t be read. Close the file in that program, then copy again.';
+      'A file or folder is in use by another program, or you don\'t have permission to read it. Close it or leave it out, then copy again.';
 
   @override
   String get notEnoughDiskSpaceReceiving =>
@@ -4963,6 +4963,32 @@ class AppLocalizationsEn extends AppLocalizations {
       'This desktop already has an open connection.';
 
   @override
+  String endsConnectionOf(Object account) {
+    return '$account\'s open connection will end.';
+  }
+
+  @override
+  String get endsAnotherUsersConnection =>
+      'Another user\'s open connection will end.';
+
+  @override
+  String get endsOpenConnection => 'The open connection will end.';
+
+  @override
+  String get endsOwnConnection => 'Your own open connection will end.';
+
+  @override
+  String endsConsoleOf(Object account) {
+    return '$account\'s Console connection will end.';
+  }
+
+  @override
+  String get endsOpenConsole => 'The open Console connection will end.';
+
+  @override
+  String get endsOwnConsole => 'Your own open Console connection will end.';
+
+  @override
   String hostUpdate2(Object version, Object latestVersion) {
     return 'Host update · $version → $latestVersion';
   }
@@ -5907,6 +5933,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Cuts the power right away. Unsaved work may be lost. Use this only when Windows isn\'t responding.';
 
   @override
+  String get cutsPowerRightAwayInUse =>
+      'Cuts the power right away. Unsaved work may be lost.';
+
+  @override
   String get saveAnyUnsavedWorkFirst => 'Save any unsaved work first.';
 
   @override
@@ -6322,6 +6352,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get frozenWindowsPowerIsCutIfNeeded =>
       'If Windows doesn\'t shut down within a minute, its power is cut and turned back on.\nUnsaved work may be lost.';
+
+  @override
+  String get frozenWindowsPowerCutInUse =>
+      'If Windows doesn\'t shut down, its power is cut. Unsaved work may be lost.';
 
   @override
   String get noAnswerOverThreeMinutes => 'No answer for over 3 minutes';
@@ -8169,6 +8203,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Auto sign-in needs checking. Save the account again under Windows sign-in.';
 
   @override
+  String get windowsPasswordChangedAutoSign =>
+      'The Windows password was changed, so auto sign-in does not work. Save the new one under Windows sign-in.';
+
+  @override
   String get someDeviceFeaturesNotReady =>
       'Some device features are not ready to use. Check them under Devices.';
 
@@ -8515,6 +8553,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Account check needed · save the account info again';
 
   @override
+  String get windowsPasswordChangedSaveNew =>
+      'Windows password changed · save the new one';
+
+  @override
   String get windowsHasExistingAutoSign =>
       'Windows has an existing auto sign-in setting';
 
@@ -8552,6 +8594,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get accountChangedRestrictedCheckAccount =>
       'The account changed or is restricted. Check the account status in Windows.';
+
+  @override
+  String get savedPasswordOldNoAutoSign =>
+      'The saved password is the old one, so auto sign-in does not work.';
 
   @override
   String get windowsPolicyBlocksAutoSign =>
@@ -8697,7 +8743,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'Enter the password once more to turn on auto sign-in. Leave it blank for an account without a password.';
 
   @override
+  String get enterCurrentWindowsPassword =>
+      'Enter the Windows password you use now. Leave it blank for an account without a password.';
+
+  @override
   String get turnAutoSign => 'Turn on auto sign-in';
+
+  @override
+  String get saveNewPassword => 'Save the new password';
 
   @override
   String get changeAccount => 'Change account';
@@ -8735,6 +8788,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get ifWindowsSignsOutLocks =>
       'If Windows signs out or locks, sign in from Console (or the local PC screen).\nA restart signs in automatically.';
+
+  @override
+  String get ifWindowsSignsOutLocksConsole =>
+      'If Windows signs out or locks, sign in from Console (or the local PC screen).';
 
   @override
   String get localUserNameComputerName =>
@@ -10446,8 +10503,11 @@ class AppLocalizationsEn extends AppLocalizations {
       'Could not change the screen size, reconnecting';
 
   @override
-  String get monitorSetupChangedDisconnectThen =>
-      'The monitor setup changed. Disconnect, then choose the screen mode again.';
+  String get monitorSetupChangedPutBack =>
+      'The monitor setup changed.\nPut it back as it was, or continue in full screen.';
+
+  @override
+  String get continueInFullScreen => 'Continue in full screen';
 
   @override
   String get cantShowScreenOnMonitors => 'Can\'t show the screen';

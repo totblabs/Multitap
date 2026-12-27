@@ -194,6 +194,11 @@ Do not take a notice that only the account was saved as automatic sign-in being 
 
 In that case the button in the confirmation window also shows **Save**.
 
+### After changing the Windows password
+
+Automatic sign-in does not work with the old password that was saved. After a restart, Windows stops at the sign-in screen.
+When **Windows sign-in** in Host settings shows **Windows password changed**, press **Save the new password** and save the password you use now, as above.
+
 ### Accounts without a Windows password
 
 1. In **Windows account**, enter the local account.

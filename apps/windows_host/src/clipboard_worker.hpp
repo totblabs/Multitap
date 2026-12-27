@@ -556,12 +556,13 @@ class ClipboardWorker {
     if(expected){if(textImageOnly)clip::validateSettledSelection(*expected,access_.watch.sequence(),access_.formats());if(snapshot.sequence!=*expected||access_.watch.sequence()!=*expected)throw std::runtime_error("clipboard_changed");if(textImageOnly&&(!snapshot.files.empty()||snapshot.staged))throw std::runtime_error("unsupported_clipboard_format");}
     // The paste-pull profile: a large copy of files and folders is offered by its manifest only; the peer pulls the bytes when pasted.
     // Deferred manifest: a copy of files that is not small is announced at once without walking it (like RDP); the list is walked when
-    // a paste asks for it, which is also when virtual files (an archive's contents) are read. Small ones are already local and keep
-    // their walked offer.
+    // a paste asks for it, which is also when virtual files (an archive's contents) are read, and when a copy that cannot be walked
+    // says why. Small ones are already local and keep their walked offer.
     if(snapshot.virtualLater){sendDeferred(id,{},snapshot.sequence);lastSent_.reset();reset();return;}
     if(L.pull&&L.onPaste&&deferred_&&!snapshot.files.empty()&&!snapshot.staged&&!clip::treeFitsWithin(snapshot.files,L.bounds(),clip::eagerManifestEntries,clip::eagerManifestBytes)){
       sendDeferred(id,snapshot.files,snapshot.sequence);lastSent_.reset();reset();return;}
-    if(L.pull&&!snapshot.files.empty()){auto scan=clip::scanTree(snapshot.files,L.bounds());if(clip::shouldOffer(scan,L.onPaste)){auto offer=clip::SourceOffer::fromScan(id,std::move(scan));offer->keepAlive(snapshot.staged);sendOffer(id,std::move(offer),L,snapshot.sequence);lastSent_.reset();reset();return;}
+    clip::TreeScanControl control;control.ours=snapshot.staged!=nullptr;
+    if(L.pull&&!snapshot.files.empty()){auto scan=clip::scanTree(snapshot.files,L.bounds(),control);if(clip::shouldOffer(scan,L.onPaste)){auto offer=clip::SourceOffer::fromScan(id,std::move(scan));offer->keepAlive(snapshot.staged);sendOffer(id,std::move(offer),L,snapshot.sequence);lastSent_.reset();reset();return;}
       // (an on-paste pair never pushes files: what cannot be offered is refused, as too long a path)
       if(L.onPaste)throw clip::PathTooLongError(scan.longestPath,clip::maxPasteChars);}
     // The on-paste revision: text, rich text and images above the push sizes are offered too (rendered when something pastes); small ones are pushed below, silently.
@@ -574,8 +575,8 @@ class ClipboardWorker {
       std::vector<clip::FileSource> sources;std::set<std::wstring> names;uint64_t total=0;std::string manifest="[";
       for(const auto& path:snapshot.files){
         // A folder is not a transferable file; say so instead of a generic read failure.
-        const DWORD attributes=GetFileAttributesW(clip::longPath(path).c_str());if(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY))throw std::runtime_error("unsupported_clipboard_format");
-        if(snapshot.files.size()>L.maxFiles)throw std::runtime_error("clipboard_file_count_limit");sources.emplace_back(path);const auto& desc=sources.back().description();if(desc.size>L.maxFileBytes)throw std::runtime_error("clipboard_file_name_or_size_limit");if(desc.size>L.maxTotalBytes-total)throw std::runtime_error("clipboard_total_size_limit");total+=desc.size;auto folded=desc.name;CharUpperBuffW(folded.data(),DWORD(folded.size()));require(names.insert(folded).second);if(manifest.size()>1)manifest+=',';manifest+="{\"name\":"+jsonQuote(utf8(desc.name))+",\"size\":"+std::to_string(desc.size)+'}';sent.names.push_back(desc.name);sent.sizes.push_back(desc.size);}manifest+=']';require(manifest.size()<48000);
+        DWORD attributes;{const clip::SelectionScope scope(control.ours);attributes=GetFileAttributesW(clip::longPath(path).c_str());}if(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY))throw std::runtime_error("unsupported_clipboard_format");
+        if(snapshot.files.size()>L.maxFiles)throw std::runtime_error("clipboard_file_count_limit");sources.emplace_back(path,control.ours);const auto& desc=sources.back().description();if(desc.size>L.maxFileBytes)throw std::runtime_error("clipboard_file_name_or_size_limit");if(desc.size>L.maxTotalBytes-total)throw std::runtime_error("clipboard_total_size_limit");total+=desc.size;auto folded=desc.name;CharUpperBuffW(folded.data(),DWORD(folded.size()));require(names.insert(folded).second);if(manifest.size()>1)manifest+=',';manifest+="{\"name\":"+jsonQuote(utf8(desc.name))+",\"size\":"+std::to_string(desc.size)+'}';sent.names.push_back(desc.name);sent.sizes.push_back(desc.size);}manifest+=']';require(manifest.size()<48000);
       noteBegin(true,2,sources.size(),total);
       emit(fields("clipboard.begin",id)+",\"format\":\"files\",\"files\":"+manifest+'}');
       if(L.formats)streamWindowed(id,sources.size(),[&](size_t i){return sources[i].description().size;},[&](size_t i,uint64_t,size_t n){return sources[i].next(n);},[&](size_t i){return sources[i].digest();},L,&sent.digests);
@@ -603,7 +604,8 @@ class ClipboardWorker {
     if(what=="clipboard_busy")return "clipboard_busy";
     if(what=="clipboard_desktop_unavailable")return "no_interactive_session";
     if(what=="clipboard_policy_denied")return "clipboard_policy_denied";
-    if(what=="clipboard_selected_file_unavailable"||what=="clipboard_selected_file_changed"||what=="unsupported_clipboard_format"||what=="clipboard_empty")return "clipboard_file_unavailable";
+    if(what=="unsupported_clipboard_format")return "unsupported_clipboard_format";  // only links, or a whole drive
+    if(what=="clipboard_selected_file_unavailable"||what=="clipboard_selected_file_changed"||what=="clipboard_empty")return "clipboard_file_unavailable";
     return "clipboard_transfer_failed";
   }
   // A paste on the PC asks for the list of a deferred copy (clipboard.manifest from the PC): the copy must still be the one selected

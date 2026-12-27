@@ -158,6 +158,39 @@ App-Step 'folderWatch' {
   } finally { $watch.Dispose(); Get-EventSubscriber | Where-Object SourceIdentifier -like 'folder*' | Unregister-Event; if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force } }
   if ($heard -cnotmatch 'Created one\.txt' -or $heard -cnotmatch 'Renamed ONE\.txt' -or $heard -cnotmatch 'Deleted ONE\.txt') { throw "the window misses changes: $heard" }; $heard
 }
+# An Explorer window of a shared folder stands open: what the PC adds, renames and deletes there appears in it by itself. The names are read
+# from the window; nobody lists the folder again or presses F5. The same in the window of the drive itself. A watcher beside the first window
+# hears every change once, also the desktop's own, which Windows tells by itself.
+if ($hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'explorer.ps1'); App-Step 'folderShown' {
+  $inner = "$script:drive\shown here"; $null = New-Item -ItemType Directory "$pc\shown here"; [IO.File]::WriteAllText("$pc\shown here\stays.txt", 'x'); $said = [ordered]@{}
+  $items = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty), ([Windows.Automation.ControlType]::ListItem)
+  # How long until the window has all of these names and none of those (Explorer may leave out the ending). The window is as high as the
+  # screen, so that no row lies out of view.
+  function Shows([string]$what, [string[]]$with, [string[]]$without) {
+    $at = Get-Date
+    while ($true) {
+      $names = try { @([Windows.Automation.AutomationElement]::FromHandle($window).FindAll([Windows.Automation.TreeScope]::Descendants, $items) | ForEach-Object { $_.Current.Name -replace '\.txt$' }) } catch { }; $ms = [int]((Get-Date) - $at).TotalMilliseconds
+      if (-not ($with | Where-Object { $_ -notin $names }) -and -not ($without | Where-Object { $_ -in $names })) { return $ms }
+      if ($ms -gt 10000) { throw "$what is not shown after $ms ms; the window has: $($names -join ', ')" }; Start-Sleep -Milliseconds 100
+    }
+  }
+  $watch = New-Object IO.FileSystemWatcher $inner; $watch.EnableRaisingEvents = $true
+  try {
+    foreach ($kind in 'Created', 'Deleted', 'Renamed') { $null = Register-ObjectEvent $watch $kind -SourceIdentifier "shown$kind" }
+    foreach ($place in @('inside', "$pc\shown here", $inner, 'stays'), @('top', $pc, "$script:drive\", 'shown here')) {
+      $side = $place[1]; $stays = $place[3]; $window = Open-Folder $place[2] 40 0 900 ([ProbeDrag]::Height - 60)
+      try {
+        $null = Shows 'the folder' $stays @(); $new = [ordered]@{}
+        [IO.File]::WriteAllText("$side\added.txt", 'x'); $new.addedMs = Shows 'a new file' $stays, 'added' @(); if ([IO.File]::ReadAllText((Join-Path $place[2] 'added.txt')) -ne 'x') { throw 'a file is shown and holds something else' }
+        [IO.File]::Move("$side\added.txt", "$side\renamed.txt"); $new.renamedMs = Shows 'a new name' $stays, 'renamed' 'added'
+        [IO.File]::Delete("$side\renamed.txt"); $new.deletedMs = Shows 'the end of a file' $stays 'renamed'; $said[$place[0]] = $new
+      } finally { Save-Screen "folder-shown-$($place[0])"; foreach ($w in @($shell.Windows())) { if ([IntPtr][long]$w.HWND -eq $window) { $w.Quit() } } }
+    }
+    [IO.File]::WriteAllText("$inner\own.txt", 'x'); [IO.File]::Move("$inner\own.txt", "$inner\other.txt"); [IO.File]::Delete("$inner\other.txt"); Start-Sleep 5
+    $said.heard = @(Get-Event | Where-Object SourceIdentifier -like 'shown*' | ForEach-Object { "$($_.SourceIdentifier.Substring(5)) $($_.SourceEventArgs.Name)" }) -join ', '
+  } finally { $watch.Dispose(); Get-EventSubscriber | Where-Object SourceIdentifier -like 'shown*' | Unregister-Event }
+  if ($said.heard -cne 'Created added.txt, Deleted added.txt, Created renamed.txt, Deleted renamed.txt, Created own.txt, Renamed other.txt, Deleted other.txt') { throw "the watcher hears something else: $($said | ConvertTo-Json -Compress)" }; $said
+} }
 # How long one operation takes: the average of 60, each on a file or folder of its own.
 App-Step 'folderSmall' {
   $there = "$script:drive\small"; $null = New-Item -ItemType Directory $there; $said = [ordered]@{}; $bytes = New-Object byte[] 3000
@@ -214,6 +247,17 @@ App-Step 'folderCutWork' {
 App-Step 'folderCut' { Copy-Over 'cut' }
 App-Step 'folderCutHost' { Copy-Over 'cut-host' }
 App-Step 'folderRestart' { Copy-Over 'restart' }
+# The app's PC has no network for three minutes, as while a router restarts: longer than a lost stream is kept. The card says that it goes on
+# by itself, the window connects again (a new session), and the folder is on the desktop again without anybody adding it.
+App-Step 'folderReturn' {
+  $id = (Server-State).sessions[0].id; [IO.File]::WriteAllText("$pc\before.txt", 'before'); $said = [ordered]@{}; $at = Get-Date
+  $null = Invoke-RestMethod -Method Post "$control/away?ms=180000"; $back = (Get-Date).AddMilliseconds(180000)
+  $said.card = (Wait-For 'the card of a network that is away' 170 { Find-Words $apps 'reconnects automatically when' }).Current.Name; $said.cardMs = [int]((Get-Date) - $at).TotalMilliseconds; Save-Screen 'network-away'
+  Start-Sleep -Milliseconds ([Math]::Max(1, [int]($back - (Get-Date)).TotalMilliseconds)); $said.before = @((Server-State).sessions | ForEach-Object { "$($_.id -eq $id) $($_.attached)" }) -join ', '
+  $null = Wait-For 'a new connection by itself' 60 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -ne $id } }; $said.streamMs = [int]((Get-Date) - $back).TotalMilliseconds
+  $null = Wait-For 'the folder again' 30 { $d = Find-Drive; if ($d) { $script:drive = $d.RootDirectory.FullName.TrimEnd('\'); [IO.File]::ReadAllText("$script:drive\before.txt") -eq 'before' } }; $said.folderMs = [int]((Get-Date) - $back).TotalMilliseconds
+  [IO.File]::WriteAllText("$script:drive\after-return.txt", 'works'); if ([IO.File]::ReadAllText("$pc\after-return.txt") -ne 'works') { throw 'what was written is not on the PC' }; $said.drive = $script:drive; $said
+}
 App-Step 'folderClose' { Close-Desktop; $at = Get-Date; $null = Wait-For 'the end of the drive' 20 { -not (Find-Drive) }; [int]((Get-Date) - $at).TotalMilliseconds }
 App-Step 'folderAgain' { $opened = Open-Desktop; Start-Sleep 3; if (Find-Drive) { throw 'the folder is shared before anybody chose it' }; $ms = Share-Folder; if ([ProbeFiles]::Hash("$script:drive\big.bin") -ne [ProbeFiles]::Hash("$pc\big.bin")) { throw 'the big file differs' }; [ordered]@{ readyMs = $opened.readyMs; driveMs = $ms } }
 # A stick: a small disk of its own that fills up, is pulled while its folder is shared, and is in again; nobody presses anything in the app.

@@ -125,6 +125,7 @@ inline Frame callFrame(uint32_t id, const Call& call) {
     case Op::setsize: h += ",\"size\":" + std::to_string(call.size); break;
     default: break;
   }
+  if (call.look) h += ",\"look\":true";
   frame.header = h + "}"; if (call.op == Op::write) frame.data = call.data;
   return frame;
 }
@@ -146,6 +147,7 @@ inline bool callParse(const Frame& frame, Call& call) {
   if (!op) return false;
   call = Call{}; call.op = *op; call.share = json.get("share").string(); call.path = json.get("path").string();
   if (!shareId(call.share) || !safePath(call.path)) return false;
+  if (std::get<Json::Object>(json.value).count("look")) { if ((*op != Op::stat && *op != Op::list) || !json.get("look").boolean()) return false; call.look = true; }
   double n = 0;
   switch (*op) {
     case Op::stat: if (std::get<Json::Object>(json.value).count("write")) { if (call.path.empty() || !json.get("write").boolean()) return false; call.write = true; } break;

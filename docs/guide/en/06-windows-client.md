@@ -114,6 +114,8 @@ The lock screen and the Windows sign-in screen are never captured for previews.
 | **Stop** | Cuts the VM's power at once. Not available for local PCs. |
 | **Keep awake** | Keeps a local PC that is on from going to sleep by itself. While it is on the row shows **On**; press it again and the PC sleeps as Windows is set to. It changes at once, with no confirmation window. |
 
+If somebody is using the desktop, the first line of the confirmation window says whose connection will end. It also tells you about your own connection or Console that is open elsewhere.
+
 > **Stop warning:** unsaved work can be lost. Use it only when Windows does not respond.
 
 When a card says **Windows seems frozen**, the desktop has not answered for over 3 minutes.
@@ -175,7 +177,7 @@ The numeric keypad follows the **NumLock** of your own keyboard: with its light 
 2. To send it to the desktop again, click inside the screen.
 
 Opening the toolbar or moving to another window also returns input to your PC.
-When you come back to the desktop window from another program, you can type at once without a click. A window whose input you gave back with `Ctrl+Alt+Shift+F12`, or that has mouse lock on, needs a click inside the screen.
+When you come back to the desktop window from another program, you can type at once without a click. A window whose input you gave back with `Ctrl+Alt+Shift+F12`, or that has mouse lock on, needs a click inside the screen. In **All monitors** you can type at once even after that key.
 The mouse wheel scrolls what is under the pointer even while the desktop window is not in front, and the keyboard stays with the program you are using. A window with mouse lock on scrolls after a click inside the screen.
 With several desktops open, `Ctrl+Alt+Shift+Tab` goes to the next desktop window. The keyboard goes along, so you can type at once without a click. With only one open, the desktop list comes up, and the same keys take you back from the list to that desktop.
 `Ctrl+Alt+Del` cannot be sent over streaming. Open Task Manager with `Ctrl+Shift+Esc`.
@@ -222,6 +224,8 @@ The scales Windows allows can depend on the screen size.
 
 Your PC must have exactly two monitors, and the Host must support it.
 Each monitor shows a different screen. The toolbar and panels appear on the main monitor.
+`Ctrl+Alt+Shift+F12` returns only the keyboard to your PC, and both screens stay as they are. To go back to a window, choose **Windowed** in **Screen** on the toolbar.
+If one monitor is disconnected while you work, a notice appears on the other one. Choose **Continue in full screen** to go on with that monitor alone, or connect the other one again to get both screens back.
 
 Streaming uses the Host's Multitap virtual display.
 While you are connected, the desktop's other displays are turned off, and when the connection ends, the original display layout comes back.

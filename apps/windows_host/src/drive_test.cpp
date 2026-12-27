@@ -438,6 +438,15 @@ void requestsHeld() {
   calls.refuse(); for (auto& future : eight) CHECK(future.get().error == "drive_unavailable");
   CHECK(calls.submit(make(Op::stat, "s")).get().error == "drive_unavailable");
   CHECK(calls.resume() == 0); auto fresh = calls.submit(make(Op::stat, "s")); CHECK(waits(fresh) && answer(id(texts.back()), entry(false, 1)) && fresh.get().ok());
+  // A look at an open folder waits for no channel: it is refused with the one it was asked on, and what programs asked is kept.
+  auto look = make(Op::list, "d"); look.look = true; auto seen = calls.submit(look); CHECK(texts.back().find("look") == std::string::npos && answer(id(texts.back()), "\"ok\":true,\"entries\":[]") && seen.get().ok());
+  seen = calls.submit(look); const auto crossed = id(texts.back()); auto kept = calls.submit(make(Op::stat, "s")); calls.park(); CHECK(seen.get().error == "drive_unavailable" && waits(kept) && calls.inFlight() == 1);
+  CHECK(calls.submit(look).get().error == "drive_unavailable" && calls.inFlight() == 1); CHECK(calls.resume() == 1 && !answer(crossed, "\"ok\":true,\"entries\":[]") && answer(id(texts.back()), entry(false, 4)) && kept.get().entry.size == 4);
+  up = false; CHECK(calls.submit(look).get().error == "drive_unavailable" && calls.inFlight() == 0); up = true; CHECK(calls.resume() == 0);
+  // One that waits for a place goes with the channel, too.
+  for (auto& one : eight) one = calls.submit(make(Op::stat, "s"));
+  auto ninth = std::async(std::launch::async, [&] { return calls.submit(look).get().error; }); Sleep(50); calls.park(); CHECK(ninth.get() == "drive_unavailable");
+  CHECK(calls.resume() == 8); for (size_t i = 0; i < 8; ++i) CHECK(answer(id(texts[texts.size() - 8 + i]), entry(false, 1)) && eight[i].get().ok());
   // A call its program gave up on is not sent again.
   calls.keep(true, std::chrono::milliseconds(50)); auto old = calls.submit(write); calls.park(); Sleep(80); const auto sent = binaries.size();
   CHECK(calls.resume() == 0 && binaries.size() == sent && old.get().error == "drive_timeout");

@@ -505,6 +505,8 @@ export function hostEntries(hostList) {
       : layoutKept(v) ? [t(layoutKept(v), { value: ((v.error >>> 16) / 1000).toFixed(1) })]
       : v.action === 212 && v.stage === 412 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.268', { value: v.error })]
       : displayCallDetail(v) ? displayCallDetail(v)
+      // The Host's session program has no Windows rights to open copied files with (apps/windows_host/src/worker_service_binding.hpp).
+      : v.action === 200 && v.stage === 264 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.284'), valueText('error', v.error)]
       // The capture's graphics device went (a driver reset or update) and the stream goes on with a new one; `error` is Windows' reason.
       : v.action === 200 && v.stage === 263 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.279', { count: v.error })]
       : v.action === 200 && v.stage === 261 && Number.isInteger(v.error) ? [t('timeline.274'), valueText('error', '0x' + (v.error >>> 0).toString(16))]

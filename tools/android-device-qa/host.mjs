@@ -6,6 +6,7 @@
 // (second: the desktop that is off gets a Host as well, until secondaway; the picture goes where the last session began)
 // (hold: a desktop nothing moves on, whose picture comes when it is asked for and once a second; move: the clip again)
 // (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1).
+// With PROBE_DRIVES=yes folders may be shared, and GET /drive/<stat|list>/<path> asks the app about the first of them.
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
 import { createServer } from 'node:http';
@@ -23,6 +24,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { accessUnits } from './clip.mjs';
 import { UdpHost } from './udp-host.mjs';
 import { ClipboardHost } from './clipboard-host.mjs';
+import { DriveHost } from './drive-host.mjs';
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 
 const [folder, publicOrigin, port = '8080', controlPort = '8081', udpPort = '8082'] = process.argv.slice(2);
@@ -48,7 +50,9 @@ store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', stat
 store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
 store.assign('probe', 'pve-60000'); store.assign('probe', 'pve-60001');
 // Files may go to the desktop and come from it; no text, so neither clipboard is looked at.
-store.updateAssignmentPolicy('probe', 'pve-60000', { clipboardPolicy: { textToRemote: false, textToLocal: false, filesToRemote: true, filesToLocal: true } }, 'synthetic');
+const drives = process.env.PROBE_DRIVES === 'yes';
+store.updateAssignmentPolicy('probe', 'pve-60000', { clipboardPolicy: { textToRemote: false, textToLocal: false, filesToRemote: true, filesToLocal: true },
+  devicePolicy: { drives, printers: false, usbDevices: false, smartCards: false, serialPorts: false } }, 'synthetic');
 const hostToken = newToken(), enrollment = tokenHash(newToken());
 store.issueEnrollment('pve-60000', machineUuid, enrollment, 'synthetic');
 store.consumeEnrollment(enrollment, machineUuid, { hostname: 'Probe', version: '1.1.86', tokenHash: tokenHash(hostToken) });
@@ -78,7 +82,7 @@ say('broker', VERSION, 'ready on', publicOrigin);
 const capabilities = { service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true, virtualMonitorControl: true,
   dynamicResolution: true, viewportProvisioning: true, resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', viewportEncoderLimitsProtocol: 'separate-v1',
   streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
-  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1',
+  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1', ...(drives ? { driveProtocol: 'drive-v1', driveFs: true } : {}),
   monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
 const desks = [{ token: hostToken, uuid: machineUuid, on: true }, { token: secondToken, uuid: secondUuid, on: false }];
 let desk = desks[0]; // the one whose picture is (or was last) asked for
@@ -95,7 +99,7 @@ function dial(mine) {
 }
 setInterval(() => { for (const one of desks) tell(one, { type: 'host.heartbeat', capabilities }); }, 10_000);
 
-let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, held = false, more = 0, sentAt = 0;
+let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, drive = null, held = false, more = 0, sentAt = 0;
 function picture() {
   // A decoder may show a picture only when a few more have come. A picture that stands still is sent again every second, as the Host
   // does: the app ends a stream it has heard nothing of for 15 s.
@@ -136,7 +140,7 @@ function sound(ms, level) {
     if (n >= last) clearInterval(sounding);
   }, 10);
 }
-function stop() { turn++; clearInterval(timer); clearInterval(sounding); timer = null; clipboard?.close(); clipboard = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
+function stop() { turn++; clearInterval(timer); clearInterval(sounding); timer = null; clipboard?.close(); clipboard = null; drive?.close(); drive = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
 function received(from, d, binary) {
   if (binary) return;
   const m = JSON.parse(d.toString());
@@ -159,6 +163,7 @@ function received(from, d, binary) {
     stop(); desk = from; state.desktop = desks.indexOf(from); state.starts++; state.streaming = true; sessionId = m.sessionId;
     const own = m.decoderLimits ?? {}; box = { ...own, maxWidth: Math.min(m.width, own.maxWidth ?? Infinity), maxHeight: Math.min(m.height, own.maxHeight ?? Infinity) };
     if (m.clipboardUrl) clipboard = new ClipboardHost(`ws://127.0.0.1:${port}${new URL(m.clipboardUrl).pathname}`, desk.token, say, state.drops, () => copied);
+    if (m.driveUrl) drive = new DriveHost(`ws://127.0.0.1:${port}${new URL(m.driveUrl).pathname}`, desk.token, say);
     void show(m.initialViewport ?? { width: 1280, height: 720, fps: m.fps }, box);
   } else if (m.type === 'stream.resize') {
     if (m.resizeAcceptProtocol) send({ type: 'stream.resize.accepted', sessionId, requestId: m.requestId, resizeId: m.resizeId, epoch: m.epoch });
@@ -208,7 +213,9 @@ const acts = {
 createServer((q, res) => {
   const act = q.method === 'POST' && q.url.match(/^\/do\/([a-z]+)$/)?.[1];
   if (act && Object.hasOwn(acts, act)) { say('do', act); Promise.resolve(acts[act]()).catch(error => { say('do', act, 'FAILED', error.stack); process.exit(5); }); res.end('ok'); return; }
-  if (q.url === '/state') { state.sessions = server.relay.sessions.size; state.attached = [...server.relay.sessions.values()].filter(s => s.ws).length; res.end(JSON.stringify(state)); return; }
+  const question = q.url.match(/^\/drive\/(stat|list)\/(.*)$/);
+  if (question) { (drive?.ask(question[1], decodeURIComponent(question[2])) ?? Promise.resolve({ ok: false, error: 'no desktop is open' })).then(answer => res.end(JSON.stringify(answer))); return; }
+  if (q.url === '/state') { state.shares = drive?.shares ?? []; state.sessions = server.relay.sessions.size; state.attached = [...server.relay.sessions.values()].filter(s => s.ws).length; res.end(JSON.stringify(state)); return; }
   if (q.url === '/events') { res.end(JSON.stringify(events())); return; }
   res.statusCode = 404; res.end();
 // The test looks at the screen for seconds between two questions: the connection stays open meanwhile.

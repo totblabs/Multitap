@@ -91,7 +91,7 @@ To run over HTTP on the same internal network, read [Security](10-security.md) f
 | **Display not ready** | Ask the administrator to check the Host. | Check the status and the needed action in **Virtual display** in Host settings. |
 | **Host setting up screen** | Connect again when setup is done. | If it stays stuck, check **Diagnostics** in Host settings. |
 | **Check Windows account** | Ask the administrator to check the Windows account. | Check the saved account in **Windows sign-in** in Host settings. |
-| **Windows sign-in needed** or **Windows is locked** | Open it with **Console** on the card and sign in or unlock it. **Restart** signs in automatically. | Check that an account is saved in **Windows sign-in** on the Host. |
+| **Windows sign-in needed** or **Windows is locked** | Open it with **Console** on the card and sign in or unlock it. **Restart** signs in automatically. | Check that an account is saved in **Windows sign-in** on the Host. If the Windows password was changed, save the new one. |
 | **Restart needed** | Save your open work, then **Restart**. | Check the cause shown, then restart that Windows. |
 | **Cleaning up** | You can connect when it is done. Wait a moment. | If it keeps happening, check the screen recovery status in **Diagnostics** on the Host. |
 
@@ -246,6 +246,7 @@ While you stream, the clipboard reconnects by itself for as long as the connecti
 | --- | --- |
 | **Reconnecting the clipboard** | Wait. The screen and input keep working. |
 | **Clipboard connected again** | Copy and paste again. |
+| **The clipboard connection dropped, so it wasn't transferred.** | What you were pasting or copying at that moment does not go on. Copy and paste again. |
 | **Your administrator changed the clipboard permission.** | Reconnect to apply the new permission. |
 
 If no message appears and it still does not work, ask your administrator whether the clipboard is allowed for this desktop.

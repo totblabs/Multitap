@@ -1,6 +1,6 @@
 # The Host on a Windows that never had it (a machine made for this, thrown away afterwards): the installer a person
 # downloads, the finishing step of Host settings, the connection request and its approval, a real stream, an update
-# under a running stream (-From, asked for at the server as an administrator does when -Catalog names that release's multitap-release-input.json), the Windows app against this Host (-App), a shared folder, printing and files dragged onto the desktop and from it through both (-Devices; drags opens a second session of this Windows and has to be the last one named) and the removal. -Before: an earlier Host is
+# under a running stream (-From, asked for at the server as an administrator does when -Catalog names that release's multitap-release-input.json), the Windows app against this Host (-App), automatic sign-in with a new Windows password (sign-in.ps1), a shared folder, printing and files dragged onto the desktop and from it through both (-Devices; drags opens a second session of this Windows and has to be the last one named) and the removal. -Before: an earlier Host is
 # installed and removed first.
 #   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops,drags]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
@@ -40,6 +40,8 @@ function Install-Host([string]$file) {
   $service = Wait-For 'the Host service' 30 { Get-Service MultitapHost | Where-Object Status -eq Running }
   [ordered]@{ exit = $setup.ExitCode; service = "$($service.Status)"; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion }
 }
+# The installed product a shortcut of Windows Installer names; empty for any other file.
+Add-Type -Namespace Probe -Name Links -MemberDefinition '[DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern int MsiGetShortcutTargetW(string link, System.Text.StringBuilder product, System.Text.StringBuilder feature, System.Text.StringBuilder component); public static string Product(string link) { var product = new System.Text.StringBuilder(39); return MsiGetShortcutTargetW(link, product, null, null) == 0 ? product.ToString() : ""; }'
 # Host settings opens by itself after the installation. One click: it asks whether the driver's signature is trusted.
 function Open-Settings { $script:settings = Wait-For 'Host settings to open by itself' 40 { Get-Process MultitapHostSettings | Where-Object MainWindowHandle -ne 0 }; $settings.MainWindowTitle }
 function Finish-Host {
@@ -164,6 +166,13 @@ try {
     } }
     # The update while somebody watches: the stream may stop for a moment and must come back by itself.
     if ($From) {
+      # From 1.1.110 on an update asked for at the server leaves the desktop's icon as its user left it: deleted here, or under another
+      # name (-Via app), and then that one opens the new version. A setup file run by hand makes the icon again.
+      $icon = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Multitap Host.lnk'; $renamed = Join-Path (Split-Path $icon) 'This desktop.lnk'
+      $since110 = [version][regex]::Match((Split-Path $Installer -Leaf), '\d+\.\d+\.\d+').Value -ge [version]'1.1.110'
+      if ($since110) { $null = Step 'iconBefore' { if ($offered -and $Via -eq 'app') { Rename-Item -LiteralPath $icon (Split-Path -Leaf $renamed); 'renamed' } else { Remove-Item -LiteralPath $icon; 'deleted' } } }
+      # Automatic sign-in stays on as well, with the record the earlier Host wrote.
+      if ($since110) { . (Join-Path $here 'sign-in.ps1'); $null = Step 'signInBefore' { Start-EarlierSignIn } }
       $watch = Start-Process node -ArgumentList "`"$here\watch.mjs`"", $origin, $control, "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $Out 'watch.log') -RedirectStandardError (Join-Path $Out 'watch-errors.log')
       $null = Step 'update' {
         $null = Wait-For 'the stream to watch' 60 { Test-Path (Join-Path $Out 'watch-ready') }
@@ -213,6 +222,18 @@ try {
       # With -Via auto the watcher left before anything was asked: its one connection must have gone on to its own end.
       $null = Step 'updateStream' { $v = Get-Content (Join-Path $Out 'watch.json') -Raw | ConvertFrom-Json; if (-not $v.ok -or ($Via -eq 'auto' -and $offered -and ($v.connections -ne 1 -or $v.ended))) { throw ($v | ConvertTo-Json -Compress -Depth 5) }; $v }
       $null = Step 'afterUpdate' { $env:HOST_VERSION = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; & node (Join-Path $here 'client.mjs') $origin $control $Out | Write-Host; if ($LASTEXITCODE) { throw "client exit $LASTEXITCODE" }; 'see client.json' }
+      if ($since110) { $null = Step 'updateIcon' {
+        $want = if (-not $offered) { $icon } elseif ($Via -eq 'app') { $renamed } else { '' }
+        $product = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -like 'Multitap*Host*').PSChildName
+        $links = @(Get-ChildItem (Split-Path $icon) -Filter *.lnk | ForEach-Object FullName); $ours = @($links | Where-Object { [Probe.Links]::Product($_) -eq $product }) -join ', '
+        if ($ours -ne $want -or ($want -ne $icon -and $links -contains $icon)) { throw "on the desktop: $($links -join ', '); of the installed Host: `"$ours`", not `"$want`"" }
+        # Where there is no icon the Start menu has it.
+        $opened = if ($want) { $want } else { Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Multitap\Multitap Host.lnk' }
+        Get-Process MultitapHostSettings -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Process $opened
+        $null = Wait-For "Host settings opened with $opened" 40 { Get-Process MultitapHostSettings | Where-Object MainWindowHandle -ne 0 }; Get-Process MultitapHostSettings | Stop-Process -Force
+        [ordered]@{ asked = [bool]$offered; via = $Via; icon = $ours; opened = $opened }
+      } }
+      if ($since110) { $null = Step 'signInAfter' { Test-EarlierSignIn } }
     }
     if ($appInstaller) {
       # The test desktop's picture covers everything: a small one takes its place, the app needs the room.
@@ -283,6 +304,8 @@ try {
       $saved = [IO.File]::ReadAllText($file); if ($saved -ne '{"awake":false}') { throw "the file says: $saved" }
       [ordered]@{ held = @($held).Count; afterRestart = @($again).Count; fromSettings = @($local).Count; told = $back.told; asksOn = $asks.on; asksOff = $asks.off; rows = $(try { @(& $rows).Count } catch { -1 }); request = "$($held | Select-Object -First 1)" }
     } }
+    # Somebody changes the Windows password after automatic sign-in was turned on (a Host from 1.1.110 on).
+    if ($connected -and -not $From -and $hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'sign-in.ps1'); $null = Step 'autoSignIn' { Test-SignIn } }
     # Read before the removal takes them away.
     try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" }
     if ($screen -and -not $screen.HasExited) { Stop-Process -Id $screen.Id -Force }

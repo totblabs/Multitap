@@ -329,7 +329,7 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   // A copy of files and folders announced without its list (manifest-on-paste-v1). The data object offers the virtual files at once;
   // the first GetData of the descriptor (or of a file) asks for the list through PullHooks::manifest and waits for it, pumping COM
   // calls, until deliverManifest, failManifest, no word from the offering side for manifestIdle, a newer copy or abortRenders. A failed
-  // request is asked again by the next paste. Never CF_HDROP (a copy that is deferred is not small).
+  // request is asked again by the next paste. Never CF_HDROP (a copy that is deferred is not small, or cannot be walked: treeFitsWithin).
   static std::shared_ptr<PullOffer> createDeferred(std::string offerId, PullHooks hooks, PullTimeouts timeouts = {}, PullOptions options = {});
   // The list of a deferred offer arrived (entries and write times as for create()); an invalid list fails the waiting request, and its
   // clipboard_* reason comes back (empty: the list is in place, or nothing waited for it).

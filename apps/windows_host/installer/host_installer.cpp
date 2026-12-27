@@ -5,6 +5,8 @@
 //   /MultitapUpdate /MultitapService [/MultitapDowngrade] | --service-update [--allow-downgrade]
 //                                                   unattended, started by the Host service updater;
 //                                                   writes result.json into its working directory
+// With a switch it is an update of the installed Host: an icon that is not on the desktop any more
+// stays away (desktopIconBefore). A person who runs the setup file gives none and gets the icon.
 // Every failure says why: a message box in interactive modes, result.json in service mode,
 // and the msiexec log path in both.
 // An interactive install always has one window on screen that moves: this program's status
@@ -244,12 +246,12 @@ bool hasVisibleWindow(DWORD process) {
   return search.found;
 }
 
-// This package's ProductCode (its Property table); empty when it cannot be read.
-std::wstring packageProductCode(const fs::path& package) {
+// This package's ProductCode or UpgradeCode (its Property table); empty when it cannot be read.
+std::wstring packageCode(const fs::path& package, const std::wstring& property) {
   MSIHANDLE database = 0;
   if (MsiOpenDatabaseW(package.c_str(), MSIDBOPEN_READONLY, &database) != ERROR_SUCCESS) return {};
   std::wstring code; MSIHANDLE view = 0, record = 0;
-  if (MsiDatabaseOpenViewW(database, L"SELECT `Value` FROM `Property` WHERE `Property`='ProductCode'", &view) == ERROR_SUCCESS &&
+  if (MsiDatabaseOpenViewW(database, (L"SELECT `Value` FROM `Property` WHERE `Property`='" + property + L"'").c_str(), &view) == ERROR_SUCCESS &&
       MsiViewExecute(view, 0) == ERROR_SUCCESS && MsiViewFetch(view, &record) == ERROR_SUCCESS) {
     wchar_t value[64]{}; DWORD length = 64;
     if (MsiRecordGetStringW(record, 1, value, &length) == ERROR_SUCCESS && length == 38) code.assign(value, length);
@@ -262,6 +264,46 @@ std::wstring packageProductCode(const fs::path& package) {
 // This very version is installed for the machine already.
 bool installedProduct(const std::wstring& productCode) {
   return !productCode.empty() && MsiQueryProductStateW(productCode.c_str()) == INSTALLSTATE_DEFAULT;
+}
+// The ProductCodes of the installed versions (one in practice): each version has its own, the UpgradeCode is the same for all.
+std::vector<std::wstring> installedVersions(const std::wstring& upgradeCode) {
+  std::vector<std::wstring> codes; wchar_t code[39]{};
+  for (DWORD index = 0; !upgradeCode.empty() && MsiEnumRelatedProductsW(upgradeCode.c_str(), 0, index, code) == ERROR_SUCCESS; ++index) codes.push_back(code);
+  return codes;
+}
+
+// The package's icon on everyone's desktop (its Shortcut table). Windows Installer makes it in every update, also where a
+// person had deleted it: they would have to delete it again each time.
+const wchar_t* const kDesktopIcon = L"Multitap Host.lnk";
+// The package's shortcuts name their product, not a file: an icon of a version that is no longer installed opens nothing. This
+// is that product; empty for any other file.
+std::wstring shortcutProduct(const fs::path& link) {
+  wchar_t product[39]{}, feature[MAX_FEATURE_CHARS + 1]{}, component[39]{};
+  return MsiGetShortcutTargetW(link.c_str(), product, feature, component) == ERROR_SUCCESS ? product : L"";
+}
+struct DesktopIcon {
+  bool gone = false;              // a version is installed and its icon is not there under its name
+  std::vector<fs::path> renamed;  // but there under another one, which the person gave it
+};
+// Seen right before Windows Installer runs. What cannot be told changes nothing: the icon is then made as ever.
+DesktopIcon desktopIconBefore(const fs::path& desktop, const std::vector<std::wstring>& installed) {
+  DesktopIcon icon;
+  if (desktop.empty() || installed.empty()) return icon;
+  icon.gone = GetFileAttributesW((desktop / kDesktopIcon).c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+  std::error_code error;
+  for (fs::directory_iterator it(desktop, error), end; icon.gone && !error && it != end; it.increment(error))
+    if (_wcsicmp(it->path().extension().c_str(), L".lnk") == 0 && std::find(installed.begin(), installed.end(), shortcutProduct(it->path())) != installed.end())
+      icon.renamed.push_back(it->path());
+  return icon;
+}
+// The new version is installed and its icon made: an icon under another name becomes the new one, and the one just made goes
+// again. Returns what was done, for the notes of this run.
+const char* settleDesktopIcon(const fs::path& desktop, const DesktopIcon& before) {
+  const fs::path made = desktop / kDesktopIcon;
+  for (const auto& name : before.renamed)
+    if (!CopyFileW(made.c_str(), name.c_str(), FALSE)) return "desktop icon: it had another name and could not be renewed there, the new one stays";
+  if (!DeleteFileW(made.c_str())) return "desktop icon: there was none before, the new one could not be taken away";
+  return before.renamed.empty() ? "desktop icon: there was none before, none now" : "desktop icon: renewed under the name it had";
 }
 // msiexec's arguments. [repair]: this version is installed already. A plain /i of an
 // installed product is a maintenance run that puts back only a missing file; a file with
@@ -846,7 +888,7 @@ bool openHostSettings(bool settled = false) {
   return true;
 }
 
-int installPackage(bool quiet, bool foreignLock);
+int installPackage(bool quiet, bool update, bool foreignLock);
 
 } // namespace
 
@@ -876,7 +918,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
   // Interactive: the install runs on its own thread under the status window, which this
   // (first) thread keeps answering. Service mode: no window, the same steps on this thread.
-  const auto install = [&]() -> int { return installPackage(quiet, instance == SingleInstance::foreign); };
+  const auto install = [&]() -> int { return installPackage(quiet, !args.empty(), instance == SingleInstance::foreign); };
   if (quiet) return install();
   StatusWindow status; statusWindow = &status;
   const int result = status.run(install);
@@ -885,7 +927,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 }
 
 namespace {
-int installPackage(bool quiet, bool foreignLock) {
+int installPackage(bool quiet, bool update, bool foreignLock) {
   StatusWindow inert; StatusWindow& status = statusWindow ? *statusWindow : inert;
   status.stage(Text::StatusUnpacking);
   fs::path folder, package; bool cached = false; HANDLE heldPackage = nullptr;
@@ -894,7 +936,8 @@ int installPackage(bool quiet, bool foreignLock) {
     return ERROR_WRITE_FAULT;
   }
   const fs::path log = folder / L"install.log";
-  const std::wstring productCode = packageProductCode(package);
+  const std::wstring productCode = packageCode(package, L"ProductCode"), upgradeCode = packageCode(package, L"UpgradeCode");
+  const fs::path desktop = knownFolder(FOLDERID_PublicDesktop);
   if (foreignLock) note(folder, "Global\\MultitapHostInstaller exists but is not owned by SYSTEM or Administrators (or cannot be opened): not ours, ignored");
   TurnAccess access;
   access.busy = [] { return windowsInstallerBusy(); };
@@ -934,6 +977,7 @@ int installPackage(bool quiet, bool foreignLock) {
     // Running the installer of the installed version again repairs it. Asked only now: what was waited
     // for may have been the removal of this very product.
     const bool repair = installedProduct(productCode);
+    const DesktopIcon icon = update ? desktopIconBefore(desktop, installedVersions(upgradeCode)) : DesktopIcon{};
     note(folder, productCode.empty() ? "package: ProductCode not read, installed as a new version" : repair ? "this version is installed: repaired" : "this version is not installed: installed");
     // Until Windows Installer's own progress window is on screen this one stays; then it steps
     // aside (one progress window at a time) and comes back when msiexec has ended.
@@ -941,6 +985,7 @@ int installPackage(bool quiet, bool foreignLock) {
     const ULONGLONG msiexecBegan = GetTickCount64();
     const DWORD ended = runMsiexec(package, log, quiet, repair, [&](bool shown) { if (shown) status.hide(); else status.stage(Text::StatusInstalling); });
     note(folder, ("msiexec: exit " + std::to_string(ended) + ", " + std::to_string(GetTickCount64() - msiexecBegan) + " ms").c_str());
+    if (icon.gone && succeeded(ended)) note(folder, settleDesktopIcon(desktop, icon));
     return ended;
   };
   steps.restart = [&] {

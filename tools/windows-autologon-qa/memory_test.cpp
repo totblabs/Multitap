@@ -21,6 +21,7 @@ struct Memory final : Access {
   Account account{L"fixture-user", L"FIXTURE-PC", L"S-1-5-21-1-2-3-1001", true};
   bool admin = true, locked = false, login = false, deny = false, replaceSid = false, failAllWrites = false;
   int saves = 0, writes = 0, validations = 0, reads = 0, inspections = 0;
+  int64_t clock = 0;
   int failSave = -1, failWriteBefore = -1, failWriteAfter = -1;
   std::vector<std::string> events;
   std::function<void(Memory&)> onRead;
@@ -30,7 +31,7 @@ struct Memory final : Access {
   void unlock() noexcept override { locked = false; }
   Snapshot read() override { ++reads; if (onRead) onRead(*this); return current; }
   std::optional<Record> load() override { return record; }
-  void save(const Record& value) override { if (++saves == failSave) throw Failure("storage_unavailable"); record = value; events.push_back("checkpoint"); }
+  void save(const Record& value) override { if (++saves == failSave) throw Failure("storage_unavailable"); record = value; record->written = clock; events.push_back("checkpoint"); }
   void remove() override { record.reset(); }
   std::string revision(const Snapshot& snapshot, const std::optional<Record>& value) override {
     // A deterministic fake stamp, not a substitute for the native SHA-256.
@@ -138,6 +139,39 @@ void takeoverFixture() {
     rejects([&]{c.apply(r);},"state_unavailable");check(m.saves==0&&m.writes==0,"adapter violating presence-only plaintext contract is never persisted"); }
   check(accountLabel(textValue(L"plain-user"))==L"plain-user"&&accountLabel(textValue(L"bad\nname")).empty(),"external label is presentation-only and controls rejected");
 }
+// The Windows password was changed after it was saved. Told by when it was set, never by trying the saved one.
+void passwordFixture() {
+  constexpr int64_t hour = 3600, set = 1800000000, saved = set + 720 * hour;
+  const auto says = [](Memory& m, const char* state, const char* reason) { Controller c(m); const auto now = c.status(); return now.state == state && now.reason == reason; };
+  { Memory m; m.clock = saved; m.account.passwordSet = set; Controller c(m); const auto applied = c.apply(request(m));
+    check(applied.state == "configured" && m.record->account.passwordSet == set, "the time of the accepted password is kept with the record");
+    const auto settings = m.current; const int tried = m.validations, wrote = m.writes, kept = m.saves;
+    for (const int64_t apart : {-5, 0, 5}) { m.account.passwordSet = set + apart; check(says(m, "configured", "none"), "the same password reads a few seconds apart"); }
+    for (const int64_t apart : {int64_t(-6), int64_t(6), 800 * hour}) { m.account.passwordSet = set + apart; check(says(m, "needs_update", "password_changed"), "a password set at another time is another one, also with the clock set back"); }
+    m.login = true; check(says(m, "needs_update", "password_changed"), "somebody signed in with the new password does not make the saved one right"); m.login = false;
+    check(m.current == settings && m.validations == tried && m.writes == wrote && m.saves == kept, "telling it tries no password and writes nothing");
+    m.account.passwordSet = 0; check(says(m, "configured", "none"), "no time from Windows (the clock now stands before it): nothing is claimed");
+    // The new password saved: right at once.
+    m.account.passwordSet = set + 800 * hour; auto r = next(m); r.password = Secret{L"new-synthetic-password"}; r.confirmation = r.password;
+    check(c.apply(r).state == "configured" && m.current.secret == r.password && says(m, "configured", "none"), "saving the new password ends it");
+    m.account.passwordSet += hour; auto off = request(m, "33333333-3333-4333-8333-333333333333");
+    check(says(m, "needs_update", "password_changed") && c.disable(off).state == "off", "automatic sign-in can still be turned off"); }
+  // A password that has to be changed at the next sign-in stops automatic sign-in by itself; after that it is another one.
+  { Memory m; m.clock = saved; m.account.passwordSet = set; Controller c(m); c.apply(request(m));
+    m.account.passwordSet = 0; m.account.usable = false; check(says(m, "needs_update", "account_changed"), "a password that must be changed first is an account that needs a look");
+    m.account.passwordSet = saved + hour; m.account.usable = true; check(says(m, "needs_update", "password_changed"), "and then the saved one is the old one"); }
+  // No time was kept: a record of an older Host, and an account whose password Windows named no time for (it had none).
+  for (const bool older : {true, false}) { Memory m; m.clock = saved; m.account.passwordSet = older ? set : 0; Controller c(m); c.apply(request(m)); m.record->account.passwordSet = 0;
+    check(says(m, "configured", "none"), "a password older than the record is the saved one");
+    // The clock of a Windows being set up can go back by a time zone after the password was set.
+    m.account.passwordSet = saved + 26 * hour; check(says(m, "configured", "none"), "within the time zones of the world nothing is claimed");
+    m.account.passwordSet = saved + 26 * hour + 1; check(says(m, "needs_update", "password_changed"), "a password set later than that is another one");
+    m.record->written = 0; check(says(m, "configured", "none"), "a record without a time of its own claims nothing"); }
+  // What stands in the way first is said first.
+  { Memory m; m.clock = saved; m.account.passwordSet = set; Controller c(m); c.apply(request(m)); m.account.passwordSet = saved + hour;
+    m.current.policyBlocked = true; check(says(m, "policy_blocked", "policy_restricted"), "a policy comes before the password"); m.current.policyBlocked = false;
+    m.current.values[1] = textValue(L"somebody-else"); check(says(m, "external", "configuration_changed"), "settings changed by somebody else come before the password"); }
+}
 void fixture() {
   { Memory m; Controller c(m); check(c.status().state == "off" && m.writes == 0 && m.validations == 0, "default off performs no mutation/authentication"); }
   { Memory m; Controller c(m); auto r = request(m); r.confirmed = false; rejects([&] { c.apply(r); }, "confirmation_required"); check(m.writes == 0 && m.validations == 0, "unconfirmed never validates"); }
@@ -229,7 +263,7 @@ void fixture() {
 }
 }
 int main() {
-  try { fixture(); takeoverFixture(); } catch (const std::exception&) { check(false, "fixture threw"); }
+  try { fixture(); takeoverFixture(); passwordFixture(); } catch (const std::exception&) { check(false, "fixture threw"); }
   std::cout << "{\"kind\":\"windows-autologon-memory\",\"checks\":" << checks << ",\"failures\":" << failures << ",\"nativeApi\":false,\"network\":false,\"credentialsRead\":false}\n";
   return failures ? 1 : 0;
 }

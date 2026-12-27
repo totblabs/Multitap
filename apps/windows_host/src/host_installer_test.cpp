@@ -13,10 +13,13 @@
 //     or start; the real calls are made only for a name that does not exist);
 //   - another installation is waited for before anything is stopped, and given up with a
 //     reason of its own (a stand-in for the installations and the clock, and a mutex with
-//     a name of this fixture's own: Windows Installer's is not opened).
+//     a name of this fixture's own: Windows Installer's is not opened);
+//   - an update leaves the desktop's icon away where the person deleted it, and renews it under
+//     the name they gave it (a folder of this fixture's own; the real desktop is not looked at).
 #define wWinMain hostInstallerMain
 #include "../installer/host_installer.cpp"
 #undef wWinMain
+#include <shobjidl.h>
 #include <cstdio>
 #include <fstream>
 #include <thread>
@@ -106,9 +109,12 @@ void serviceChecks() {
   std::string source;
   { std::ifstream file(MULTITAP_INSTALLER_SOURCE); std::string line;
     while (std::getline(file, line)) { const auto comment = line.find("//"); source += (comment == std::string::npos ? line : line.substr(0, comment)) + '\n'; } }
-  size_t from = source.rfind("int installPackage(bool quiet, bool foreignLock) {");
+  // An update looks at the desktop's icon right before msiexec and settles it right after.
+  check(source.find("return installPackage(quiet, !args.empty(), ") != std::string::npos, "a switch does not make the run an update any more");
+  size_t from = source.rfind("int installPackage(bool quiet, bool update, bool foreignLock) {");
   for (const char* text : {"steps.turn = [&](bool refused) {", "waitForTurn(access, deadline, refused,", "steps.stop = [&] {", "stopHostService(kServiceStopWaitMs)", "if (serviceStop == ServiceStop::stopped) stoppedHere = true;",
-         "closeSessionProcesses()", "steps.install = [&] {", "installedProduct(productCode)", "runMsiexec(package, log, quiet", "steps.restart = [&] {", "if (!stoppedHere) return;", "startHostService(kServiceStartWaitMs)",
+         "closeSessionProcesses()", "steps.install = [&] {", "installedProduct(productCode)", "update ? desktopIconBefore(desktop, installedVersions(upgradeCode)) : DesktopIcon{};", "runMsiexec(package, log, quiet",
+         "if (icon.gone && succeeded(ended)) note(folder, settleDesktopIcon(desktop, icon));", "steps.restart = [&] {", "if (!stoppedHere) return;", "startHostService(kServiceStartWaitMs)",
          "const DWORD code = installInTurn(steps);", "if (succeeded(code)) {"}) {
     if (from != std::string::npos) from = source.find(text, from);
     check(from != std::string::npos, (std::string("the install's steps changed at: ") + text).c_str());
@@ -221,6 +227,70 @@ void turnChecks(const fs::path& root) {
 }
 }
 
+// A GUID as Windows Installer packs it into a shortcut: 85 characters stand for four numbers of 32 bits, five for each.
+std::wstring packed(const wchar_t* code) {
+  static const char digits[] = "!$%&'()*+,-.0123456789=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{}~";
+  GUID guid{}; DWORD numbers[4]{}; std::wstring out;
+  if (FAILED(CLSIDFromString(code, &guid))) return out;
+  memcpy(numbers, &guid, sizeof(guid));
+  for (DWORD number : numbers) for (int digit = 0; digit < 5; ++digit) { out += wchar_t(digits[number % 85]); number /= 85; }
+  return out;
+}
+// A shortcut as the package makes it: it names [product] and this Host's feature, and no file.
+bool advertisedLink(const fs::path& path, const wchar_t* product) {
+  const std::wstring descriptor = packed(product) + L"HostFeature>" + packed(L"{A256CDE0-A65C-5957-BCB6-2596039F53A7}");
+  EXP_DARWIN_LINK block{}; block.dbh.cbSize = sizeof(block); block.dbh.dwSignature = EXP_DARWIN_ID_SIG;
+  for (size_t i = 0; i < descriptor.size() && i + 1 < MAX_PATH; ++i) { block.szDarwinID[i] = char(descriptor[i]); block.szwDarwinID[i] = descriptor[i]; }
+  if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return false;
+  IShellLinkW* link = nullptr; IShellLinkDataList* data = nullptr; IPersistFile* file = nullptr; DWORD flags = 0;
+  const bool ok = SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) && SUCCEEDED(link->SetArguments(L"--host-settings")) &&
+      SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&data))) && SUCCEEDED(data->GetFlags(&flags)) && SUCCEEDED(data->SetFlags(flags | SLDF_HAS_DARWINID)) && SUCCEEDED(data->AddDataBlock(&block)) &&
+      SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file))) && SUCCEEDED(file->Save(path.c_str(), FALSE));
+  if (file) file->Release();
+  if (data) data->Release();
+  if (link) link->Release();
+  CoUninitialize();
+  return ok;
+}
+// The icon on everyone's desktop over an update. "msiexec" here is the new version's shortcut, written where the package's goes.
+void iconChecks(const fs::path& root) {
+  const wchar_t* const before = L"{6D756C74-6974-6170-5141-6265666F7265}", * const now = L"{6D756C74-6974-6170-5141-6E6F77000000}", * const other = L"{6D756C74-6974-6170-5141-6F7468657200}";
+  const std::vector<std::wstring> installed{before};
+  const fs::path desktop = root / L"desktop", icon = desktop / kDesktopIcon, renamed = desktop / L"My Host.LNK", foreign = desktop / L"Other.lnk", plain = desktop / L"Plain.lnk";
+  CreateDirectoryW(desktop.c_str(), nullptr);
+  // The look, as the installer does it: on a thread of its own, which has nothing to do with COM.
+  const auto look = [&](const fs::path& folder, const std::vector<std::wstring>& versions) { DesktopIcon seen; std::thread([&] { seen = desktopIconBefore(folder, versions); }).join(); return seen; };
+  const auto msiexec = [&] { return advertisedLink(icon, now); };
+  check(advertisedLink(icon, before) && shortcutProduct(icon) == before, "the product of an advertised shortcut was not read");
+  check(!look(desktop, installed).gone, "an icon that is there counted as gone");
+  check(DeleteFileW(icon.c_str()) != FALSE, "the person deletes the icon");
+  check(!look(desktop, {}).gone && !look(desktop / L"missing", installed).gone && !look(fs::path(), installed).gone, "a first installation, or a desktop that is not known, would lose its icon");
+  // Deleted: other programs' shortcuts are none of its business, and the new one goes again.
+  check(advertisedLink(foreign, other), "another product's shortcut"); { std::ofstream file(plain); file << "no shortcut"; }
+  const std::string foreignBytes = read(foreign);
+  {
+    const DesktopIcon seen = look(desktop, installed);
+    check(seen.gone && seen.renamed.empty(), "a deleted icon was not seen as gone, or another product's shortcut was taken for it");
+    check(msiexec() && std::string(settleDesktopIcon(desktop, seen)) == "desktop icon: there was none before, none now" && !fs::exists(icon), "the icon the person deleted came back with the update");
+  }
+  // Renamed: it would open nothing once its version is gone. It becomes the new one, and there is no second.
+  check(advertisedLink(renamed, before), "the person renames the icon");
+  {
+    const DesktopIcon seen = look(desktop, installed);
+    check(seen.gone && seen.renamed == std::vector<fs::path>{renamed}, "an icon under another name was not found");
+    check(msiexec() && std::string(settleDesktopIcon(desktop, seen)) == "desktop icon: renewed under the name it had" && !fs::exists(icon) && shortcutProduct(renamed) == now, "a renamed icon got a second one beside it, or opens the version that is gone");
+  }
+  // One that cannot be renewed: the person keeps the new one, never only an icon that opens nothing.
+  check(advertisedLink(renamed, before) && SetFileAttributesW(renamed.c_str(), FILE_ATTRIBUTE_READONLY), "a renamed icon that cannot be written");
+  {
+    const DesktopIcon seen = look(desktop, installed);
+    check(seen.renamed.size() == 1 && msiexec() && std::string(settleDesktopIcon(desktop, seen)).find("the new one stays") != std::string::npos && fs::exists(icon) && shortcutProduct(icon) == now, "the only icon that works was taken away");
+  }
+  SetFileAttributesW(renamed.c_str(), FILE_ATTRIBUTE_NORMAL);
+  check(read(foreign) == foreignBytes && read(plain) == "no shortcut", "another program's shortcut was changed");
+  check(installedVersions(L"{6D756C74-6974-6170-5141-6E6F6E650000}").empty() && installedVersions(L"").empty(), "a product that is not installed has installed versions");
+}
+
 // The installed version's installer run again repairs it: a plain /i of an installed product
 // is an empty maintenance run. A package's own ProductCode is read from a database made here;
 // no product is installed or asked about but one that does not exist.
@@ -235,11 +305,12 @@ void repairChecks(const fs::path& root) {
   const auto run = [&](const wchar_t* sql) { MSIHANDLE view = 0; const bool ok = MsiDatabaseOpenViewW(database, sql, &view) == ERROR_SUCCESS && MsiViewExecute(view, 0) == ERROR_SUCCESS;
     if (view) { MsiViewClose(view); MsiCloseHandle(view); } return ok; };
   check(run(L"CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` CHAR(0) NOT NULL LOCALIZABLE PRIMARY KEY `Property`)") &&
-        run(L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{6D756C74-6974-6170-5141-726570616972}')") && MsiDatabaseCommit(database) == ERROR_SUCCESS, "fixture ProductCode");
+        run(L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{6D756C74-6974-6170-5141-726570616972}')") &&
+        run(L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('UpgradeCode', '{6D756C74-6974-6170-5141-757067726164}')") && MsiDatabaseCommit(database) == ERROR_SUCCESS, "fixture ProductCode and UpgradeCode");
   if (database) MsiCloseHandle(database);
-  check(packageProductCode(made) == L"{6D756C74-6974-6170-5141-726570616972}", "a package's ProductCode was not read");
+  check(packageCode(made, L"ProductCode") == L"{6D756C74-6974-6170-5141-726570616972}" && packageCode(made, L"UpgradeCode") == L"{6D756C74-6974-6170-5141-757067726164}", "a package's ProductCode or UpgradeCode was not read");
   const fs::path other = root / L"other.msi"; { std::ofstream file(other); file << "no package"; }
-  check(packageProductCode(other).empty() && packageProductCode(root / L"missing.msi").empty(), "a file that is no package gave a ProductCode");
+  check(packageCode(other, L"ProductCode").empty() && packageCode(root / L"missing.msi", L"ProductCode").empty() && packageCode(made, L"NoSuchCode").empty(), "a file that is no package gave a ProductCode");
   check(!installedProduct(L"{6D756C74-6974-6170-5141-726570616972}") && !installedProduct(L""), "a product that is not installed counted as installed");
 }
 
@@ -325,6 +396,7 @@ int wmain() {
     check(none.view().stage == Text::StatusOpening && !none.view().measured, "a new step kept the previous step's measure");
   }
   repairChecks(root);
+  iconChecks(root);
   turnChecks(root);
   std::error_code ignored; fs::remove_all(root, ignored);
   serviceChecks();

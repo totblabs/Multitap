@@ -212,6 +212,10 @@ class WindowsAutologonStatus {
           : null,
     );
   }
+  /// The Windows password is another one than the saved one: Windows cannot
+  /// sign in by itself until the new one is saved.
+  bool get passwordChanged =>
+      state == 'needs_update' && reason == 'password_changed';
   bool get canApply =>
       supported &&
       administrator &&

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.109 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.110 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -287,6 +287,10 @@ target_compile_options(MultitapHostResumeTest PRIVATE /W4 /WX /permissive- /EHsc
 # 15 s; a pair that stayed ready starts the count again), and what a held and resumed stream changes about it.
 add_executable(MultitapHostClipboardReconnectTest EXCLUDE_FROM_ALL src/clipboard_reconnect_test.cpp)
 target_compile_options(MultitapHostClipboardReconnectTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# What the cleaner of copied HTML lets through of a table, in the shapes spreadsheets, browsers and an older Multitap write (no clipboard).
+add_executable(MultitapHostClipboardHtmlTest EXCLUDE_FROM_ALL src/clipboard_html_test.cpp)
+target_link_libraries(MultitapHostClipboardHtmlTest PRIVATE host_clipboard)
+target_compile_options(MultitapHostClipboardHtmlTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # host-held-v1: the Host's own stand-still records (one row a minute, the relay's gap, the loop's slow pass and late
 # wait) and the rule that keeps a relayed stream's display ready when only the publication's tick is old.
 add_executable(MultitapHostHeldRecordTest EXCLUDE_FROM_ALL src/held_record_test.cpp)
@@ -973,7 +977,7 @@ target_link_libraries(MultitapHostDragFilesTest PRIVATE host_engine host_clipboa
 target_compile_options(MultitapHostDragFilesTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_link_libraries(MultitapHostClipboardDropTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 ole32 user32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
 target_compile_options(MultitapHostClipboardDropTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
-# Received clipboard files on disk: relative-to-handle creation and removal, links refused.
+# Received clipboard files on disk: relative-to-handle creation and removal, links refused. Copied files: opened with the person's ordinary token.
 add_executable(MultitapHostClipboardFilesTest EXCLUDE_FROM_ALL src/clipboard_files_test.cpp)
 # The service's own list: controls 128/129 for SYSTEM and Administrators only (AccessCheck on descriptors; no service touched).
 add_executable(MultitapHostServiceControlSecurityTest EXCLUDE_FROM_ALL src/service_control_security_test.cpp)

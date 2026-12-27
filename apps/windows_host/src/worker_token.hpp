@@ -31,6 +31,11 @@ inline DWORD workerIntegrity(HANDLE token) {
 // labelled High (no write up) and everything below them is created and removed
 // relative to held handles, never by a path looked up again
 // (native/windows_clipboard/clipboard.cpp openBelow).
+// The full token is another sign-in to Windows: it has neither the drive
+// letters the person connected (a network drive, subst) nor the password typed
+// for a file server, and it opens what the person's own programs may not. The
+// files the person copies are opened with the ordinary token instead
+// (ordinaryWorkerToken).
 // Called by the already administrator-installed LocalSystem service. Keep the
 // logged-on identity/profile/session. For an existing split-token administrator,
 // use only that identity's linked elevated token so ordinary elevated application
@@ -72,10 +77,29 @@ inline WinHandle selectInteractiveWorkerToken(HANDLE userToken, DWORD session) {
 inline std::wstring workerPipeSecurityText(const std::wstring& userSid) {
   return L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + userSid + L")";
 }
-inline WinHandle interactiveWorkerToken(DWORD session) {
+// The ordinary token of a split-token administrator, for that person's worker
+// to put on a thread while it opens the files the person copied
+// (native/windows_clipboard/clipboard.hpp SelectionScope); it can be asked
+// about and put on, nothing else. A worker cannot get it by itself: to a
+// process without SYSTEM's rights Windows gives the other half of a split token
+// for looking at only. Empty for everybody else, whose worker runs with the
+// ordinary token already.
+inline WinHandle ordinaryWorkerToken(HANDLE userToken) {
+  if (workerTokenValue<TOKEN_ELEVATION_TYPE>(userToken, TokenElevationType) != TokenElevationTypeLimited) return {};
+  HANDLE copy = nullptr;
+  winCheck(DuplicateTokenEx(userToken, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityImpersonation,
+      TokenImpersonation, &copy), "Interactive worker ordinary token");
+  return WinHandle(copy);
+}
+// `ordinary`: receives that person's ordinaryWorkerToken; INVALID_HANDLE_VALUE
+// when there is one and Windows did not make the copy. That does not cost the
+// person the stream: the worker opens no copied files then
+// (worker_service_binding.hpp workerSelectionToken).
+inline WinHandle interactiveWorkerToken(DWORD session, WinHandle* ordinary = nullptr) {
   HANDLE raw = nullptr;
   winCheck(WTSQueryUserToken(session, &raw), "Interactive user token");
   WinHandle user(raw);
+  if (ordinary) try { *ordinary = ordinaryWorkerToken(user.value); } catch (...) { *ordinary = WinHandle(INVALID_HANDLE_VALUE); }
   return selectInteractiveWorkerToken(user.value, session);
 }
 // Whether a process started with `primary` answers elevated() (machine.hpp) with

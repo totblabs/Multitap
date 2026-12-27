@@ -20,6 +20,8 @@ DesktopMachine machineFromBroker(
     id: desktop.id,
     name: desktop.name,
     consoleInUse: desktop.consoleInUse,
+    consoleUse: desktop.consoleUse,
+    consoleAccount: desktop.consoleAccount,
     samePc: desktop.samePc,
     qemuAgentOff: desktop.kind == 'vm' && desktop.qemuAgentOff,
     description: desktop.description,

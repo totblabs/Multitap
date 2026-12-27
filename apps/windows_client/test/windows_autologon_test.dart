@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/host_settings_api.dart';
+import 'package:multitap_client/l10n/l10n.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/ui/host_settings_navigation.dart';
 import 'package:multitap_client/ui/host_settings_screen.dart';
@@ -15,6 +16,7 @@ Map<String, dynamic> loginState({
   String state = 'off',
   bool admin = true,
   bool supported = true,
+  String? reason,
   String? operationId,
   String? operationState,
 }) => {
@@ -22,9 +24,9 @@ Map<String, dynamic> loginState({
   'supported': supported,
   'administrator': admin,
   'state': state,
-  'reason': state == 'off' || state == 'configured'
-      ? 'none'
-      : 'state_unavailable',
+  'reason':
+      reason ??
+      (state == 'off' || state == 'configured' ? 'none' : 'state_unavailable'),
   'revision': List.filled(64, 'a').join(),
   'accountLabel': state == 'off' ? '' : 'fixture-user',
   'loggedIn': false,
@@ -363,6 +365,21 @@ void main() {
       expect(value.loggedIn, isTrue);
     },
   );
+  test('Only the Host says that the Windows password was changed', () {
+    bool changed(String state, String reason) =>
+        WindowsAutologonStatus.parse(loginState(state: state, reason: reason))
+            .passwordChanged;
+    expect(changed('needs_update', 'password_changed'), isTrue);
+    expect(changed('needs_update', 'account_changed'), isFalse);
+    expect(changed('configured', 'password_changed'), isFalse);
+    // Saving the new password is what is left to do.
+    expect(
+      WindowsAutologonStatus.parse(
+        loginState(state: 'needs_update', reason: 'password_changed'),
+      ).canApply,
+      isTrue,
+    );
+  });
   test('operation IDs are UUIDs and independent between explicit intents', () {
     final a = newWindowsAutologonOperationId(),
         b = newWindowsAutologonOperationId();
@@ -513,6 +530,87 @@ void main() {
       await t.pumpWidget(const SizedBox());
     },
   );
+  testWidgets(
+    'A changed Windows password asks for the new one, and saving it is all',
+    (t) async {
+      final api = _Host()
+        ..login = loginState(state: 'needs_update', reason: 'password_changed');
+      api.base
+        ..credentialsConfigured = true
+        ..credentialUsername = 'fixture-user';
+      await _open(t, api);
+      expect(find.text('Windows 비밀번호가 바뀜 · 새 비밀번호를 저장하세요'), findsOneWidget);
+      expect(find.text('저장된 비밀번호는 예전 것이라 자동 로그인이 안 돼요.'), findsOneWidget);
+      expect(find.textContaining('자동으로 로그인돼요'), findsNothing);
+      final save = find.byKey(const Key('host-edit-account'));
+      expect(t.widget(save), isA<FilledButton>());
+      expect(
+        find.descendant(of: save, matching: find.text('새 비밀번호 저장')),
+        findsOneWidget,
+      );
+      await tap(t, 'host-edit-account');
+      await t.pumpAndSettle();
+      expect(
+        t.widget<Text>(find.byKey(const Key('host-account-form-hint'))).data,
+        '지금 쓰는 Windows 비밀번호를 입력하세요. 비밀번호가 없는 계정은 비워 두세요.',
+      );
+      expect(
+        t
+            .widget<TextField>(find.byKey(const Key('host-account-username')))
+            .controller!
+            .text,
+        'fixture-user',
+      );
+      // Nothing was tried or changed by looking and by opening the form.
+      expect(api.applies, 0);
+      expect(_saves(api), 0);
+      expect(api.calls, isNot(contains('windowsAccountPasswordState')));
+      await makePassword(t);
+      expect(_saves(api), 1);
+      expect(api.applies, 1);
+      expect(says('자동 로그인: 켰어요.'), isTrue);
+      await closeResult(t);
+      expect(find.textContaining('비밀번호가 바뀜'), findsNothing);
+      expect(find.textContaining('다시 시작하면 자동으로 로그인돼요.'), findsOneWidget);
+      expect(
+        t
+            .widget<HostSettingsNavigation>(find.byType(HostSettingsNavigation))
+            .states[5],
+        HostSetupState.complete,
+      );
+      await t.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets('A changed Windows password in English', (t) async {
+    AppLanguageController.debugSystemLanguage = 'en';
+    AppLanguageController.instance.debugReset(AppLanguage.en);
+    addTearDown(() {
+      AppLanguageController.debugSystemLanguage = 'ko';
+      AppLanguageController.instance.debugReset();
+    });
+    final api = _Host()
+      ..login = loginState(state: 'needs_update', reason: 'password_changed');
+    api.base
+      ..credentialsConfigured = true
+      ..credentialUsername = 'fixture-user';
+    await _open(t, api);
+    for (final words in [
+      'Windows password changed · save the new one',
+      'The saved password is the old one, so auto sign-in does not work.',
+      'Save the new password',
+      'If Windows signs out or locks, sign in from Console (or the local PC screen).',
+    ]) {
+      expect(find.text(words), findsOneWidget, reason: words);
+    }
+    expect(find.textContaining('signs in automatically'), findsNothing);
+    await tap(t, 'host-edit-account');
+    await t.pumpAndSettle();
+    expect(
+      t.widget<Text>(find.byKey(const Key('host-account-form-hint'))).data,
+      'Enter the Windows password you use now. Leave it blank for an account without a password.',
+    );
+    await t.pumpWidget(const SizedBox());
+  });
   testWidgets(
     'Auto-login for a different account than the saved one needs a check',
     (t) async {

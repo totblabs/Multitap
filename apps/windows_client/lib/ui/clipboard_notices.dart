@@ -11,23 +11,45 @@ class ClipboardNotices {
   WeakReference<RemoteSession>? _lost;
   WeakReference<ClipboardSession>? _stopped;
 
+  /// About a paste or a copy that fell with its whole connection. The view
+  /// says at that moment what became of the connection; this is said with the
+  /// next picture.
+  String? _unsaid;
+
   void watch(
     RemoteSession? Function() current,
     void Function(String message, Duration duration, bool restored) show,
   ) {
     final session = current();
-    final clipboard = session?.clipboard;
-    if (session == null || session.closed || clipboard == null) return;
+    if (session == null) return;
+    final clipboard = session.clipboard;
+    // Whoever ends a connection knows that its copies end with it.
+    bool fell() => session.closed && session.diagnosticCode != 'client_stopped';
+    if (session.closed) {
+      if (fell() && (clipboard?.unfinished ?? false)) {
+        _unsaid = l10n.clipboardConnectionDroppedSoWasnt;
+      }
+      return;
+    }
 
-    void announce(String message, {bool restored = false}) {
+    void announce(String message, {bool restored = false, bool paste = false}) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (session.closed || !identical(session, current())) return;
+        if (session.closed || !identical(session, current())) {
+          if (paste && fell()) _unsaid = message;
+          return;
+        }
         show(message, Duration(seconds: restored ? 4 : 6), restored);
       });
     }
 
+    final unsaid = _unsaid;
+    if (unsaid != null && session.frameReady) {
+      _unsaid = null;
+      announce(unsaid, paste: true);
+    }
+    if (clipboard == null) return;
     final paste = clipboard.takePasteNotice();
-    if (paste != null) announce(paste);
+    if (paste != null) announce(paste, paste: true);
     if (session.resuming) return;
 
     final announced = identical(_lost?.target, session);

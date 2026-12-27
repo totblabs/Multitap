@@ -159,7 +159,7 @@ void main() {
           isNotEmpty,
         );
         expect(
-          find.text('모니터 구성이 변경됐어요. 연결을 끊은 뒤 화면 모드를 다시 선택하세요.'),
+          find.text('모니터 구성이 바뀌었어요.\n원래대로 되돌리거나 전체 화면으로 계속하세요.'),
           findsOneWidget,
         );
         // Still connected (the card's headline must not read

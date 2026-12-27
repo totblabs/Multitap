@@ -551,7 +551,7 @@ V ClientClipboardState::Run(const std::string& method, const M& args, HWND owner
     }
     if(!((allowedFiles||snapshot.files.empty())&&(allowedText||!snapshot.text)))throw std::runtime_error("clipboard_policy_denied");
     // Not small: only that files were copied goes out now; the list is walked when the VM pastes (manifestWalk), which is also when
-    // virtual files are read. Small ones are already local and keep their walked offer.
+    // virtual files are read, and when a copy that cannot be walked says why. Small ones are already local and keep their walked offer.
     if(snapshot.virtualLater) {
       s.offers.addVirtual(offerId,snapshot.sequence,scope);
       s.source_owner=scope;s.sourceKind=State::SourceKind::offerOnly;

@@ -213,7 +213,7 @@ void main() {
   test(
     'Windows and Android refusal/timeouts do not become old-server diagnoses',
     () {
-      for (final code in [61, 111, 10061]) {
+      for (final code in [61, 111, 10061, 1225]) {
         expect(
           brokerSocketFailureCode(
             SocketException('synthetic', osError: OSError('synthetic', code)),

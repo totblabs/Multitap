@@ -273,10 +273,37 @@ bool removeWithoutFollowing(const std::filesystem::path& parent, const std::wstr
 bool expireFiles(const std::filesystem::path& privateTransferParent,
                  const std::vector<std::filesystem::path>& committedFiles);
 
+// ---- The files a person selected ----------------------------------------------------------------
+// What was copied, dropped or dragged is looked at and opened with the person's ordinary token. The Host's worker of an administrator runs
+// with the full one (apps/windows_host/src/worker_token.hpp), which is another sign-in to Windows: it has neither the drive letters the
+// person connected (a network drive, `subst`) nor the password typed for a file server, and it opens files that the person's own programs
+// may not. The service therefore gives such a worker the ordinary token as well. The Windows app and the worker of a standard user run
+// with that token already: they set none, and a scope does nothing.
+//
+// The token every SelectionScope of this process puts on from now on (an impersonation token with TOKEN_QUERY | TOKEN_IMPERSONATE). Set
+// before the first copy is read; the handle stays open as long as the process runs.
+void setSelectionToken(HANDLE token);
+// Puts that token on the calling thread for one look at a selected file, or for its opening, and takes it off again: what is open is read on
+// without it. Never around OLE, COM or clipboard calls, nor around a callback, which may pump messages and let another program in. `ours`:
+// a path of this library's own private folder (staged virtual files), which is opened as this process. Throws
+// clipboard_selected_file_unavailable when Windows does not take the token. Nothing is tried again with the full token: that would hand out
+// files which only an administrator may open.
+class SelectionScope {
+ public:
+  explicit SelectionScope(bool ours = false);
+  ~SelectionScope();
+  SelectionScope(const SelectionScope&) = delete;
+  SelectionScope& operator=(const SelectionScope&) = delete;
+ private:
+  bool on_ = false;
+};
+// Tests: stand-ins for putting the token on (false: Windows does not take it) and for taking it off. Empty: the token again.
+void setSelectionScopeForTesting(std::function<bool()> putOn, std::function<void()> takeOff);
+
 struct FileDescription { std::wstring name; uint64_t size = 0; };
 class FileSource {
  public:
-  explicit FileSource(const std::filesystem::path& clipboardSelectedPath);
+  explicit FileSource(const std::filesystem::path& clipboardSelectedPath, bool ours = false);
   ~FileSource();
   FileSource(FileSource&&) noexcept;
   FileSource& operator=(FileSource&&) noexcept;
@@ -329,6 +356,7 @@ struct TreeScan {
   std::vector<TreeEntry> entries;  // parents before children
   size_t tops = 0, files = 0, skipped = 0, longestPath = 0;  // longestPath: characters of the longest relative path
   uint64_t bytes = 0;
+  bool ours = false;  // TreeScanControl::ours, for whoever opens the entries
 };
 // Walks the CF_HDROP paths. Symbolic links, junctions and any other reparse point are neither followed
 // nor included (counted in `skipped`). Folders are kept, empty ones too. Throws clipboard_depth_limit,
@@ -343,12 +371,14 @@ struct TreeScanControl {
   size_t stopAboveEntries = 0;
   uint64_t stopAboveBytes = 0;
   std::function<void(size_t entries)> progress;
+  bool ours = false;  // the paths are staged virtual files, not what a person selected (SelectionScope)
 };
 // The walk passed TreeScanControl::stopAboveEntries / stopAboveBytes.
 struct TreeExceeds : std::runtime_error { TreeExceeds() : std::runtime_error("clipboard_tree_exceeds_probe") {} };
 TreeScan scanTree(const std::vector<std::filesystem::path>& roots, const Bounds& bounds, const TreeScanControl& control);
 // Whether the copy of these paths holds at most `entries` entries and `bytes` of file data, found by walking at most that far.
-// Any other condition (a file that has gone, a limit) answers true: the full walk that follows reports it with its own reason.
+// A copy that cannot be walked (a file that has gone, a folder nobody may list, a limit) is not small either: it is announced like a
+// large one, and the paste walks it again and is told the reason. Refused at the copy, it would leave an older copy there to be pasted.
 bool treeFitsWithin(const std::vector<std::filesystem::path>& roots, const Bounds& bounds, size_t entries, uint64_t bytes);
 // A relative tree path from the wire ('/'-separated) as a native one; throws unless every component
 // passes safeLeaf, with no empty, "." or ".." component, within the depth and length limits (the library ceilings by default;

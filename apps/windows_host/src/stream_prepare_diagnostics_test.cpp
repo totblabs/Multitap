@@ -14,6 +14,8 @@ int main(){using namespace host;try{
   // 60: the stream's layout was asked for. Put back, or right already, is an observation; a refusal or a failure is not.
   {const auto wrote=[](LayoutKept last){return layoutKeepRecord(last,LayoutPlace::running,2,std::chrono::milliseconds(340));};
    require(streamObservationOk(60,wrote(LayoutKept::again))&&streamObservationOk(60,wrote(LayoutKept::right))&&!streamObservationOk(60,wrote(LayoutKept::refused))&&!streamObservationOk(60,wrote(LayoutKept::failed)));++cases;}
+  // 64: nothing can be copied out of the desktop: a failure, whatever its error says.
+  require(!streamObservationOk(personTokenStage,1)&&!streamObservationOk(personTokenStage,2));++cases;
   require(streamCaptureFailureCode("No initial virtual display frame")==1&&streamCaptureFailureCode("PRIVATE_SENTINEL")==0&&streamPreparationReasonCode("worker_failed")==1&&streamPreparationReasonCode("capture_failed")==2&&streamPreparationReasonCode("PRIVATE_SENTINEL")==0);++cases;
   require(streamCaptureFailureCode("Invalid stream epoch")==25&&streamCaptureFailureCode("capture_failed")==26&&streamCaptureFailureCode("capture_backend_changed")==31);++cases;
   require(streamPreparationPacket(session,7,streamCaptureFailureCode("PRIVATE_SENTINEL")).find("PRIVATE_SENTINEL")==std::string::npos);++cases;

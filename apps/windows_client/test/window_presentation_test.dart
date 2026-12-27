@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/window_presentation.dart';
@@ -22,8 +24,10 @@ void main() {
       });
       final presentation = WindowPresentation();
       var requested = 0, restored = 0, switched = 0, told = 0, connects = 0;
+      var released = 0;
       presentation.onMaximizeRequested = () => requested++;
       presentation.onRestoredByUser = () => restored++;
+      presentation.onKeyboardReleased = () => released++;
       presentation.onSwitchedTo = () => switched++;
       presentation.onConnectAsked = () => connects++;
       presentation.addListener(() => told++);
@@ -54,8 +58,12 @@ void main() {
       expect(restored, 0);
       await emit({'type': 'restoredByUser'});
       await t.pump();
-      expect(restored, 1);
+      expect((restored, released), (1, 0));
       expect(requested, 1);
+      // Over both monitors the same key leaves the window as it is.
+      await emit({'type': 'keyboardReleased'});
+      await t.pump();
+      expect((restored, released), (1, 1));
       // desktop-switch-v1: which desktop's window comes after this one.
       expect(presentation.nextDesktop, isNull);
       told = 0;
@@ -96,12 +104,31 @@ void main() {
       await t.pump();
       expect(requested, 1, reason: 'a disposed presentation ignores requests');
       await emit({'type': 'restoredByUser'});
+      await emit({'type': 'keyboardReleased'});
       await t.pump();
-      expect(restored, 1, reason: 'and what the runner says of its window');
+      expect(
+        (restored, released),
+        (1, 1),
+        reason: 'and what the runner says of its window',
+      );
       await emit({'type': 'switchedTo', 'connect': true});
       await emit({'type': 'nextDesktop', 'name': '설계실'});
       await t.pump();
       expect((switched, connects, presentation.nextDesktop), (3, 1, null));
     },
   );
+
+  // The key itself is the runner's, and two monitors are not to be had in a
+  // test: this reads the source, like the clipboard's wiring test.
+  test('Over every monitor the runner answers the release key before it restores a window', () {
+    final runner = File('windows/runner/flutter_window.cpp').readAsStringSync();
+    final key = runner.indexOf('message == kReleaseKey) {');
+    final restore = runner.indexOf('RestorePresentation();', key);
+    expect(key, greaterThan(0));
+    final before = runner.substring(key, restore);
+    final spans = before.indexOf('if (presentation_.all_monitors()) {');
+    expect(spans, greaterThan(0));
+    expect(before.indexOf('V("keyboardReleased")', spans), greaterThan(spans));
+    expect(before.indexOf('return 0;', spans), greaterThan(spans));
+  });
 }

@@ -159,7 +159,7 @@ for (const [label, change] of Object.entries(changes)) test(`controls rendered f
 test('the turn-off confirmation refuses an account replaced while it is open', async t => {
   const f = fixture(t); f.assigned(granted); f.live.sessions = [{ account: 'alice', desktopId: f.desktop.id }];
   f.click(f.userPanel(f.a), '기본'); await turn();
-  assert.equal(f.modals.length, 1); assert.equal(f.modals[0].title, '공유를 끌까요?'); assert.equal(f.modals[0].options.save, '끄고 연결 끊기');
+  assert.equal(f.modals.length, 1); assert.equal(f.modals[0].title, '공유를 끌까요?'); assert.equal(f.modals[0].options.save, '끄기');
   assert.deepEqual(f.requests, [], 'nothing is sent before the answer');
   f.replace();
   await assert.rejects(f.modals[0].run(), /새로고침/);

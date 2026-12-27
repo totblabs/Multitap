@@ -75,6 +75,37 @@ struct Decoder {
     if (at != data.size()) throw Failure("recovery_invalid"); return r;
   }
 };
+// When the account's password had been set (Account::passwordSet) stands in the description that Windows seals
+// with the record, not in the record: an older Host refuses a record with more bytes and never looks at the
+// description, so an installation can still go back to one.
+inline constexpr std::wstring_view recordName = L"Multitap Windows automatic login recovery v1";
+inline constexpr std::wstring_view passwordSetWords = L", password set ";
+inline std::wstring recordDescription(const Record& record) {
+  std::wstring out(recordName);
+  if (record.account.passwordSet > 0) { out += passwordSetWords; out += std::to_wstring(record.account.passwordSet); }
+  return out;
+}
+inline int64_t describedPasswordSet(std::wstring_view text) {
+  const auto begins = [&](std::wstring_view words) { if (text.substr(0, words.size()) != words) return false; text.remove_prefix(words.size()); return true; };
+  if (!begins(recordName) || !begins(passwordSetWords) || text.empty() || text.size() > 12) return 0;
+  int64_t seconds = 0;
+  for (const auto digit : text) { if (digit < L'0' || digit > L'9') return 0; seconds = seconds * 10 + (digit - L'0'); }
+  return seconds;
+}
+inline std::vector<BYTE> sealRecord(const Record& record) {
+  Bytes plain; encodeRecord(plain, record); DATA_BLOB source{DWORD(plain.data.size()), reinterpret_cast<BYTE*>(plain.data.data())}, sealed{};
+  if (!CryptProtectData(&source, recordDescription(record).c_str(), nullptr, nullptr, nullptr, CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &sealed)) throw Failure("storage_unavailable");
+  struct Cleanup { DATA_BLOB& blob; ~Cleanup() { if (blob.pbData) LocalFree(blob.pbData); } } cleanup{sealed};
+  return std::vector<BYTE>(sealed.pbData, sealed.pbData + sealed.cbData);
+}
+inline Record openRecord(std::vector<BYTE>& data) {
+  DATA_BLOB sealed{DWORD(data.size()), data.data()}, plain{}; LPWSTR description = nullptr;
+  if (!CryptUnprotectData(&sealed, &description, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &plain)) throw Failure("storage_unavailable");
+  const auto passwordSet = description ? describedPasswordSet(description) : 0; LocalFree(description);
+  if (plain.cbData > 131072) { SecureZeroMemory(plain.pbData, plain.cbData); LocalFree(plain.pbData); throw Failure("recovery_invalid"); }
+  Bytes text; text.data.assign(reinterpret_cast<const char*>(plain.pbData), plain.cbData); SecureZeroMemory(plain.pbData, plain.cbData); LocalFree(plain.pbData);
+  Decoder decoder{text.data}; auto record = decoder.record(); record.account.passwordSet = passwordSet; return record;
+}
 struct Registry {
   HKEY key = nullptr;
   Registry(const wchar_t* path, REGSAM rights, bool optional = false) {
@@ -136,6 +167,7 @@ inline std::wstring computerName() {
   wchar_t value[MAX_COMPUTERNAME_LENGTH + 1]{}; DWORD size = DWORD(std::size(value));
   if (!GetComputerNameW(value, &size)) throw Failure("account_unavailable"); return {value, size};
 }
+inline int64_t clockSeconds() { return int64_t(std::time(nullptr)); }
 // The NetUser/LSA reads behind localAccount; QA passes fakes (settings_rpc_test.cpp).
 struct AccountLookup {
   decltype(&::NetUserGetInfo) getInfo = &::NetUserGetInfo;
@@ -143,6 +175,7 @@ struct AccountLookup {
   decltype(&::NetApiBufferFree) free = &::NetApiBufferFree;
   decltype(&::LookupAccountSidW) lookupSid = &::LookupAccountSidW;
   std::wstring (*machine)() = computerName;
+  int64_t (*clock)() = clockSeconds;
 };
 inline Account localAccount(const std::wstring& entered, const AccountLookup& api = {}) {
   auto name = entered; const auto slash = name.find(L'\\'); const auto machine = api.machine();
@@ -153,7 +186,9 @@ inline Account localAccount(const std::wstring& entered, const AccountLookup& ap
   }
   if (name.empty() || name.size() > 256 || name.find_first_of(L"\\/@") != std::wstring::npos || std::any_of(name.begin(), name.end(), [](wchar_t c) { return c < 32; })) throw Failure("local_account_required");
   LPBYTE raw = nullptr;
+  const auto asked = api.clock();
   const auto error = api.getInfo(nullptr, name.c_str(), 4, &raw);
+  const auto answered = api.clock();
   if (error == NERR_UserNotFound) throw Failure("account_invalid");
   if (error != NERR_Success || !raw) throw Failure("account_unavailable");
   struct Cleanup { const AccountLookup& api; LPBYTE p; ~Cleanup() { api.free(p); } } cleanup{api, raw};
@@ -168,6 +203,10 @@ inline Account localAccount(const std::wstring& entered, const AccountLookup& ap
   LPWSTR sid = nullptr;
   if (!info->usri4_user_sid || !ConvertSidToStringSidW(info->usri4_user_sid, &sid)) throw Failure("account_invalid");
   Account out; out.name = info->usri4_name; out.domain = machine; out.sid = sid; LocalFree(sid);
+  // Windows gives the age of the password in whole seconds. An age of 0 is no time: it was never set, was set
+  // this very second, or the clock now stands before it. An answer that was long on its way would move the time.
+  const int64_t age = info->usri4_password_age;
+  if (age && answered > age && answered >= asked && answered - asked <= 2) out.passwordSet = answered - age;
   const auto flags = info->usri4_flags;
   out.usable = (flags & (UF_ACCOUNTDISABLE | UF_LOCKOUT | UF_PASSWORD_EXPIRED | UF_SMARTCARD_REQUIRED)) == 0 &&
     (info->usri4_acct_expires == TIMEQ_FOREVER || info->usri4_acct_expires > uint64_t(std::time(nullptr))) && info->usri4_password_expired == 0;
@@ -219,20 +258,19 @@ class NativeAccess final : public Access {
     if (!trustedPrivateConnectionFile(file) || !trustedPrivateConnectionFile(file.parent_path())) throw Failure("storage_unavailable");
     std::ifstream input(file, std::ios::binary); std::vector<BYTE> data(196609); input.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size())); data.resize(size_t(input.gcount()));
     if (data.empty() || data.size() > 196608) throw Failure("recovery_invalid");
-    DATA_BLOB sealed{DWORD(data.size()), data.data()}, plain{};
-    if (!CryptUnprotectData(&sealed, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &plain)) throw Failure("storage_unavailable");
-    if (plain.cbData > 131072) { SecureZeroMemory(plain.pbData, plain.cbData); LocalFree(plain.pbData); throw Failure("recovery_invalid"); }
-    Bytes text; text.data.assign(reinterpret_cast<const char*>(plain.pbData), plain.cbData); SecureZeroMemory(plain.pbData, plain.cbData); LocalFree(plain.pbData);
-    Decoder decoder{text.data}; return decoder.record();
+    auto record = openRecord(data);
+    // save alone writes this file: an owned record for the last time when Windows had just accepted its password.
+    WIN32_FILE_ATTRIBUTE_DATA about{};
+    if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &about))
+      record.written = ((int64_t(about.ftLastWriteTime.dwHighDateTime) << 32) | about.ftLastWriteTime.dwLowDateTime) / 10000000 - 11644473600;
+    return record;
   }
   void save(const Record& record) override {
     prepareMachineDirectory(); const auto file = path();
     if (!trustedPrivateConnectionFile(file.parent_path())) throw Failure("storage_unavailable");
     if (std::filesystem::exists(file) && !trustedPrivateConnectionFile(file)) throw Failure("storage_unavailable");
-    Bytes plain; encodeRecord(plain, record); DATA_BLOB source{DWORD(plain.data.size()), reinterpret_cast<BYTE*>(plain.data.data())}, sealed{};
-    if (!CryptProtectData(&source, L"Multitap Windows automatic login recovery v1", nullptr, nullptr, nullptr, CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &sealed)) throw Failure("storage_unavailable");
-    struct Cleanup { DATA_BLOB& blob; ~Cleanup() { if (blob.pbData) LocalFree(blob.pbData); } } cleanup{sealed};
-    if (!writePrivateFile(file, sealed.pbData, sealed.cbData)) throw Failure("storage_unavailable");
+    const auto sealed = sealRecord(record);
+    if (!writePrivateFile(file, sealed.data(), DWORD(sealed.size()))) throw Failure("storage_unavailable");
   }
   void remove() override {
     const auto file = path(); if (std::filesystem::exists(file) && (!trustedPrivateConnectionFile(file) || !DeleteFileW(file.c_str()))) throw Failure("storage_unavailable");

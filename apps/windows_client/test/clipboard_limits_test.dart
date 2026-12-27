@@ -315,10 +315,12 @@ void main() {
       expect(session.status, contains('지금은 텍스트와 파일만 옮길 수 있어요'));
     });
 
-    test('a file locked by another program has its own message', () async {
+    // The same reason covers a folder whose content the person may not list.
+    test('a file or folder another program holds, or that one may not read, has its own message', () async {
       await connect(base.ready);
       await failCapture('clipboard_file_locked');
-      expect(session.status, contains('다른 프로그램이 파일을 사용 중'));
+      expect(session.status, contains('다른 프로그램이 사용 중'));
+      expect(session.status, contains('읽을 권한이 없거나'));
       expect(session.failureQuiet, isFalse);
     });
 

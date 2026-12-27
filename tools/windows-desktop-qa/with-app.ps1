@@ -62,8 +62,9 @@ $room = [ProbeView]::LargestScreen(); Start-Sleep 2; Write-Host "       the scre
 foreach ($p in Get-Process MultitapHostSettings -ErrorAction SilentlyContinue) { foreach ($w in [ProbeView]::Windows($p.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Clear-View
 App-Step 'appInstall' { Run-Setup $appInstaller } -Needed
 First-Use
+# The Enter comes once the question is there: while a picture has just begun it takes longer than a second, and a key before it goes to the desktop.
 function Close-Desktop([string]$picture) {
-  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; if ($picture) { Save-Screen $picture }; [Probe.Keys]::Press(13, 0)
+  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $null = Wait-For 'the question' 15 { Find-Words $apps '^Disconnect\?' }; Start-Sleep 1; if ($picture) { Save-Screen $picture }; [Probe.Keys]::Press(13, 0)
   $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps $card }
 }
 function End-App { $script:stopped = $null; App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' } }
@@ -93,6 +94,19 @@ App-Step 'appHostAway' {
   try { $null = Wait-For 'the Host to be away' 20 { -not (Server-State).host.connected }; Start-Sleep 15; $words = (App-Words) -join ' / '; Save-Screen 'app-host-away'; Start-Sleep 25 } finally { Start-Service MultitapHost }
   $began = Get-Date; $null = Wait-For 'the app again by itself' 90 { $v = Server-State; $s = $v.sessions | Where-Object { $_.attached -and $_.ready }; if ($v.host.connected -and $s) { $s } }; $backMs = [int]((Get-Date) - $began).TotalMilliseconds; Rest-Mouse; Fill-Screen; $after = Good-Picture (Get-Date) 150
   [ordered]@{ awayMs = [int]($began - $at).TotalMilliseconds; backMs = $backMs; said = $words; after = $after }
+}
+# The server is off for two and a half minutes and its port is closed, as where no proxy stands before it: longer than a lost stream is
+# kept. The window says that the server does not answer (earlier apps: that the network is gone), and connects by itself, with no click,
+# once the server runs again and the Host has found it.
+App-Step 'appServerAway' {
+  if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -lt [version]'1.1.106') { return 'from 1.1.106' }
+  $id = (Server-State).sessions[0].id; $window = [Windows.Automation.AutomationElement]::FromHandle((Session-Window)); $said = [ordered]@{}; $at = Get-Date
+  $run = [PowerShell]::Create().AddScript('param($u) Invoke-RestMethod -Method Post $u').AddArgument("$control/restart?away=150000&closed=1"); $going = $run.BeginInvoke()
+  $said.words = Wait-For 'what the window says of the server' 140 { $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name -replace '\s+', ' ' } | Where-Object { $_ -match 'Server not responding' } | Select-Object -First 1 }
+  $said.wordsMs = [int]((Get-Date) - $at).TotalMilliseconds; Save-Screen 'app-server-away'
+  if (-not $going.AsyncWaitHandle.WaitOne(180000)) { throw 'the server is not back' }; $back = Get-Date; $said.server = $run.EndInvoke($going) | Select-Object awayMs, streams, taken
+  $null = Wait-For 'a new connection by itself' 90 { $v = Server-State; $s = $v.sessions | Where-Object { $_.attached -and $_.ready -and $_.id -ne $id }; if ($v.host.connected -and $s) { $s } }
+  $said.backMs = [int]((Get-Date) - $back).TotalMilliseconds; Rest-Mouse; Fill-Screen; $said.after = Good-Picture (Get-Date) 150; $said
 }
 Set-Content (Join-Path $Out 'busy') 'busy'
 foreach ($way in 'clean', 'far', 'lossy', 'narrow', 'wireless', 'phone') { App-Step "line-$way" { Over-Line $way 15 } }

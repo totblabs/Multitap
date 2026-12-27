@@ -44,7 +44,7 @@ Section
   IfFileExists "$PLUGINSDIR\payload\${SETUP}" 0 setup_missing
   ; /MultitapManual: an app chose "install with the installer" for a verified
   ; staged copy: the ordinary graphical installer (Install click, every
-  ; confirmation), never the staged-copy update recognition.
+  ; confirmation), never the update mode of a staged copy.
   ClearErrors
   ${GetOptions} $1 "/MultitapManual" $2
   IfErrors +3

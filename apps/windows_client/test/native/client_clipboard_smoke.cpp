@@ -314,6 +314,10 @@ void servedSelection(const fs::path& root){
   // A deferred copy after another copy: expired.
   capture("qa-deferred-gone",{source/L"Big"});board.files={source/L"small.bin"};++board.sequence;
   rejects([&]{walk("qa-deferred-gone");});
+  // A copy that cannot be walked (its file has gone) is announced as well: refused here, it would leave an older one to be pasted in the
+  // desktop. The paste is told why.
+  require(std::get<bool>(capture("qa-unreadable",{source/L"not there.txt"}).at(V("deferred"))));
+  {std::string reason;try{walk("qa-unreadable");}catch(const std::exception& failure){reason=failure.what();}require(reason=="clipboard_selected_file_unavailable");}
   // A listed copy that no paste reads yet, renumbered with the same paths: its file opens.
   require(capture("qa-listed",{source/L"small.bin"}).count(V("deferred"))==0);
   ++board.sequence;

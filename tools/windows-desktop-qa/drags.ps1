@@ -216,6 +216,52 @@ Drag-Step 'dragAfterCut' {
   $id = (Server-State).sessions[0].id; $null = Invoke-RestMethod -Method Post "$control/cut"; $null = Wait-For 'the app again' 15 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id } }; Start-Sleep 5
   $to = Folder-Free "$pc\after"; Drag-To (Item-Place $script:source 'one.txt') $to 'drag-after-cut'; $said = Host-Found 1; $said.thereMs = Wait-There "$desk\one.txt" "$pc\after\one.txt" 20; $said
 }
+# The next two steps copy files. The app gives a copy to the other side only while the desktop has the keyboard, so each copy comes after a
+# click into its picture. Afterwards both sides hold the text of the first drag again: the second desktop of the later steps is a stand-in
+# that takes no copied files.
+function Give-Keyboard { $null = In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }; Start-Sleep 2 }
+function Text-Again {
+  try { Give-Keyboard; [Windows.Forms.Clipboard]::SetText('what was copied before'); $null = Wait-For 'the text at the PC' 20 { (In-Second { [Windows.Forms.Clipboard]::GetText() }) -eq 'what was copied before' } }
+  catch { Write-Host "       the text did not come back: $_"; $null = In-Second { [Windows.Forms.Clipboard]::SetText('what was copied before') } }
+}
+# Copied on the desktop, not dragged: what cannot be read (here a file that is not there) is the newest copy at the PC too, and a paste there says why.
+# Up to Host 1.1.109 the PC's clipboard kept what it had, here a file of the PC's own, and the paste gave that one without a word.
+if ([version]("$((Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion)" -replace '[^0-9.].*$') -ge [version]'1.1.110') { Drag-Step 'copyUnreadable' { try {
+  $copy = { param($path) $list = New-Object Collections.Specialized.StringCollection; $null = $list.Add($path); [Windows.Forms.Clipboard]::SetFileDropList($list) }
+  # The number Windows gives to what a clipboard holds says when the other side has the next copy.
+  $number = { if (-not ('Probe.Board' -as [type])) { Add-Type -Namespace Probe -Name Board -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();' }; [Probe.Board]::GetClipboardSequenceNumber() }
+  $null = New-Item -ItemType Directory -Force "$pc\paste"; [ProbeFiles]::Fill("$pc\mine.txt", 500, 9); $to = Folder-Free "$pc\paste"; $script:let = Get-Date
+  $had = & $number; $null = In-Second $copy @("$pc\mine.txt"); Give-Keyboard; $null = Wait-For 'the PC''s own copy at the desktop' 20 { (& $number) -ne $had }; Start-Sleep 2; $had = In-Second $number
+  & $copy "$desk\not there.txt"; $said = In-Second { param($had, $x, $y)
+    $clock = [Diagnostics.Stopwatch]::StartNew(); while ([Probe.Board]::GetClipboardSequenceNumber() -eq $had -and $clock.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 50 }; $came = [int]$clock.ElapsedMilliseconds; Start-Sleep 2
+    Click $x $y; Start-Sleep -Milliseconds 400; [ProbeNotice]::Begin(); [Probe.Keys]::Chord(86, @(17)); $why = try { Wait-For 'the reason' 20 { (Find-Words $apps 'read the copied file').Current.Name } } catch { '' }
+    [ordered]@{ newerMs = $came; picture = "$why" -replace '\s+', ' '; notice = @([ProbeNotice]::End()) }
+  } (@($had) + $to) 90
+  $got = @(Get-ChildItem "$pc\paste"); if ($got.Count) { throw "the paste gave the copy before it ($($got.Name -join ', ')): $($said | ConvertTo-Json -Compress)" }
+  if ("$($said.picture) $($said.notice)" -notmatch 'read the copied file') { throw "nothing said why: $($said | ConvertTo-Json -Compress)" }; $said
+} finally { Text-Again } } }
+# A file of a folder that the PC shares, copied on the desktop and pasted at that PC: the app gives the file to the desktop's drive and waits
+# for it from the desktop's clipboard at the same time. (Up to Host 1.1.109 the desktop of an administrator with a split token never got this far.)
+Drag-Step 'copyShared' { try {
+  $share = "$pc\shared by the PC"; [ProbeFiles]::Fill("$share\one.txt", 3000, 21); [ProbeFiles]::Fill("$share\all\big.bin", 60MB, 22); foreach ($i in 1..40) { [ProbeFiles]::Fill("$share\all\many\file $i.dat", 997 * $i, 30 + $i) }
+  $null = In-Second { param($folder)
+    if (-not (Find-Words $apps '^Add folder')) {
+      $null = Wait-For 'the toolbar' 20 { if (Find-Words $apps '^Shared folder$') { return 'open' }; if (Find-Words $apps 'click to open toolbar') { $null = Click-Words $apps 'click to open toolbar' 5; Start-Sleep 1 } }; $null = Click-Words $apps '^Shared folder$' 10
+    }
+    $null = Click-Words $apps '^Add folder' 10; $null = Wait-For 'the window to choose a folder' 15 { Find-Words $apps '^Select Folder$' }; Start-Sleep 1; [Probe.Keys]::Type($folder); Start-Sleep -Milliseconds 500; [Probe.Keys]::Press(13, 0); Start-Sleep 1
+    if (Find-Words $apps '^Select Folder$') { $null = Click-Words $apps '^Select Folder$' 5 }; Start-Sleep 1; [Probe.Keys]::Press(27, 0); Start-Sleep 1; Click 700 620
+  } @($share) 120
+  $drive = (Wait-For 'the shared folder as a drive' 30 { [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -like 'shared by the PC*' } | Select-Object -First 1 }).RootDirectory.FullName.TrimEnd('\'); $said = [ordered]@{ drive = $drive }
+  $number = { if (-not ('Probe.Board' -as [type])) { Add-Type -Namespace Probe -Name Board -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();' }; [Probe.Board]::GetClipboardSequenceNumber() }
+  foreach ($name in 'one.txt', 'all') {
+    $into = "$pc\from the drive, $name"; $null = New-Item -ItemType Directory $into; $to = Folder-Free $into; Give-Keyboard; $had = In-Second $number
+    $list = New-Object Collections.Specialized.StringCollection; $null = $list.Add("$drive\$name"); [Windows.Forms.Clipboard]::SetFileDropList($list)
+    $null = In-Second { param($had, $x, $y) $null = Wait-For 'the copy at the PC' 20 { [Probe.Board]::GetClipboardSequenceNumber() -ne $had }; Start-Sleep -Milliseconds 500; Click $x $y; Start-Sleep -Milliseconds 400; [Probe.Keys]::Chord(86, @(17)) } (@($had) + $to) 60
+    $script:let = Get-Date; $said["$name, ms"] = if ($name -eq 'all') { Whole-Tree "$share\all" "$into\all" 180 } else { Wait-There "$share\$name" "$into\$name" 30 }
+  }
+  # The desktop has its drive still, and the stream its pictures.
+  if ((Get-Item "$drive\one.txt").Length -ne 3000 -or -not ((Server-State).sessions | Where-Object { $_.attached -and $_.ready })) { throw 'the drive or the stream is gone' }; $said
+} finally { Text-Again } }
 # desktop-drag-v1: into another desktop's window, and out of it into this one. The other desktop is a stand-in Host on the same server
 # (second-desktop.mjs): what reaches it is known by length and SHA-256, and what it gives is dropped by the real Host into a real folder.
 $script:both = $false; $drags = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.100'

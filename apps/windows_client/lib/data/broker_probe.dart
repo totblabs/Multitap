@@ -218,7 +218,9 @@ String brokerSocketFailureCode(SocketException error) {
       message.contains('getaddrinfo')) {
     return 'dns';
   }
-  if (const [61, 111, 10061].contains(code)) return 'connection_refused';
+  // Windows names a refused port twice: 10061 in Winsock's words, 1225 in
+  // those of the overlapped connect that Dart uses there.
+  if (const [61, 111, 10061, 1225].contains(code)) return 'connection_refused';
   if (const [54, 104, 10054].contains(code)) return 'connection_reset';
   if (const [60, 110, 10060].contains(code)) return 'timeout';
   return 'network';

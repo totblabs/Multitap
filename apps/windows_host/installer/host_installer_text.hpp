@@ -20,7 +20,7 @@
   X(Done, L"Multitap Host {0} 설치를 마쳤어요.", L"Multitap Host {0} is installed.") \
   X(Location, L"\n설치 위치: {0}", L"\nInstall location: {0}") \
   X(Restart, L"\n\n설정을 마치려면 Windows를 다시 시작해 주세요.", L"\n\nRestart Windows to finish the setup.") \
-  X(OpenSettings, L"\n\n시작 메뉴나 바탕 화면의 Multitap Host를 열어 설치를 마무리해 주세요.", L"\n\nOpen Multitap Host from the Start menu or the desktop to finish the installation.") \
+  X(OpenSettings, L"\n\n시작 메뉴에서 Multitap Host를 열어 설치를 마무리해 주세요.", L"\n\nOpen Multitap Host from the Start menu to finish the installation.") \
   X(ErrorDetail, L"\n\n오류 번호: {0}\n기록 파일: {1}", L"\n\nError number: {0}\nLog file: {1}") \
   /* The status window: what the installer is doing while Windows Installer's own progress window is not on screen. */ \
   X(StatusUnpacking, L"설치 파일을 준비하고 있어요", L"Getting the setup files ready") \

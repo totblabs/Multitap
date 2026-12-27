@@ -953,6 +953,14 @@ class ClipboardSession extends ChangeNotifier {
         (transfer != null && !transfer.automatic);
   }
 
+  /// The channel ending now loses what somebody waits for, and nothing else says so: files dropped on the picture and a save on this
+  /// device tell their own end.
+  bool get unfinished =>
+      !_closed &&
+      !_saving &&
+      _drops.isEmpty &&
+      (_pasteWaiters > 0 || _transfer?.automatic == false || (_pulls?.unfinished ?? false));
+
   /// A paste in the desktop is held back until this PC's copy has arrived there: its Ctrl+V has not been sent yet.
   bool get holdingPaste => _pasteWaiters > 0;
 
@@ -3925,6 +3933,8 @@ class ClipboardSession extends ChangeNotifier {
   final _closeStarted = Completer<void>();
   Future<void> _close(String reason) async {
     if (_closed) return;
+    // Asked before anything of it ends. (A connection that ends takes its clipboard along: the views ask then.)
+    final lost = reason != 'clipboard_session_closed' && unfinished;
     _closed = true;
     _closeStarted.complete();
     // The relay may close its socket while native cleanup is still running.
@@ -3933,6 +3943,8 @@ class ClipboardSession extends ChangeNotifier {
     ready = false;
     error ??= reason;
     status = _failureStatus(error!, errorDetail);
+    // Also when the next channel is there within seconds: what waited does not go on in it.
+    if (lost) pasteNotice = l10n.clipboardConnectionDroppedSoWasnt;
     // Files dropped just before the channel broke went nowhere, and nothing else would say so.
     for (final drop in _drops.values) {
       drop.silence.cancel();

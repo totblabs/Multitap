@@ -2379,6 +2379,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if ((message == WM_HOTKEY && wparam == 4312) || message == kReleaseKey) {
     if (remote_input_) remote_input_->Capture(nullptr, false);
     if (cursor_presenter_) cursor_presenter_->Refresh();
+    // Over every monitor the window stays as it is: one of any other size
+    // cannot show this connection's two screens. Dart hears that the picture
+    // had the keyboard, so that the window has it again once it comes back.
+    if (presentation_.all_monitors()) {
+      if (message == kReleaseKey && window_sink_) {
+        using V = flutter::EncodableValue;
+        window_sink_->Success(V(flutter::EncodableMap{{V("type"), V("keyboardReleased")}}));
+      }
+      return 0;
+    }
     // session-mode-v1: only here did the user leave full screen; the restore
     // of a closing window says nothing about how they want it next time.
     const bool left_fullscreen = presentation_.fullscreen();

@@ -266,11 +266,11 @@ abstract class AppLocalizations {
   /// **'Console을 끊고 연결할까요?'**
   String get disconnectConsoleConnect;
 
-  /// No description provided for @openConsoleConnectionWillEnd.
+  /// No description provided for @desktopAndWorkStayAsIs.
   ///
   /// In ko, this message translates to:
-  /// **'지금 열려 있는 Console 연결이 끊겨요.\n데스크톱과 실행 중인 작업은 그대로예요.'**
-  String get openConsoleConnectionWillEnd;
+  /// **'데스크톱과 실행 중인 작업은 그대로예요.'**
+  String get desktopAndWorkStayAsIs;
 
   /// No description provided for @disconnectConnect.
   ///
@@ -4946,13 +4946,13 @@ abstract class AppLocalizations {
   /// No description provided for @cantReadCopiedFileCheck.
   ///
   /// In ko, this message translates to:
-  /// **'복사한 파일을 읽을 수 없어요. 파일이 있는지, 이름이 올바른지 확인한 뒤 다시 복사하세요.'**
+  /// **'복사한 파일을 읽을 수 없어요. 파일이 그대로 있는지, 읽을 권한이 있는지 확인한 뒤 다시 복사하세요.'**
   String get cantReadCopiedFileCheck;
 
   /// No description provided for @anotherProgramUsingFileSo.
   ///
   /// In ko, this message translates to:
-  /// **'다른 프로그램이 파일을 사용 중이라 읽을 수 없어요. 그 프로그램에서 파일을 닫은 뒤 다시 복사하세요.'**
+  /// **'읽을 권한이 없거나 다른 프로그램이 사용 중인 파일이나 폴더가 있어요. 닫거나 빼고 다시 복사하세요.'**
   String get anotherProgramUsingFileSo;
 
   /// No description provided for @notEnoughDiskSpaceReceiving.
@@ -8001,6 +8001,48 @@ abstract class AppLocalizations {
   /// **'이 데스크톱에 이미 열린 연결이 있어요.'**
   String get desktopAlreadyHasOpenConnection;
 
+  /// No description provided for @endsConnectionOf.
+  ///
+  /// In ko, this message translates to:
+  /// **'사용 중인 {account} 님의 연결이 끊겨요.'**
+  String endsConnectionOf(Object account);
+
+  /// No description provided for @endsAnotherUsersConnection.
+  ///
+  /// In ko, this message translates to:
+  /// **'다른 사용자의 연결이 끊겨요.'**
+  String get endsAnotherUsersConnection;
+
+  /// No description provided for @endsOpenConnection.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 열려 있는 연결이 끊겨요.'**
+  String get endsOpenConnection;
+
+  /// No description provided for @endsOwnConnection.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 열려 있는 내 연결이 끊겨요.'**
+  String get endsOwnConnection;
+
+  /// No description provided for @endsConsoleOf.
+  ///
+  /// In ko, this message translates to:
+  /// **'{account} 님의 Console 연결이 끊겨요.'**
+  String endsConsoleOf(Object account);
+
+  /// No description provided for @endsOpenConsole.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 열려 있는 Console 연결이 끊겨요.'**
+  String get endsOpenConsole;
+
+  /// No description provided for @endsOwnConsole.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 열려 있는 내 Console 연결이 끊겨요.'**
+  String get endsOwnConsole;
+
   /// No description provided for @hostUpdate2.
   ///
   /// In ko, this message translates to:
@@ -9456,6 +9498,12 @@ abstract class AppLocalizations {
   /// **'전원을 바로 끊어요. 저장하지 않은 작업이 사라질 수 있어요. Windows가 응답하지 않을 때만 쓰세요.'**
   String get cutsPowerRightAwayUnsaved;
 
+  /// No description provided for @cutsPowerRightAwayInUse.
+  ///
+  /// In ko, this message translates to:
+  /// **'전원을 바로 끊어요. 저장하지 않은 작업이 사라질 수 있어요.'**
+  String get cutsPowerRightAwayInUse;
+
   /// No description provided for @saveAnyUnsavedWorkFirst.
   ///
   /// In ko, this message translates to:
@@ -10187,6 +10235,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'Windows가 1분 안에 꺼지지 않으면 전원을 끊고 다시 켜요.\n저장하지 않은 작업은 사라질 수 있어요.'**
   String get frozenWindowsPowerIsCutIfNeeded;
+
+  /// No description provided for @frozenWindowsPowerCutInUse.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows가 꺼지지 않으면 전원을 끊고 켜요. 저장하지 않은 작업은 사라질 수 있어요.'**
+  String get frozenWindowsPowerCutInUse;
 
   /// No description provided for @noAnswerOverThreeMinutes.
   ///
@@ -13180,6 +13234,12 @@ abstract class AppLocalizations {
   /// **'자동 로그인 설정을 확인해야 해요. Windows 로그인에서 계정을 다시 저장하세요.'**
   String get autoSignNeedsCheckingSave;
 
+  /// No description provided for @windowsPasswordChangedAutoSign.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows 비밀번호가 바뀌어서 자동 로그인이 안 돼요. Windows 로그인에서 새 비밀번호를 저장하세요.'**
+  String get windowsPasswordChangedAutoSign;
+
   /// No description provided for @someDeviceFeaturesNotReady.
   ///
   /// In ko, this message translates to:
@@ -13723,6 +13783,12 @@ abstract class AppLocalizations {
   /// **'계정 확인 필요 · 계정 정보를 다시 저장하세요'**
   String get accountCheckNeededSaveAccount;
 
+  /// No description provided for @windowsPasswordChangedSaveNew.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows 비밀번호가 바뀜 · 새 비밀번호를 저장하세요'**
+  String get windowsPasswordChangedSaveNew;
+
   /// No description provided for @windowsHasExistingAutoSign.
   ///
   /// In ko, this message translates to:
@@ -13782,6 +13848,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'계정이 변경됐거나 사용이 제한돼 있어요. Windows에서 계정 상태를 확인하세요.'**
   String get accountChangedRestrictedCheckAccount;
+
+  /// No description provided for @savedPasswordOldNoAutoSign.
+  ///
+  /// In ko, this message translates to:
+  /// **'저장된 비밀번호는 예전 것이라 자동 로그인이 안 돼요.'**
+  String get savedPasswordOldNoAutoSign;
 
   /// No description provided for @windowsPolicyBlocksAutoSign.
   ///
@@ -14011,11 +14083,23 @@ abstract class AppLocalizations {
   /// **'비밀번호를 한 번 더 입력하면 자동 로그인이 켜져요. 비밀번호가 없는 계정은 비워 두세요.'**
   String get enterPasswordOnceMoreTurn;
 
+  /// No description provided for @enterCurrentWindowsPassword.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 쓰는 Windows 비밀번호를 입력하세요. 비밀번호가 없는 계정은 비워 두세요.'**
+  String get enterCurrentWindowsPassword;
+
   /// No description provided for @turnAutoSign.
   ///
   /// In ko, this message translates to:
   /// **'자동 로그인 켜기'**
   String get turnAutoSign;
+
+  /// No description provided for @saveNewPassword.
+  ///
+  /// In ko, this message translates to:
+  /// **'새 비밀번호 저장'**
+  String get saveNewPassword;
 
   /// No description provided for @changeAccount.
   ///
@@ -14082,6 +14166,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.\n다시 시작하면 자동으로 로그인돼요.'**
   String get ifWindowsSignsOutLocks;
+
+  /// No description provided for @ifWindowsSignsOutLocksConsole.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.'**
+  String get ifWindowsSignsOutLocksConsole;
 
   /// No description provided for @localUserNameComputerName.
   ///
@@ -16843,11 +16933,17 @@ abstract class AppLocalizations {
   /// **'화면 크기를 바꾸지 못해 다시 연결하고 있어요'**
   String get couldNotChangeScreenSize;
 
-  /// No description provided for @monitorSetupChangedDisconnectThen.
+  /// No description provided for @monitorSetupChangedPutBack.
   ///
   /// In ko, this message translates to:
-  /// **'모니터 구성이 변경됐어요. 연결을 끊은 뒤 화면 모드를 다시 선택하세요.'**
-  String get monitorSetupChangedDisconnectThen;
+  /// **'모니터 구성이 바뀌었어요.\n원래대로 되돌리거나 전체 화면으로 계속하세요.'**
+  String get monitorSetupChangedPutBack;
+
+  /// No description provided for @continueInFullScreen.
+  ///
+  /// In ko, this message translates to:
+  /// **'전체 화면으로 계속'**
+  String get continueInFullScreen;
 
   /// No description provided for @cantShowScreenOnMonitors.
   ///

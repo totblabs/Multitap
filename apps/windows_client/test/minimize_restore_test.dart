@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
+import 'package:multitap_client/data/session_windows.dart';
 import 'package:multitap_client/data/track_stream.dart';
 import 'package:multitap_client/models/session_display_mode.dart';
 import 'package:multitap_client/ui/remote_view.dart';
@@ -19,7 +20,7 @@ import 'stream_display_entry_test.dart' show entryMachine;
 import 'track_stream_test.dart' as track_fixture;
 import 'viewport_session_test.dart' as viewport_fixture;
 
-const _changedLayout = '모니터 구성이 변경됐어요. 연결을 끊은 뒤 화면 모드를 다시 선택하세요.';
+const _changedLayout = '모니터 구성이 바뀌었어요.\n원래대로 되돌리거나 전체 화면으로 계속하세요.';
 
 /// The two local monitors the fixture's outputs pair with ([second]: the
 /// other monitor's size, beside the first).
@@ -75,7 +76,11 @@ Future<void> _connected(
   BrokerConnection? connection,
   Map<String, Object?> Function() monitors = _monitors,
   Map<String, dynamic> Function() info = track_fixture.info,
+  track_fixture.TrackMedia? media,
+  ValueChanged<SessionDisplayMode>? onDisplayMode,
+  SessionWindowActions? windowActions,
 }) async {
+  media ??= track_fixture.TrackMedia();
   t.view.devicePixelRatio = 1;
   t.view.physicalSize = const Size(1920, 720);
   addTearDown(t.view.resetDevicePixelRatio);
@@ -95,7 +100,6 @@ Future<void> _connected(
     messenger.setMockMethodCallHandler(events, null);
   });
   final socket = SessionSocket();
-  final media = track_fixture.TrackMedia();
   final session = RemoteSession(
     connection: connection ?? track_fixture.connection(),
     token: 'fixture-only-token',
@@ -110,6 +114,8 @@ Future<void> _connected(
           initialDisplayMode: SessionDisplayMode.allMonitors,
           load: () async => session,
           onConnectTracks: (_, _) async => session,
+          onDisplayMode: onDisplayMode,
+          windowActions: windowActions,
         ),
       ),
     );
@@ -290,6 +296,51 @@ void main() {
         await t.pump();
         await mouse.removePointer();
       });
+    },
+  );
+
+  testWidgets(
+    'The release key over both monitors gives back the keyboard alone, and the window has it again once it comes back',
+    (t) async {
+      final media = track_fixture.TrackMedia();
+      final modes = <SessionDisplayMode>[];
+      await _connected(
+        t,
+        (session, socket) async {
+          expect(session.captured, isTrue);
+          // The keyboard hook let go, and the runner left the window alone.
+          media.events.add({'type': 'input.reset'});
+          media.events.add({'type': 'capture.released'});
+          await t.pump();
+          await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .handlePlatformMessage(
+                'multitap/window/events',
+                const StandardMethodCodec().encodeSuccessEnvelope({
+                  'type': 'keyboardReleased',
+                }),
+                (_) {},
+              );
+          await _traffic(t, socket, const Duration(seconds: 1));
+          expect(
+            session.captured,
+            isFalse,
+            reason: 'still in front: the keyboard is this PC\'s until it goes',
+          );
+          expect(find.byKey(const Key('local-output-0')), findsOneWidget);
+          expect(find.byKey(const Key('local-output-1')), findsOneWidget);
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          await _traffic(t, socket, const Duration(milliseconds: 600));
+          expect(session.captured, isFalse);
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await _traffic(t, socket, const Duration(milliseconds: 600));
+          expect(session.captured, isTrue);
+          expect(modes, isEmpty, reason: 'the display mode did not change');
+        },
+        media: media,
+        onDisplayMode: modes.add,
+        // A window of its own takes the keyboard as it opens.
+        windowActions: SessionWindowActions(closeWindow: () async {}),
+      );
     },
   );
 

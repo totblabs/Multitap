@@ -143,6 +143,55 @@ size_t afterEndTag(const std::string& in, size_t from, const std::string& name) 
   }
   return in.size();
 }
+
+// One tag of text sanitizeHtmlFragment() wrote: '<' only begins a tag there and the next '>' ends it, because everywhere else both are escaped.
+struct CleanTag { size_t begin = 0, end = 0; std::string name; bool closes = false; };
+bool nextTag(const std::string& clean, size_t from, CleanTag& tag) {
+  tag.begin = clean.find('<', from); if (tag.begin == std::string::npos) return false;
+  const size_t close = clean.find('>', tag.begin); if (close == std::string::npos) return false;
+  tag.end = close + 1; tag.closes = clean[tag.begin + 1] == '/';
+  const size_t name = tag.begin + (tag.closes ? 2 : 1); size_t to = name;
+  while (to < close && (alpha(clean[to]) || (clean[to] >= '0' && clean[to] <= '9'))) ++to;
+  tag.name = clean.substr(name, to - name); return true;
+}
+bool cellTag(const std::string& name) { return name == "td" || name == "th"; }
+bool tableSection(const std::string& name) {
+  return name == "caption" || name == "colgroup" || name == "col" || name == "thead" || name == "tbody" || name == "tfoot";
+}
+// Rows or cells without the table they stand in. Spreadsheets (and Firefox) mark only them as the fragment and leave the start tags of the
+// table and the row in front of the mark; a program that pastes drops every row and cell outside a table and runs their words together.
+// Words copied out of one cell are words: a fragment that begins with anything else is left as it is.
+bool beginsInsideTable(const std::string& clean) {
+  CleanTag tag; if (!nextTag(clean, 0, tag) || tag.closes) return false;
+  for (size_t at = 0; at < tag.begin; ++at) if (!space(static_cast<unsigned char>(clean[at]))) return false;
+  return tag.name == "tr" || cellTag(tag.name) || tableSection(tag.name);
+}
+// That fragment with the start tags still open in front of it (`before`, sanitised as well) inside it, and what it leaves open ended. Plain tags
+// where `before` has none: a peer that passed on the fragment alone.
+std::string withItsTable(const std::string& clean, const std::string& before) {
+  struct Open { size_t table = 0, tableEnd = 0, row = 0, rowEnd = 0; };
+  std::vector<Open> open; size_t deeper = 0; CleanTag tag;  // deeper: tables within more than any page nests, only counted
+  for (size_t at = 0; nextTag(before, at, tag); at = tag.end) {
+    if (tag.name == "table") {
+      if (!tag.closes) { if (open.size() < 256) open.push_back({tag.begin, tag.end}); else ++deeper; }
+      else if (deeper) --deeper; else if (!open.empty()) open.pop_back();
+    } else if (open.empty() || deeper) continue;
+    else if (tag.name == "tr" && !tag.closes) { open.back().row = tag.begin; open.back().rowEnd = tag.end; }
+    else if (tag.name == "tr" || tableSection(tag.name)) open.back().row = open.back().rowEnd = 0;
+  }
+  const Open own = open.empty() || deeper ? Open{} : open.back();
+  nextTag(clean, 0, tag); bool row = cellTag(tag.name);
+  std::string out = own.tableEnd ? before.substr(own.table, own.tableEnd - own.table) : "<table>";
+  if (row) out += own.rowEnd ? before.substr(own.row, own.rowEnd - own.row) : "<tr>";
+  out += clean;
+  size_t depth = 1;  // of tables: the fragment may end the one it began in, and hold others
+  for (size_t at = 0; depth && nextTag(clean, at, tag); at = tag.end) {
+    if (tag.name == "table") { if (tag.closes) --depth; else ++depth; }
+    else if (depth == 1 && tag.name == "tr") row = !tag.closes;
+  }
+  for (; depth; --depth) { if (depth == 1 && row) out += "</tr>"; out += "</table>"; }
+  return out;
+}
 }  // namespace htmlsan
 }  // namespace
 

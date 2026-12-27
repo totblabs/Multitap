@@ -29,6 +29,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -650,7 +651,18 @@ internal class FileDriveStore(private val root: File, private val allowed: () ->
         return stat(root.path)
     }
 
-    override fun stat(id: String): DriveDoc = guarded { doc(File(id)) ?: throw DriveFailure("drive_not_found") }
+    /**
+     * Android 11+ remembers a folder's time for whoever asks by path, and a picture or a download that another app saves through the media
+     * list does not renew it: the folder looks untouched until somebody reads in it. The desktop looks at nothing but this time to learn
+     * that something is new (docs/drive-redirection.md "Folders that are open"), so one name is read before it is told (1 to 10 ms).
+     */
+    override fun stat(id: String): DriveDoc = guarded {
+        val file = File(id)
+        val known = doc(file) ?: throw DriveFailure("drive_not_found")
+        if (!known.dir) return@guarded known
+        try { Files.newDirectoryStream(file.toPath()).use { it.iterator().hasNext() } } catch (_: Exception) { /* its time is told as it is known */ }
+        doc(file) ?: throw DriveFailure("drive_not_found")
+    }
 
     override fun children(parent: String, limit: Int): List<DriveDoc> = guarded {
         val folder = File(parent)

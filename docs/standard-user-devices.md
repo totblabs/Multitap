@@ -24,7 +24,10 @@ none needed a new request to the service. The reason is how they were built:
   standard user's do.
 - Only two of the features live in the stream worker, the one process that is
   elevated for an administrator and is not for a standard user: the clipboard
-  and sound. Neither uses a privilege or a file outside the user's own profile.
+  and sound. Neither uses a privilege. The files a person copied are opened with
+  the ordinary token here too: a standard user's worker runs with it, an
+  administrator's is given it by the service (`native/windows_clipboard/clipboard.hpp`
+  `SelectionScope`).
 
 Every list of who may use what names the user's own account, never a group, so
 the lists are the same for both kinds of account.
@@ -35,7 +38,7 @@ the lists are the same for both kinds of account.
 |---|---|---|---|
 | Clipboard | Watch, read and write the clipboard (text, images, rich text) | worker, own session | Works. The clipboard is shared between integrity levels of one desktop; no privilege. |
 | | Receive files (store under `%LOCALAPPDATA%\Multitap\ClipboardTransfers`, protected list: the account, SYSTEM, Administrators) | worker | Works: the user's own profile (`native/windows_clipboard/storage.hpp`, the code the unelevated Windows client runs too). |
-| | Send files the user copied | worker, with the user's own rights | Works. A file the user cannot read is not sent (`clipboard_file_unavailable`), as at the console. |
+| | Send files the user copied | worker, with the user's ordinary token | Works, from the user's network drives too. A file the user cannot read is not sent (`clipboard_file_unavailable`), as at the console; an administrator's ordinary programs are the measure there as well. |
 | | Diagnostics (`hostAction 253`) | worker → service over the private pipe (`clip.diag`) | Works: the worker never wrote the journal itself. |
 | Shared folders | WinFsp volume and drive letter | `MultitapHost.exe --drive-fs`, user's ordinary token | Works: the letter is defined in the user's logon session, the volume's list names the account. |
 | | WebDAV fallback (WebClient service, size caps) | service | Works. |

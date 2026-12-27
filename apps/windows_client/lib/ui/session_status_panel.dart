@@ -17,6 +17,7 @@ class SessionStatusPanel extends StatelessWidget {
     this.busy = false,
     this.onRetry,
     this.onAlternative,
+    this.onFullScreen,
     this.status,
     this.details = const [],
     this.onSettings,
@@ -38,6 +39,10 @@ class SessionStatusPanel extends StatelessWidget {
   final VoidCallback onBack;
   final VoidCallback? onRetry;
   final VoidCallback? onAlternative;
+
+  /// 모든 모니터 cannot go on with the monitors this PC has now: goes on in
+  /// full screen on the one that is left. The card's main button then.
+  final VoidCallback? onFullScreen;
 
   /// Optional measured connection progress (the list of stages), below the
   /// explanation.
@@ -100,12 +105,29 @@ class SessionStatusPanel extends StatelessWidget {
               label: KeepAllText(settingsLabel),
             ),
           if (onRetry != null && !busy)
+            if (onFullScreen == null)
+              FilledButton.icon(
+                key: retryKey,
+                onPressed: onRetry,
+                style: AppButtons.filled(p),
+                icon: Icon(retryIcon, size: 18),
+                label: KeepAllText(retryLabel),
+              )
+            else
+              OutlinedButton.icon(
+                key: retryKey,
+                onPressed: onRetry,
+                style: AppButtons.outlined(p),
+                icon: Icon(retryIcon, size: 18),
+                label: KeepAllText(retryLabel),
+              ),
+          if (onFullScreen != null && !busy)
             FilledButton.icon(
-              key: retryKey,
-              onPressed: onRetry,
+              key: const Key('continue-in-full-screen'),
+              onPressed: onFullScreen,
               style: AppButtons.filled(p),
-              icon: Icon(retryIcon, size: 18),
-              label: KeepAllText(retryLabel),
+              icon: const Icon(Icons.fullscreen_rounded, size: 18),
+              label: KeepAllText(l10n.continueInFullScreen),
             ),
         ];
         return Center(

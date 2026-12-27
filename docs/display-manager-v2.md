@@ -543,6 +543,7 @@ v2 reports fixed numbers only, as `hostAction` events in the Host diagnostics
 | 200, stage 261 | the capture found its graphics device gone and goes on with a new one (a driver reset or update; `error` = Windows' reason, [x264-encoder.md](x264-encoder.md)) |
 | 200, stage 262 | a call of Windows the session worker waits for (display-watch-v1, below) |
 | 200, stage 263 | a display that the stream's original does not name was found on (`error` = how many so far): somebody switched a monitor on during the stream |
+| 200, stage 264 | the worker of an administrator's desktop has no ordinary token to open copied files with (`error` 1 = the service could not give it, 2 = what it gave is not that token): no file can be copied out of the desktop during this stream, which goes on ([remote-session-protocol.md](remote-session-protocol.md), "Integrity levels") |
 | 212 | output count change; an extra row with stage 412 when the last look had to be repeated (`error` = how often) |
 | 214 | restore or background recovery (`changed` = console-only fallback; `stale` = saved adapters missing; `items` = displays that came during the stream and are on again). Stage 0 = no answer; `cause` 1 = the helper process never opened its pipe, 2 = it did and gave none |
 | 215 | stages 3 and 4: owned outputs taken away at a locked or signed-out console, and called back; stages 1 and 2: the console park |

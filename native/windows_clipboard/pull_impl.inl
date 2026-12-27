@@ -52,7 +52,8 @@ HANDLE openByIdentity(const std::filesystem::path& lastKnownPath, const Identity
 }
 // Opens the file that was copied (read only, every sharing mode) and checks it is still that file: a regular file with the
 // recorded identity. Throws the fixed reasons a pull reports (locked, changed, unavailable).
-HANDLE openCopiedFile(const std::filesystem::path& path, const Identity& expected) {
+HANDLE openCopiedFile(const std::filesystem::path& path, const Identity& expected, bool ours) {
+  const SelectionScope scope(ours);  // around both ways of opening it; the file is read after it
   const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN;
   Handle owned(CreateFileW(longPath(path).c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, flags, nullptr));
   HANDLE file = owned.value;
@@ -74,7 +75,8 @@ HANDLE openCopiedFile(const std::filesystem::path& path, const Identity& expecte
   require(identityOf(file) == expected, "clipboard_selected_file_changed");
   owned.value = INVALID_HANDLE_VALUE; return file;
 }// Opens a file or folder for its attributes only (no data access, every sharing mode): the copy-time identity.
-Identity identityOfPath(const std::filesystem::path& path) {
+Identity identityOfPath(const std::filesystem::path& path, bool ours) {
+  const SelectionScope scope(ours);
   Handle file(CreateFileW(longPath(path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
   require(file.value != INVALID_HANDLE_VALUE, "clipboard_selected_file_unavailable");
@@ -101,7 +103,7 @@ struct SourceOffer::State {
   std::vector<std::filesystem::path> selection;  // the copied paths themselves (the top-level entries' sources)
   std::vector<size_t> files;  // entry index per file ordinal
   std::vector<Identity> identities;  // per entry
-  size_t tops = 0, skipped = 0; uint64_t total = 0;
+  size_t tops = 0, skipped = 0; uint64_t total = 0; bool ours = false;  // ours: TreeScan::ours
   std::shared_ptr<StagedSource> keep;  // staged virtual files the offer reads from
   // Text, rich text and images: the bytes of each data item, a snapshot taken at copy time.
   std::vector<std::shared_ptr<const std::vector<uint8_t>>> blobs;
@@ -126,10 +128,10 @@ std::unique_ptr<SourceOffer> SourceOffer::fromScan(const std::string& id, TreeSc
 std::unique_ptr<SourceOffer> SourceOffer::fromScan(const std::string& id, TreeScan scan, const std::function<void(size_t entries)>& progress) {
   require(!id.empty() && !scan.entries.empty(), "clipboard_empty");
   std::unique_ptr<SourceOffer> out(new SourceOffer()); auto& s = *out->state_;
-  s.id = id; s.tops = scan.tops; s.skipped = scan.skipped;
+  s.id = id; s.tops = scan.tops; s.skipped = scan.skipped; s.ours = scan.ours;
   for (auto& entry : scan.entries) {
     if (progress && !s.items.empty() && (s.items.size() & 255) == 0) progress(s.items.size());
-    const Identity identity = identityOfPath(entry.source);
+    const Identity identity = identityOfPath(entry.source, s.ours);
     require(identity.directory == entry.directory, "clipboard_selected_file_changed");
     Item item; item.kind = entry.directory ? "dir" : "file"; item.name = entry.relative; item.attributes = entry.attributes;
     if (!entry.directory) {
@@ -197,7 +199,7 @@ std::unique_ptr<SourceOffer> SourceOffer::fromContent(const std::string& id, con
 // measured: open and check ~50 us, read and hash ~65-100 us per chunk). The bytes are hashed as they are handed out, and digest() checks
 // the file once more at the end, so a writer that got in after a block was read is still reported.
 struct SourceOffer::Reader::State {
-  std::filesystem::path path; Identity expected; uint64_t size = 0, at = 0; Hash hash;
+  std::filesystem::path path; Identity expected; bool ours = false; uint64_t size = 0, at = 0; Hash hash;
   std::shared_ptr<const std::vector<uint8_t>> blob;  // text, rich text, image snapshots
   // Another desktop's copy: exactly that many bytes from where the last call ended, waited for. The last ones of a file come out only
   // once the other desktop's SHA-256 of them matched.
@@ -225,7 +227,7 @@ std::vector<uint8_t> SourceOffer::Reader::next(size_t length) {
     s.hash.add(bytes.data(), bytes.size()); s.at += bytes.size(); return bytes;
   }
   if (s.ahead.size() - s.used < count) {
-    Handle file(openCopiedFile(s.path, s.expected));
+    Handle file(openCopiedFile(s.path, s.expected, s.ours));
     LARGE_INTEGER to; to.QuadPart = LONGLONG(s.at);
     require(SetFilePointerEx(file.value, to, nullptr, FILE_BEGIN) != FALSE, "clipboard_selected_file_unavailable");
     s.ahead.resize(size_t(std::min<uint64_t>(remaining, std::max<uint64_t>(count, readAheadChunks * formatsChunkBytes)))); s.used = 0; DWORD read = 0;
@@ -243,7 +245,7 @@ std::vector<uint8_t> SourceOffer::Reader::next(size_t length) {
 std::string SourceOffer::Reader::digest() {
   auto& s = *state_; require(s.at == s.size, "clipboard_file_not_complete");
   // A writer that got in after the copy changes size or time: report it instead of vouching for the bytes.
-  if (!s.blob && !s.pull) { Handle file(openCopiedFile(s.path, s.expected)); }
+  if (!s.blob && !s.pull) { Handle file(openCopiedFile(s.path, s.expected, s.ours)); }
   return s.hash.finish();
 }
 namespace {
@@ -259,8 +261,8 @@ std::unique_ptr<SourceOffer::Reader> SourceOffer::open(size_t ordinal, uint64_t 
   if (!s.blobs.empty()) {
     r.blob = s.blobs[ordinal]; r.size = r.blob->size(); require(offset <= r.size, "clipboard_chunk_out_of_order_or_bounds"); r.at = offset; return reader;
   }
-  r.path = s.sources[entry]; r.expected = s.identities[entry];
-  { Handle file(openCopiedFile(r.path, r.expected)); }  // the file is there, regular, and the one that was copied
+  r.path = s.sources[entry]; r.expected = s.identities[entry]; r.ours = s.ours;
+  { Handle file(openCopiedFile(r.path, r.expected, r.ours)); }  // the file is there, regular, and the one that was copied
   r.size = r.expected.size; require(offset <= r.size, "clipboard_chunk_out_of_order_or_bounds");
   r.at = offset; return reader;
 }
@@ -338,7 +340,7 @@ std::shared_ptr<SourceOffer> stageDeferred(const std::string& offerId, const Off
   std::shared_ptr<StagedSource> staged;
   try { staged = stage(options); } catch (...) { if (ended) std::rethrow_exception(ended); throw; }
   require(staged != nullptr, "unsupported_clipboard_format");
-  TreeScanControl control; control.progress = [&](size_t entries) { alive(entries, staged->bytes); };
+  TreeScanControl control; control.ours = true; control.progress = [&](size_t entries) { alive(entries, staged->bytes); };
   auto scan = scanTree(staged->tops, bounds, control);
   if (!shouldOffer(scan, true)) throw PathTooLongError(scan.longestPath, maxPasteChars);
   const size_t walked = scan.entries.size(); const uint64_t size = staged->bytes;
@@ -1449,7 +1451,7 @@ std::shared_ptr<PullOffer> PullOffer::createDeferred(std::string offerId, PullHo
   require(!offerId.empty() && hooks.manifest, "clipboard_transfer_failed");
   std::shared_ptr<PullOffer> offer(new PullOffer()); offer->impl_ = std::make_shared<PullOffer::Impl>(); auto& s = *offer->impl_;
   s.id = std::move(offerId); s.hooks = std::move(hooks); s.timeouts = timeouts; s.options = options;
-  s.deferred = true; s.listed = false;  // never CF_HDROP: a deferred copy is larger than the CF_HDROP bounds, or slow to read
+  s.deferred = true; s.listed = false;  // never CF_HDROP: a deferred copy is larger than the CF_HDROP bounds, slow to read, or cannot be read
   auto tree = std::make_shared<VirtualTree>();
   tree->listing = [impl = offer->impl_](std::string& failure) { return impl->manifest(failure); };
   tree->status = [impl = offer->impl_]() -> HRESULT {

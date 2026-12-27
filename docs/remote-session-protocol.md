@@ -1904,9 +1904,12 @@ denied and enforced by the relay on every message
     again).
   - The client says "reconnecting the clipboard" once the 15 s dials begin
     and "connected again" when a pair is ready; "sharing stopped" only for a
-    final end. A dial that failed exactly as the one before writes no second
-    diagnostic row (clipboard action 3, `error` 5, `stage` = the HTTP
-    status).
+    final end. A paste or a copy of files somebody waited for when the pair
+    ended does not go on in the next one: the client says so once, at once,
+    also when that pair is ready within seconds, and with the next picture
+    when the whole session fell. A dial that failed exactly as the one before
+    writes no second diagnostic row (clipboard action 3, `error` 5, `stage`
+    = the HTTP status).
 
 ### Transfers
 
@@ -2013,7 +2016,12 @@ only, and the relay treats `richtext`, `image` and `tree` on such a pair as
   (href) or `data:image/png|jpeg|gif|webp` (img src), judged after entity
   decoding and whitespace stripping, so UNC, protocol-relative, `file:`,
   `javascript:` and `ms-*:` links and CSS `url()` are removed; `SourceURL` is
-  dropped) and rewrites the header offsets. The sender sanitises too. `rtf`
+  dropped) and rewrites the header offsets. Only the fragment is kept, with one
+  exception: a fragment that begins with a table's row, cell or section (a
+  spreadsheet's cells: their `<table>` stands in front of the mark) gets the
+  innermost table still open there, sanitised like the rest, and for a cell its
+  row; a plain `<table>` when nothing is open there. The sender sanitises too,
+  and sanitising twice changes nothing. `rtf`
   stays in the manifest for compatibility but current peers never send it, and
   a received RTF item is verified and dropped (RTF can embed OLE objects and
   fetch external content). The HTML header (`Version`, `StartHTML`,
@@ -2127,6 +2135,22 @@ Medium-integrity Explorer calls into a High-integrity data object. Extraction
 across integrity levels in both directions was checked with
 `tools/clipboard-pull-qa` (`Run-Integrity.ps1`). A read that waits for data
 pumps COM calls, and the data is delivered from the channel thread.
+
+The files a person copies or drags in the VM are looked at and opened with that
+person's ordinary token all the same. The full one is another sign-in to
+Windows: it has neither the drive letters the person connected (a network drive,
+`subst`) nor the password typed for a file server, and it opens files that only
+an administrator may read. At every start of a worker the service hands it an
+impersonation copy of the ordinary token (`worker_token.hpp`
+`ordinaryWorkerToken`, with the `worker.service.bind` packet); the worker could
+not get a usable one by itself. It is on the thread for each look and each
+opening only (`SelectionScope`, `native/windows_clipboard/clipboard.hpp`), never
+while OLE is called or messages are let in. What it may not read is refused and
+not tried again with the full token. A worker that could not be given the token
+goes on without it: the stream is as good as ever, every copy of files is
+refused, and the stream's records say so (`hostAction` 200 stage 264). The private transfer folder and everything
+received are the worker's own. A standard user's worker and the Windows app run
+with the ordinary token already.
 
 **Offerer.** The sender keeps a snapshot of the selected paths with the
 identity of every entry (volume serial, file ID, size, last write time) and
@@ -2329,7 +2353,10 @@ announced without walking it, and its list is walked when a paste asks for it.
   offer CF_HDROP and any application can paste it). Anything larger is offered
   as `clipboard.offer {requestId, format:'tree', deferred:true}` (exactly these
   keys): the receiver publishes the virtual files at once without a list and
-  answers `clipboard.applied`. Pairs without the profile keep the walked offer.
+  answers `clipboard.applied`. So is a copy that cannot be walked (a file that
+  has gone, a folder nobody may list, a limit): refused at the copy, it would
+  leave an older one to be pasted in its place, so its paste is told the reason.
+  Pairs without the profile keep the walked offer, or the refusal.
 - **Virtual files.** A copy without paths (an archive's contents, a mail
   attachment, a phone) has to be read to be offered. On a deferred pair it is
   read at copy time only when it is small and quick: within the same bounds
@@ -2633,7 +2660,7 @@ damaged), the files are sent instead. Image, file list and tree need the
 | Snipping Tool, Win+Shift+S (bitmap + saved PNG) | PNG + DIB(V5) + CF_HDROP(.png) + shell list + virtual files | **image** | PNG + DIBV5 + DIB | a picture |
 | PrintScreen, Paint selection, browser "copy image" (PNG/DIB, + HTML `<img>`, no text) | bitmap, PNG, HTML | image | PNG + DIBV5 + DIB | a picture |
 | Word / PowerPoint picture or shape, Excel chart | bitmap / PNG / EMF (EMF is not sent) | image | PNG + DIBV5 + DIB | a picture |
-| Excel cells, Word text, browser text selection or link | text + HTML (+ CSV, RTF, bitmap) | rich text (RTF and bitmap dropped) | text + sanitised HTML | formatted text; the bitmap is not carried |
+| Excel cells, Word text, browser text selection or link | text + HTML (+ CSV, RTF, bitmap) | rich text (RTF and bitmap dropped) | text + sanitised HTML | formatted text, cells as a table; the bitmap is not carried |
 | Notepad, VS Code, terminal, chat text (CRLF/LF, CJK, emoji) | CF_UNICODETEXT | text, UTF-8; at most 64 MiB (scale pair) or 1 MiB | CF_UNICODETEXT | identical text |
 | Text with an embedded NUL | CF_UNICODETEXT | text up to the first NUL (Windows ends it there); an unterminated block is refused: `clipboard_read_failed` | | |
 | Chat app image | PNG / DIB (+ file in a temp folder) | image (a single temp image file next to the bitmap counts as the screenshot case) | PNG + DIBV5 + DIB | a picture |
@@ -2642,11 +2669,11 @@ damaged), the files are sent instead. Image, file list and tree need the
 | Virtual files, one item without FileContents, a name the tree rules refuse, a source that fails or has gone | FileGroupDescriptorW (+ partial FileContents) | refused: `unsupported_clipboard_format` (no FileContents), `clipboard_file_unavailable` (bad name, failing or released source), `clipboard_limits_exceeded` (count, depth, path, size), `clipboard_disk_full` | unchanged | the user is told |
 | Virtual files whose source stops answering (an attachment still downloading, a phone asleep) | FileGroupDescriptorW + FileContents | `clipboard_busy` after 60 s without a byte or an item; slower sources that keep delivering are read to the end | unchanged | try again |
 | Virtual files and text together | FileGroupDescriptorW + CF_UNICODETEXT | the text (files are tried only when nothing else is usable) | text | the text |
-| UNC / mapped / WebDAV (drive redirection) / OneDrive placeholder paths | CF_HDROP with such paths | files, read when the path can be opened (a placeholder is fetched by the open); not readable: `clipboard_file_unavailable`, locked: `clipboard_file_locked` | CF_HDROP | the files |
+| UNC / mapped / `subst` / WebDAV (drive redirection) / OneDrive placeholder paths | CF_HDROP with such paths | files, read when the signed-in user's own programs can open the path (a placeholder is fetched by the open); not readable: `clipboard_file_unavailable`, locked, or a folder that user may not list: `clipboard_file_locked`, on a deferred pair told by the paste | CF_HDROP | the files |
 | Source path beyond MAX_PATH (a deep folder; up to 32,767 characters) | CF_HDROP | read through extended-length handles; sent as usual | CF_HDROP, or virtual files served from the local copy when the received absolute path would reach 260 characters | the same files and folders |
-| Relative path inside a copied folder of 260 to 1024 characters | CF_HDROP | refused up front: `clipboard_path_too_long` (scale pair) or `clipboard_limits_exceeded`; the PC names the longest path, e.g. "가장 긴 경로 305자, 259자까지" | unchanged | the user is told; Explorer cannot create such an item in any folder |
+| Relative path inside a copied folder of 260 to 1024 characters | CF_HDROP | refused before a byte is sent, by the paste on a deferred pair and at the copy otherwise: `clipboard_path_too_long` (scale pair) or `clipboard_limits_exceeded`; the PC names the longest path, e.g. "가장 긴 경로 305자, 259자까지" | unchanged | the user is told; Explorer cannot create such an item in any folder |
 | Relative path of 161 to 259 characters | CF_HDROP | sent on a scale pair; an older pair refuses it (limit 160, `limits_exceeded`) | as above | the same files |
-| Source path above 32,767 characters, or a name Windows cannot open | CF_HDROP | `clipboard_file_path_invalid` / `clipboard_file_unavailable` | unchanged | the user is told |
+| Source path above 32,767 characters, or a name Windows cannot open | CF_HDROP | `clipboard_file_path_invalid` / `clipboard_file_unavailable` (the latter by the paste on a deferred pair) | unchanged | the user is told |
 | A file above 4 GiB, more than 128 top-level items, more than 10,000 entries (scale pair) | CF_HDROP | an offer, no size or count limit; 200,000 entries at most (`clipboard_entry_count_limit`) | virtual files, pulled when pasted | the files, pasted by Explorer |
 | Text of 1 MiB to 64 MiB (scale pair) | CF_UNICODETEXT | text, windowed; 64 MiB at most (`clipboard_text_too_large`); an older pair stops at 1 MiB (`limits_exceeded`) | CF_UNICODETEXT | identical text |
 | Empty clipboard | nothing | `clipboard_empty` | unchanged | the user is told |

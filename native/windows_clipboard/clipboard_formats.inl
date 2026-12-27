@@ -37,7 +37,8 @@ HtmlOffsets parseHtmlHeader(const std::vector<uint8_t>& payload) {
   require(!payload.empty() && payload.size() <= maxRichBytes, "clipboard_html_invalid");
   require(std::find(payload.begin(), payload.end(), uint8_t(0)) == payload.end(), "clipboard_html_invalid");
   require(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char*>(payload.data()), int(payload.size()), nullptr, 0) > 0, "clipboard_html_invalid");
-  // Header: "Key:Value" lines up to the first line that does not look like one (at most 16 lines).
+  // Header: "Key:Value" lines up to the first line that does not look like one (at most 16 lines). A key is letters only: the document may
+  // follow without an empty line, and its first line may hold a colon (<html xmlns:o="urn:...">).
   std::map<std::string, long long> numbers; bool versionSeen = false; size_t at = 0, headerEnd = 0;
   for (int line = 0; line < 16 && at < payload.size(); ++line) {
     size_t end = at; while (end < payload.size() && payload[end] != '\n' && payload[end] != '\r') ++end;
@@ -45,6 +46,7 @@ HtmlOffsets parseHtmlHeader(const std::vector<uint8_t>& payload) {
     const auto colon = text.find(':');
     if (colon == std::string::npos || colon == 0 || colon > 20) { headerEnd = at; break; }
     const std::string key = text.substr(0, colon), value = text.substr(colon + 1);
+    if (!std::all_of(key.begin(), key.end(), [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); })) { headerEnd = at; break; }
     if (key == "Version") { require(!value.empty() && value.size() <= 8 && value.find_first_not_of("0123456789.") == std::string::npos, "clipboard_html_invalid"); versionSeen = true; }
     else if (key == "StartHTML" || key == "EndHTML" || key == "StartFragment" || key == "EndFragment" || key == "StartSelection" || key == "EndSelection") {
       long long number = 0; require(parseDecimal(value, number), "clipboard_html_invalid"); require(!numbers.count(key), "clipboard_html_invalid"); numbers[key] = number;
@@ -72,12 +74,18 @@ void validateHtmlFormat(const std::vector<uint8_t>& payload) { parseHtmlHeader(p
 
 std::vector<uint8_t> sanitizeHtmlFormat(const std::vector<uint8_t>& payload) {
   const auto offsets = parseHtmlHeader(payload);
-  // Only the fragment is kept (the peer's prologue, epilogue, SourceURL and selection markers are not): it is re-serialised
-  // by the tokenizer and wrapped in a header this function writes itself, so the offsets are right by construction.
+  // Only the fragment is kept (the peer's prologue, epilogue, SourceURL and selection markers are not; of a prologue that holds the table
+  // the fragment's rows stand in, that table's start tag): it is re-serialised by the tokenizer and wrapped in a header this function
+  // writes itself, so the offsets are right by construction.
   const char* begin = reinterpret_cast<const char*>(payload.data());
+  const auto utf8 = [](const std::string& text) { return text.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), int(text.size()), nullptr, 0) > 0; };
   const std::string fragment(begin + offsets.startFragment, begin + offsets.endFragment);
-  if (!fragment.empty()) require(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, fragment.data(), int(fragment.size()), nullptr, 0) > 0, "clipboard_html_invalid");
-  const std::string clean = sanitizeHtmlFragment(fragment);
+  require(utf8(fragment), "clipboard_html_invalid");
+  std::string clean = sanitizeHtmlFragment(fragment);
+  if (htmlsan::beginsInsideTable(clean)) {
+    const std::string before(begin + offsets.startHtml, begin + offsets.startFragment);
+    clean = htmlsan::withItsTable(clean, utf8(before) ? sanitizeHtmlFragment(before) : std::string());
+  }
   static constexpr char prefix[] = "<html><body><!--StartFragment-->", suffix[] = "<!--EndFragment--></body></html>";
   const auto header = [](size_t startHtml, size_t endHtml, size_t startFragment, size_t endFragment) {
     char buffer[160]; snprintf(buffer, sizeof(buffer), "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\nStartFragment:%010zu\r\nEndFragment:%010zu\r\n", startHtml, endHtml, startFragment, endFragment);

@@ -72,6 +72,25 @@ test('A Console that reserves no display still holds the VM in the list, and the
   assert.equal(view().canConnect, true); assert.equal(view().consoleInUse, undefined);
 });
 
+test('The list tells whoever may use the VM whose Console holds it: a name, or that it is their own', async t => {
+  const f = fixture(t, { supported: false }), alice = f.store.findUser('alice');
+  f.store.addUser({ name: 'bobby', passwordHash: 'synthetic-fixture' }); f.store.assign('bobby', 'pve-149');
+  const row = name => { const user = f.store.findUser(name); return f.relay.decorate(f.store.listDesktops(user.id), user.id)[0]; };
+  assert.equal(row('bobby').activeConsole, undefined);
+  await f.grant();
+  assert.deepEqual(row('bobby').activeConsole, { mine: false, account: 'alice' }, 'the name and nothing else');
+  assert.deepEqual(row('alice').activeConsole, { mine: true });
+  // Asked for nobody in particular (the administrator page's own list), nobody is named, as with a stream.
+  const plain = f.relay.decorate(f.store.listDesktops(alice.id))[0];
+  assert.equal(plain.consoleInUse, true); assert.equal(plain.activeConsole, undefined);
+  // Ended, it holds the VM until its connections are closed, and is still the one that does.
+  const [value] = f.relay.console.grants.values(); ++value.pending;
+  assert.equal(f.relay.console.release(f.store.findUser('bobby'), 'pve-149'), 1);
+  assert.equal(row('bobby').consoleInUse, true); assert.deepEqual(row('bobby').activeConsole, { mine: false, account: 'alice' });
+  --value.pending; f.relay.console.collect(value);
+  assert.equal(row('bobby').consoleInUse, undefined); assert.equal(row('bobby').activeConsole, undefined);
+});
+
 for (const reason of ['qemu_console_active', 'qemu_console_restored']) test(`A v2 Host ${reason} strict proof precedes ticket issue and retains the exact grant lock`, async t => {
   const f = fixture(t), pending = f.grant(); await settle(); const request = f.request();
   assert.deepEqual(Object.keys(request).sort(), ['machineUuid', 'model', 'nonce', 'operationId', 'protocol', 'type']);

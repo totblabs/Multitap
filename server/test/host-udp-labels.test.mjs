@@ -146,6 +146,13 @@ test('A driver reset, monitors that came, a locked PC and a hung spooler are tol
   assert.deepEqual(late.detail, ['인쇄 스풀러가 답하지 않음']);
 });
 
+// host 1.1.110: the worker of an administrator's desktop without the ordinary token (worker_service_binding.hpp workerSelectionToken).
+test('A stream from which no file can be copied is told in words', () => {
+  const [missing, wrong] = entries([{ action: 200, stage: 264, ok: false, error: 1 }, { action: 200, stage: 264, ok: false, error: 2 }]);
+  for (const entry of [missing, wrong]) { assert.equal(entry.detail[0], '이 연결에서는 데스크톱의 파일을 복사하지 못함: 로그인한 사용자의 권한을 얻지 못함'); assert.equal(entry.failure, true); }
+  assert.deepEqual([missing.detail[1], wrong.detail[1]], ['오류 번호 1', '오류 번호 2']);
+});
+
 // layout_keep.hpp: result (2 put back, 4 failed) | place (1 start, 2 running, + 8 only a monitor beside the stream) << 4 | asks << 8 | ms << 16.
 test('A layout that Windows changed under a stream or a monitor count is told in words', () => {
   const [back, kept, off, left, counted, none] = entries([

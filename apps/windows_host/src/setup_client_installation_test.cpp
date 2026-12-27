@@ -102,6 +102,46 @@ static void desktops(const Roots& base,const qa::Tree& tree,unsigned& checks){
    check(roots.desktop==closed&&roots.icon.empty()&&answer==Lines{"payload-v1|ok\n"}&&written==Lines{"payload-v1|icon|none|shortcut_write_failed\n"}&&qa::listTree(closed).empty(),"a desktop that cannot be written to ends the installation");++checks;
    check(qa::feed(server,"-6|shortcut-v1|client|1.0.6\n")==Lines{"payload-v1|ok\n"}&&plainFile(closed+L"\\Multitap.lnk"),"the same desktop once it can be written to");++checks;}
 }
+// An update leaves the desktop as the person has it: the icon they deleted stays away, one they renamed gets no second beside
+// it, and another program's file under the icon's name is in nobody's way. The setup file run by hand makes the icon again.
+static void updates(const Roots& base,const qa::Tree& tree,unsigned& checks){
+  using Lines=std::vector<std::string>;
+  const auto at=tree/L"Updates",own=at+L"\\Own",everyone=at+L"\\Everyone",menu=at+L"\\Menu",icon=own+L"\\Multitap.lnk",shared=everyone+L"\\Multitap.lnk",program=install::clientExecutable(base);
+  check(qa::makeDirectory(own)&&qa::makeDirectory(everyone)&&qa::makeDirectory(menu),"update fixtures");
+  Roots roots=base;roots.ownDesktop=own;roots.publicDesktop=everyone;roots.startMenu=menu;
+  // What the script asks for, in its order, and the setup's answers. Then the look after the registration (removeOwnIcon).
+  const auto run=[&](const Roots& where,bool another,bool update){
+    Roots placed=where;placeIcon(placed,another,update);Server server(placed,"1.0.6");
+    auto said=qa::feed(server,"-6|shortcut-preflight-v1|client|1.0.6\n-6|shortcut-v1|client|1.0.6\n-6|start-menu-v1|client|1.0.6\n");
+    Roots after=where;placeIcon(after,another,update);install::removeOwnIcon(after);return said;
+  };
+  const std::string ok="payload-v1|ok\n";const Lines made{ok,ok,ok},none{ok,"payload-v1|icon|none|none_before_update\n",ok};
+  check(run(roots,false,false)==made&&sameText(qa::readLink(icon)->target,program),"a first installation makes the icon");++checks;
+  check(run(roots,false,true)==made&&sameText(qa::readLink(icon)->target,program)&&qa::listTree(everyone).empty(),"an update refreshes the icon where it is");++checks;
+  check(DeleteFileW(icon.c_str())!=FALSE,"the person deletes the icon");
+  for(const bool another:{false,true})check(run(roots,another,true)==none&&qa::listTree(own).empty()&&qa::listTree(everyone).empty()&&plainFile(menu+L"\\Multitap.lnk"),another?"approved by another account: the deleted icon came back":"the deleted icon came back with an update");
+  ++checks;
+  check(run(roots,false,false)==made&&plainFile(icon),"the setup file run by hand makes the icon again");++checks;
+  // Under another name it still opens the app, whose folder is always the same.
+  {const auto renamed=own+L"\\Work.lnk";const auto bytes=*qa::readBytes(icon);check(MoveFileW(icon.c_str(),renamed.c_str())!=FALSE,"the person renames the icon");
+   check(run(roots,false,true)==none&&qa::listTree(own)==std::vector<std::wstring>{L"Work.lnk"}&&*qa::readBytes(renamed)==bytes&&sameText(qa::readLink(renamed)->target,program),"a renamed icon got a second one beside it");++checks;
+   check(DeleteFileW(renamed.c_str())!=FALSE,"remove the renamed icon");}
+  // Another program's file under the icon's name: an update has nothing to put there. By hand it is refused, as ever.
+  {const auto other=at+L"\\Other";check(qa::makeDirectory(other)&&qa::writeBytes(other+L"\\Multitap.exe",qa::pattern(100,8)),"another program");
+   Shortcut foreign;foreign.path=icon;foreign.boundary=other;foreign.target=other+L"\\Multitap.exe";foreign.icon=foreign.target;foreign.directory=other;check(WriteShortcut(foreign).ok,"another program's icon");const auto bytes=*qa::readBytes(icon);
+   check(run(roots,false,true)==none&&*qa::readBytes(icon)==bytes,"an update was stopped by another program's icon, or changed it");++checks;
+   Roots byHand=roots;placeIcon(byHand,false);check(clientShortcutPreflight(byHand)=="shortcut_foreign"&&*qa::readBytes(icon)==bytes,"another program's icon by hand");++checks;
+   check(DeleteFileW(icon.c_str())!=FALSE,"remove another program's icon");}
+  // On everyone's desktop, where another account's approval puts it: refreshed there, and away once it was deleted there.
+  const Lines moved{ok,"payload-v1|icon|public|approved_by_another_account\n",ok},stays{ok,"payload-v1|icon|public|already_there\n",ok};
+  check(run(roots,true,false)==moved&&run(roots,false,true)==stays&&run(roots,true,true)==stays&&plainFile(shared)&&qa::listTree(own).empty(),"an update keeps the icon on everyone's desktop");++checks;
+  check(DeleteFileW(shared.c_str())&&run(roots,false,true)==none&&run(roots,true,true)==none&&qa::listTree(everyone).empty(),"the icon deleted from everyone's desktop came back");++checks;
+  // An earlier setup left it on the desktop of the account that approved it: it still moves to everyone's.
+  check(run(roots,false,false)==made&&run(roots,true,true)==moved&&plainFile(shared)&&!plainFile(icon),"the approving account's icon did not move to everyone's desktop");++checks;
+  // The own desktop is on the network and is not looked at: an update adds nothing on everyone's, an installation does.
+  check(DeleteFileW(shared.c_str())!=FALSE,"remove the icon");Roots network=roots;network.ownDesktop=L"\\\\server.invalid\\people\\Desktop";
+  check(run(network,false,true)==none&&qa::listTree(everyone).empty()&&run(network,false,false)==Lines{ok,"payload-v1|icon|public|desktop_on_network\n",ok}&&plainFile(shared),"an update with the desktop on the network");++checks;
+}
 // setup-close-v1: the installer and the uninstaller ask a running client to close the way its own update does and wait
 // for it (its remote windows end through their cleanup); an earlier client, which cannot answer, gets the plain WM_CLOSE
 // at once, and one that only asks is ended after that, as before. Real processes: a stand-in copied as Multitap.exe.
@@ -170,8 +210,10 @@ static void runningImages(unsigned& checks,bool& shortNames){
   const auto code=run(program,L" "+name,[&]{check(MoveFileW(program.c_str(),(folder+L"\\moved away.exe").c_str())&&CopyFileW(install::modulePath().c_str(),program.c_str(),TRUE),"put another file in its place");SetEvent(replaced.get());});
   check(code==7,"a file in the place of the running one was taken");++checks;
 }
+// --no-window: without the stand-in client, whose process has a window (never shown), on a PC that somebody is using.
 int wmain(int argc,wchar_t** argv){
-  if(argc>1&&std::wstring(argv[1])==L"--running-image")return runningImage(argc>2?argv[2]:nullptr);
+  const std::wstring first=argc>1?argv[1]:L"";const bool client=first!=L"--no-window";
+  if(first==L"--running-image")return runningImage(argc>2?argv[2]:nullptr);
   unsigned checks=0;bool shortNames=false;try{
   runningImages(checks,shortNames);
   // The payload-v1 placement, shortcut and request rules (throwaway trees under %TEMP%).
@@ -223,6 +265,7 @@ int wmain(int argc,wchar_t** argv){
   check(DeleteFileW(old.path.c_str()),"remove fixture shortcut");
   cloudDesktop(roots,tree,checks);
   desktops(roots,tree,checks);
+  updates(roots,tree,checks);
   const auto setup=roots.source+L"\\Setup.exe";check(qa::writeBytes(setup,qa::pattern(200,7)),"setup");
   {auto actual=install::verifiedFile(install::modulePath(),false);install::verifyMappedModule(actual.get());auto fake=install::verifiedFile(setup,false);refused([&]{install::verifyMappedModule(fake.get());},"on-disk replacement cannot become the native uninstaller");++checks;}
   refused([&]{install::verifyRemovalWorker(roots,GetCurrentProcess(),nullptr);},"untrusted child path/parent cannot trigger removal");++checks;
@@ -242,6 +285,6 @@ int wmain(int argc,wchar_t** argv){
   check(GetFileAttributesW(menuLink.c_str())==INVALID_FILE_ATTRIBUTES&&GetFileAttributesW(everyones.c_str())==INVALID_FILE_ATTRIBUTES,"the Start menu entry and the icon on everyone's desktop removed too");++checks;
   install::Key absent;check(RegOpenKeyExW(reg.hive,reg.key.c_str(),0,KEY_READ,&absent.value)==ERROR_FILE_NOT_FOUND,"ARP removed");++checks;
   {const auto directory=install::rootPath(roots);check(qa::writeBytes(directory+L"\\Multitap.exe",qa::pattern(100,83)),"unregister failure fixture");marker(directory,L"multitap-client.json","Multitap","1.0.7");install::registerInstalled(roots,"1.0.7",setup,reg);const auto retryPlan=install::preflight(roots,reg,"1.0.7");refused([&]{install::removeInstalled(roots,reg,retryPlan,[]{throw Failure{"injected_registry_delete_failure"};});},"unregister failure is explicit partial removal");check(install::fileDigest(install::rootPath(roots)+L"\\Uninstall.exe",false)==retryPlan.uninstaller,"failed unregister restores exact verified native remover");install::checkRegistration(reg,roots,true);check(*qa::readBytes(personal)==profile,"unregister failure preserves profile");++checks;}
-  politeClose(checks);
-  std::cout<<"{\"kind\":\"native-client-installation\",\"checks\":"<<checks<<",\"shortNames\":"<<(shortNames?"true":"false")<<",\"realProductPathsTouched\":false,\"realServicesTouched\":false,\"isolatedHKCUOnly\":true}\n";return 0;
+  if(client)politeClose(checks);
+  std::cout<<"{\"kind\":\"native-client-installation\",\"checks\":"<<checks<<",\"standInClient\":"<<(client?"true":"false")<<",\"shortNames\":"<<(shortNames?"true":"false")<<",\"realProductPathsTouched\":false,\"realServicesTouched\":false,\"isolatedHKCUOnly\":true}\n";return 0;
 }catch(const Failure& f){std::cerr<<f.code<<'\n';return 1;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -3,6 +3,7 @@
 // clipboard.error for an id the relay has already retired). No clipboard is touched: every clipboard access of the worker is a
 // stand-in, the copied file is this test's own and the "VM copy" is a fake snapshot.
 #include "clipboard_worker.hpp"
+#include <sddl.h>
 #include <condition_variable>
 #include <fstream>
 #include <iostream>
@@ -144,6 +145,66 @@ ClipboardWorkerAccess standIn(const std::filesystem::path& file) {
   access.watch.sequence = [] { return DWORD(7); }; access.watch.owner = []() -> HWND { return nullptr; };
   access.readFormats = [file](HWND, const clip::ReadOptions&) { clip::Snapshot snapshot; snapshot.sequence = 7; snapshot.files = {file}; return snapshot; };
   return access;
+}
+// A pair that asks for the list of a copy when something pastes it (manifest-on-paste-v1).
+std::string deferredReady(const std::string& session) { auto text = readyJson(session, false); return text.insert(text.size() - 1, ",\"clipboardDeferred\":\"manifest-on-paste-v1\""); }
+// The permissions of a file or a folder of this test, in SDDL. Closed: nobody reads its data, or lists it.
+constexpr const wchar_t *closedToAll = L"D:P(D;;0x1;;;WD)(A;;FA;;;WD)", *openToAll = L"D:P(A;;FA;;;WD)";
+bool permissions(const std::filesystem::path& path, const wchar_t* text) {
+  PSECURITY_DESCRIPTOR descriptor = nullptr; if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(text, SDDL_REVISION_1, &descriptor, nullptr)) return false;
+  const BOOL set = SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, descriptor); LocalFree(descriptor); return set != FALSE;
+}
+const std::string copyId = "0123456789abcdef0123456789abcdef-0000000000000001";
+// A copy that cannot be walked (it has gone, nobody may list it, there is nothing in it that can be moved) is announced like any other: refused
+// at the copy, it left an older one on the PC to be pasted in its place. The paste is told why.
+void unreadableCopyChecks(const std::filesystem::path& root) {
+  const auto closed = root / L"src" / L"closed"; std::filesystem::create_directories(closed); require(permissions(closed, closedToAll), "unreadable: the closed folder");
+  struct Reopen { std::filesystem::path path; ~Reopen() { permissions(path, openToAll); } } reopen{closed};
+  const std::pair<std::filesystem::path, const char*> copies[] = {{root / L"src" / L"not there.txt", "clipboard_file_unavailable"}, {closed, "clipboard_file_locked"}, {root.root_path(), "unsupported_clipboard_format"}};
+  for (const auto& [copied, reason] : copies) {
+    Peer peer;
+    ClipboardWorker worker("qa-unreadable", [&](const std::string& text) { peer.output(text); }, [] { return true; }, root / L"transfers-unreadable", standIn(copied));
+    const auto send = [&](const std::string& json) { worker.message(JsonParser::parse(json)); };
+    const auto last = [&](const char* type, const std::string& id) { Json found; for (const auto& p : peer.packets) if (p.get("type").string() == type && p.get("requestId").string() == id) found = p; return found; };
+    send(deferredReady("qa-unreadable")); send("{\"type\":\"clipboard.read\",\"requestId\":\"" + copyId + "\"}");
+    require(peer.waitFor([&] { return peer.count("clipboard.offer", copyId) == 1; }), "unreadable: the copy was not announced");
+    { std::lock_guard lock(peer.m); require(last("clipboard.offer", copyId).get("deferred").boolean() && !peer.count("clipboard.error", copyId), "unreadable: the copy was not announced without its list"); }
+    send("{\"type\":\"clipboard.complete\",\"requestId\":\"" + copyId + "\"}"); send("{\"type\":\"clipboard.manifest\",\"requestId\":\"pullc-1\",\"offerId\":\"" + copyId + "\"}");
+    require(peer.waitFor([&] { return peer.count("clipboard.error", "pullc-1") == 1; }), "unreadable: the paste was not answered");
+    { std::lock_guard lock(peer.m); require(last("clipboard.error", "pullc-1").get("reason").string() == reason, "unreadable: the paste was told another reason"); }
+    worker.stop();
+  }
+  std::cout << "{\"unreadableCopyChecks\":" << std::size(copies) << "}\n";
+}
+// The worker of an administrator reads what the person copied with the person's token, and only with it: here the copied file is open only
+// while the scope is on. For a pair that pastes on demand, whose list is walked at the copy or at the paste, and for one that is sent its files.
+void personTokenChecks(const std::filesystem::path& root) {
+  const auto file = root / L"src" / L"person.bin"; { std::ofstream out(file, std::ios::binary); out << "the person's file"; }
+  const std::vector<uint8_t> content{'t', 'h', 'e', ' ', 'p', 'e', 'r', 's', 'o', 'n', '\'', 's', ' ', 'f', 'i', 'l', 'e'};
+  // The scope of one thread may meet another's: the file is closed when the last one is taken off.
+  std::mutex mutex; int on = 0, entered = 0;
+  clip::setSelectionScopeForTesting([&] { std::lock_guard lock(mutex); if (!on++) permissions(file, openToAll); ++entered; return true; }, [&] { std::lock_guard lock(mutex); if (!--on) permissions(file, closedToAll); });
+  struct Unset { std::filesystem::path path; ~Unset() { clip::setSelectionScopeForTesting({}, {}); permissions(path, openToAll); } } unset{file};
+  require(permissions(file, closedToAll) && !std::ifstream(file, std::ios::binary).is_open(), "person: the file is open without the token");
+  for (const std::string kind : {"pasted", "pushed"}) {
+    Peer peer;
+    ClipboardWorker worker("qa-person", [&](const std::string& text) { peer.output(text); }, [] { return true; }, root / L"transfers-person", standIn(file));
+    const auto send = [&](const std::string& json) { worker.message(JsonParser::parse(json)); };
+    auto ready = deferredReady("qa-person");
+    if (kind == "pushed") ready = ready.substr(0, ready.find("\"limits\":")) + "\"limits\":{\"limitsProfile\":2,\"formatsProfile\":2,\"chunkBytes\":" + number(clip::formatsChunkBytes) + ",\"windowUnits\":" + number(clip::SendWindow::defaultUnits) +
+        ",\"windowBytes\":" + number(clip::SendWindow::defaultBytes) + ",\"maxFiles\":" + number(clip::maxFiles) + ",\"maxFileBytes\":" + number(clip::maxFileBytes) + ",\"maxTotalBytes\":" + number(clip::maxTotalBytes) +
+        ",\"maxTextBytes\":" + number(clip::maxTextBytes) + ",\"maxTextUnits\":" + number(clip::maxTextUnits) + ",\"maxEntries\":10000}}";
+    send(ready); send("{\"type\":\"clipboard.read\",\"requestId\":\"" + copyId + "\"}");
+    std::string id = copyId;
+    if (kind == "pasted") {
+      require(peer.waitFor([&] { return peer.count("clipboard.entries", copyId) == 1; }), "person: the copy was not offered with its list");
+      id = "pullc-1"; send("{\"type\":\"clipboard.complete\",\"requestId\":\"" + copyId + "\"}"); send("{\"type\":\"clipboard.pull\",\"requestId\":\"pullc-1\",\"offerId\":\"" + copyId + "\",\"index\":0,\"offset\":0}");
+    }
+    require(peer.waitFor([&] { return peer.count("clipboard.chunk", id) == 1; }), "person: the file was not sent");
+    { std::lock_guard lock(peer.m); for (const auto& p : peer.packets) if (p.get("type").string() == "clipboard.chunk") require(clipboardChunk(p.get("data").string(), clip::formatsChunkBytes) == content, "person: other bytes were sent"); }
+    worker.stop(); std::lock_guard lock(mutex); require(!on && entered && !std::ifstream(file, std::ios::binary).is_open(), "person: the token stayed on"); entered = 0;
+  }
+  std::cout << "{\"personTokenChecks\":2}\n";
 }
 // Hold the listener registration open. Windows has not installed it yet, so
 // a new copy here has no WM_CLIPBOARDUPDATE to deliver. Only metadata is used.
@@ -759,6 +820,8 @@ int wmain(int argc, wchar_t** argv) {
     answerOrderChecks(root);
     waitingPasteChecks(root);
     pullAwayChecks(root);
+    unreadableCopyChecks(root);
+    personTokenChecks(root);
     std::filesystem::remove_all(root);
     std::cout << "{\"passed\":true,\"clipboardTouched\":false}\n";
     return 0;

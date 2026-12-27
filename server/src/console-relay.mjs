@@ -105,11 +105,17 @@ export class ConsoleRelay {
   // Whose Console has the desktop, for whoever may use the desktop and is about to open one: the name of another account
   // (as the list names it for a stream) or only that it is one's own, in another window or on another device. One that has
   // ended keeps its place until its connections are closed.
-  inUse(value, open) {
-    if (!open) return busy('cleanup');
-    if (open.userId === value.userId) return busy('console', { mine: true });
+  inUse(value, open) { return open ? busy('console', this.whose(open, value.userId)) : busy('cleanup'); }
+  whose(open, userId) {
+    if (open.userId === userId) return { mine: true };
     const account = this.r.store.db.prepare('SELECT username FROM users WHERE id=?').get(open.userId)?.username;
-    return busy('console', typeof account === 'string' ? { mine: false, account } : { mine: false });
+    return typeof account === 'string' ? { mine: false, account } : { mine: false };
+  }
+  // The same for the desktop list, beside consoleInUse: the apps say who is cut off before a restart, a shutdown, a stop
+  // or 'Console 끊고 연결'. One that has ended is named too while it still holds the desktop, as consoleInUse says.
+  holder(desktopId, userId) {
+    const held = [...this.grants.values()].filter(value => value.desktopId === desktopId);
+    return this.whose(held.find(value => !value.closed) ?? held[0], userId);
   }
   current(value) {
     if (this.closed || value.closed || this.grants.get(value.id) !== value) throw new HttpError(409, 'console_cancelled');

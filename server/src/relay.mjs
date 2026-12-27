@@ -340,8 +340,9 @@ export class Relay {
         ...((desktop.kind === 'vm' || desktop.kind === 'pc') && this.previews?.offered(host, connected) ? { previewProtocol: desktopPreviewProtocol } : {}),
         ...(clipboardPolicy ? { clipboardPolicy } : {}),
         // A console connection holds this VM (and its display); clients offer
-        // 'Console 끊고 연결' instead of a display-preparation wait.
-        ...(consoleHeld ? { consoleInUse: true } : {}),
+        // 'Console 끊고 연결' instead of a display-preparation wait, and say
+        // whose it is before they cut it, as for a stream (activeSession).
+        ...(consoleHeld ? { consoleInUse: true, ...(actor ? { activeConsole: this.console.holder(desktop.id, actor) } : {}) } : {}),
         // The VM's Proxmox option for the QEMU guest agent is off: the tile
         // says so. Unknown (not yet read, read failed): absent.
         ...(this.store.qemuAgentOption?.get(desktop.id) === false ? { qemuAgentOff: true } : {}),

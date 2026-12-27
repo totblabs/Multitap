@@ -31,6 +31,8 @@ class DesktopMachine {
     required this.specification,
     required this.accent,
     this.consoleInUse = false,
+    this.consoleUse = DesktopUse.idle,
+    this.consoleAccount,
     this.qemuAgentOff = false,
     this.samePc = false,
     this.consoleBrowserProtocol,
@@ -340,6 +342,8 @@ class DesktopMachine {
     specification: specification,
     accent: accent,
     consoleInUse: consoleInUse,
+    consoleUse: consoleUse,
+    consoleAccount: consoleAccount,
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
@@ -398,6 +402,8 @@ class DesktopMachine {
     specification: specification,
     accent: accent,
     consoleInUse: consoleInUse,
+    consoleUse: consoleUse,
+    consoleAccount: consoleAccount,
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
@@ -456,6 +462,8 @@ class DesktopMachine {
     specification: specification,
     accent: accent,
     consoleInUse: consoleInUse,
+    consoleUse: consoleUse,
+    consoleAccount: consoleAccount,
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
@@ -514,6 +522,8 @@ class DesktopMachine {
     specification: specification,
     accent: accent,
     consoleInUse: consoleInUse,
+    consoleUse: consoleUse,
+    consoleAccount: consoleAccount,
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
@@ -573,6 +583,8 @@ class DesktopMachine {
     specification: specification,
     accent: accent,
     consoleInUse: consoleInUse,
+    consoleUse: consoleUse,
+    consoleAccount: consoleAccount,
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
@@ -631,6 +643,8 @@ class DesktopMachine {
     specification: specification,
     accent: accent,
     consoleInUse: consoleInUse,
+    consoleUse: consoleUse,
+    consoleAccount: consoleAccount,
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
@@ -682,6 +696,18 @@ class DesktopMachine {
 
   /// A console connection holds this VM: the tile offers 'Console 끊고 연결'.
   final bool consoleInUse;
+
+  /// Whose console that is, for the questions before it is cut off: idle where
+  /// the broker does not say. Never on the tile.
+  final DesktopUse consoleUse;
+  final String? consoleAccount;
+
+  /// What a restart, a shutdown or a stop cuts off now, as one line of its
+  /// question: whose console or stream. Null while nobody is connected. (A
+  /// console that is open lets no stream start.)
+  String? get cutsOff => consoleInUse
+      ? consoleUse.endsConsole(consoleAccount)
+      : use.endsConnection(useAccount);
 
   /// The VM's Proxmox option for the QEMU guest agent is off (broker
   /// qemuAgentOff); the tile shows a badge on its picture.

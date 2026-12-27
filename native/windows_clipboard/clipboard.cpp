@@ -331,6 +331,31 @@ bool processAboveMedium() noexcept {
   if (!IsValidSid(sid) || !*GetSidSubAuthorityCount(sid)) return false;
   return *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) >= SECURITY_MANDATORY_HIGH_RID;
 }
+namespace {
+std::atomic<HANDLE> selectionToken{nullptr};
+struct SelectionStandIn { std::function<bool()> putOn; std::function<void()> takeOff; } selectionStandIn;
+thread_local bool selectionOn = false;
+}
+void setSelectionToken(HANDLE token) { selectionToken = token; }
+void setSelectionScopeForTesting(std::function<bool()> putOn, std::function<void()> takeOff) { selectionStandIn = {std::move(putOn), std::move(takeOff)}; }
+SelectionScope::SelectionScope(bool ours) {
+  if (ours || selectionOn) return;  // (inside another scope the token is on already, and that one takes it off)
+  if (selectionStandIn.putOn) require(selectionStandIn.putOn(), "clipboard_selected_file_unavailable");
+  else {
+    const HANDLE token = selectionToken;
+    if (!token) return;
+    require(SetThreadToken(nullptr, token) != FALSE, "clipboard_selected_file_unavailable");
+  }
+  on_ = selectionOn = true;
+}
+SelectionScope::~SelectionScope() {
+  if (!on_) return;
+  const DWORD error = GetLastError();  // why the opening failed: the caller asks for it after this scope
+  if (selectionStandIn.takeOff) selectionStandIn.takeOff();
+  // A thread that cannot take the token off would do everything from here on as somebody else: there is nothing to go on with.
+  else if (!SetThreadToken(nullptr, nullptr)) std::terminate();
+  selectionOn = false; SetLastError(error);
+}
 bool removeWithoutFollowing(const std::filesystem::path& parent, const std::wstring& name) noexcept {
   try {
     Handle held(openFolder(parent)); if (held.value == INVALID_HANDLE_VALUE) return false;
@@ -382,7 +407,7 @@ bool preferImageOverFiles(const std::vector<std::filesystem::path>& files, bool 
     std::wstring ext = file.extension().wstring();
     for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
     if (ext != L".png" && ext != L".jpg" && ext != L".jpeg" && ext != L".gif" && ext != L".bmp" && ext != L".webp") return false;
-    std::error_code ignored; if (std::filesystem::is_directory(file, ignored)) return false;
+    const SelectionScope scope; std::error_code ignored; if (std::filesystem::is_directory(file, ignored)) return false;
   }
   return true;
 }
@@ -699,8 +724,9 @@ DWORD putDrop(HWND owner, const std::vector<std::filesystem::path>& paths, std::
 // flags), so the file is not kept open between reads: each read opens it, reads its chunk and closes it, and finds it again wherever
 // it went (pull_impl.inl openCopiedFile). A writer that changed it meanwhile is reported at the next read and at the digest.
 struct FileSource::State {
-  std::filesystem::path path; Identity expected; FileDescription description; uint64_t at = 0; Hash hash; std::string digest;
-  explicit State(const std::filesystem::path& source) : path(source) {
+  std::filesystem::path path; bool ours; Identity expected; FileDescription description; uint64_t at = 0; Hash hash; std::string digest;
+  State(const std::filesystem::path& source, bool ours) : path(source), ours(ours) {
+    const SelectionScope scope(ours);
     Handle file(CreateFileW(longPath(path).c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
     const DWORD openError = file.value == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
@@ -718,7 +744,7 @@ struct FileSource::State {
     expected = identityOf(file.value);
   }
 };
-FileSource::FileSource(const std::filesystem::path& path) : state_(std::make_unique<State>(path)) {}
+FileSource::FileSource(const std::filesystem::path& path, bool ours) : state_(std::make_unique<State>(path, ours)) {}
 FileSource::~FileSource() = default;
 FileSource::FileSource(FileSource&&) noexcept = default;
 FileSource& FileSource::operator=(FileSource&&) noexcept = default;
@@ -728,7 +754,7 @@ std::vector<uint8_t> FileSource::next(size_t requested) {
   require(requested > 0 && requested <= maxChunkBytes, "clipboard_chunk_limit");
   const auto remaining = state_->description.size - state_->at;
   if (!remaining) return {};
-  Handle file(openCopiedFile(state_->path, state_->expected));
+  Handle file(openCopiedFile(state_->path, state_->expected, state_->ours));
   LARGE_INTEGER to; to.QuadPart = LONGLONG(state_->at);
   require(SetFilePointerEx(file.value, to, nullptr, FILE_BEGIN) != FALSE, "clipboard_selected_file_unavailable");
   std::vector<uint8_t> bytes(size_t(std::min<uint64_t>(remaining, requested))); DWORD read = 0;
@@ -739,7 +765,7 @@ std::vector<uint8_t> FileSource::next(size_t requested) {
 }
 std::string FileSource::digest() const {
   require(state_->at == state_->description.size, "clipboard_file_not_complete");
-  Handle file(openCopiedFile(state_->path, state_->expected));  // still the file that was read
+  Handle file(openCopiedFile(state_->path, state_->expected, state_->ours));  // still the file that was read
   return state_->hash.finish();
 }
 bool filesHoldContent(const std::vector<std::filesystem::path>& files,

@@ -13,10 +13,12 @@
 #pragma warning(pop)
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <list>
 #include <sddl.h>
 #include <shared_mutex>
 #include <set>
+#include <thread>
 #include <tuple>
 
 namespace host::drive::fs {
@@ -36,6 +38,10 @@ struct Api {
   VOID (*readDirectoryBuffer)(PVOID*, PWSTR, PVOID, ULONG, PULONG) = nullptr;
   VOID (*deleteDirectoryBuffer)(PVOID*) = nullptr;
   NTSTATUS (*version)(PUINT32) = nullptr;
+  NTSTATUS (*notifyBegin)(FSP_FILE_SYSTEM*, ULONG) = nullptr;
+  NTSTATUS (*notify)(FSP_FILE_SYSTEM*, FSP_FSCTL_NOTIFY_INFO*, SIZE_T) = nullptr;
+  NTSTATUS (*notifyEnd)(FSP_FILE_SYSTEM*) = nullptr;
+  bool notifies() const { return notifyBegin && notify && notifyEnd; }  // a drive works without them
   bool complete() const { return create && destroy && setMountPoint && removeMountPoint && startDispatcher && stopDispatcher && acquireDirectoryBuffer && fillDirectoryBuffer && releaseDirectoryBuffer && readDirectoryBuffer && deleteDirectoryBuffer; }
 };
 inline Api resolveApi(HMODULE module) {
@@ -47,6 +53,7 @@ inline Api resolveApi(HMODULE module) {
   MULTITAP_FSP(acquireDirectoryBuffer, "FspFileSystemAcquireDirectoryBuffer"); MULTITAP_FSP(fillDirectoryBuffer, "FspFileSystemFillDirectoryBuffer");
   MULTITAP_FSP(releaseDirectoryBuffer, "FspFileSystemReleaseDirectoryBuffer"); MULTITAP_FSP(readDirectoryBuffer, "FspFileSystemReadDirectoryBuffer");
   MULTITAP_FSP(deleteDirectoryBuffer, "FspFileSystemDeleteDirectoryBuffer"); MULTITAP_FSP(version, "FspVersion");
+  MULTITAP_FSP(notifyBegin, "FspFileSystemNotifyBegin"); MULTITAP_FSP(notify, "FspFileSystemNotify"); MULTITAP_FSP(notifyEnd, "FspFileSystemNotifyEnd");
 #undef MULTITAP_FSP
   return api;
 }
@@ -105,6 +112,7 @@ struct Options {
   size_t cacheBlocks = 48;             // 12 MiB per share
   size_t prefetchBlocks = maxInFlight; // read-ahead beyond a sequential read: up to the relay's 8 requests (2 MiB) in flight
   uint32_t fileInfoTimeoutMs = 1000;
+  std::chrono::milliseconds lookEvery{2000};  // how often the PC is asked whether an open folder changed there
   ULONG dispatcherThreads = 8;
 };
 
@@ -124,6 +132,7 @@ class ShareFs {
     if (fs_) return STATUS_INVALID_PARAMETER;
     if (!api_.complete() || sd_.empty()) return STATUS_NOT_SUPPORTED;
     if (!options_.blockBytes || options_.blockBytes > chunkBytes) return STATUS_INVALID_PARAMETER;
+    ending_ = false;
     FSP_FSCTL_VOLUME_PARAMS params{};
     params.Version = sizeof(FSP_FSCTL_VOLUME_PARAMS);
     params.SectorSize = 4096; params.SectorsPerAllocationUnit = 1; params.MaxComponentLength = 255;
@@ -174,6 +183,23 @@ class ShareFs {
   }
 
   // ---- WinFsp callbacks (public for the tests; the trampolines call them) ----
+  // A folder that programs here have open to list or to watch, and what Windows was told of it (lookOn).
+  struct Known { Entry entry; bool sure = true; };  // sure: Windows was told this size and time and these marks
+  using Names = std::map<std::wstring, Known>;      // by the name in capitals
+  struct Own { unsigned underway = 0; bool crossed = false, written = false; };  // a name that is being changed from here (Mine, Wrote)
+  struct Shown {
+    std::string path; std::wstring spelled;  // spelled: as Windows calls it (File::spelled)
+    size_t handles = 0; uint64_t order = 0;  // order: the newest is looked at first
+    Names names; std::map<std::wstring, Own> own;
+    int64_t time = 0;       // the folder's own time, from before `names` was listed
+    bool listed = false;    // `names` holds what Windows knows
+    bool whole = true;      // false: too long to be listed whole, so it cannot be compared
+    bool again = false;     // to be listed at the next look, whatever its time says
+    bool looked = false;    // a look is listing it
+    bool worked = false;    // the desktop made, renamed or deleted something in it since the last look
+    unsigned listings = 0;  // on their way, those of programs too
+    unsigned away = 0, rest = 0, waited = 0;  // looks: since its last handle went, to be left out after a failure, put off while the desktop works in it
+  };
   struct MutationGate {
     std::timed_mutex mutex;
     std::atomic<bool> protect{false};  // READONLY is wanted, and is given to the PC when no handle here can write to the file any more
@@ -190,6 +216,7 @@ class ShareFs {
     // follows open descriptors, so the coordination table cannot grow per name.
     std::shared_ptr<MutationGate> mutationGate = std::make_shared<MutationGate>();
     std::atomic<bool> agreed{false};  // the PC said that it would delete this (canDelete)
+    std::shared_ptr<Shown> shown;     // of a folder that is open to be listed or watched (enter)
     std::mutex mutex;
   };
 
@@ -230,7 +257,8 @@ class ShareFs {
     auto file = std::make_unique<File>(); file->path = *path; file->dir = found.entry.dir; file->writes = writes;
     fill(found.entry, *path, file->info); file->fetchedSize = int64_t(found.entry.size); file->fetchedModified = stamp(found.entry);
     file->spelled = spell(*path, found.entry.name, found.entry.dir);
-    remember(std::move(file), context, info);
+    File* const opened = file.get(); remember(std::move(file), context, info);
+    if (opened->dir && (granted & FILE_LIST_DIRECTORY)) enter(opened);
     return STATUS_SUCCESS;
   }
   NTSTATUS create(PWSTR name, UINT32 createOptions, UINT32 granted, UINT32 attributes, PSECURITY_DESCRIPTOR, UINT64, PVOID* context, FSP_FSCTL_FILE_INFO* info) {
@@ -242,6 +270,7 @@ class ShareFs {
     // The marks the program makes it with. ARCHIVE every new file has, so only the others are said. READONLY waits where this very
     // handle is going to write: on a local disk it may, and the PC opens the file anew for each write.
     const int64_t wanted = attributes & (dir ? folderGiven : fileMarks & ~FILE_ATTRIBUTE_ARCHIVE), now = wanted & ~(writes ? FILE_ATTRIBUTE_READONLY : 0);
+    Mine mine(*this, *path);
     Call c; c.op = Op::create; c.share = options_.shareId; c.path = *path; c.dir = dir; c.truncate = false; if (now) c.attributes = now | (dir ? 0 : FILE_ATTRIBUTE_ARCHIVE);
     Result made = call(c);
     const bool plain = made.error == "drive_unsupported"; if (plain) { c.attributes = -1; made = call(std::move(c)); }  // an older app
@@ -250,9 +279,10 @@ class ShareFs {
     auto file = std::make_unique<File>(); file->path = *path; file->dir = dir; file->writes = writes; file->mutationGate->protect = wanted != now && !plain;
     Entry entry; entry.name = path->substr(path->rfind('/') == std::string::npos ? 0 : path->rfind('/') + 1); entry.dir = dir; entry.modified = entry.created = nowMs();
     if (now && !plain) entry.attributes = now | (dir ? 0 : FILE_ATTRIBUTE_ARCHIVE);
-    fill(entry, *path, file->info); file->fetchedSize = 0; file->fetchedModified = stamp(entry);
+    fill(entry, *path, file->info); file->fetchedSize = 0; file->fetchedModified = stamp(entry); mine.is(entry);
     file->spelled = spell(*path, entry.name, dir);
-    remember(std::move(file), context, info);
+    File* const opened = file.get(); remember(std::move(file), context, info);
+    if (dir && (granted & FILE_LIST_DIRECTORY)) enter(opened);
     return STATUS_SUCCESS;
   }
   NTSTATUS overwrite(File* file, UINT32 attributes, BOOLEAN replace, UINT64, FSP_FSCTL_FILE_INFO* info) {
@@ -273,10 +303,12 @@ class ShareFs {
   }
   VOID cleanup(File* file, PWSTR, ULONG flags) {
     std::shared_lock namespaceLock(namespaceMutex_);
+    if (file) leave(file);
     if (!file || revoked_ || file->invalid) return;
     { std::lock_guard lock(file->mutex); file->writes = false; }
     if (flags & FspCleanupDelete) {
       if (readOnly_) return;
+      Mine mine(*this, file->path); mine.is(std::nullopt);  // for Windows it is gone, whatever the PC answers
       Call c; c.op = Op::remove; c.share = options_.shareId; c.path = file->path;
       // Nobody hears this answer. Where the PC has agreed to the deletion the program goes on without it, so that being asked first
       // costs a deletion of many files no time. What has to do with the name waits for it (settled).
@@ -284,7 +316,7 @@ class ShareFs {
       clearCaches(); forgetNames(file->path);
     } else if (file->mutationGate->protect && !readOnly_ && !writing(file) && file->mutationGate->protect.exchange(false)) {
       // Made read-only while it was still written, and nobody here can write to it any more.
-      Call c; c.op = Op::touch; c.share = options_.shareId; c.path = file->path;
+      const Wrote own(*this, file->path); Call c; c.op = Op::touch; c.share = options_.shareId; c.path = file->path;
       { std::lock_guard lock(file->mutex); c.attributes = (file->info.FileAttributes & fileMarks) | FILE_ATTRIBUTE_READONLY; }
       (void)call(std::move(c)); clearStats();
     }
@@ -295,6 +327,7 @@ class ShareFs {
   }
   VOID close(File* file) {
     if (!file) return;
+    leave(file);
     std::lock_guard lock(filesMutex_); files_.erase(file);
     if (file->dirBuffer) api_.deleteDirectoryBuffer(&file->dirBuffer);
     delete file;
@@ -362,6 +395,7 @@ class ShareFs {
     if (offset > wire::maxFileSize || uint64_t(length) > wire::maxFileSize - offset) return STATUS_INVALID_PARAMETER;
     if (!length) { std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS; }
     // Chunks go out together (the relay carries 8), answers are checked in order.
+    const Wrote own(*this, file->path);
     std::vector<std::future<Result>> sent; NTSTATUS failure = STATUS_SUCCESS; bool reached = false;
     const auto settle = [&](size_t until) {
       for (size_t i = 0; i < until && i < sent.size(); ++i) {
@@ -475,10 +509,13 @@ class ShareFs {
     if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
     const auto source = toDrivePath(from), target = toDrivePath(to);
     if (!source || !target || source->empty() || target->empty()) return STATUS_OBJECT_NAME_INVALID;
+    Mine there(*this, *target), here(*this, *source);  // the old name goes first, also where only its letters change
     Call c; c.op = Op::rename; c.share = options_.shareId; c.path = *source; c.to = *target; c.replace = replace != FALSE;
     const Result r = call(std::move(c)); clearCaches(); forgetNames(*source); forgetNames(*target);
     if (!r.ok()) return r.error == "drive_not_found" ? STATUS_OBJECT_NAME_NOT_FOUND : statusFor(r.error);
-    if (file->dir) (void)spell(*target, target->substr(target->rfind('/') == std::string::npos ? 0 : target->rfind('/') + 1), true);
+    Entry now; now.name = target->substr(target->rfind('/') == std::string::npos ? 0 : target->rfind('/') + 1); now.dir = file->dir;
+    here.is(std::nullopt); there.is(now);
+    if (file->dir) { (void)spell(*target, now.name, true); renameShown(*source, *target); }
     // Every open descriptor under a renamed directory follows the new path.
     // An overwritten destination descriptor must never rebind to the new file.
     std::lock_guard filesLock(filesMutex_);
@@ -500,18 +537,14 @@ class ShareFs {
     if (!file->dir) return STATUS_NOT_A_DIRECTORY;
     NTSTATUS status = STATUS_SUCCESS;
     if (api_.acquireDirectoryBuffer(&file->dirBuffer, marker == nullptr, &status)) {
-      std::vector<Entry> all; uint32_t cursor = 0; NTSTATUS failure = STATUS_SUCCESS;
+      std::vector<Entry> all; NTSTATUS failure = STATUS_SUCCESS;
       if (!listed(file->path, all)) {
-        const uint64_t generation = cacheGeneration();
-        for (int pages = 0; pages < 200 && all.size() < 20000; ++pages) {
-          Call c; c.op = Op::list; c.share = options_.shareId; c.path = file->path; c.cursor = cursor;
-          const Result page = call(std::move(c));
-          if (!page.ok()) { failure = statusFor(page.error, true); break; }
-          all.insert(all.end(), page.entries.begin(), page.entries.end());
-          if (!page.next) break;
-          cursor = *page.next;
+        Reading reading(*this, file);  // may have waited for a look that listed it
+        if (!listed(file->path, all)) {
+          const uint64_t generation = cacheGeneration(); bool whole = false;
+          const Result last = pages(file->path, all, whole, [this](Call c) { return call(std::move(c)); });
+          if (last.ok()) { rememberListing(file->path, all, generation); reading.got(all, whole); } else failure = statusFor(last.error, true);
         }
-        if (NT_SUCCESS(failure)) rememberListing(file->path, all, generation);
       }
       if (NT_SUCCESS(failure)) {
         Entry self; self.dir = true; self.modified = self.created = nowMs();
@@ -570,7 +603,7 @@ class ShareFs {
     const bool now = c.modified >= 0 || c.created >= 0 || c.attributes >= 0;
     if (!now && !later) return STATUS_SUCCESS;
     if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
-    Result r; bool older = false;
+    const Wrote own(*this, file->path); Result r; bool older = false;
     if (now) {
       r = call(c); older = r.error == "drive_unsupported";
       // An older app keeps the last write time, to the millisecond, and nothing else.
@@ -743,9 +776,12 @@ class ShareFs {
 
   void teardown() {
     if (!fs_) return;
+    ending_ = true; { std::lock_guard lock(shownMutex_); }  // no new looker from here on, and one that is about to sleep has seen it
+    shownChanged_.notify_all();
     FSP_FILE_SYSTEM* f = fs_; fs_ = nullptr;
     api_.removeMountPoint(f);
     if (dispatching_) { api_.stopDispatcher(f); dispatching_ = false; }
+    if (looker_.joinable()) looker_.join();  // it waits for no answer any more (ask)
     api_.destroy(f);
   }
 
@@ -767,12 +803,15 @@ class ShareFs {
   // something in it goes out when that deletion is over, so a listing does not show it and its folder is empty. What makes a name
   // waits for every one, since a file can go by two (8.3): it must not take the new file. False: the PC was not done in time.
   bool settled(const Call& c) {
-    const bool every = c.path.empty() || c.op == Op::create || c.op == Op::rename; std::vector<std::shared_future<Result>> before;
-    { std::lock_guard lock(removalsMutex_);
-      removals_.remove_if([](const auto& one) { return one.second.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
-      for (const auto& [path, done] : removals_) if (every || remapPath(path, c.path, c.path) || remapPath(c.path, path, path)) before.push_back(done); }
-    for (const auto& one : before) if (one.wait_for(options_.callTimeout) != std::future_status::ready) return false;
+    for (const auto& one : before(c)) if (one.wait_for(options_.callTimeout) != std::future_status::ready) return false;
     return true;
+  }
+  std::vector<std::shared_future<Result>> before(const Call& c) {
+    const bool every = c.path.empty() || c.op == Op::create || c.op == Op::rename; std::vector<std::shared_future<Result>> out;
+    std::lock_guard lock(removalsMutex_);
+    removals_.remove_if([](const auto& one) { return one.second.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+    for (const auto& [path, done] : removals_) if (every || remapPath(path, c.path, c.path) || remapPath(c.path, path, path)) out.push_back(done);
+    return out;
   }
   template <class F> Result waitOn(F& future) {
     if (future.wait_for(options_.callTimeout) != std::future_status::ready) { Result r; r.error = "drive_timeout"; return r; }
@@ -785,11 +824,24 @@ class ShareFs {
     return future.get();
   }
   Result call(Call c) { auto future = submit(std::move(c)); return wait(future); }
+  // A folder's list page by page. `whole` false: it is longer than anything lists here (the client stops at the same number).
+  template <class F> Result pages(const std::string& path, std::vector<Entry>& all, bool& whole, F&& ask) {
+    uint32_t cursor = 0;
+    for (int count = 0; count < 200 && all.size() < maxListedEntries; ++count) {
+      Call c; c.op = Op::list; c.share = options_.shareId; c.path = path; c.cursor = cursor;
+      Result page = ask(std::move(c));
+      if (!page.ok()) return page;
+      all.insert(all.end(), page.entries.begin(), page.entries.end());
+      if (!page.next) { whole = all.size() < maxListedEntries; break; }
+      cursor = *page.next;
+    }
+    return {};
+  }
   // Caller holds this file's mutation gate, including its allocation-only test.
   NTSTATUS setSizeLocked(File* file, uint64_t size) {
     if (revoked_) return STATUS_NETWORK_NAME_DELETED;
     if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
-    Call c; c.op = Op::setsize; c.share = options_.shareId; c.path = file->path; c.size = size;
+    const Wrote own(*this, file->path); Call c; c.op = Op::setsize; c.share = options_.shareId; c.path = file->path; c.size = size;
     const Result r = call(std::move(c)); invalidatePath(file->path);
     if (!r.ok()) { doubt(file, false); return statusFor(r.error, true); }
     {
@@ -870,6 +922,223 @@ class ShareFs {
     for (const auto& e : entries) { Result r; r.entry = e; stats_[path.empty() ? e.name : path + "/" + e.name] = {std::move(r), now}; }
   }
   void clearStats() { std::lock_guard lock(statMutex_); stats_.clear(); listings_.clear(); listedEntries_ = 0; ++generation_; }
+
+  // ---- folders that are open here ("Folders that are open" in the document) ----
+  // Windows tells a folder's window by itself what the desktop changes in it, and it cannot know what the PC does there. So every folder that
+  // is open to be listed or watched is kept with the names Windows knows in it, and every lookEvery the PC is asked for the folder's own
+  // time, which moves with each name that comes, goes or changes. When it has moved, the folder is listed and compared, and Windows is told
+  // the difference. One thread does this for the share, one question after the other. While no folder is open it sleeps and asks nothing.
+  static constexpr size_t maxLooked = 8, noticeBytes = 32768; static constexpr unsigned restLooks = 15, workLooks = 6;
+  std::mutex shownMutex_; std::condition_variable shownChanged_; std::map<std::wstring, std::shared_ptr<Shown>> shown_;  // by the path in capitals
+  uint64_t opens_ = 0; std::thread looker_; std::atomic<bool> ending_{false};
+
+  void enter(File* file) {
+    if (!api_.notifies() || (file->spelled.empty() && !file->path.empty())) return;  // Windows could not be told
+    std::lock_guard lock(shownMutex_); if (ending_) return;
+    auto& folder = shown_[capitals(wide(file->path))]; if (!folder) { folder = std::make_shared<Shown>(); folder->path = file->path; }
+    if (!folder->handles++) folder->spelled = file->spelled;
+    folder->order = ++opens_; folder->away = folder->rest = 0; file->shown = folder;
+    if (!looker_.joinable()) try { looker_ = std::thread([this, volume = fs_] { lookOn(volume); }); } catch (...) { }  // no thread to be had: the next folder tries again
+    shownChanged_.notify_all();
+  }
+  void leave(File* file) {
+    const auto folder = std::exchange(file->shown, nullptr); if (!folder) return;
+    std::lock_guard lock(shownMutex_); if (--folder->handles) return;
+    auto drop = shown_.find(capitals(wide(folder->path))); if (drop == shown_.end() || drop->second != folder) return;
+    if (folder->listed) {
+      // A window lists with one handle and watches with another: what it was told is kept until the second look from now.
+      size_t closed = 0; for (auto it = shown_.begin(); it != shown_.end(); ++it) if (!it->second->handles) { ++closed; if (it->second->order < drop->second->order) drop = it; }
+      if (closed <= maxLooked) return;
+    }
+    shown_.erase(drop);
+  }
+  void lookOn(FSP_FILE_SYSTEM* volume) {
+    const auto longest = std::max(options_.lookEvery, std::chrono::milliseconds(30000)); auto pause = options_.lookEvery;
+    std::unique_lock lock(shownMutex_);
+    for (;;) {
+      if (shown_.empty()) { pause = options_.lookEvery; shownChanged_.wait(lock, [this] { return ending_ || !shown_.empty(); }); }
+      if (shownChanged_.wait_for(lock, pause, [this] { return ending_.load(); })) return;
+      std::vector<std::shared_ptr<Shown>> open;
+      try { open.reserve(shown_.size()); } catch (...) { continue; }  // no memory for it now
+      for (auto it = shown_.begin(); it != shown_.end();) {
+        const auto& folder = it->second;
+        if (folder->handles) open.push_back(folder); else if (++folder->away > 1) { it = shown_.erase(it); continue; }
+        ++it;
+      }
+      std::sort(open.begin(), open.end(), [](const auto& a, const auto& b) { return a->order > b->order; });
+      if (open.size() > maxLooked) open.resize(maxLooked);
+      lock.unlock(); const auto from = Clock::now();
+      for (const auto& folder : open) try { if (!look(volume, *folder)) break; } catch (...) { }
+      // The looks take a fifth of the time at most, however slowly the PC answers or long the folders are.
+      pause = std::clamp(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - from) * 4, options_.lookEvery, longest);
+      lock.lock();
+    }
+  }
+  // False: nothing more is asked in this round, because there is no channel or no room, or the drive goes.
+  bool look(FSP_FILE_SYSTEM* volume, Shown& f) {
+    Call list; list.op = Op::list; list.share = options_.shareId;
+    { std::lock_guard lock(shownMutex_); if (!f.whole || (f.rest && f.rest--)) return true; list.path = f.path; }
+    const Result now = ask(statCall(list.path)); if (!now.ok()) return refused(f, now.error);
+    const int64_t time = stamp(now.entry); bool moved;
+    {
+      std::lock_guard lock(shownMutex_); moved = f.listed && f.time != time;
+      if (f.path != list.path || !f.handles || (f.listed && !moved && !f.again)) return true;
+      // Never between two pages that a program reads (Reading), nor before a deletion from here is over. While the desktop itself works in the
+      // folder its time moves with every file: then only one look in workLooks lists it.
+      if (f.listings || !before(list).empty() || (f.listed && std::exchange(f.worked, false) && ++f.waited < workLooks)) return true;
+      f.waited = 0; f.looked = true; ++f.listings;
+    }
+    struct Over { ShareFs& fs; Shown& f; ~Over() { { std::lock_guard lock(fs.shownMutex_); f.looked = false; over(f); } fs.shownChanged_.notify_all(); } } ended{*this, f};
+    const uint64_t generation = cacheGeneration(); std::vector<Entry> all; bool whole = false, left = false;
+    const Result last = pages(list.path, all, whole, [this](Call c) { return ask(std::move(c)); }); if (!last.ok()) return refused(f, last.error);
+    auto next = byName(all);
+    std::lock_guard lock(shownMutex_); if (f.path != list.path || !f.handles) return true;
+    if (!whole) { f.whole = f.listed = false; f.names.clear(); return true; }
+    const auto news = compare(f, next, left); const bool tells = f.listed && !news.empty();
+    // What is remembered here goes first: a window asks for a new name as soon as it hears of it.
+    if (tells) renew(list.path, all, generation); else rememberListing(list.path, all, generation);
+    if (tells && !tell(volume, f, news)) return true;  // the next look finds the same
+    // After news it is listed once more: the PC's clock may stand still between two changes, and a new file may still grow.
+    f.again = left || (moved && !news.empty()); f.names = std::move(next); f.listed = true; f.time = time;
+    return true;
+  }
+  // A look waits no longer than a program would, and not at all once the drive goes.
+  Result ask(Call c) {
+    c.look = true; auto answer = backend_.submit(std::move(c)); const auto until = Clock::now() + options_.callTimeout;
+    while (answer.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) if (ending_ || Clock::now() >= until) { Result r; r.error = ending_ ? "drive_unavailable" : "drive_timeout"; return r; }
+    return answer.get();
+  }
+  // What the PC refuses for this folder alone (it is gone, or its disk is) is not asked again at once.
+  bool refused(Shown& f, const std::string& error) {
+    if (error == "drive_unavailable" || error == "drive_busy" || error == "drive_timeout" || error == "drive_share_unknown") return false;
+    std::lock_guard lock(shownMutex_); f.rest = restLooks; return true;
+  }
+  static Names byName(const std::vector<Entry>& all) {
+    Names out;
+    for (const auto& e : all) try {
+      // A phone may have two names that differ in their letters only: of those the same one counts in every listing, whatever its order.
+      auto& known = out[capitals(wide(e.name))]; if (known.entry.name.empty() || e.name < known.entry.name) known.entry = e;
+    } catch (...) { }
+    return out;
+  }
+  struct News { std::wstring name; DWORD action, filter; };
+  // How a listing differs from what Windows knows. A name that the desktop was changing meanwhile stays as it is known (`left`): Windows tells
+  // of that by itself, and the listing may be from before it or after it.
+  static std::vector<News> compare(const Shown& f, Names& next, bool& left) {
+    for (const auto& [key, own] : f.own) {
+      if (own.written) if (const auto now = next.find(key); now != next.end()) now->second.sure = false;
+      if (!own.underway && !own.crossed) continue;
+      left = true; if (const auto known = f.names.find(key); known != f.names.end()) next[key] = known->second; else next.erase(key);
+    }
+    // What the desktop does between two pages of a listing moves the PC's list, and a name at their border may then be in neither page. So
+    // a name that is missing here says nothing yet: the next listing, which `left` asks for, tells what is gone.
+    if (left) for (const auto& [key, known] : f.names) next.try_emplace(key, known);
+    std::vector<News> news;
+    const auto say = [&](const Entry& e, DWORD action, DWORD filter = 0) { news.push_back({wide(e.name), action, filter ? filter : DWORD(e.dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME)}); };
+    for (const auto& [key, known] : f.names) if (!next.count(key)) say(known.entry, FILE_ACTION_REMOVED);
+    for (const auto& [key, found] : next) {
+      const auto known = f.names.find(key); if (known == f.names.end()) { say(found.entry, FILE_ACTION_ADDED); continue; }
+      const Entry &was = known->second.entry, &is = found.entry;
+      if (was.name != is.name || was.dir != is.dir) { say(was, FILE_ACTION_REMOVED); say(is, FILE_ACTION_ADDED); continue; }
+      if (!known->second.sure) continue;
+      DWORD filter = was.attributes != is.attributes || was.readOnly != is.readOnly ? FILE_NOTIFY_CHANGE_ATTRIBUTES : 0;
+      if (!is.dir) filter |= (was.size != is.size ? FILE_NOTIFY_CHANGE_SIZE : 0) | (stamp(was) != stamp(is) ? FILE_NOTIFY_CHANGE_LAST_WRITE : 0);  // a folder's time moves with what is in it
+      if (filter) say(is, FILE_ACTION_MODIFIED, filter);
+    }
+    return news;
+  }
+  // False: Windows was not told, because a rename is on its way (its names hold still while they are told), or the drive goes. Waits for neither.
+  bool tell(FSP_FILE_SYSTEM* volume, const Shown& f, const std::vector<News>& news) {
+    std::wstring folder = L"\\" + f.spelled; std::replace(folder.begin(), folder.end(), L'/', L'\\'); if (folder.size() > 1) folder += L'\\';
+    std::vector<std::vector<uint8_t>> parts(1); DWORD last = 0;
+    for (const auto& one : news) {
+      const auto name = folder + one.name; const size_t size = sizeof(FSP_FSCTL_NOTIFY_INFO) + name.size() * sizeof(WCHAR), step = (size + 7) & ~size_t(7);
+      // Windows may work on two parts at once: a name that goes and comes in other letters is told in one.
+      if (parts.back().size() + step > noticeBytes && !(last == FILE_ACTION_REMOVED && one.action == FILE_ACTION_ADDED)) parts.emplace_back();
+      auto& part = parts.back(); const size_t at = part.size(); part.resize(at + step); last = one.action;
+      auto* info = reinterpret_cast<FSP_FSCTL_NOTIFY_INFO*>(part.data() + at); info->Size = UINT16(size); info->Filter = one.filter; info->Action = one.action;
+      memcpy(info->FileNameBuf, name.data(), name.size() * sizeof(WCHAR));
+    }
+    if (!NT_SUCCESS(api_.notifyBegin(volume, 0))) return false;
+    NTSTATUS status = STATUS_SUCCESS;
+    for (auto& part : parts) if (NT_SUCCESS(status)) status = api_.notify(volume, reinterpret_cast<FSP_FSCTL_NOTIFY_INFO*>(part.data()), part.size());
+    while (api_.notifyEnd(volume) == STATUS_INSUFFICIENT_RESOURCES && !ending_) Sleep(10);  // until it is said, no rename goes on
+    return NT_SUCCESS(status);
+  }
+  void renew(const std::string& path, const std::vector<Entry>& all, uint64_t generation) {
+    { std::lock_guard lock(statMutex_); const bool same = generation == generation_; stats_.clear(); listings_.clear(); listedEntries_ = 0; generation = ++generation_; if (!same) return; }
+    rememberListing(path, all, generation);
+  }
+  static void over(Shown& f) {
+    if (--f.listings) return;
+    for (auto it = f.own.begin(); it != f.own.end();) { it->second.crossed = it->second.written = false; if (it->second.underway) ++it; else it = f.own.erase(it); }
+  }
+  // A program's own listing. It never mixes with one of a look: the PC keeps one list of a folder for the later pages, and a newer one between
+  // two pages may hide a name. What the first one says is what Windows knows from then on.
+  struct Reading {
+    ShareFs& fs; const std::shared_ptr<Shown> folder; int64_t time = 0;
+    Reading(ShareFs& owner, File* file) : fs(owner), folder(file->shown) {
+      if (!folder) return;
+      { std::lock_guard lock(file->mutex); time = file->fetchedModified; }
+      std::unique_lock lock(fs.shownMutex_); fs.shownChanged_.wait(lock, [this] { return !folder->looked || fs.ending_; }); ++folder->listings;
+    }
+    void got(const std::vector<Entry>& all, bool whole) {
+      if (!folder) return;
+      { std::lock_guard lock(fs.shownMutex_); folder->whole = whole; if (!whole) { folder->listed = false; folder->names.clear(); } if (!whole || folder->listed) return; }
+      auto next = byName(all); bool left = false;
+      std::lock_guard lock(fs.shownMutex_); if (folder->listed) return;
+      (void)compare(*folder, next, left); folder->names = std::move(next); folder->listed = true; folder->again = left; folder->time = time;
+    }
+    ~Reading() { if (folder) { std::lock_guard lock(fs.shownMutex_); over(*folder); } }
+  };
+  // The open folder that a path lies in, and the path's name there in capitals.
+  std::shared_ptr<Shown> above(const std::string& path, std::wstring& name) {
+    if (shown_.empty() || path.empty()) return {};
+    const auto whole = capitals(wide(path)); const auto cut = whole.rfind(L'/'); const bool top = cut == std::wstring::npos;
+    const auto found = shown_.find(top ? std::wstring() : whole.substr(0, cut)); if (found == shown_.end()) return {};
+    name = top ? whole : whole.substr(cut + 1); return found->second;
+  }
+  // A name that is made, deleted or renamed from here, from before the PC hears of it until its answer. Windows tells that by itself, so it
+  // is no news: afterwards the name is known as it is then.
+  struct Mine {
+    ShareFs& fs; const std::string path; std::shared_ptr<Shown> begun; std::wstring name; std::optional<Entry> now; bool changed = false;
+    Mine(ShareFs& owner, const std::string& of) : fs(owner), path(of) {
+      std::lock_guard lock(fs.shownMutex_); begun = fs.above(path, name); if (!begun) return;
+      auto& own = begun->own[name]; ++own.underway; own.crossed = own.crossed || begun->listings;
+    }
+    void is(std::optional<Entry> entry) { now = std::move(entry); changed = true; }
+    ~Mine() {
+      std::lock_guard lock(fs.shownMutex_);
+      if (begun) if (const auto own = begun->own.find(name); own != begun->own.end() && !--own->second.underway && !begun->listings) begun->own.erase(own);
+      try {
+        const auto folder = fs.above(path, name); if (!folder) return;  // it may have been opened meanwhile
+        if (folder->listings) folder->own[name].crossed = true;
+        if (!changed || (!folder->listed && !folder->listings)) return;
+        folder->worked = true;
+        if (now) folder->names[name] = {*now, false}; else { folder->names.erase(name); folder->again = true; }  // a deletion that the PC refused comes back
+      } catch (...) { }
+    }
+  };
+  // What a file holds, its time or its marks are changed from here: the next listing is believed without a word about them.
+  struct Wrote {
+    ShareFs& fs; const std::string path;
+    Wrote(ShareFs& owner, const std::string& of) : fs(owner), path(of) { fs.wrote(path); }
+    ~Wrote() { try { fs.wrote(path); } catch (...) { } }
+  };
+  void wrote(const std::string& path) {
+    std::lock_guard lock(shownMutex_); std::wstring name; const auto folder = above(path, name); if (!folder) return;
+    if (const auto known = folder->names.find(name); known != folder->names.end()) known->second.sure = false;
+    if (folder->listings) folder->own[name].written = true;
+  }
+  // A folder renamed from here: what is open in it goes by the new name.
+  void renameShown(const std::string& source, const std::string& target) {
+    std::lock_guard lock(shownMutex_); std::vector<std::shared_ptr<Shown>> moved;
+    for (auto it = shown_.begin(); it != shown_.end();) {
+      const auto path = remapPath(it->second->path, source, target); if (!path) { ++it; continue; }
+      it->second->path = *path; it->second->spelled = wide(target) + it->second->spelled.substr(wide(source).size()); moved.push_back(it->second); it = shown_.erase(it);
+    }
+    for (const auto& folder : moved) shown_[capitals(wide(folder->path))] = folder;
+  }
 
   // ---- read cache: aligned blocks, shared between callers, keyed by file identity ----
   struct BlockKey { std::string path; uint64_t index, size; int64_t modified; bool operator<(const BlockKey& o) const { return std::tie(path, index, size, modified) < std::tie(o.path, o.index, o.size, o.modified); } bool operator==(const BlockKey& o) const { return std::tie(path, index, size, modified) == std::tie(o.path, o.index, o.size, o.modified); } };

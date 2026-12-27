@@ -51,6 +51,8 @@ class WindowPresentation {
     return true;
   }
   bool fullscreen() const { return fullscreen_; }
+  // Spans every monitor, not only the one it is on.
+  bool all_monitors() const { return all_monitors_; }
   // A display/DPI change must keep fullscreen bounds in current physical
   // pixels. Preserve the original window placement for eventual restoration.
   bool Refresh(HWND window) const {

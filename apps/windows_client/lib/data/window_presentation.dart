@@ -23,6 +23,10 @@ class WindowPresentation extends ChangeNotifier {
   /// when the window is restored because it closes or its view goes away.
   VoidCallback? onRestoredByUser;
 
+  /// All monitors: the release key took the keyboard from the picture and left
+  /// the window as it is, over both of them.
+  VoidCallback? onKeyboardReleased;
+
   /// The user drags the window's border or caption (Windows' size/move
   /// loop); the remote view asks for the final size once it ends.
   bool sizeMoving = false;
@@ -75,6 +79,11 @@ class WindowPresentation extends ChangeNotifier {
           event is Map &&
           event['type'] == 'restoredByUser') {
         onRestoredByUser?.call();
+      } else if (!_disposed &&
+          _active == _lease &&
+          event is Map &&
+          event['type'] == 'keyboardReleased') {
+        onKeyboardReleased?.call();
       } else if (!_disposed &&
           _active == _lease &&
           event is Map &&
@@ -180,6 +189,7 @@ class WindowPresentation extends ChangeNotifier {
     _disposed = true;
     onMaximizeRequested = null;
     onRestoredByUser = null;
+    onKeyboardReleased = null;
     onSwitchedTo = null;
     onSizeMove = null;
     unawaited(_subscription?.cancel());

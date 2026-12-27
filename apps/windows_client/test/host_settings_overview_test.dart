@@ -26,12 +26,16 @@ const _online = {
   'failureReason': '',
 };
 
-Map<String, dynamic> _autologon(String state, {String account = 'ToTB'}) => {
+Map<String, dynamic> _autologon(
+  String state, {
+  String account = 'ToTB',
+  String reason = 'none',
+}) => {
   'schema': 1,
   'supported': true,
   'administrator': true,
   'state': state,
-  'reason': 'none',
+  'reason': reason,
   'revision': List.filled(64, 'a').join(),
   'accountLabel': state == 'off' ? '' : account,
   'enabled': state != 'off',
@@ -221,6 +225,86 @@ void main() {
       text(t, 'host-problem-message'),
       'Windows에 로그인돼 있지 않거나 잠겨 있어요. 클라이언트의 Console로 로그인해 주세요.',
     );
+    expect(find.textContaining('자동으로 로그인돼요'), findsNothing);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('A changed Windows password: the saved one is called the old one and the new one is asked for', (
+    t,
+  ) async {
+    final changed = {
+      'windowsAutologon': _autologon(
+        'needs_update',
+        reason: 'password_changed',
+      ),
+    };
+    final api = _ready(changed);
+    await show(t, api);
+    // A stream works now; the next start of Windows is what does not.
+    expect(states(t), [_ok, _ok, _ok, _ok, _ok]);
+    expect(route(t).points[0].detail, 'Windows 로그인됨');
+    expect(pill(t).label, 'Windows 로그인 확인 필요');
+    expect(
+      text(t, 'host-problem-message'),
+      'Windows 비밀번호가 바뀌어서 자동 로그인이 안 돼요. '
+      'Windows 로그인에서 새 비밀번호를 저장하세요.',
+    );
+    expect(dots(t), {5});
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('host-open-windows')),
+        matching: find.text('Windows 비밀번호가 바뀜 · 새 비밀번호를 저장하세요'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('자동 로그인 켜짐'), findsNothing);
+    await t.tap(find.byKey(const Key('host-problem-action')));
+    await pumpWork(t);
+    expect(text(t, 'host-selected-section'), 'Windows 로그인');
+    expect(find.text('Windows 비밀번호가 바뀜 · 새 비밀번호를 저장하세요'), findsOneWidget);
+    expect(find.text('저장된 비밀번호는 예전 것이라 자동 로그인이 안 돼요.'), findsOneWidget);
+    expect(
+      find.text(
+        'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('자동으로 로그인돼요'), findsNothing);
+    expect(api.requests.every(isReadOnlyHostRequest), isTrue);
+    await t.pumpWidget(const SizedBox.shrink());
+
+    // Signed out as well: a restart would stop at the sign-in screen, so it
+    // is not given as a way in.
+    await show(t, _ready({...changed, 'interactiveSession': false}));
+    expect(
+      text(t, 'host-problem-message'),
+      'Windows에 로그인돼 있지 않거나 잠겨 있어요. 클라이언트의 Console로 로그인해 주세요.',
+    );
+    await t.tap(find.byKey(const Key('host-problem-action')));
+    await pumpWork(t);
+    expect(find.textContaining('자동으로 로그인돼요'), findsNothing);
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+
+    // An account that was changed or restricted keeps its own words, and a
+    // restart signs in no more than there.
+    await show(
+      t,
+      _ready({
+        'windowsAutologon': _autologon(
+          'needs_update',
+          reason: 'account_changed',
+        ),
+      }),
+    );
+    expect(
+      text(t, 'host-problem-message'),
+      '자동 로그인 설정을 확인해야 해요. Windows 로그인에서 계정을 다시 저장하세요.',
+    );
+    await t.tap(find.byKey(const Key('host-problem-action')));
+    await pumpWork(t);
+    expect(find.text('계정 확인 필요 · 계정 정보를 다시 저장하세요'), findsOneWidget);
+    expect(find.textContaining('비밀번호가 바뀜'), findsNothing);
     expect(find.textContaining('자동으로 로그인돼요'), findsNothing);
     expect(t.takeException(), isNull);
   });
@@ -530,6 +614,12 @@ void main() {
       final scenes = <String, FakeHostSettings Function()>{
         'normal': _ready,
         'signedout': () => _ready({'interactiveSession': false}),
+        'password': () => _ready({
+          'windowsAutologon': _autologon(
+            'needs_update',
+            reason: 'password_changed',
+          ),
+        }),
         'restart': () => _ready()..rebootRequired = true,
         'approval': () => FakeHostSettings()
           ..displays = 1

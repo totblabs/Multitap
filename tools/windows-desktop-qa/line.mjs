@@ -1,5 +1,5 @@
 // A bad line between the app and the server, for the tests (server.mjs): loss, delay, a narrow link with a short queue,
-// pauses of a wireless network. Both ways, and UDP and TCP share the link as they do in a house. The Host's own
+// pauses of a wireless network, no network at all for some minutes. Both ways, and UDP and TCP share the link as they do in a house. The Host's own
 // connection goes past it: a real one is on the server's wired network.
 import { createSocket } from 'node:dgram';
 import { connect, createServer } from 'node:net';
@@ -22,6 +22,7 @@ class Way {
   // `solid`: part of a TCP connection. It is never lost, only late: the loss costs the round trip of the repair.
   push(size, solid, deliver) {
     const p = this.line.profile, at = now(); let out = Math.max(at, this.free);
+    if (this.line.back > at) { if (!solid) { this.counts.lost++; return; } out = Math.max(out, this.line.back); }
     if (p.pauseEverySec) {
       const every = p.pauseEverySec * 1000, into = ((out - this.line.began) % every + every) % every;
       if (into < p.pauseMs) { out += p.pauseMs - into; if (!solid && this.waiting.reduce((n, w) => n + w.size, 0) > (p.holdKB ?? 1e9) * 1000) { this.counts.full++; return; } }
@@ -41,8 +42,12 @@ class Way {
 
 export class Line {
   // random: 0 to 1, given so that a run can be repeated.
-  constructor(random = Math.random) { this.profile = lines.clean; this.name = 'clean'; this.began = now(); this.down = new Way(this, random); this.up = new Way(this, random); this.turning = false; }
+  constructor(random = Math.random) { this.profile = lines.clean; this.name = 'clean'; this.began = now(); this.back = 0; this.down = new Way(this, random); this.up = new Way(this, random); this.turning = false; }
   use(name) { if (!Object.hasOwn(lines, name)) throw Error(`no line ${name}`); this.profile = lines[name]; this.name = name; this.began = now() + 2000; for (const way of [this.down, this.up]) way.counts = { passed: 0, lost: 0, full: 0, bytes: 0 }; }
+  // No network for so long, as behind a router that starts again: datagrams are lost, and nobody is told that a connection
+  // is over or that a new one is wanted. What is still waited for then gets through once the network is back.
+  away(ms) { this.back = now() + ms; }
+  later(act) { const ms = this.back - now(); if (ms > 0) setTimeout(() => this.later(act), ms); else act(); }
   state() { return { name: this.name, down: this.down.counts, up: this.up.counts }; }
   // Windows gives a timer 15 ms or so, too coarse for a line of 3 ms: while something waits for less than that, the loop turns.
   wake() {
@@ -62,12 +67,13 @@ export class Line {
   }
   // Connections to `port` go on to `target`. `past(firstLine)`: this one does not use the line.
   tcp(port, target, past = () => false) {
-    return createServer(client => {
+    const first = bytes => bytes.subarray(0, 300).toString('latin1').split('\r\n')[0];
+    const join = client => {
       const server = connect(target, '127.0.0.1'); client.setNoDelay(true); server.setNoDelay(true); let direct = null;
-      const close = () => { client.destroy(); server.destroy(); };
+      const later = act => { if (direct) act(); else this.later(act); }, close = () => later(() => { client.destroy(); server.destroy(); });
       const carry = (from, to, way) => {
         from.on('data', bytes => {
-          direct ??= past(bytes.subarray(0, 300).toString('latin1').split('\r\n')[0]);
+          direct ??= past(first(bytes));
           if (direct) { to.write(bytes); return; }
           for (let at = 0; at < bytes.length; at += 16384) { const part = bytes.subarray(at, at + 16384); way.push(part.length + 40 * Math.ceil(part.length / 1400), true, () => { if (!to.destroyed) to.write(part); }); }
           // A slow link slows its sender: no more is read while much waits.
@@ -75,10 +81,18 @@ export class Line {
         });
         from.on('end', () => direct ? to.end() : way.push(40, true, () => to.end())); from.on('error', close);
         // Cut off, not ended: at once, as the test does it.
-        from.on('close', failed => { if (failed || from.destroyed && !from.readableEnded) to.destroy(); });
+        from.on('close', failed => { if (failed || from.destroyed && !from.readableEnded) later(() => to.destroy()); });
       };
       carry(client, server, this.up); carry(server, client, this.down);
-    }).listen(port, '127.0.0.1');
+    };
+    // Asked for while the network is away: silence until it is back, and then only if somebody still waits for it.
+    const hold = client => {
+      const held = []; let over = false, going = false; const end = () => { over = true; client.destroy(); };
+      const go = () => { if (over || going) return; going = true; client.pause(); client.off('data', keep); client.off('end', end); client.off('error', end); if (held.length) client.unshift(Buffer.concat(held)); join(client); client.resume(); };
+      const keep = bytes => { held.push(bytes); if (past(first(held[0]))) setImmediate(go); };
+      client.on('data', keep); client.on('end', end); client.on('error', end); this.later(go);
+    };
+    return createServer(client => this.back > now() ? hold(client) : join(client)).listen(port, '127.0.0.1');
   }
 }
 // A small generator with a seed (mulberry32).

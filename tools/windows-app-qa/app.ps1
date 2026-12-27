@@ -141,9 +141,13 @@ function Session-Window { foreach ($id in App-Ids) { foreach ($w in [ProbeView]:
 
 # The setup paints its headings; its buttons say how it ended: "Close" alone after a success, "Try again" beside it otherwise.
 # From app 1.1.92 on the setup ends by itself once the app it started shows a window (within 60 s): nobody presses Close then (closedItself).
-function Run-Setup([string]$file) {
-  $at = Get-Date; $setup = Start-Approved $file; $ids = { @($setup.Id) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($setup.Id)" | ForEach-Object { [int]$_.ProcessId }) }
-  $null = Click-Words $ids '^Start install$' 60 -Button; $null = Click-Words $ids '^Install$' 10 -Button; $asked = Get-Date
+# -Arguments: the switch the app gives a setup it starts. -Look: pictures of its first page and of its question, under this name.
+function Run-Setup([string]$file, [string]$arguments = '', [string]$look = '') {
+  $at = Get-Date; $setup = Start-Approved $file $arguments; $ids = { @($setup.Id) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($setup.Id)" | ForEach-Object { [int]$_.ProcessId }) }
+  if ($look) { $null = Wait-For 'its first page' 60 { Find-Words $ids '^Start install$' -Button }; Start-Sleep 1; Save-Screen "$look-welcome" }
+  $null = Click-Words $ids '^Start install$' 60 -Button
+  if ($look) { $null = Wait-For 'its question' 10 { Find-Words $ids '^Install$' -Button }; Start-Sleep 1; Save-Screen "$look-question" }
+  $null = Click-Words $ids '^Install$' 10 -Button; $asked = Get-Date
   $ended = Wait-For 'the end of the installation' 180 { if ($setup.HasExited) { 'gone' } else { $b = Find-Words $ids '^Close$|^Try again$' -Button; if ($b -and $b.Current.IsEnabled) { $b } } }; $took = [int]((Get-Date) - $asked).TotalSeconds; Save-Screen 'setup-end'
   $itself = $ended -is [string]
   # A setup that is gone without having finished (it crashed, or was ended) is not one that closed itself.
@@ -162,6 +166,14 @@ function Run-Setup([string]$file) {
   }
   $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient'
   [ordered]@{ exit = $setup.ExitCode; version = $version; listed = $entry.DisplayVersion; seconds = $took; closedItself = $itself; temp = $env:TEMP; running = @(App-Ids).Count }
+}
+# A copy of the setup where the app puts the ones it starts (product_update.hpp): in a folder that only administrators may write. From
+# there a setup knows that the installed app started it.
+function Stage-Setup([string]$file) {
+  $root = Join-Path $env:ProgramData 'Multitap-Updates'; $stage = Join-Path $root "{$([guid]::NewGuid().ToString().ToUpperInvariant())}"
+  foreach ($folder in $root, $stage) { if (-not (Test-Path -LiteralPath $folder)) { $null = New-Item -ItemType Directory $folder }
+    $acl = New-Object Security.AccessControl.DirectorySecurity; $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'); Set-Acl -LiteralPath $folder -AclObject $acl }
+  Copy-Item -LiteralPath $file $stage; Join-Path $stage (Split-Path -Leaf $file)
 }
 # Right after an installation this machine is busy for a while, and the server runs on it too: checking a password, which
 # takes two seconds here, took thirteen, and more than the fifteen the app waits. So first wait until it is calm.
