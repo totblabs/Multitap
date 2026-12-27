@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm, writeFile, rename } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, rename, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
@@ -111,19 +111,24 @@ test('resources: sampling stops when no client is connected and resumes with one
 
 test('catalog: replacing releases.json (atomic rename) pushes once to clients that asked; touching it does not', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'multitap-catalog-live-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  // As the server's own update does it: a file written in place is empty for a moment, and a check in that moment sees a change of its own.
+  const replace = async text => { await writeFile(join(dir, 'releases.tmp'), text); await rename(join(dir, 'releases.tmp'), join(dir, 'releases.json')); };
   await writeFile(join(dir, 'releases.json'), '[]');
   const f = await fixture(t, { downloadDir: dir, catalogWatchOptions: { intervalMs: 30 } });
   const modern = await f.open('alice', 'resources,catalog'), legacy = await f.open('bobby');
   await until(() => only(modern, 'desktops.ready').length === 1 && only(legacy, 'desktops.ready').length === 1, 'ready');
   await delay(150);
   assert.equal(only(modern, 'catalog').length, 0, 'baseline is not a change');
-  await writeFile(join(dir, 'releases.tmp'), '[{"changed":true}]'); await rename(join(dir, 'releases.tmp'), join(dir, 'releases.json'));
+  await replace('[{"changed":true}]');
   await until(() => only(modern, 'catalog').length === 1, 'catalog push');
   assert.equal(only(modern, 'catalog')[0].revision, 1);
-  await writeFile(join(dir, 'releases.json'), '[{"changed":true}]'); // same content, new mtime
+  await utimes(join(dir, 'releases.json'), new Date(), new Date(Date.now() + 5000)); // same content, new mtime
   await delay(200);
   assert.equal(only(modern, 'catalog').length, 1, 'same content is not a change');
-  await writeFile(join(dir, 'releases.json'), '[{"changed":2}]');
+  await replace('[{"changed":true}]'); // same content in a new file
+  await delay(200);
+  assert.equal(only(modern, 'catalog').length, 1, 'the same content in a new file is not a change');
+  await replace('[{"changed":2}]');
   await until(() => only(modern, 'catalog').length === 2, 'second change');
   assert.equal(only(legacy, 'catalog').length, 0, 'legacy watcher gets no new type');
 });
