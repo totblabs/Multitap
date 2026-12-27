@@ -2270,8 +2270,10 @@ A copy is silent: no file byte crosses the relay until a consumer pastes.
   offer, so a later paste needs a new copy.
 - The client's card follows what is read, not what was announced or listed.
   After the list Explorer may ask about names that exist at the destination, for
-  as long as the user takes: nothing is under way then, so nothing is shown
-  unless the Host says that a program waits. When files have been read the card
+  as long as the user takes: nothing is under way then, so the card does not
+  come, although the Host still says that a program waits (it takes that back
+  1.5 s after the last read, so that many small files are one wait). The next
+  read brings the card at once when its time is over. When files have been read it
   goes without a word, because Explorer has the last one. "Transferred" is said
   only of a large text or picture that was read to its end; one that its program
   gave up halfway ends without a word too.

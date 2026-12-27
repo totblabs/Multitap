@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -54,16 +55,20 @@ void main() {
   Future<void> wait(int ms) => Future<void>.delayed(Duration(milliseconds: ms));
   void waiting(bool active) =>
       socket.emit({'type': 'clipboard.paste.waiting', 'requestId': 'waiting', 'active': active});
+  // The Host says at once that a paste waits, and takes it back a second and a half after the last read.
+  void waited() => unawaited(wait(1500).then((_) {
+    if (!session.closed) waiting(false);
+  }));
   final file = Uint8List(3 * 1024 * 1024);
 
   /// The desktop asks for the list of [offer] and has it: [items] lie behind it.
-  Future<void> listed(String offer, List<ClipboardItem> items, {int request = 1}) async {
+  Future<void> listed(String offer, List<ClipboardItem> items, {int request = 1, int tops = 1}) async {
     waiting(true);
     socket.emit({'type': 'clipboard.manifest', 'requestId': 'pullh-$request', 'offerId': offer});
     await base.settle();
-    bridge.walk.complete(ClipboardManifest(tops: 1, skipped: 0, items: items));
+    bridge.walk.complete(ClipboardManifest(tops: tops, skipped: 0, items: items));
     await socket.nextMessage('clipboard.manifest.begin');
-    waiting(false);
+    waited();
     await base.settle();
   }
 
@@ -121,6 +126,28 @@ void main() {
     return id;
   }
 
+  test('a small file that went at once, and then a question about the next one: nothing is said either', () async {
+    final id = await announce();
+    bridge.files[id] = [Uint8List(2000), file];
+    await listed(id, [pull.tree('a.txt', 2000), pull.tree('b.bin', file.length)], tops: 2);
+    socket.emit({'type': 'clipboard.pull', 'requestId': 'pullh-2', 'offerId': id, 'index': 0, 'offset': 0});
+    await socket.nextMessage('clipboard.item.end');
+    // b.bin is there already: Explorer asks, for as long as it takes.
+    await wait(3000);
+    expect(shown.map((view) => view.title), isEmpty);
+    // Replaced: the card comes as soon as it is read, for the time it waits before it comes is long over.
+    waiting(true);
+    socket.emit({'type': 'clipboard.pull', 'requestId': 'pullh-3', 'offerId': id, 'index': 1, 'offset': 0});
+    await wait(100);
+    expect(card.phase, TransferPhase.running);
+    expect(card.view.name, 'b.bin');
+    socket.emit({'type': 'clipboard.cancel', 'requestId': 'pullh-3'});
+    waiting(false);
+    await wait(900);
+    expect(card.phase, TransferPhase.hidden);
+    expect(shown.where((view) => view.phase == TransferPhase.done), isEmpty);
+  });
+
   test('a paste on a name that exists says nothing either', () async {
     final id = await announce();
     await listed(id, [pull.tree('a.bin', file.length)]);
@@ -147,10 +174,11 @@ void main() {
     socket.emit({'type': 'clipboard.complete', 'requestId': theirs});
     await receiving;
     final id = await announce();
-    // A program that waits all the while for the files, before it reads the first one.
+    // A long list: the card is there with it, and stays for a moment after it.
     waiting(true);
     socket.emit({'type': 'clipboard.manifest', 'requestId': 'pullh-1', 'offerId': id});
-    await wait(600);
+    await wait(900);
+    expect(card.phase, TransferPhase.running);
     bridge.walk.complete(ClipboardManifest(tops: 1, skipped: 0, items: [pull.tree('mine.bin', file.length)]));
     await socket.nextMessage('clipboard.manifest.begin');
     await wait(500);

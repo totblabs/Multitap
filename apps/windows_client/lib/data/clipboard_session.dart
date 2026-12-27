@@ -1151,6 +1151,9 @@ class ClipboardSession extends ChangeNotifier {
   /// What the transfer notice follows: a transfer or a pull in progress.
   bool get transferring => busy || pulling;
 
+  /// Of that nothing is moving now: a list or a file went over and the next one is not asked for (yet). See [ClipboardPulls.resting].
+  bool get resting => !busy && (_pulls?.resting ?? false);
+
   /// What ended last was there as a whole. A large text or picture that the pasting program gave up halfway ends without an [error]:
   /// nothing failed, but nothing is "transferred" either.
   bool get endedWhole => _endedWhole;

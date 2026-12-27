@@ -430,6 +430,18 @@ class ClipboardPulls {
           _manifestServe != null ||
           _lingering);
 
+  /// Nothing is read or listed now; only the wait after it is left ([_lingering], Explorer's operation here). What went over may be all
+  /// for the moment: the reader's Explorer may be asking about a name that exists there. That the Host still calls a paste waiting says
+  /// nothing then: it takes that back a second and a half after the last read (clipboard_worker.hpp syncPasteWaiting).
+  bool get resting =>
+      active &&
+      _active == null &&
+      _queue.isEmpty &&
+      _serve == null &&
+      _manifestIn == null &&
+      _manifestWaiting.isEmpty &&
+      _manifestServe == null;
+
   String? get _progressOfferId {
     final pull = _active ?? (_queue.isEmpty ? null : _queue.first);
     if (pull != null) return pull.offerId;

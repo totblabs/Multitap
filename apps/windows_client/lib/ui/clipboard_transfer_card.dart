@@ -496,6 +496,9 @@ class ClipboardTransferController extends ChangeNotifier {
     if (!_busy || _disposed || _view.phase != TransferPhase.hidden) return;
     // A copy that is only shared in the background has nobody waiting: no card.
     if (!clipboard.userWaiting) return;
+    // Nor does it come while nothing moves: Explorer may be asking about a
+    // name that exists there. The next read brings it at once ([_onSession]).
+    if (clipboard.resting) return;
     _noteFormat();
     final elapsed = _now() - _startedAt;
     if (_textual && elapsed < textShowAfter) {
