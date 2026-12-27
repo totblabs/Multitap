@@ -231,6 +231,8 @@ App-Step 'folderStick' {
   function Pull([string]$file) { Disk-Part @("select vdisk file=`"$file`"", 'detach vdisk') }
   try {
     New-Stick $one; $said.sharedMs = Share-Folder $here; $there = $script:drive; if ((Which) -ne $one) { throw "the drive holds another file: $(Which)" }
+    # The panel is closed, as after any choice: open, it says the same itself, and the app's short notices beside it are not told to other programs.
+    [Probe.Keys]::Press(27, 0); $null = Wait-For 'the closed panel' 10 { -not (Find-Words $apps '^Add folder') }
     # More than the disk holds: the program hears that it is full, and the drive shows the file as long as it is on the disk.
     $said.full = try { [IO.File]::WriteAllBytes("$there\big.bin", (New-Object byte[] 60MB)); 'written' } catch { '{0:x8}' -f $_.Exception.GetBaseException().HResult }; if ($said.full -ne '80070070') { throw "60 MB on a disk of 40: $($said.full)" }
     Start-Sleep 2; $said.fullSize = (Get-Item "$there\big.bin").Length; if ($said.fullSize -ne (Get-Item "$here\big.bin").Length) { throw "the drive says $($said.fullSize), the disk $((Get-Item "$here\big.bin").Length)" }; [IO.File]::Delete("$there\big.bin")

@@ -236,7 +236,9 @@ const up = n => [...Array.from({ length: n }, (_, f) => [3, 47, f, 3, 57, -1]).f
 const tremble = (n, at, ms) => Array.from({ length: ms / 10 }, (_, i) => fingers(n, at, () => [3, 58, 60 + (i + 1) % 2]));
 // The last events Android itself gave out: whether one that never reached the desktop was the phone's or the app's.
 const given = () => (sh('dumpsys', 'input').split('RecentQueue:')[1] ?? '').split('\n').slice(1, 11).map(l => l.match(/source=([\w|]+).*?action=([\w()]+).*?buttonState=(0x\w+)/)?.slice(1).join(' ')).filter(Boolean).join(', ');
-// What the desktop hears while something is done with a pointer: the last of so many events of one kind.
+// What the desktop hears while something is done with a pointer: the last of so many events of one kind. The first move a new pointing device
+// makes only tells an app of Flutter's that the device is there; and what Android gives out while the machine is held up reaches the app as
+// one move. So a pointer that is to be heard moves for as long as a hand does, not for a tenth of a second.
 async function hears(event, count, act) {
   const before = (await state()).inputs[event] ?? 0; await act();
   try { await until(`${count} ${event} at the Host`, 5000, async () => ((await state()).inputs[event] ?? 0) >= before + count); }
@@ -315,7 +317,8 @@ const steps = {
     if (Number(device.api) >= 34) sh('settings', 'put', 'system', 'touchpad_tap_to_click', '1');
     const pad = await plug('Multitap touchpad', ...PAD);
     try {
-      seen.at = (await hears('move', 1, () => pad.send(down(1, [0, -4]), 60, ...slide(1, [0, -4], [0, 4], 200), 100, up(1), 500))).map(m => [m.x, m.y]);
+      const stroke = () => [down(1, [0, -4]), 60, ...slide(1, [0, -4], [0, 4], 200), 100, up(1), 300];
+      seen.at = (await hears('move', 1, () => pad.send(...stroke(), ...stroke(), ...stroke(), 200))).map(m => [m.x, m.y]);
       seen.tap = await click('left', () => pad.send(down(1), 60, up(1), 500));
       if (Number(device.api) >= 34) seen.twoFingerTap = await click('right', () => pad.send(down(2), 60, up(2), 500));  // Android 12 and 13 have none
       // The page goes with the fingers: up is a wheel turned towards the person. They rest before they lift, so nothing glides on.
@@ -345,7 +348,7 @@ const steps = {
     if (!canPlug()) return 'Android has no such command before 12';
     const mouse = await plug('Multitap mouse', [272, 273, 274], { rel: [0, 1, 6, 8] }), seen = {};
     try {
-      seen.at = (await hears('move', 1, () => mouse.send(...Array(10).fill([2, 1, 4]), 300))).map(m => [m.x, m.y]);
+      seen.at = (await hears('move', 1, () => mouse.send(...Array(10).fill([[2, 1, 4], 50]).flat(), 300))).map(m => [m.x, m.y]);
       for (const [button, key] of [['left', 272], ['right', 273]]) seen[button] = await click(button, () => mouse.send([1, key, 1], 80, [1, key, 0], 300));
       const before = (await state()).wheel.y; await mouse.send(...Array(3).fill([[2, 8, -1], 400]).flat(), 500); seen.threeNotches = +(((await state()).wheel.y - before) / 120).toFixed(2);
       if (since('1.1.69') && seen.threeNotches !== -3) throw Error('three notches towards the person came as ' + seen.threeNotches);

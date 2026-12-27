@@ -96,6 +96,10 @@ if ($From -and $Catalog) {
 }
 $env:PROBE_DEVICES = $Devices; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
+# A helper that has ended leaves its number to any other program, and then the end of this script would stop that one (2026-12-27: a part of
+# Windows, which refused). With its handle open the number stays its own.
+function Hold($process) { $null = $process.Handle; $process }
+$null = Hold $broker
 $screen = $null; $sampler = $null; $waiting = $null; $loads = $null
 try {
   $null = Step 'server' { (Wait-For 'the server' 30 { Invoke-RestMethod "$origin/healthz" }).version }
@@ -134,7 +138,7 @@ try {
     }
     $connected = Step 'host' { $state = Wait-For 'the Host at the server' 60 { $v = Invoke-RestMethod "$control/state"; if ($v.host.connected -and $v.host.capabilities.streaming) { $v } }; [ordered]@{ version = $state.host.version; monitors = @($state.host.capabilities.monitors).Count; capabilities = @($state.host.capabilities.PSObject.Properties).Count } }
     if (-not $connected) { (Invoke-RestMethod "$control/state" | ConvertTo-Json -Depth 8) | Set-Content (Join-Path $Out 'state.json') }
-    $screen = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt')
+    $screen = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt'))
     & (Join-Path $here 'above.ps1') -Out $Out -Register
     # wake-relay-v1 (a Host from 1.1.99 on): the server here sends no wake packet itself, as a Docker install. The real Host names its
     # network, and sends the packets for a made-up PC that is off when an administrator starts it (server.mjs /wake).
@@ -213,15 +217,15 @@ try {
     if ($appInstaller) {
       # The test desktop's picture covers everything: a small one takes its place, the app needs the room.
       Stop-Process -Id $screen.Id -Force
-      $screen = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"", '-Small' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt')
-      if ($AppRounds -gt 0) { $sampler = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden }
+      $screen = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"", '-Small' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt'))
+      if ($AppRounds -gt 0) { $sampler = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden) }
       # Which programs take the processor while the devices are used (load.txt, every two seconds): a step that is slow here says so by itself, not why.
-      if ($Devices) { $loads = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\..\windows-app-qa\load.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden }
+      if ($Devices) { $loads = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\..\windows-app-qa\load.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden) }
       . (Join-Path $here '..\windows-app-qa\app.ps1'); . (Join-Path $here 'with-app.ps1')
     }
     if ($SoakMinutes -gt 0) {
-      if (-not $sampler) { $sampler = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden }
-      $waiting = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\waiting.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden
+      if (-not $sampler) { $sampler = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden) }
+      $waiting = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\waiting.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden)
       $null = Step 'soak' {
         & node (Join-Path $here 'soak.mjs') $origin $control $Out $SoakMinutes $Seed $SoakOnly | Write-Host
         if ($LASTEXITCODE) { throw "soak exit $LASTEXITCODE" }; 'see soak.json'
