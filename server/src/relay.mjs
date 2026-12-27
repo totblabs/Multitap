@@ -50,6 +50,7 @@ import { ChannelResume, channelResumeProtocol, channelResumeHeader, hostChannelR
 import { HostReadyWaits, hostReadyProtocol } from './host-ready-wait.mjs';
 import { DisplaySettleWaits, observeDisplayReady } from './display-settle.mjs';
 import { ImeState, imeStateProtocol, imeStateCapability } from './ime-state.mjs';
+import { lastConnection } from './usage.mjs';
 
 const MAX_MESSAGE = 4 * 1024 * 1024;
 // console_busy for a stream or a display change: a Console connection holds the VM. The code alone also names
@@ -153,7 +154,7 @@ export class Relay {
     this.signinAdmissionRevisions = new WeakMap();
     this.signinOffers = new SigninEligibilityOffers({ isCurrentHost: host => this.hostAuthenticated(host) && host.signinNegotiated === true });
     // host-ready-wait-v1 (host-ready-wait.mjs): clients waiting for a Host after a restart.
-    this.hostReadyWaits = new HostReadyWaits({ reported: id => this.hostReported(id), installing: id => this.hostUpdate?.ending(id) === true, ...hostReadyOptions });
+    this.hostReadyWaits = new HostReadyWaits({ reported: id => this.hostReported(id), installing: id => this.hostUpdate?.installing(id) === true, ...hostReadyOptions });
     // display-settle-v1 (display-settle.mjs): stream requests waiting for a virtual display that is being set up.
     this.displaySettles = new DisplaySettleWaits({ unreadySince: id => this.displayUnreadySince(id), ...displaySettleOptions });
     // session-resume-v1 / host-resume-v1 (session-resume.mjs).
@@ -173,9 +174,12 @@ export class Relay {
     this.consolePreparation = new ConsolePreparation(this, consoleReadyMs);
     this.qemuConsole = new QemuConsolePreparation(this, qemuConsoleOptions);
     this.console = new ConsoleRelay(this, consoleOptions);
+    this.consoleLast = new Map(); // desktopId -> { userId, at }: whose Console was the last one there (console-relay.mjs, otherAccountLast)
     // ime-state-v1: the VM's 한/영 mode for the browser Console, asked of the Host per read (ime-state.mjs).
     this.ime = new ImeState(this, imeOptions);
     this.powerBusy = () => false;
+    // Of a VM, for its Console (http.mjs wires power.mjs): the power action under way, and the one that turns the VM on again while it is off.
+    this.powerAction = () => null; this.powerReturning = () => null;
     // (desktopId, kind, detail): 'connected' | 'ready' | 'disconnected' | 'session'.
     // The VM state machine (vm-state.mjs) and the live channel listen here.
     this.onHostEvent = () => {};
@@ -542,14 +546,21 @@ export class Relay {
   // barrier would refuse the very reboot that ends it. Only
   // a display change within its deadline and a Host update being installed
   // still refuse power.
-  // QEMU preparation additionally retains its lock after timeout/cancellation
-  // until the exact worker exits; a missing reply never proves display idle.
   assertPowerAllowed(desktopId) {
     this.assertAccessAdmission?.();
     if (this.vmConfigBusy?.(desktopId)) throw new HttpError(409, 'vm_audio_busy');
-    const operation = this.displayBusy.get(desktopId);
-    if (operation && (operation.kind === 'qemu-console' || (operation.status === 'pending' && Date.now() < operation.deadline))) throw new HttpError(409, 'display_in_progress');
+    const reason = this.displayChanging(desktopId);
+    if (reason) throw new HttpError(409, 'display_in_progress', 'display_in_progress', { reason });
     this.hostUpdate?.guard(desktopId);
+  }
+  // What is being changed on a desktop's display, within its own deadline: 'monitors' (another number of them), 'session'
+  // (Windows is handed to its console session) or 'console' (the Host gets the display ready for a Console, or puts it back).
+  // The apps say it as the reason of their greyed power buttons. A Console that is open and holds the display is none of
+  // them: it is opened because Windows hangs, is signed out or locked, and restarting the desktop is the next step.
+  displayChanging(desktopId) {
+    const operation = this.displayBusy.get(desktopId);
+    if (operation?.kind === 'qemu-console') return this.qemuConsole.changing(operation) ? 'console' : null;
+    return operation?.status === 'pending' && Date.now() < operation.deadline ? operation.kind === 'console' ? 'session' : 'monitors' : null;
   }
   displaySupported(host) {
     const caps = host?.capabilities;
@@ -562,9 +573,12 @@ export class Relay {
     const host = this.hosts.get(desktopId), connected = this.hostAuthenticated(host);
     operation ??= actor === undefined ? null : this.displayOperations.get(this.displayLatest.get(actor + ':' + desktopId));
     const count = connected && host.capabilities?.virtualDisplayReady && [1,2].includes(host.capabilities.monitors?.length) ? host.capabilities.monitors.length : null;
+    // busy is the reservation, also of a Console that is open. The apps up to 1.1.104 (Android 1.1.69) know only that word: with
+    // it they grey the power buttons, and they build on it that such a desktop is not waited for and that a card is ready again
+    // after the Console. So it stays as it is, and the later ones go by changing.
     return { supported: !!this.displaySupported(host), activeCount: count, checkedAt: connected && host.capabilitiesAt ? new Date(host.capabilitiesAt).toISOString() : null,
       stale: !connected || count === null || this.sessionStop.blocked(desktopId) || this.displayBusy.has(desktopId) || Date.now() - (host?.capabilitiesAt ?? 0) > this.heartbeatMs * 3,
-      busy: this.displayBusy.has(desktopId), operation: this.displayPublic(operation), error: connected ? null : 'host_offline' };
+      busy: this.displayBusy.has(desktopId), changing: this.displayChanging(desktopId), operation: this.displayPublic(operation), error: connected ? null : 'host_offline' };
   }
   displayStatus(user, desktopId, operationId) {
     if (!this.store.assignedDesktop(user.id, desktopId)) throw new HttpError(404, 'desktop_not_found');
@@ -965,7 +979,7 @@ export class Relay {
     this.hostAutoUpdate?.used(desktopId);
     this.sessions.get(id).clientOrigin = clientOrigin;
     prefetchStreamConsoleIdentity(this, this.sessions.get(id));
-    return { ...(udpTracks ? {udpTracksProtocol} : {}), sessionCancellationProtocol: 'session-cancel-v1', ...(resume ? { sessionResumeProtocol, resumeGraceMs: this.resume.clientWindowMs } : {}), ...(audioOpus ? { audioCodecProtocol: audioOpusProtocol } : {}), ...(observability ? { observabilityProtocol, observabilityPath: { clientTls: safeObservabilityTls(clientTls), hostTls: safeObservabilityTls(host.tls) }, observabilityVersions: { broker: this.brokerVersion, host: safeObservabilityVersion(host.identity.version) } } : {}), ...(bitrateAdaptive ? { bitrateProtocol, ...(tracks ? { bitrateTracksProtocol } : {}) } : {}), ...(inputLatency ? { inputLatencyProtocol } : {}), ...(cursor ? { cursorProtocol, ...(cursorTracks ? { cursorTracksProtocol } : {}), ...(cursorEcho ? { cursorEchoProtocol } : {}), ...(cursorCompose ? { cursorComposeProtocol } : {}) } : {}), ...(backgroundVideo ? { backgroundVideoProtocol } : {}), ...(gamepad ? { gamepadProtocol } : {}), ...(textInput ? { textInputProtocol } : {}), ...(displayScaleControl ? { displayScaleProtocol, ...(displayScaleOutputs ? { displayScaleOutputsProtocol } : {}), ...(displayScale !== null ? { displayScale } : {}) } : {}), ...(touchInput ? { touchInputProtocol } : {}), ...(horizontalWheel ? { horizontalWheelProtocol } : {}), ...(relativeMouse ? { relativeMouseProtocol } : {}), ...(caret ? { caretProtocol } : {}), ...(usb ? { usbProtocol, ...(tracks ? { usbTracksProtocol } : {}), usbWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/usb' } : {}), ...(streamSize ? { streamSizeProtocol:streamSizeVersion } : {}), ...(print ? { printProtocol, printWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/print' } : {}), ...(profileTracks?{streamProfileTracksProtocol:profileTracksProtocol}:{}), ...(viewportEncoderLimits ? { viewportEncoderLimitsProtocol } : {}), ...(initialViewport ? { initialViewportProtocol, initialViewport } : {}), sessionId: id, webSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id, mode, transport: tracks ? trackTransport : epochMedia ? 'media-epoch-v1' : 'media-v1', ...(tracks ? {mediaProtocol:trackProtocol,tracks,trackViewportProvisioning:true} : {}), ...(mode === 'stream' ? { clipboardPolicy } : {}), ...(clipboardProtocol ? { clipboardProtocol, clipboardSync } : {}), ...(options ? { options } : {}), ...(epochMedia ? { resizeProtocol: 'epoch-v1', viewportProvisioning: host.capabilities.viewportProvisioning === true } : {}), ...(clipboardEnabled ? { clipboardWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/clipboard' } : {}), ...(driveEnabled ? { driveProtocol, ...(driveFsRequested && driveFsCapability(host.capabilities) ? { driveFs: true } : {}), driveWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/drive' } : {}) };
+    return { ...(udpTracks ? {udpTracksProtocol} : {}), sessionCancellationProtocol: 'session-cancel-v1', ...(resume ? { sessionResumeProtocol, resumeGraceMs: this.resume.clientWindowMs } : {}), ...(audioOpus ? { audioCodecProtocol: audioOpusProtocol } : {}), ...(observability ? { observabilityProtocol, observabilityPath: { clientTls: safeObservabilityTls(clientTls), hostTls: safeObservabilityTls(host.tls) }, observabilityVersions: { broker: this.brokerVersion, host: safeObservabilityVersion(host.identity.version) } } : {}), ...(bitrateAdaptive ? { bitrateProtocol, ...(tracks ? { bitrateTracksProtocol } : {}) } : {}), ...(inputLatency ? { inputLatencyProtocol } : {}), ...(cursor ? { cursorProtocol, ...(cursorTracks ? { cursorTracksProtocol } : {}), ...(cursorEcho ? { cursorEchoProtocol } : {}), ...(cursorCompose ? { cursorComposeProtocol } : {}) } : {}), ...(backgroundVideo ? { backgroundVideoProtocol } : {}), ...(gamepad ? { gamepadProtocol } : {}), ...(textInput ? { textInputProtocol } : {}), ...(displayScaleControl ? { displayScaleProtocol, ...(displayScaleOutputs ? { displayScaleOutputsProtocol } : {}), ...(displayScale !== null ? { displayScale } : {}) } : {}), ...(touchInput ? { touchInputProtocol } : {}), ...(horizontalWheel ? { horizontalWheelProtocol } : {}), ...(relativeMouse ? { relativeMouseProtocol } : {}), ...(caret ? { caretProtocol } : {}), ...(usb ? { usbProtocol, ...(tracks ? { usbTracksProtocol } : {}), usbWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/usb' } : {}), ...(streamSize ? { streamSizeProtocol:streamSizeVersion } : {}), ...(print ? { printProtocol, printWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/print' } : {}), ...(profileTracks?{streamProfileTracksProtocol:profileTracksProtocol}:{}), ...(viewportEncoderLimits ? { viewportEncoderLimitsProtocol } : {}), ...(initialViewport ? { initialViewportProtocol, initialViewport } : {}), sessionId: id, webSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id, mode, transport: tracks ? trackTransport : epochMedia ? 'media-epoch-v1' : 'media-v1', ...(tracks ? {mediaProtocol:trackProtocol,tracks,trackViewportProvisioning:true} : {}), ...(mode === 'stream' ? { clipboardPolicy } : {}), ...(clipboardProtocol ? { clipboardProtocol, clipboardSync } : {}), ...(options ? { options } : {}), ...(epochMedia ? { resizeProtocol: 'epoch-v1', viewportProvisioning: host.capabilities.viewportProvisioning === true } : {}), ...(clipboardEnabled ? { clipboardWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/clipboard' } : {}), ...(driveEnabled ? { driveProtocol, ...(driveFsRequested && driveFsCapability(host.capabilities) ? { driveFs: true } : {}), ...(this.otherAccountLast(user.id, desktopId) ? { otherAccountLast: true } : {}), driveWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/drive' } : {}) };
   }
   driveStartFields(session) {
     return session.driveEnabled ? { driveProtocol, ...(session.driveFs === true ? { driveFs: true } : {}), driveUrl: brokerWebSocketOrigin(session.host.origin ?? this.publicOrigin) + '/api/v1/hosts/sessions/' + session.id + '/drive' } : {};
@@ -1016,6 +1030,15 @@ export class Relay {
   // It deliberately does not call connect, display/console/power preparation,
   // Host RPC, stop, or session allocation. Both admission and this endpoint use
   // the same offer issuer, exact live-set snapshot, and existing CAS consumer.
+  // folders-return-v1 (the app's folder_carry.dart): whether the last to have this desktop, by a stream or its Console, was another
+  // account. A window that comes back after that does not open its shared folders there by itself. What nobody knows is a no.
+  otherAccountLast(userId, desktopId) {
+    try {
+      const stream = lastConnection(this.store, desktopId), console = this.consoleLast.get(desktopId);
+      const last = stream && console ? (stream.at > console.at ? stream : console) : stream ?? console;
+      return !!last && last.userId !== userId;
+    } catch { return false; /* History never blocks a connection. */ }
+  }
   takeoverDetails(user, hash, desktopId, contextual = false) {
     const current = contextual ? this.store.authenticate(hash) : user;
     if (!current || current.id !== user.id || current.must_change_credentials) throw new HttpError(401, 'session_expired');
@@ -1178,7 +1201,8 @@ export class Relay {
     if (current) this.hostEvent(host.identity.desktop_id, 'disconnected', { reason, detail, unexpected: reason !== 'host_revoked' && reason !== 'server_stopping' });
     let ended = 0, displayInterrupted = 0, held = 0;
     // update-live-v1: the service stopped for its installer. No session comes back from that, and the client waits for the update.
-    const updating = current && reason !== 'server_stopping' && reason !== 'host_revoked' && this.hostUpdate?.ending(host.identity.desktop_id) === true;
+    const updating = current && reason !== 'server_stopping' && reason !== 'host_revoked' && this.hostUpdate?.ending(host.identity.desktop_id, detail) === true;
+    if (updating) this.hostUpdate.left(host.identity.desktop_id);
     // host-resume-v1: a session can wait for this Host to come back.
     for (const session of this.sessions.values()) if (session.host === host) { if (updating) { this.stop(session, 'host_update'); ++ended; } else if (this.resume.hostLost(session, reason, detail)) ++held; else { this.stop(session, reason, detail); ++ended; } }
     for (const operation of this.displayBusy.values()) if (operation.host === host) {
@@ -2108,7 +2132,13 @@ export class Relay {
   }
   resize(session, input) {
     if (session.mode !== 'stream' || !validResize(input, session.streamSizeVersion ?? !!session.streamSize, session.maxStreamFps ?? 60)) return this.stop(session, 'invalid_input');
-    const reject = reason => this.send(session.ws, { type: 'stream.resize.failed', requestId: input.requestId, reason, unchanged: true });
+    // The client skips the pictures that come while it waits for the answer, also for a quick no from here. The next ones build
+    // on them, so a whole picture follows, as after a Host's no (stream.resize.failed). A change that runs, and a stream that
+    // waits for a key frame anyway, get one by themselves.
+    const reject = reason => {
+      this.send(session.ws, { type: 'stream.resize.failed', requestId: input.requestId, reason, unchanged: true });
+      if (session.streamReady && !session.resize && !session.awaitingKeyFrame && session.host.capabilities?.keyFrameProtocol === keyFrameProtocol) this.requestKeyFrame(session);
+    };
     const profile = !session.localPc && (session.profileDispatched || session.profilePreparing || session.host.capabilities?.streamProfileProtocol === streamConsoleProfileProtocol);
     if (profile && (!session.profileViewport || !session.profileDispatched || session.profilePreparing || !profileViewportSupported(session.host,Date.now(),this.heartbeatMs))) return reject('dynamic_resolution_unavailable');
     if (session.viewportEncoderLimits && session.host.capabilities?.viewportEncoderLimitsProtocol !== viewportEncoderLimitsProtocol) return reject('dynamic_resolution_unavailable');

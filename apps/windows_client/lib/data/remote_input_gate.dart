@@ -58,6 +58,10 @@ class RemoteInputGate {
 
   final _modifiers = <int, Map<String, dynamic>>{};
   final _queue = <Map<String, dynamic>>[];
+
+  /// The key of the paste being prepared, and the one of a refused paste for
+  /// as long as it is held down.
+  int? _pasteKey, _refusedKey;
   int _generation = 0;
   bool _waiting = false;
   bool _clipboardBlocked = false;
@@ -111,8 +115,31 @@ class RemoteInputGate {
     _finishObservation();
     _generation++;
     _waiting = false;
+    _refusedKey = null;
     _queue.clear();
     _modifiers.clear();
+  }
+
+  /// The paste stays here, and so does what was typed after it. The hand is
+  /// mostly still on the keys: a modifier that is held down is down in the
+  /// desktop again, as after a paste that went. Without it the next V, pressed
+  /// with Ctrl still down, would be typed as a letter. The key of the paste
+  /// itself counts again once it has been let go of.
+  void _refuse() {
+    final held = [
+      if (pasteEnabled())
+        for (final event in _modifiers.values) Map<String, dynamic>.from(event),
+    ];
+    final key = _pasteKey, down = key != null && _alreadyDown(key);
+    reset();
+    send({'type': 'input.reset'});
+    for (final event in held) {
+      _modifiers[event['vk'] as int] = event;
+      // (While input is blocked they follow with the end of the block.)
+      if (!_clipboardBlocked) send(Map<String, dynamic>.from(event));
+    }
+    if (down) _refusedKey = key;
+    onPasteBlocked();
   }
 
   void add(Map<String, dynamic> event) {
@@ -130,6 +157,10 @@ class RemoteInputGate {
         _modifiers.remove(vk);
       }
     }
+    if (key && vk != null && vk == _refusedKey) {
+      if (event['down'] != true) _refusedKey = null;
+      return;
+    }
     if (_clipboardBlocked) {
       if (key && vk == 0x1b && event['down'] == true) {
         reset();
@@ -141,13 +172,8 @@ class RemoteInputGate {
     if (_waiting) {
       if (_mergeMove(event)) return;
       if (key && vk is int && event['down'] == true && _alreadyDown(vk)) return;
-      if (_queue.length >= 128) {
-        reset();
-        send({'type': 'input.reset'});
-        onPasteBlocked();
-      } else {
-        _queue.add(Map.from(event));
-      }
+      _queue.add(Map.from(event));
+      if (_queue.length > 128) _refuse();
       return;
     }
     final ctrl = _modifiers.keys.any(
@@ -162,6 +188,7 @@ class RemoteInputGate {
     final pasteKey = (vk == 0x56 && ctrl) || (vk == 0x2d && shift && !ctrl);
     if (key && pasteKey && event['down'] == true && !other && pasteEnabled()) {
       _waiting = true;
+      _pasteKey = vk as int;
       if (_observing) {
         try {
           _waitBeganUs = nowUs?.call();
@@ -234,12 +261,7 @@ class RemoteInputGate {
     if (generation != _generation || !_waiting) return;
     _finishObservation();
     _waiting = false;
-    if (!accepted || !pasteEnabled()) {
-      reset();
-      send({'type': 'input.reset'});
-      onPasteBlocked();
-      return;
-    }
+    if (!accepted || !pasteEnabled()) return _refuse();
     final pending = List<Map<String, dynamic>>.from(_queue);
     _queue.clear();
     for (final event in pending) {

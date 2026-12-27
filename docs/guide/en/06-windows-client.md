@@ -67,7 +67,7 @@ Read the warning, then click **Use HTTP for this address**.
 
 The username is remembered per server.
 The password is saved in the credentials of the current Windows user. On a shared PC, turn **Remember password** off.
-A saved password is filled in on the sign-in screen even after you sign out.
+A saved password is filled in on the sign-in screen even after you sign out. After an update of the app, it signs you in again.
 
 The first time you sign in with a password an administrator set, **Set a new password** opens. Enter the password you will use from now on twice and click **Change and sign in**.
 
@@ -176,6 +176,7 @@ The numeric keypad follows the **NumLock** of your own keyboard: with its light 
 
 Opening the toolbar or moving to another window also returns input to your PC.
 When you come back to the desktop window from another program, you can type at once without a click. A window whose input you gave back with `Ctrl+Alt+Shift+F12`, or that has mouse lock on, needs a click inside the screen.
+The mouse wheel scrolls what is under the pointer even while the desktop window is not in front, and the keyboard stays with the program you are using. A window with mouse lock on scrolls after a click inside the screen.
 With several desktops open, `Ctrl+Alt+Shift+Tab` goes to the next desktop window. The keyboard goes along, so you can type at once without a click. With only one open, the desktop list comes up, and the same keys take you back from the list to that desktop.
 `Ctrl+Alt+Del` cannot be sent over streaming. Open Task Manager with `Ctrl+Shift+Esc`.
 
@@ -190,7 +191,7 @@ The handle shows the latency. There are five items.
 | --- | --- |
 | **Connection quality** (shows latency) | Shows round-trip latency, screen frames, received video and the video path (UDP/TCP). **Show connection stats** is here too. |
 | **Screen** | Choose **Windowed**, **Full screen** or **All monitors**, and change **Scale** in the same panel. |
-| **Folders and USB** | Has the **Shared folders** and **USB devices** tabs. Only what is allowed appears. |
+| **Folders·USB** | Has the **Shared folder** and **USB devices** tabs. Only what is allowed appears. |
 | **Settings** | Has **Picture quality**, **Mouse lock**, **Guide** and **Keep toolbar open**. |
 | **Disconnect** | Ends the current connection. The desktop's power and work stay as they are. |
 
@@ -300,27 +301,27 @@ The desktop they leave needs the file permission for desktop → PC, the one tha
 
 ### Shared folders
 
-1. In **Folders and USB** on the toolbar, open the **Shared folders** tab.
+1. In **Folders·USB** on the toolbar, open the **Shared folder** tab.
 2. Click **Add folder…** and choose a folder on your PC to share.
 3. In the confirmation window, click **Share**.
 4. Click **Open** to check it in File Explorer on the desktop.
 
 The folder is attached to the desktop as a drive.
 Programs on the desktop can read and change the files in the folder, so choose only the folders you need.
-Sharing ends when you disconnect.
+Sharing ends when you disconnect. If the connection is lost and comes back in the same window, sharing goes on.
 
 ### Printer
 
 1. Open the print window on the desktop.
 2. Choose **Multitap Printer** and print.
 3. Check the preview that appears on your PC.
-4. Choose a printer and the number of copies, then click **Print**. `Enter` prints too, and `Esc` cancels.
+4. Choose a printer and the number of copies, then click **Print**. `Enter` prints too, and `Esc` cancels. Canceling while it prints stops before the next page.
 
 To keep it as a file, click **Save as PDF**.
 
 ### USB devices
 
-1. In **Folders and USB** on the toolbar, open the **USB devices** tab.
+1. In **Folders·USB** on the toolbar, open the **USB devices** tab.
 2. If a driver notice appears, click **Install USB driver…** and confirm the Windows administrator prompt.
 3. Click **Connect** for the device you want.
 4. Use the device on the desktop.
@@ -353,6 +354,8 @@ Click the grip for **Send Ctrl+Alt+Del**, **Text clipboard**, **Full screen** an
 The text clipboard works only in the directions your administrator allows, and it does not send characters such as Korean.
 
 While Console is open, only the VM's basic (Proxmox) display is on. When you close Console, the other displays come back.
+You can restart or shut down from **⏻** on the card with Console still open. After a restart, Console shows the desktop again by itself once it is on.
+Console closes after an hour without keyboard or mouse input. Select **Reconnect** to open it again.
 If you see **There is no picture for the Console**, tell your administrator. [Troubleshooting](09-troubleshooting.md#console-does-not-open-or-is-black) has what to do.
 
 ## Settings

@@ -129,7 +129,7 @@ void main() {
   });
 
   test(
-    'an explicit choice belongs to one session and reconnect starts empty',
+    'an explicit choice belongs to one window: a session opened later starts empty',
     () async {
       final store = _LegacyStore(),
           files = FakeFiles(),

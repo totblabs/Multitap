@@ -46,7 +46,7 @@
 
 | 파일 | 내용 |
 | --- | --- |
-| `policy.json` | 저장된 정책(`server-access.json`과 같은 모양). 공인 IP를 따라가는 동안에는 `publicIp {follow, origin}`이 더 있다 |
+| `policy.json` | 저장된 정책(`server-access.json`과 같은 모양). 공인 IP를 따라가는 동안에는 `publicIp {follow, origin}`이 더 있다. 화면과 소리를 UDP로 보낼지는 `udpMedia`(true나 false)다 |
 | `identity` | 설치 ID. 첫 정책과 함께 만든다 |
 | `journal.json` | 진행 중인 저장과 그 결과 |
 | `policy.before-cli.json` | `access-cli.mjs revert`가 되돌릴 이전 정책 |
@@ -98,7 +98,8 @@ docker compose run --rm --no-deps -T --entrypoint node broker /app/src/access-cl
 | `show` | 쓰는 주소와 컨테이너가 정한 값 |
 | `set <주소>... [--primary <주소>] [--trusted-proxies <IP,IP\|none>] [--follow on\|off] [--force]` | 주소 전체를 바꾼다. 외부 확인 없이 쓰므로 잠긴 서버의 복구 수단이다. 다음 시작 때 읽는다 |
 | `public-ip status \| on [--address <IPv4>] \| off` | 따라가기 스위치. 켜고 끄는 것은 실행 중인 서버가 다음 확인(10분 안)에 읽는다 |
-| `revert` | 마지막 `set`·`public-ip`가 바꾸기 전의 정책으로 |
+| `udp-media status \| on \| off` | 화면과 소리를 UDP로 보낼지. 출력의 `udpMedia`가 비어 있으면 아직 정하지 않은 것이다. 실행 중인 서버는 15초 안에 읽고, 그 뒤에 연결하는 세션부터 쓴다 |
+| `revert` | 마지막 `set`·`public-ip`·`udp-media`가 바꾸기 전의 정책으로 |
 | `reset` | 저장된 정책, 진행 기록, 되돌리기 사본을 지운다. `.env` 줄이 다시 시작값이 된다 |
 
 출력은 `key=value` 줄이고 첫 줄이 `ok=1` 또는 `ok=0`과 `code=<이유>`다. 종료 코드는 0(완료), 2(거절), 64(사용법). 콘솔의 저장이 진행 중이면 `server_access_busy`로 거절하고, `--force`는 서버를 멈춘 상태에서만 쓴다.
@@ -115,7 +116,11 @@ docker compose run --rm --no-deps -T --entrypoint node broker /app/src/access-cl
 
 `GET /api/v1/admin/server-access`의 응답에는 이 방식에서 `selfManaged: true`, `fixed {listenHost, listenPort, httpsMode, certFile, keyFile, idlePorts, publishedPort, publishedHost, serverAddress}`, `publicIp {offered, follow, origin, errorCode?}`, `envAddressesIgnored`, `dockerPorts`, `gateway`(컨테이너의 기본 게이트웨이. 화면의 "프록시가 이 서버에 있어요"가 믿을 프록시에 넣는 주소)가 있다. 모든 설치의 응답에 `udpMedia {running, port, derivedPort, media, relays, hostRoute}`가 있다.
 
+`hosts {connected [{origin, desktopIds}], away}`도 모든 설치의 응답에 있다. `connected`는 연결된 Host가 들어온 주소마다 그 데스크톱이고, `away`는 등록됐지만 지금 연결되지 않은 Host의 수다. 저장이 어떤 주소를 없애면 확인창이 그 주소를 쓰는 데스크톱의 이름과 할 일(주소를 남겨 둔 채 Host 설정의 **서버 변경·다시 등록**에서 새 주소로 옮긴 뒤에 지우기)을 보여 준다. 저장하지 않은 주소로는 서버가 답하지 않으므로 새 주소를 먼저 저장해야 옮길 수 있다. 연결되지 않은 Host는 어느 주소를 쓰는지 알 수 없으므로 수만 말한다. 저장은 그대로 할 수 있다.
+
 UDP 미디어는 이 방식에서 `.env`의 중계 목록 없이 동작한다. 앱과 Host 각각에 자기가 접속한 주소의 호스트와 게시된 UDP 포트(`MULTITAP_UDP_PUBLISHED_PORT`, Compose가 넘김)를 준다. UDP 포트가 루프백에만 게시됐거나, 접속 주소가 IPv6 숫자 주소이거나, 목록이 하나만 설정된 경우에는 쓰지 않는다([Docker 배포](docker-deployment.md#udp-미디어)).
+
+화면과 소리를 UDP로 보낼지는 정책의 `udpMedia`가 정한다. 저장된 정책이 없는 서버는 켜져 있고, 저장할 때마다 그때의 값이 정책에 적힌다. 저장된 정책에 이 값이 없으면 꺼져 있다. 관리자가 끈 것인지 알 수 없으므로 홈의 **지금 할 일**이 묻고(`GET /api/v1/admin/server-info`의 `udpUnanswered`), 어느 쪽으로든 저장하면 그 줄이 사라진다. 저장된 정책이 없는데 커널이 중계 소켓에 준 수신 버퍼가 1 MB보다 작으면 홈이 그것도 알려 준다(`udpSmallBuffer`, 바이트). 상태 응답의 `udpSwitch {saved, relay, env}`에서 `saved`가 null이면 아직 정하지 않은 것이다. `.env`에 `MULTITAP_UDP_MEDIA`가 있으면 그 값(`env`)이 정하고 화면에서는 바꿀 수 없다.
 
 Host가 같은 내부망에서 서버에 닿는 주소(host-route-v1, `src/host-route.mjs`)는 상태 응답의 `hostRoute {fixed, saved, current, channel {fixed, saved, current}}`에 있다. `fixed`는 `.env`의 `MULTITAP_HOST_ROUTE`, `saved`는 콘솔에서 저장한 값, `current`는 그중 쓰는 것이다. `PUT /api/v1/admin/host-route {address}`로 저장하고(빈 문자열은 지운다) 접속 설정 저장과 따로 바로 적용된다. IPv4가 아니거나 0.0.0.0/8, 루프백, 링크 로컬, 멀티캐스트, 브로드캐스트면 400 `invalid_host_route`, `.env`가 정하면 409 `host_route_fixed`다. 저장하면 그때부터 시작하는 세션이 Host의 UDP 중계 목록 맨 앞에 그 주소를 넣고, Host 채널은 다음에 연결할 때 `host.capabilities.ack`로 받는다.
 

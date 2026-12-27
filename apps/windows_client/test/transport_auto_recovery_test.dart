@@ -492,14 +492,17 @@ void main() {
   // network can still be away when the window reconnects. Its takeover check
   // (a read-only question before the wait) is asked again within the
   // recovery's time, like the wait's own list reads; a refusal still stands.
-  for (final kind in ['outwaits', 'refused', 'deadline']) {
+  for (final kind in ['outwaits', 'refused', 'long', 'pressed', 'half an hour']) {
     testWidgets(switch (kind) {
       'outwaits' =>
         'A Windows reconnect asks its takeover check again while the network is still away',
       'refused' =>
         'A refusal in a Windows reconnect takeover check ends the reconnect at once',
-      _ =>
-        'A Windows reconnect takeover check stops asking when the recovery time ends',
+      'long' =>
+        'A Windows window whose network stays away for minutes connects again by itself once it is back',
+      'pressed' =>
+        'A Windows window that waits for the network connects at once at 다시 연결',
+      _ => 'A Windows window waits half an hour for the network, not longer',
     }, (t) async {
       t.view.physicalSize = const Size(800, 600);
       t.view.devicePixelRatio = 1;
@@ -529,6 +532,7 @@ void main() {
 
       final first = create();
       var reconnects = 0, checks = 0;
+      var away = kind != 'outwaits' && kind != 'refused';
       await t.pumpWidget(
         MaterialApp(
           home: RemoteView(
@@ -541,7 +545,7 @@ void main() {
               if (kind == 'refused') {
                 throw const BrokerException('desktop_busy', 409);
               }
-              if (kind == 'deadline' || check <= 3) {
+              if (away || check <= 3) {
                 throw const BrokerException('network_error', 0, 'dns');
               }
             },
@@ -586,11 +590,42 @@ void main() {
             for (var pass = 0; pass < 30; pass++) {
               await t.pump(const Duration(seconds: 1));
             }
+            // Its time is over: the card, and one quiet question every 5 s.
+            const back = '돌아오면 자동으로 다시 연결해요.';
             expect(retry, findsOneWidget);
+            expect(find.textContaining(back), findsOneWidget);
             final asked = checks;
-            await t.pump(const Duration(seconds: 5));
-            expect(checks, asked, reason: 'Nothing is asked after its time.');
+            await t.pump(const Duration(minutes: 2));
+            expect(checks, asked + 24);
             expect(reconnects, 0);
+            expect(retry, findsOneWidget);
+            if (kind == 'half an hour') {
+              await t.pump(const Duration(minutes: 28));
+              final last = checks;
+              await t.pump(const Duration(minutes: 5));
+              expect(checks, last, reason: 'Then nothing more is asked.');
+              expect(retry, findsOneWidget);
+              expect(find.textContaining(back), findsNothing);
+              expect(find.textContaining('네트워크를 확인'), findsOneWidget);
+            } else {
+              away = false;
+              if (kind == 'pressed') {
+                await t.tap(retry);
+                await t.pump();
+              }
+              for (var pass = 0; pass < 60 && reconnects == 0; pass++) {
+                await t.pump(const Duration(milliseconds: 100));
+              }
+              expect(reconnects, 1);
+              await t.pump();
+              expect(retry, findsNothing);
+              await t.pump();
+              await fixtures.last.initialFrame(t);
+              final over = checks;
+              await t.pump(const Duration(seconds: 10));
+              expect(checks, over, reason: 'Connected: no more questions.');
+              expect(reconnects, 1);
+            }
         }
       } finally {
         await t.pumpWidget(const SizedBox());

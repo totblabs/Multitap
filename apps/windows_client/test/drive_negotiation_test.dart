@@ -281,6 +281,19 @@ void main() {
       reason: 'a Host without fs answers drive-v1 only',
     );
     expect(BrokerConnection.fromJson(_connected(), origin).driveFs, isFalse);
+    // Whether another account had the desktop last (folder_carry.dart): only
+    // a plain yes is one, and an older broker says nothing.
+    for (final (said, other) in [(null, false), (true, true), ('true', false)]) {
+      expect(
+        BrokerConnection.fromJson(
+          {...withFs(), 'otherAccountLast': ?said},
+          origin,
+          requestedDrive: true,
+          requestedDriveFs: true,
+        ).otherAccountLast,
+        other,
+      );
+    }
     for (final (data, drive, fsAsked) in [
       (withFs(), true, false), // never asked
       (withFs(), false, true), // no drive requested
@@ -472,7 +485,7 @@ void main() {
                 if (args['path'] == r'C:\Denied') {
                   throw PlatformException(code: 'drive_user_unavailable');
                 }
-                return {'name': 'Data'};
+                return {'mark': args['path'] == r'\\nas\data' ? '' : '1f'};
               case 'stat':
                 if (args['path'] == 'odd') {
                   throw PlatformException(code: 'C:\\leak');
@@ -512,12 +525,20 @@ void main() {
       );
       final files = NativeDriveFileSystem();
       expect((await files.pickFolder())!.path, r'C:\Data');
-      expect(await files.open('d1', r'C:\Data', readOnly: true), 'Data');
+      expect(await files.open('d1', r'C:\Data', readOnly: true), '1f');
       expect(calls.last.arguments, {
         'share': 'd1',
         'path': r'C:\Data',
         'readOnly': true,
       });
+      await files.open('d1', r'C:\Data', readOnly: false, only: '1f');
+      expect(calls.last.arguments, {
+        'share': 'd1',
+        'path': r'C:\Data',
+        'readOnly': false,
+        'only': '1f',
+      });
+      expect(await files.open('d3', r'\\nas\data', readOnly: false), isNull);
       await expectLater(
         files.open('d2', r'C:\Denied', readOnly: false),
         throwsA(
@@ -530,6 +551,9 @@ void main() {
       );
       final root = await files.stat('d1', '');
       expect((root.dir, root.free, root.total), (true, 3, 4));
+      expect(calls.last.arguments, {'share': 'd1', 'path': ''});
+      await files.stat('d1', 'a', write: true);
+      expect(calls.last.arguments, {'share': 'd1', 'path': 'a', 'write': true});
       await expectLater(
         files.stat('d1', 'odd'),
         throwsA(

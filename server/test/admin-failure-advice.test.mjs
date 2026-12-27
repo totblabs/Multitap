@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
 import { el } from '../admin/js/dom.js';
-import { clientEntry, entryFacts, failureAdviceFor, hostEntries, logBoard, logWindow } from '../admin/js/timeline.js';
+import { auditEntry, clientEntry, entryFacts, failureAdviceFor, hostEntries, logBoard, logWindow } from '../admin/js/timeline.js';
 import { failureAdvice, clientCodes, endReasons } from '../admin/js/labels.js';
 
 // DOM text only: a failed connection as a row of the 기록 board (원인 in a few words, 조치 필요 when the operator has
@@ -71,6 +71,20 @@ test('A cause on the user side asks nothing of the operator and offers no fix', 
   const row = rowOf(ctx, login);
   assert.equal(cell(row, 'who').textContent, 'fixture-user');
   assert.equal(cell(row, 'cause').textContent, '아이디나 비밀번호가 맞지 않았어요.');
+});
+
+test('A failed sign-in says why the server refused it; a reason this page does not know is never called a wrong password', t => {
+  const ctx = context(t), entry = subject => auditEntry({ id: 9, created_at: Date.now(), event: 'login_failed', actor: 'fixture-user', subject }, new Map(), new Map());
+  const cause = subject => cell(rowOf(ctx, entry(subject)), 'cause').textContent;
+  assert.equal(cause(''), '아이디나 비밀번호가 맞지 않았어요.');
+  assert.equal(cause('account_disabled'), '비밀번호는 맞지만 사용 중지된 계정이에요.');
+  assert.equal(cause('administrator_required'), '비밀번호는 맞지만 관리자 계정이 아니에요.');
+  assert.equal(cause('too_many_attempts'), '로그인 시도가 너무 많아 잠시 막았어요.');
+  assert.doesNotMatch(cause('something_new'), /비밀번호/);
+  const facts = factsOf(entryFacts(ctx, entry('account_disabled')));
+  assert.equal(facts['원인'], '비밀번호는 맞지만 사용 중지된 계정이에요.');
+  assert.equal(facts['내용'], '입력한 아이디 fixture-user');
+  assert.equal(facts['조치'], undefined, 'an administrator stopped it on purpose');
 });
 
 test('A code without advice is named by its label or 원인 미확인, keeps the raw code in the detail and invents no fix', t => {

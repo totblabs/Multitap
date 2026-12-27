@@ -32,8 +32,10 @@ try {
     case 'user-enable': store.setUserEnabled(values[0], true); break;
     case 'desktop-add': throw new Error('Use Proxmox VM import in the admin console. Manual PC/desktop registration is not supported.');
     case 'desktop-update': store.updateDesktop(values[0], { name: flags.name, os: flags.os, description: flags.description }); break;
-    case 'desktop-disable': store.setDesktopEnabled(values[0], false); break;
-    case 'desktop-enable': store.setDesktopEnabled(values[0], true); break;
+    // The switch of a local PC. Nothing reads it for a VM (availableDesktopSql in local-pc.mjs), so "ok" would not be true there.
+    case 'desktop-disable': case 'desktop-enable':
+      if (store.inventory().desktops.some(desktop => desktop.id === values[0] && desktop.kind === 'vm')) throw new Error('A VM cannot be turned off or on here: it is offered as long as Proxmox lists it. To take it from an account use revoke; to take it from everybody remove its Host in the admin console.');
+      store.setDesktopEnabled(values[0], command === 'desktop-enable'); break;
     case 'assign': store.assign(values[0], values[1]); break;
     case 'revoke': store.revoke(values[0], values[1]); break;
     case 'list': console.log(JSON.stringify(store.inventory(), null, 2)); break;

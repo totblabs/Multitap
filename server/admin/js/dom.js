@@ -53,6 +53,9 @@ export function selectVisibleText(node) {
 export function button(text, action, cls = 'secondary', iconName = null, attrs = {}) {
   return el('button', { type: 'button', class: cls, onclick: action, ...attrs }, iconName ? icon(iconName) : null, text);
 }
+// What was changed in a form: the fields that are not as it was opened. Only these are saved, so that what another
+// administrator changed meanwhile stays.
+export const changedFields = (input, shown) => Object.fromEntries(Object.entries(input).filter(([name, value]) => value !== (shown[name] || '')));
 // A disabled control says why: `reason` (falsy enables it) becomes its tooltip.
 export function disable(node, reason) {
   node.disabled = !!reason;

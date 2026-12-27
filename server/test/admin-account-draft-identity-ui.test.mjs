@@ -77,15 +77,16 @@ const fixture = t => {
 };
 const allOn = exactPermissions({ clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: true, filesToLocal: true },
   devicePolicy: { drives: true, printers: true, usbDevices: true, smartCards: true, serialPorts: true } });
+// Both sides of a change as they are sent: every item of clipboard and devices, never the sound-card flag.
+const shares = value => { const { clipboardPolicy, devicePolicy } = exactPermissions(value); return { clipboardPolicy, devicePolicy }; };
 
-test('a stable copy of the account saves under its immutable ID, one request naming every assigned desktop', async t => {
+test('a stable copy of the account saves under its immutable ID, one request naming only the desktop that changes', async t => {
   const f = fixture(t); f.assigned();
   f.ctx.state.data.assignments.push({ username: 'alice', desktop_id: f.spare.id });
   f.click(f.userPanel({ ...f.a }), '모두 허용'); await turn();
   assert.deepEqual(f.modals, [], 'turning sharing on asks nothing');
   assert.deepEqual(f.requests, [{ path: '/assignments/batch', method: 'PUT', data: { username: 'alice', expectedAccountId: 'account_A',
-    assignments: [{ desktopId: f.desktop.id, clipboardPolicy: allOn.clipboardPolicy, devicePolicy: allOn.devicePolicy }, { desktopId: f.spare.id }] } }]);
-  assert.equal(f.requests[0].data.assignments.some(row => Object.hasOwn(row, 'soundCardAdd')), false);
+    changes: [{ desktopId: f.desktop.id, from: shares(), to: shares(allOn) }] } }], 'and never the sound-card flag');
   assert.match(f.notices.at(-1)[0], /^저장했어요\./); assert.notEqual(f.notices.at(-1)[1], true);
   assert.equal(f.ctx.state.assignmentSaving, false);
 });
@@ -120,7 +121,7 @@ test('데스크톱 배정 carries the owner ID and no sharing value, so the new 
   list.querySelector('input[data-vm-id]').checked = true;
   await f.modals[0].run({});
   assert.deepEqual(f.requests, [{ path: '/assignments/batch', method: 'PUT',
-    data: { username: 'alice', expectedAccountId: 'account_A', desktopIds: [f.spare.id, f.desktop.id] } }]);
+    data: { username: 'alice', expectedAccountId: 'account_A', changes: [{ desktopId: f.desktop.id, from: null, to: {} }] } }]);
   assert.equal(f.ctx.state.assignmentSaving, false);
 });
 // The account changes after its page was rendered: the old controls must not
@@ -149,6 +150,9 @@ for (const [label, change] of Object.entries(changes)) test(`controls rendered f
   if (code === 'account_identity_changed') {
     await refused(() => f.click(panel.querySelector(`[data-desktop="${f.desktop.id}"]`), '빼기'), '빼기');
     await refused(() => f.click(people.querySelector('[data-person="alice"]'), '빼기'), "the desktop's 빼기");
+  } else {
+    // What a disabled account has may be taken away: the question is asked.
+    f.click(panel.querySelector(`[data-desktop="${f.desktop.id}"]`), '빼기'); assert.equal(f.modals.length, 1); assert.deepEqual(f.requests, []);
   }
   assert.equal(f.ctx.state.assignmentSaving, false);
 });
@@ -173,9 +177,8 @@ test('a confirmed turn-off of a stable account is one request under the ID shown
   const f = fixture(t); f.assigned(granted); f.live.sessions = [{ account: 'alice', desktopId: f.desktop.id }];
   f.click(f.userPanel(f.a), '기본'); await turn();
   await f.modals[0].run();
-  const off = exactPermissions(undefined);
   assert.deepEqual(f.requests, [{ path: '/assignments/batch', method: 'PUT', data: { username: 'alice', expectedAccountId: 'account_A',
-    assignments: [{ desktopId: f.desktop.id, clipboardPolicy: off.clipboardPolicy, devicePolicy: off.devicePolicy }] } }]);
+    changes: [{ desktopId: f.desktop.id, from: shares(granted), to: shares() }] } }]);
 });
 test('데스크톱 배정 and 배정 빼기 dialogs refuse an account replaced while they are open', async t => {
   for (const mutate of [f => f.replace(), f => { f.a.id = 'account_B'; }]) {
@@ -189,12 +192,12 @@ test('데스크톱 배정 and 배정 빼기 dialogs refuse an account replaced w
     assert.deepEqual(f.requests, []); assert.equal(f.ctx.state.assignmentSaving, false);
   }
 });
-test('배정 빼기 of a stable account names the remaining desktops under the ID shown', async t => {
-  const f = fixture(t); f.assigned(); f.ctx.state.data.assignments.push({ username: 'alice', desktop_id: f.spare.id });
+test('배정 빼기 of a stable account names the desktop that goes, with what the page showed of it, under the ID shown', async t => {
+  const f = fixture(t); f.assigned(granted); f.ctx.state.data.assignments.push({ username: 'alice', desktop_id: f.spare.id });
   removeAssignment(f.ctx, f.a, f.desktop);
   assert.equal(f.modals[0].options.save, '빼기'); assert.deepEqual(f.requests, [], 'nothing is sent before the answer');
   await f.modals[0].run({});
-  assert.deepEqual(f.requests, [{ path: '/assignments/batch', method: 'PUT', data: { username: 'alice', expectedAccountId: 'account_A', desktopIds: [f.spare.id] } }]);
+  assert.deepEqual(f.requests, [{ path: '/assignments/batch', method: 'PUT', data: { username: 'alice', expectedAccountId: 'account_A', changes: [{ desktopId: f.desktop.id, from: shares(granted), to: null }] } }]);
 });
 test('desktop 쓰는 사람 rows each carry their own captured immutable account ID in one request', async t => {
   const f = fixture(t); f.assigned();
@@ -203,7 +206,7 @@ test('desktop 쓰는 사람 rows each carry their own captured immutable account
   assert.equal(f.requests[0].path, '/desktops/' + f.desktop.id + '/permissions'); assert.equal(f.requests[0].method, 'PUT');
   const rows = f.requests[0].data.permissions;
   assert.deepEqual(rows.map(row => [row.username, row.expectedAccountId]), [['alice', 'account_A'], ['carol', 'account_C']]);
-  for (const row of rows) { assert.deepEqual(row.clipboardPolicy, allOn.clipboardPolicy); assert.deepEqual(row.devicePolicy, allOn.devicePolicy); assert.equal(Object.hasOwn(row, 'soundCardAdd'), false); }
+  for (const row of rows) { assert.deepEqual(row.from, shares()); assert.deepEqual(row.clipboardPolicy, allOn.clipboardPolicy); assert.deepEqual(row.devicePolicy, allOn.devicePolicy); assert.equal(Object.hasOwn(row, 'soundCardAdd'), false); }
 });
 test('desktop bulk change refuses the entire request if one captured owner changed', async t => {
   const f = fixture(t); f.assigned();
@@ -232,7 +235,7 @@ test('desktop assignment dialog retains the identity in its original choices', a
 test('stable desktop assignment carries the selected original account ID and no sharing value', async t => {
   const f = fixture(t); desktops.assignDesktopUser(f.ctx, f.desktop);
   await f.modals[0].run({ username: 'alice' });
-  assert.deepEqual(f.requests, [{ path: '/assignments/batch', method: 'PUT', data: { username: 'alice', expectedAccountId: 'account_A', desktopIds: [f.desktop.id] } }]);
+  assert.deepEqual(f.requests, [{ path: '/assignments/batch', method: 'PUT', data: { username: 'alice', expectedAccountId: 'account_A', changes: [{ desktopId: f.desktop.id, from: null, to: {} }] } }]);
 });
 test('사용자 배정 opens only for a registered desktop or an approved, registered local PC, and rechecks at submit', async t => {
   const f = fixture(t);
@@ -247,7 +250,7 @@ test('사용자 배정 opens only for a registered desktop or an approved, regis
   desktops.assignDesktopUser(f.ctx, pc); desktops.assignDesktopUser(f.ctx, pc);
   assert.equal(f.modals.length, 2); assert.equal(f.modals[0].title, '사용자 배정');
   await f.modals[0].run({ username: 'carol' });
-  assert.deepEqual(f.requests, [{ path: '/assignments/batch', method: 'PUT', data: { username: 'carol', expectedAccountId: 'account_C', desktopIds: [pc.id] } }]);
+  assert.deepEqual(f.requests, [{ path: '/assignments/batch', method: 'PUT', data: { username: 'carol', expectedAccountId: 'account_C', changes: [{ desktopId: pc.id, from: null, to: {} }] } }]);
   // The Host is removed while the second dialog is open.
   f.live.hosts.pop();
   await assert.rejects(f.modals[1].run({ username: 'alice' }), error => error.message === messages.host_not_registered);

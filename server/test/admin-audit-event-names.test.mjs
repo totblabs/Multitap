@@ -37,6 +37,18 @@ test('a wrong administrator password in the backup dialog has its own reason in 
   assert.equal(en['timeline.backupPasswordWrong'], 'The administrator password was wrong');
 });
 
+test('a Console that the server closed after an hour without input, or because Proxmox fell silent, says so in 기록; the other ends stay as they were', async () => {
+  const { auditEntry, causeCell } = await import('../admin/js/timeline.js');
+  const en = (await import('../admin/i18n/en.js')).default, desktops = new Map([['pve-101', { id: 'pve-101', name: '사무실 VM' }]]);
+  const row = code => auditEntry({ id: 40, created_at: Date.now(), event: 'console_ended', actor: 'u1', subject: JSON.stringify({ desktopId: 'pve-101', consoleSessionId: 'c1', code, trigger: 'input_deadline', phase: 'active' }) }, new Map([['u1', { id: 'u1', username: 'owner' }]]), desktops);
+  const idle = row('console_idle');
+  assert.deepEqual([idle.title, idle.actor, idle.desktopId, idle.failure, idle.code], ['Console 연결 종료', 'owner', 'pve-101', false, 'console_idle']);
+  assert.equal(causeCell(idle), '한 시간 동안 입력이 없어 닫음'); assert.equal(en['timeline.consoleIdle'], 'Closed after an hour without input');
+  const silent = row('console_proxmox_silent');
+  assert.deepEqual([silent.failure, silent.code, causeCell(silent)], [false, 'console_proxmox_silent', 'Proxmox가 30초 넘게 응답하지 않아 닫음']);
+  const plain = row('console_transport_closed'); assert.deepEqual([plain.detail, plain.code], [[], undefined]);
+});
+
 test('an unknown event still shows its code rather than nothing', () => {
   assert.equal(eventLabel('some_future_event'), 'some_future_event');
 });

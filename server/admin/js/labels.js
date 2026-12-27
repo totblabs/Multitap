@@ -116,7 +116,7 @@ export const hostUpdateCodeText = { session_active: t('labels.hostUpdateCodeText
   // opening Host settings on that machine finishes the install with one consent.
   display_attention: t('labels.hostUpdateCodeText.display_attention'), restart_required: t('labels.hostUpdateCodeText.restart_required'), result_unreported: t('labels.hostUpdateCodeText.result_unreported'),
   host_no_response: t('labels.hostUpdateCodeText.host_no_response'), host_no_progress: t('labels.hostUpdateCodeText.host_no_progress'), host_not_returned: t('labels.hostUpdateCodeText.host_not_returned'), host_disconnected: t('labels.hostUpdateCodeText.host_disconnected'), wait_expired: t('labels.hostUpdateCodeText.wait_expired'),
-  signature_invalid: t('labels.hostUpdateCodeText.signature_invalid') };
+  signature_invalid: t('labels.hostUpdateCodeText.signature_invalid'), installer_waiting: t('labels.hostUpdateCodeText.installer_waiting'), installer_busy: t('labels.hostUpdateCodeText.installer_busy') };
 // One short stage per Host update, the words of the client's bulk window
 // (bulk_host_updates.dart stage): 다시 연결 is installing while the Host's
 // service restarts to finish. Null without an update.
@@ -239,7 +239,7 @@ export const hostChannelCloseText = { transport_closed: t('labels.hostChannelClo
 export const hostUpdateEventStates = ['accepted', 'downloading', 'verifying', 'installing', 'completed', 'failed', 'deferred', 'rejected'];
 export const hostUpdateEventCodes = ['', 'invalid_request', 'busy', 'not_newer', 'same_version', 'session_active', 'download_failed', 'download_size_mismatch', 'hash_mismatch', 'not_executable',
   'stage_failed', 'launch_failed', 'install_failed', 'install_result_missing', 'certificate_trust_required', 'driver_install_required', 'existing_install_required', 'display_attention', 'restart_required', 'result_unreported',
-  'signature_invalid'];
+  'signature_invalid', 'installer_waiting', 'installer_busy'];
 export const hostUpdateStateText = { accepted: t('labels.hostUpdateStateText.accepted'), downloading: t('labels.hostUpdateStateText.downloading'), verifying: t('labels.hostUpdateStateText.verifying'), installing: t('labels.hostUpdateStateText.installing'), completed: t('labels.hostUpdateStateText.completed'), failed: t('labels.hostUpdateStateText.failed'), deferred: t('labels.hostUpdateStateText.deferred'), rejected: t('labels.hostUpdateStateText.rejected') };
 // hostAction 250 (apps/windows_host/src/usb_core.hpp UsbStage): streaming USB redirection on the desktop. `stage` below;
 // `error` is a reason (hostUsbReasons, 1-based) for stages 10-16 and 20-23, the errno for 24, seconds for 26 and
@@ -373,7 +373,7 @@ export const eventNames = { user_created: t('labels.eventNames.user_created'), u
   session_resumed: t('labels.eventNames.session_resumed'), session_resume_expired: t('labels.eventNames.session_resume_expired'),
   // The remaining audit events: every store.audit(...) name in server/src has a name in this table
   // (one without a name shows its raw code in 활동 기록).
-  client_idle_logout: t('labels.eventNames.client_idle_logout'), client_login_replaced: t('labels.eventNames.client_login_replaced'),
+  client_idle_logout: t('labels.eventNames.client_idle_logout'), client_login_replaced: t('labels.eventNames.client_login_replaced'), client_login_continued: t('labels.eventNames.client_login_continued'),
   console_granted: t('labels.eventNames.console_granted'), console_ready: t('labels.eventNames.console_ready'), console_ended: t('labels.eventNames.console_ended'), console_logout: t('labels.eventNames.console_logout'), console_taken_over: t('labels.eventNames.console_taken_over'),
   desktop_permissions_replaced: t('labels.eventNames.desktop_permissions_replaced'), sound_card_add_permission_changed: t('labels.eventNames.sound_card_add_permission_changed'),
   host_identity_changed: t('labels.eventNames.host_identity_changed'), local_pc_approved: t('labels.eventNames.local_pc_approved'), power_refused: t('labels.eventNames.power_refused'), power_no_graphics: t('labels.eventNames.power_no_graphics'),
@@ -445,6 +445,12 @@ export const failureAdvice = Object.freeze({
   operation_cancelled: advice('user', t('labels.102')),
   authorization_revoked: advice('wait', t('labels.103')),
   login_failed: advice('user', t('labels.104')),
+});
+// The same for a failed sign-in whose record has a reason (server/src/http.mjs); without one the ID or the password was wrong.
+export const loginFailureAdvice = Object.freeze({
+  account_disabled: advice('user', t('labels.loginAccountDisabled')),
+  administrator_required: advice('user', t('labels.loginAdministratorRequired')),
+  too_many_attempts: advice('wait', t('labels.loginTooMany')),
 });
 
 // ---- 공지 보내기 (js/notices.js, server/src/notices.mjs). Kept in its own block: the tables above are edited

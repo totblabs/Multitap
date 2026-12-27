@@ -55,6 +55,7 @@ inline Api resolveApi(HMODULE module) {
 inline constexpr uint64_t unixEpochFileTime = 116444736000000000ULL;
 inline uint64_t toFileTime(int64_t ms) { return uint64_t(std::clamp<int64_t>(ms, 0, 253402300799999LL)) * 10000ULL + unixEpochFileTime; }
 inline int64_t toUnixMs(uint64_t fileTime) { return fileTime < unixEpochFileTime ? 0 : int64_t(std::min<uint64_t>((fileTime - unixEpochFileTime) / 10000ULL, 253402300799999ULL)); }
+inline int ticksOf(uint64_t fileTime) { return fileTime < unixEpochFileTime ? 0 : int((fileTime - unixEpochFileTime) % 10000ULL); }  // the 100 ns steps toUnixMs leaves out
 inline int64_t nowMs() { FILETIME f; GetSystemTimeAsFileTime(&f); return toUnixMs((uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime); }
 inline uint64_t indexNumber(const std::string& path) { uint64_t h = 1469598103934665603ULL; for (const unsigned char c : path) { h ^= c; h *= 1099511628211ULL; } return h ? h : 1; }
 inline constexpr uint64_t allocationUnit = 4096;
@@ -173,13 +174,18 @@ class ShareFs {
   }
 
   // ---- WinFsp callbacks (public for the tests; the trampolines call them) ----
-  struct MutationGate { std::timed_mutex mutex; };
+  struct MutationGate {
+    std::timed_mutex mutex;
+    std::atomic<bool> protect{false};  // READONLY is wanted, and is given to the PC when no handle here can write to the file any more
+  };
   struct File {
     std::string path; bool dir = false, dirty = false, deleteOnClose = false, invalid = false;
+    bool writes = false;  // may change what the file holds, until its cleanup
     std::wstring spelled;  // the name as it is on the PC, for Windows (trueNames_)
     FSP_FSCTL_FILE_INFO info{}; PVOID dirBuffer = nullptr; uint64_t lastEnd = ~0ULL; unsigned streak = 0;
-    int64_t fetchedSize = -1, fetchedModified = -1;  // identity the read cache is keyed with
+    int64_t fetchedSize = -1, fetchedModified = -1;  // identity the read cache is keyed with (the time in 100 ns: stamp)
     Clock::time_point metadataAt = Clock::now(); uint64_t mutation = 0;
+    bool known = true;  // false: a change failed on its way, and only the PC can say what the file holds now (doubt)
     // Shared by case-insensitive aliases of this path in this share. Lifetime
     // follows open descriptors, so the coordination table cannot grow per name.
     std::shared_ptr<MutationGate> mutationGate = std::make_shared<MutationGate>();
@@ -206,38 +212,50 @@ class ShareFs {
     if (attributes) *attributes = attributesOf(found.entry);
     return copySecurity(descriptor, descriptorSize);
   }
-  NTSTATUS open(PWSTR name, UINT32 createOptions, UINT32, PVOID* context, FSP_FSCTL_FILE_INFO* info) {
+  NTSTATUS open(PWSTR name, UINT32 createOptions, UINT32 granted, PVOID* context, FSP_FSCTL_FILE_INFO* info) {
     std::shared_lock namespaceLock(namespaceMutex_);
     if (revoked_) return STATUS_NETWORK_NAME_DELETED;
     const auto path = toDrivePath(name); if (!path) return STATUS_OBJECT_NAME_INVALID;
-    const Result found = stat(*path);
+    Result found = stat(*path);
     if (!found.ok()) return statusFor(found.error);
     if ((createOptions & FILE_DIRECTORY_FILE) && !found.entry.dir) return STATUS_NOT_A_DIRECTORY;
     if ((createOptions & FILE_NON_DIRECTORY_FILE) && found.entry.dir) return STATUS_FILE_IS_A_DIRECTORY;
-    auto file = std::make_unique<File>(); file->path = *path; file->dir = found.entry.dir;
-    fill(found.entry, *path, file->info); file->fetchedSize = int64_t(found.entry.size); file->fetchedModified = found.entry.modified;
+    const bool writes = !found.entry.dir && (granted & (FILE_WRITE_DATA | FILE_APPEND_DATA));
+    // Whether another program has the file open is told here on a local disk, where a program looks for it (Office then offers to
+    // open it read-only), and not at its first save. Only the PC knows, and only at this moment.
+    if (writes && !readOnly_) {
+      Result now = writable(*path);
+      if (now.ok()) found = std::move(now); else if (now.error != "drive_unsupported") return statusFor(now.error);  // an older app cannot say
+    }
+    auto file = std::make_unique<File>(); file->path = *path; file->dir = found.entry.dir; file->writes = writes;
+    fill(found.entry, *path, file->info); file->fetchedSize = int64_t(found.entry.size); file->fetchedModified = stamp(found.entry);
     file->spelled = spell(*path, found.entry.name, found.entry.dir);
-    *info = file->info; *context = remember(std::move(file));
+    remember(std::move(file), context, info);
     return STATUS_SUCCESS;
   }
-  NTSTATUS create(PWSTR name, UINT32 createOptions, UINT32, UINT32, PSECURITY_DESCRIPTOR, UINT64, PVOID* context, FSP_FSCTL_FILE_INFO* info) {
+  NTSTATUS create(PWSTR name, UINT32 createOptions, UINT32 granted, UINT32 attributes, PSECURITY_DESCRIPTOR, UINT64, PVOID* context, FSP_FSCTL_FILE_INFO* info) {
     std::shared_lock namespaceLock(namespaceMutex_);
     if (revoked_) return STATUS_NETWORK_NAME_DELETED;
     if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
     const auto path = toDrivePath(name); if (!path || path->empty()) return STATUS_OBJECT_NAME_INVALID;
-    const bool dir = (createOptions & FILE_DIRECTORY_FILE) != 0;
-    Call c; c.op = Op::create; c.share = options_.shareId; c.path = *path; c.dir = dir; c.truncate = false;
-    const Result made = call(std::move(c));
+    const bool dir = (createOptions & FILE_DIRECTORY_FILE) != 0, writes = !dir && (granted & (FILE_WRITE_DATA | FILE_APPEND_DATA));
+    // The marks the program makes it with. ARCHIVE every new file has, so only the others are said. READONLY waits where this very
+    // handle is going to write: on a local disk it may, and the PC opens the file anew for each write.
+    const int64_t wanted = attributes & (dir ? folderGiven : fileMarks & ~FILE_ATTRIBUTE_ARCHIVE), now = wanted & ~(writes ? FILE_ATTRIBUTE_READONLY : 0);
+    Call c; c.op = Op::create; c.share = options_.shareId; c.path = *path; c.dir = dir; c.truncate = false; if (now) c.attributes = now | (dir ? 0 : FILE_ATTRIBUTE_ARCHIVE);
+    Result made = call(c);
+    const bool plain = made.error == "drive_unsupported"; if (plain) { c.attributes = -1; made = call(std::move(c)); }  // an older app
     clearStats();
     if (!made.ok()) return made.error == "drive_not_found" ? STATUS_OBJECT_PATH_NOT_FOUND : statusFor(made.error);
-    auto file = std::make_unique<File>(); file->path = *path; file->dir = dir;
+    auto file = std::make_unique<File>(); file->path = *path; file->dir = dir; file->writes = writes; file->mutationGate->protect = wanted != now && !plain;
     Entry entry; entry.name = path->substr(path->rfind('/') == std::string::npos ? 0 : path->rfind('/') + 1); entry.dir = dir; entry.modified = entry.created = nowMs();
-    fill(entry, *path, file->info); file->fetchedSize = 0; file->fetchedModified = entry.modified;
+    if (now && !plain) entry.attributes = now | (dir ? 0 : FILE_ATTRIBUTE_ARCHIVE);
+    fill(entry, *path, file->info); file->fetchedSize = 0; file->fetchedModified = stamp(entry);
     file->spelled = spell(*path, entry.name, dir);
-    *info = file->info; *context = remember(std::move(file));
+    remember(std::move(file), context, info);
     return STATUS_SUCCESS;
   }
-  NTSTATUS overwrite(File* file, UINT32, BOOLEAN, UINT64, FSP_FSCTL_FILE_INFO* info) {
+  NTSTATUS overwrite(File* file, UINT32 attributes, BOOLEAN replace, UINT64, FSP_FSCTL_FILE_INFO* info) {
     std::shared_lock namespaceLock(namespaceMutex_);
     if (revoked_) return STATUS_NETWORK_NAME_DELETED;
     if (file->invalid) return STATUS_FILE_DELETED;
@@ -245,13 +263,18 @@ class ShareFs {
     if (file->dir) return STATUS_FILE_IS_A_DIRECTORY;
     std::unique_lock mutationLock(file->mutationGate->mutex, std::defer_lock);
     if (!mutationLock.try_lock_for(options_.callTimeout)) return STATUS_IO_TIMEOUT;
-    const NTSTATUS status = setSizeLocked(file, 0);
+    NTSTATUS status = setSizeLocked(file, 0);
+    // The marks it is written anew with come to those it has, or (superseded) take their place. ARCHIVE the PC sets itself.
+    UINT32 own; { std::lock_guard lock(file->mutex); own = file->info.FileAttributes & UINT32(fileMarks); }
+    const UINT32 wanted = (attributes & UINT32(fileMarks)) | (replace ? 0 : own) | FILE_ATTRIBUTE_ARCHIVE;
+    if (NT_SUCCESS(status) && wanted != (own | FILE_ATTRIBUTE_ARCHIVE)) status = give(file, wanted, 0, 0);
     if (!NT_SUCCESS(status)) return status;
     std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS;
   }
   VOID cleanup(File* file, PWSTR, ULONG flags) {
     std::shared_lock namespaceLock(namespaceMutex_);
     if (!file || revoked_ || file->invalid) return;
+    { std::lock_guard lock(file->mutex); file->writes = false; }
     if (flags & FspCleanupDelete) {
       if (readOnly_) return;
       Call c; c.op = Op::remove; c.share = options_.shareId; c.path = file->path;
@@ -259,6 +282,11 @@ class ShareFs {
       // costs a deletion of many files no time. What has to do with the name waits for it (settled).
       if (file->agreed) removeBehind(std::move(c)); else (void)call(std::move(c));
       clearCaches(); forgetNames(file->path);
+    } else if (file->mutationGate->protect && !readOnly_ && !writing(file) && file->mutationGate->protect.exchange(false)) {
+      // Made read-only while it was still written, and nobody here can write to it any more.
+      Call c; c.op = Op::touch; c.share = options_.shareId; c.path = file->path;
+      { std::lock_guard lock(file->mutex); c.attributes = (file->info.FileAttributes & fileMarks) | FILE_ATTRIBUTE_READONLY; }
+      (void)call(std::move(c)); clearStats();
     }
     // Every write was answered by the PC before the program heard of it, so a
     // closed file is whole there. As on a local disk, only a program that asks
@@ -326,40 +354,42 @@ class ShareFs {
     if (!mutationLock.try_lock_for(options_.callTimeout)) return STATUS_IO_TIMEOUT;
     if (revoked_) return STATUS_NETWORK_NAME_DELETED;
     if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
-    if (toEnd || constrained) { const NTSTATUS status = refreshFile(file, true); if (!NT_SUCCESS(status)) return status; }
+    bool known; { std::lock_guard lock(file->mutex); known = file->known; }
+    if (toEnd || constrained || !known) { const NTSTATUS status = refreshFile(file, true); if (!NT_SUCCESS(status)) return status; }
     uint64_t size; { std::lock_guard lock(file->mutex); size = file->info.FileSize; }
     if (toEnd) offset = size;
     if (constrained) { if (offset >= size) { std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS; } length = ULONG(std::min<uint64_t>(length, size - offset)); }
     if (offset > wire::maxFileSize || uint64_t(length) > wire::maxFileSize - offset) return STATUS_INVALID_PARAMETER;
     if (!length) { std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS; }
     // Chunks go out together (the relay carries 8), answers are checked in order.
-    std::vector<std::pair<uint64_t, std::future<Result>>> sent; uint64_t written = 0; NTSTATUS failure = STATUS_SUCCESS;
+    std::vector<std::future<Result>> sent; NTSTATUS failure = STATUS_SUCCESS; bool reached = false;
     const auto settle = [&](size_t until) {
       for (size_t i = 0; i < until && i < sent.size(); ++i) {
-        if (!sent[i].second.valid()) continue;
-        const Result r = wait(sent[i].second);
-        if (!r.ok()) { if (NT_SUCCESS(failure)) failure = statusFor(r.error, true); } else if (NT_SUCCESS(failure)) written = std::max(written, sent[i].first);
+        const Result r = wait(sent[i]);
+        if (r.ok()) reached = true; else if (NT_SUCCESS(failure)) failure = statusFor(r.error, true);
       }
     };
     for (uint64_t at = 0; at < length && NT_SUCCESS(failure);) {
       const size_t n = size_t(std::min<uint64_t>(chunkBytes, length - at));
       Call c; c.op = Op::write; c.share = options_.shareId; c.path = file->path; c.offset = offset + at; c.truncate = false;
       c.data.assign(static_cast<const uint8_t*>(buffer) + at, static_cast<const uint8_t*>(buffer) + at + n);
-      at += n; sent.emplace_back(at, submit(std::move(c)));
+      at += n; sent.push_back(submit(std::move(c)));
       if (sent.size() >= maxInFlight) { settle(1); sent.erase(sent.begin()); }
     }
     settle(sent.size());
     invalidatePath(file->path);
-    if (!NT_SUCCESS(failure) && !written) return failure;
-    *transferred = ULONG(written);
+    // A smaller count would tell the program that all went well: most look at the result only, and few come back with the rest. As
+    // on a local disk, a write that failed anywhere has failed, though its other parts may be on the PC.
+    if (!NT_SUCCESS(failure)) { doubt(file, reached); return failure; }
+    *transferred = length;
     {
       std::lock_guard lock(file->mutex);
-      if (offset + written > file->info.FileSize) { file->info.FileSize = offset + written; file->info.AllocationSize = allocationFor(file->info.FileSize); }
+      if (offset + length > file->info.FileSize) { file->info.FileSize = offset + length; file->info.AllocationSize = allocationFor(file->info.FileSize); }
       file->info.LastWriteTime = file->info.ChangeTime = toFileTime(nowMs()); file->dirty = true; file->fetchedSize = -1; file->metadataAt = Clock::now(); ++file->mutation;
       *info = file->info;
     }
     propagateInfo(file);
-    return STATUS_SUCCESS;  // a partial write reports the bytes that reached the PC
+    return STATUS_SUCCESS;
   }
   NTSTATUS flush(File* file, FSP_FSCTL_FILE_INFO* info) {
     std::shared_lock namespaceLock(namespaceMutex_);
@@ -383,7 +413,7 @@ class ShareFs {
       // dirty state belongs to a newer mutation and still needs a flush.
       std::lock_guard lock(file->mutex); if (file->mutation == mutation) file->dirty = false;
     }
-    std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS;
+    return told(file, info);
   }
   NTSTATUS getFileInfo(File* file, FSP_FSCTL_FILE_INFO* info) {
     std::shared_lock namespaceLock(namespaceMutex_);
@@ -392,19 +422,13 @@ class ShareFs {
     const NTSTATUS status = refreshFile(file); if (!NT_SUCCESS(status)) return status;
     std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS;
   }
-  NTSTATUS setBasicInfo(File* file, UINT32, UINT64, UINT64, UINT64 lastWrite, UINT64, FSP_FSCTL_FILE_INFO* info) {
+  // The time of the last access nobody keeps on the PC, nor the one of the last change.
+  NTSTATUS setBasicInfo(File* file, UINT32 attributes, UINT64 created, UINT64, UINT64 written, UINT64, FSP_FSCTL_FILE_INFO* info) {
     std::shared_lock namespaceLock(namespaceMutex_);
     if (revoked_) return STATUS_NETWORK_NAME_DELETED;
     if (file->invalid) return STATUS_FILE_DELETED;
-    // Attributes, creation and access times cannot be applied to the PC file (case matrix D44/D45); the last write time can.
-    if (lastWrite && lastWrite != ~0ULL && !file->dir) {
-      if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
-      Call c; c.op = Op::touch; c.share = options_.shareId; c.path = file->path; c.modified = toUnixMs(lastWrite);
-      const Result r = call(std::move(c)); if (!r.ok()) return statusFor(r.error, true);
-      clearStats();
-      std::lock_guard lock(file->mutex); file->info.LastWriteTime = file->info.ChangeTime = lastWrite;
-    }
-    std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS;
+    const NTSTATUS status = give(file, attributes, created, written); if (!NT_SUCCESS(status)) return status;
+    return told(file, info);
   }
   NTSTATUS setFileSize(File* file, UINT64 newSize, BOOLEAN allocationOnly, FSP_FSCTL_FILE_INFO* info) {
     std::shared_lock namespaceLock(namespaceMutex_);
@@ -417,9 +441,11 @@ class ShareFs {
     if (!mutationLock.try_lock_for(options_.callTimeout)) return STATUS_IO_TIMEOUT;
     if (revoked_) return STATUS_NETWORK_NAME_DELETED;
     if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
-    uint64_t current; { std::lock_guard lock(file->mutex); current = file->info.FileSize; }
     // An allocation size is only a promise; it shortens the file when smaller (WinFsp contract), never extends it.
-    if (allocationOnly) { if (newSize >= current) { std::lock_guard lock(file->mutex); file->info.AllocationSize = std::max(allocationFor(newSize), file->info.AllocationSize); *info = file->info; return STATUS_SUCCESS; } }
+    if (allocationOnly) {
+      FSP_FSCTL_FILE_INFO now; const NTSTATUS status = told(file, &now); if (!NT_SUCCESS(status)) return status;
+      if (newSize >= now.FileSize) { std::lock_guard lock(file->mutex); file->info.AllocationSize = std::max(allocationFor(newSize), file->info.AllocationSize); *info = file->info; return STATUS_SUCCESS; }
+    }
     const NTSTATUS status = setSizeLocked(file, newSize);
     if (!NT_SUCCESS(status)) return status;
     std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS;
@@ -512,10 +538,53 @@ class ShareFs {
   std::shared_mutex namespaceMutex_;
   std::mutex filesMutex_; std::set<File*> files_;
 
-  File* remember(std::unique_ptr<File> file) {
+  void remember(std::unique_ptr<File> file, PVOID* context, FSP_FSCTL_FILE_INFO* info) {
     std::lock_guard lock(filesMutex_);
     for (auto* open : files_) if (!open->invalid && samePath(open->path, file->path)) { file->mutationGate = open->mutationGate; break; }
-    auto* out = file.release(); files_.insert(out); return out;
+    protecting(file.get()); *info = file->info; *context = file.get(); files_.insert(file.release());
+  }
+  // Whether a handle to this file can still write to it.
+  bool writing(const File* file) {
+    std::lock_guard filesLock(filesMutex_);
+    return std::any_of(files_.begin(), files_.end(), [&](File* open) { if (open->invalid || open->mutationGate != file->mutationGate) return false; std::lock_guard lock(open->mutex); return open->writes; });
+  }
+  // A mark that waits is shown already, as it would be on a local disk.
+  static void protecting(File* file) { if (file->mutationGate->protect) file->info.FileAttributes = (file->info.FileAttributes & ~UINT32(FILE_ATTRIBUTE_NORMAL)) | FILE_ATTRIBUTE_READONLY; }
+  // What a program sets beside the contents goes to the PC in one request. What it leaves alone, and a mark that is so already, is
+  // not sent. Of a folder only HIDDEN is given; its times stay the PC's.
+  NTSTATUS give(File* file, UINT32 attributes, UINT64 created, UINT64 written) {
+    // The drive's top is the folder that is shared, and keeps what it has: robocopy gives a target the marks of its source.
+    if (file->path.empty()) return STATUS_SUCCESS;
+    const auto meant = [&](UINT64 time) { return !file->dir && time && time < ~0ULL - 1; };  // 0, -1 and -2 name no time
+    Call c; c.op = Op::touch; c.share = options_.shareId; c.path = file->path; bool later = false;
+    if (meant(written)) { c.modified = toUnixMs(written); c.modifiedTicks = ticksOf(written); }
+    if (meant(created)) { c.created = toUnixMs(created); c.createdTicks = ticksOf(created); }
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+      const UINT32 given = UINT32(file->dir ? folderGiven : fileMarks); UINT32 wanted = attributes & given, has; bool sure;
+      { std::lock_guard lock(file->mutex); has = file->info.FileAttributes & given; sure = file->known && Clock::now() - file->metadataAt < std::chrono::milliseconds(options_.fileInfoTimeoutMs); }
+      if (sure && wanted == has) attributes = INVALID_FILE_ATTRIBUTES;
+      // The PC opens the file anew for each write, so a mark that forbids writing waits for the handles here that may still do it.
+      else if ((wanted & FILE_ATTRIBUTE_READONLY) && writing(file)) { later = true; wanted &= ~UINT32(FILE_ATTRIBUTE_READONLY); if (!sure || wanted != has) c.attributes = wanted; }
+      else c.attributes = wanted;
+    }
+    const bool now = c.modified >= 0 || c.created >= 0 || c.attributes >= 0;
+    if (!now && !later) return STATUS_SUCCESS;
+    if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
+    Result r; bool older = false;
+    if (now) {
+      r = call(c); older = r.error == "drive_unsupported";
+      // An older app keeps the last write time, to the millisecond, and nothing else.
+      if (older && c.modified < 0) return STATUS_SUCCESS;
+      if (older) { c.created = c.attributes = -1; c.modifiedTicks = 0; r = call(std::move(c)); }
+      if (!r.ok()) return statusFor(r.error, true);
+      clearStats();
+    }
+    if (attributes != INVALID_FILE_ATTRIBUTES && !older) file->mutationGate->protect = later;
+    { std::lock_guard lock(file->mutex);
+      if (!r.entry.name.empty()) describe(r.entry, file->info);
+      else if (meant(written)) file->info.LastWriteTime = file->info.ChangeTime = written;
+      protecting(file); }
+    propagateInfo(file); return STATUS_SUCCESS;
   }
   static bool samePath(const std::string& a, const std::string& b) {
     const auto first = wide(a), second = wide(b);
@@ -586,27 +655,42 @@ class ShareFs {
   NTSTATUS refreshFile(File* file, bool uncached = false) {
     // An append must not reserve its EOF from the lookup cache: an older read
     // may have populated that cache while the previous write was in flight.
+    const uint64_t generation = cacheGeneration();
     const Result found = uncached ? call(statCall(file->path)) : stat(file->path);
     if (!found.ok()) return found.error == "drive_not_found" ? STATUS_FILE_DELETED : statusFor(found.error, true);
     bool changed;
     { std::lock_guard lock(file->mutex);
-      changed = file->fetchedSize != int64_t(found.entry.size) || file->fetchedModified != found.entry.modified;
-      const auto index = file->info.IndexNumber; fill(found.entry, file->path, file->info); file->info.IndexNumber = index;
-      file->fetchedSize = int64_t(found.entry.size); file->fetchedModified = found.entry.modified; file->metadataAt = Clock::now();
+      changed = file->fetchedSize != int64_t(found.entry.size) || file->fetchedModified != stamp(found.entry);
+      const auto index = file->info.IndexNumber; fill(found.entry, file->path, file->info); file->info.IndexNumber = index; protecting(file);
+      file->fetchedSize = int64_t(found.entry.size); file->fetchedModified = stamp(found.entry);
+      // An answer from before a failed change does not say how that ended.
+      file->known = file->known || generation == cacheGeneration(); file->metadataAt = file->known ? Clock::now() : Clock::time_point{};
     }
     if (changed) invalidatePath(file->path);
     propagateInfo(file);
     return STATUS_SUCCESS;
   }
+  // A change that failed may be on the PC in part (`reached`: some of it is), or its answer came too late. What was known of the file
+  // counts no more: whoever looks next, by this handle or another, asks the PC.
+  void doubt(File* file, bool reached) {
+    { std::lock_guard lock(file->mutex); file->known = false; file->dirty = file->dirty || reached; file->fetchedSize = -1; file->metadataAt = Clock::time_point{}; ++file->mutation; }
+    propagateInfo(file);
+  }
+  // What a program is told of its file by a call that asked the PC for something else.
+  NTSTATUS told(File* file, FSP_FSCTL_FILE_INFO* info) {
+    bool known; { std::lock_guard lock(file->mutex); known = file->known; }
+    if (!known) { const NTSTATUS status = refreshFile(file, true); if (!NT_SUCCESS(status)) return status; }
+    std::lock_guard lock(file->mutex); *info = file->info; return STATUS_SUCCESS;
+  }
   void propagateInfo(File* file) {
-    FSP_FSCTL_FILE_INFO info; int64_t fetchedSize, fetchedModified; Clock::time_point at;
-    { std::lock_guard lock(file->mutex); info = file->info; fetchedSize = file->fetchedSize; fetchedModified = file->fetchedModified; at = file->metadataAt; }
+    FSP_FSCTL_FILE_INFO info; int64_t fetchedSize, fetchedModified; Clock::time_point at; bool known;
+    { std::lock_guard lock(file->mutex); info = file->info; fetchedSize = file->fetchedSize; fetchedModified = file->fetchedModified; at = file->metadataAt; known = file->known; }
     std::lock_guard filesLock(filesMutex_);
     for (auto* other : files_) {
       if (other == file || other->invalid) continue;
       if (!samePath(file->path, other->path)) continue;
       std::lock_guard lock(other->mutex); const auto index = other->info.IndexNumber; other->info = info; other->info.IndexNumber = index;
-      other->fetchedSize = fetchedSize; other->fetchedModified = fetchedModified; other->metadataAt = at;
+      other->fetchedSize = fetchedSize; other->fetchedModified = fetchedModified; other->metadataAt = at; other->known = known;
     }
   }
 
@@ -707,22 +791,29 @@ class ShareFs {
     if (readOnly_) return STATUS_MEDIA_WRITE_PROTECTED;
     Call c; c.op = Op::setsize; c.share = options_.shareId; c.path = file->path; c.size = size;
     const Result r = call(std::move(c)); invalidatePath(file->path);
-    if (!r.ok()) return statusFor(r.error, true);
+    if (!r.ok()) { doubt(file, false); return statusFor(r.error, true); }
     {
       std::lock_guard lock(file->mutex);
-      file->info.FileSize = size; file->info.AllocationSize = allocationFor(size); file->info.LastWriteTime = file->info.ChangeTime = toFileTime(nowMs()); file->dirty = true; file->fetchedSize = -1; file->metadataAt = Clock::now(); ++file->mutation;
+      file->info.FileSize = size; file->info.AllocationSize = allocationFor(size); file->info.LastWriteTime = file->info.ChangeTime = toFileTime(nowMs()); file->dirty = true; file->known = true; file->fetchedSize = -1; file->metadataAt = Clock::now(); ++file->mutation;
     }
     propagateInfo(file);
     return STATUS_SUCCESS;
   }
+  // Where the PC says no marks (an older app, or nothing out of the ordinary) a file has ARCHIVE and a folder none.
   UINT32 attributesOf(const Entry& e) const {
-    if (e.dir) return FILE_ATTRIBUTE_DIRECTORY;
-    return FILE_ATTRIBUTE_ARCHIVE | (e.readOnly || readOnly_ ? FILE_ATTRIBUTE_READONLY : 0);
+    if (e.dir) return FILE_ATTRIBUTE_DIRECTORY | (e.attributes < 0 ? 0 : UINT32(e.attributes & folderMarks));
+    const UINT32 marks = (e.attributes < 0 ? FILE_ATTRIBUTE_ARCHIVE : UINT32(e.attributes & fileShown)) | (e.readOnly || readOnly_ ? FILE_ATTRIBUTE_READONLY : 0);
+    return marks ? marks : FILE_ATTRIBUTE_NORMAL;
+  }
+  static int64_t stamp(const Entry& e) { return e.modified * 10000 + e.modifiedTicks; }
+  // Marks and times: what `touch` changes.
+  void describe(const Entry& e, FSP_FSCTL_FILE_INFO& info) const {
+    info.FileAttributes = attributesOf(e); info.CreationTime = toFileTime(e.created) + UINT64(e.createdTicks);
+    info.LastWriteTime = info.ChangeTime = info.LastAccessTime = toFileTime(e.modified) + UINT64(e.modifiedTicks);
   }
   void fill(const Entry& e, const std::string& path, FSP_FSCTL_FILE_INFO& info) const {
-    info = FSP_FSCTL_FILE_INFO{};
-    info.FileAttributes = attributesOf(e); info.FileSize = e.dir ? 0 : e.size; info.AllocationSize = e.dir ? 0 : allocationFor(e.size);
-    info.CreationTime = toFileTime(e.created); info.LastWriteTime = info.ChangeTime = info.LastAccessTime = toFileTime(e.modified);
+    info = FSP_FSCTL_FILE_INFO{}; describe(e, info);
+    info.FileSize = e.dir ? 0 : e.size; info.AllocationSize = e.dir ? 0 : allocationFor(e.size);
     info.IndexNumber = indexNumber(path);
   }
   bool addEntry(File* directory, const std::wstring& name, const Entry& e, PNTSTATUS status) {
@@ -748,10 +839,21 @@ class ShareFs {
     const auto ttl = std::chrono::milliseconds(options_.fileInfoTimeoutMs); uint64_t generation;
     { std::lock_guard lock(statMutex_); const auto found = stats_.find(path); if (found != stats_.end() && Clock::now() - found->second.at < ttl) return found->second.result; generation = generation_; }
     ++statCalls;
-    Result fresh = call(statCall(path));
-    // Failures other than "not there" are never cached: the next try asks again.
-    if (fresh.ok() || fresh.error == "drive_not_found") { std::lock_guard lock(statMutex_); if (generation == generation_) { if (stats_.size() > maxStats) stats_.clear(); stats_[path] = {fresh, Clock::now()}; } }
+    Result fresh = call(statCall(path)); rememberLook(path, fresh, generation);
     return fresh;
+  }
+  // The same, but only when the PC would let the file be written now; else what a write would answer. Asked anew each time.
+  Result writable(const std::string& path) {
+    const uint64_t generation = cacheGeneration(); Call ask = statCall(path); ask.write = true;
+    Result fresh = call(std::move(ask)); rememberLook(path, fresh, generation);
+    return fresh;
+  }
+  // Failures other than "not there" are never cached: the next try asks again.
+  void rememberLook(const std::string& path, const Result& fresh, uint64_t generation) {
+    if (!fresh.ok() && fresh.error != "drive_not_found") return;
+    std::lock_guard lock(statMutex_); if (generation != generation_) return;
+    if (stats_.size() > maxStats) stats_.clear();
+    stats_[path] = {fresh, Clock::now()};
   }
   bool listed(const std::string& path, std::vector<Entry>& out) {
     std::lock_guard lock(statMutex_); const auto found = listings_.find(path);

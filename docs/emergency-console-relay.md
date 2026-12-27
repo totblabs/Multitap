@@ -15,18 +15,37 @@ A grant is created only when all of these hold:
 - the desktop is a Proxmox VM (not a local PC) with a numeric VMID of at least 100 and a stored SMBIOS UUID that is not all zeros or all `F`;
 - the integration token currently holds `VM.Console` on `/vms/<vmid>` (read from Proxmox's own effective-permission API; the value only describes propagation, so `0` counts as granted). Missing privilege gives 403 `console_permission_denied`; the broker never edits permissions. The admin console's **긴급 콘솔 권한** button shows the Shell command that adds it;
 - Proxmox reports the VM running (`console_vm_unavailable` otherwise), and its current configuration still has the stored SMBIOS UUID (`console_identity_changed` otherwise);
-- the VM has no streaming session, no other console, no pending power action and no display operation (`console_busy`).
+- nothing else is going on with the VM. Otherwise the answer is 409 `console_busy`, and `details.reason` says what:
 
-The identity and permission checks run again before dialling Proxmox, after dialling but before any upstream byte reaches the user, and every 5 seconds while the console is open. The account, assignment and identity are also checked on every client message and every delayed upstream delivery. Logout, account disablement, a removed assignment, a changed VM identity or Proxmox configuration end the exact grant. These checks are fresh reads, not an atomic guarantee against a VM being replaced in Proxmox.
+| `reason` | What is in the way |
+| --- | --- |
+| `power` | a power action, with `action` (`start`, `shutdown`, `reboot` or `stop`); also while the VM is off in the middle of a restart |
+| `stream` | a streaming session, of this account or another one |
+| `console` | another console: `mine: true` for one of the same account, otherwise `mine: false` and the other `account`'s name |
+| `cleanup` | the end of the last connection: its connections still close, or the Host still puts the display back |
+| `display` | a display change (the monitor count, or Windows handed to its console session) |
+| `host_update` | a Host update being installed |
+| `vm_config` | a change of the VM's settings in Proxmox (the sound card) |
 
-While a console is open the VM refuses new streaming and display operations: 409 `console_busy` with `details.reason` `console_connection`. The desktop list says it beforehand (`consoleInUse: true`, and `canConnect` and `connectionModes.stream` false, whether or not that console reserved the display), so the apps show "Console에서 사용 중이에요" with **Console 끊고 연결** on the card and on a connection window's card. That button calls `POST /api/v1/desktops/:id/console/release`, which ends every console on the VM for an account assigned to it (`{released: n}`, audited as `console_taken_over`); the stream is offered again once the ended console's sockets have closed. Nothing here starts or stops a stream, changes power or touches drivers; an explicitly authorised power action can still end the VM, which ends the console.
+The identity and permission checks run again before dialling Proxmox, after dialling but before any upstream byte reaches the user, and every 5 seconds while the console is open. The first two must be answered. The repeated one ends the console for an answer that something is wrong (another SMBIOS UUID, no `VM.Console`, the VM stopped, a refused certificate); a question that Proxmox leaves unanswered is asked again, and only a minute without a good answer ends the console (`console_unavailable`). The account, assignment and identity are also checked on every client message and every delayed upstream delivery. Logout, account disablement, a removed assignment, a changed VM identity or Proxmox configuration end the exact grant. These checks are fresh reads, not an atomic guarantee against a VM being replaced in Proxmox.
+
+While a console is open the VM refuses new streaming and display operations: 409 `console_busy` with `details.reason` `console_connection`. The desktop list says it beforehand (`consoleInUse: true`, and `canConnect` and `connectionModes.stream` false, whether or not that console reserved the display), so the apps show "Console에서 사용 중이에요" with **Console 끊고 연결** on the card and on a connection window's card. That button calls `POST /api/v1/desktops/:id/console/release`, which ends every console on the VM for an account assigned to it (`{released: n}`, audited as `console_taken_over`); the stream is offered again once the ended console's sockets have closed. The console page ends another console in the same way (`takeover: 'console'`, [browser-console-v1.md](browser-console-v1.md)). The ended console is told `console_taken_over`. Nothing here starts or stops a stream, changes power or touches drivers.
+
+### Power while a console is open
+
+A console is opened because Windows hangs, is signed out or locked, and restarting is the next step. So an open console is no reason to refuse Shut down, Restart or Stop, from the apps or the admin page. They are refused only while the Host gets the display ready for a console or puts it back: 409 `display_in_progress` with `details.reason` `console`, for 25 seconds at most each. The desktop list says the same in `display.changing` (`console`, `monitors` for a change of the monitor count, `session` while Windows is handed to its console session, otherwise null). `display.busy` says only that the display is reserved, also by an open console.
+
+An open console goes on during the power action and shows Windows going down. Proxmox restarts a VM by turning it off and on, and QEMU ends with a VM that is off, so the connection to its screen ends in the middle of every restart. The broker then asks Proxmox once whether the VM is off (3 seconds at most; the last picture stays until then) and ends the console with `console_vm_restarting` when a power action turns the VM on again, with `console_vm_unavailable` when it stays off and with `console_transport_closed` otherwise. After `console_vm_restarting` the page asks again every three seconds and shows the desktop as soon as Proxmox runs it. Proxmox calls a VM running while its QEMU still starts (a graphics card, much memory) and does not show its screen yet; that does not end the wait, and the page then tries every ten seconds (each such try is a `console_ended` in the phase `opening`).
 
 ### Limits
 
 - One console per VM, at most 2 per account and 8 per broker (429 `console_limit_reached`).
 - At most 6 new attempts per account per minute (tracked for up to 256 accounts).
 - An unclaimed grant expires after 30 seconds; native authentication must arrive within 5 seconds; the RFB handshake has 10 seconds.
-- An open console lasts at most one hour. The broker pings the client every 10 seconds and ends the console after 30 seconds without a pong.
+- An open console that is used lasts as long as the login it was opened from; `session_expired` is the end code when that login is over, `authorization_revoked` when the assignment is.
+- It ends after an hour without input (`console_idle`). A forgotten console would keep its desktop from everybody else, a Host update waiting and one of the 8 places taken, for as long as its login lives. Every accepted key and every move of the pointer starts the hour anew; pongs, picture requests and the picture do not. It is counted on the login's clock, which never goes back.
+- The broker pings the client every 10 seconds and ends the console after 30 seconds without a pong.
+- It pings Proxmox on the console's WebSocket as often. A connection that has answered a ping before and then gives no sign (neither a pong nor a byte of the screen) for three pings in a row, 31 to 41 seconds, ends the console (`console_proxmox_silent`); the last picture would otherwise stay and take keys. One that has never answered a ping is left alone. Pings are counted, not time, so neither one late answer nor a jump of the clock ends a console.
 
 ## Native client contract
 
@@ -44,6 +63,8 @@ The browser profile differs only where noVNC needs it: the broker spends the tic
 ## Upstream
 
 The adapter calls the configured Proxmox HTTPS endpoint with the stored CA and full certificate verification, without redirects. It reads the effective permissions and current VM configuration, opens `vncproxy` (`websocket=1`) and connects to `vncwebsocket` with the API token. It answers the VNC challenge with the returned password, or the ticket when no password is returned (DES through Node's `des-ede3` with the key repeated; an unavailable cipher fails as `console_crypto_unavailable` without changing OpenSSL policy). Only upstream RFB 3.8 with None or VNC authentication is supported.
+
+The pings are answered by `pveproxy` itself, on the node the broker talks to (since `libpve-http-server-perl` 3.0-5 of March 2020; older ones close the connection on a ping). They say that this node and the way to it live, not that the VM does. Proxmox reaches the screen of a VM on another node from there over SSH: when only that other node dies, the identity question ends the console after a minute.
 
 No credential, ticket, upstream address or raw upstream error reaches a client, a URL, a diagnostic or an audit row. Audit rows (`console_granted`, `console_ready`, `console_ended`) carry only the desktop, the grant ID and fixed end codes.
 
@@ -68,4 +89,4 @@ The QEMU display may be switched off while Multitap's virtual displays are in us
 
 ## Tests
 
-`server/test/console-relay.test.mjs` (grant lifecycle, limits, revocation, cancellation, idle activity), `console-rfb.test.mjs` (RFB parsing, VNC authentication, encodings, bounds, clipboard filtering), `console-proxmox.test.mjs` (permission, identity and upstream adapter), `console-read-budget.test.mjs` and `console-novnc-protocol.test.mjs`.
+`server/test/console-relay.test.mjs` (grant lifecycle, limits, the hour without input, a silent Proxmox, revocation, cancellation, idle activity), `console-power.test.mjs` (power actions beside an open console, a restart from its beginning to the picture after it, what is free again after the hour), `console-rfb.test.mjs` (RFB parsing, VNC authentication, encodings, bounds, clipboard filtering), `console-proxmox.test.mjs` (permission, identity and upstream adapter), `console-read-budget.test.mjs` and `console-novnc-protocol.test.mjs`.

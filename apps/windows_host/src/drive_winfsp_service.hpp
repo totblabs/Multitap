@@ -218,7 +218,7 @@ class FsBridge {
         const auto current = registered_.find(parsed.share);
         if (stopped_ || !alive_) result.error = "drive_unavailable";
         else if (current == registered_.end() || current->second.mount != mountGeneration) result.error = "drive_share_unknown";
-        else if (parsed.op != Op::stat && parsed.op != Op::list && parsed.op != Op::read && parsed.op != Op::flush &&
+        else if ((parsed.op != Op::stat || parsed.write) && parsed.op != Op::list && parsed.op != Op::read && parsed.op != Op::flush &&
                  (!writeGrant || current->second.writeGrant != writeGrant)) result.error = "drive_read_only";
       }
       if (result.ok()) {

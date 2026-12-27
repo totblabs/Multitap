@@ -99,23 +99,24 @@ test('raw count and UTF-8 byte caps are independent; malformed UTF-8 and duplica
   }
 });
 
-test('bundle merge accepts the 33rd release without changing old objects, and a full list gives up its oldest', () => {
-  const old = Array.from({ length: 32 }, (_, i) => ({ ...windows(i), retained: `original ${i}` }));
-  const merged = mergeDownloadCatalog(old, [windows(32)]);
-  assert.equal(merged.entries.length, 33);
+test('bundle merge keeps the newest ten versions of each product, format and ABI as they are, and every release being added', () => {
+  const versions = (count, make, from = 0) => Array.from({ length: count }, (_, i) => make(from + i)), names = list => list.map(entry => entry.filename);
+  const old = versions(9, i => ({ ...windows(i), retained: `original ${i}` })), merged = mergeDownloadCatalog(old, [windows(9)]);
+  assert.equal(merged.entries.length, 10); assert.deepEqual(merged.dropped, []); assert.equal(merged.changed, true);
   for (let i = 0; i < old.length; i++) assert.equal(merged.entries[i], old[i]);
-  assert.equal(bundleEntries(merged.bytes).length, 33);
-  const full = mergeDownloadCatalog(Array.from({ length: maxCatalogEntries }, (_, i) => windows(i)), [windows(maxCatalogEntries)]);
-  assert.equal(full.entries.length, maxCatalogEntries); assert.equal(full.dropped.length, 1); assert.equal(full.entries.at(-1).version, windows(maxCatalogEntries).version);
-  // A release older than the list is still the one being added, never the one that leaves.
-  const older = mergeDownloadCatalog(Array.from({ length: maxCatalogEntries }, (_, i) => windows(i + 1)), [windows(0)]);
-  assert.equal(older.entries.at(-1).version, windows(0).version); assert.equal(older.dropped[0].version, windows(1).version);
-  // Notes can fill the bytes before the entries fill the count.
-  const noted = i => ({ ...windows(i), changelog: '\n'.repeat(6600) });
-  const fits = Math.floor(maxReleaseManifestBytes / Buffer.byteLength(JSON.stringify([noted(800)], null, 2))), added = Array.from({ length: 7 }, (_, i) => noted(fits + i));
-  const bytesFull = mergeDownloadCatalog(Array.from({ length: fits }, (_, i) => noted(i)), added);
-  assert.ok(fits + 7 < maxCatalogEntries); assert.ok(bytesFull.bytes.length <= maxReleaseManifestBytes); assert.ok(bytesFull.dropped.length >= 5 && bytesFull.dropped.length <= 9, String(bytesFull.dropped.length));
-  assert.deepEqual(bytesFull.entries.slice(-7).map(entry => entry.version), added.map(entry => entry.version));
+  assert.equal(bundleEntries(merged.bytes).length, 10);
+  // The oldest leave as numbers go (0.4.9 is older than 0.4.10), and no product takes the place of another.
+  const zip = i => windows(i, 'client', 'zip'), host = i => windows(i, 'host'), many = [...versions(12, windows), ...versions(11, host), ...versions(10, zip), ...versions(12, i => android(i), 1), ...versions(3, i => android(i, 'x86_64'), 1)];
+  const full = mergeDownloadCatalog(many, [windows(12)]), dropped = [windows(0), windows(1), windows(2), host(0), android(1), android(2)];
+  assert.deepEqual(names(full.dropped), names(dropped));
+  assert.deepEqual(names(full.entries), names([...many.filter(entry => !dropped.some(value => value.filename === entry.filename)), windows(12)]));
+  // A release older than the ten is still the one being added, never the one that leaves.
+  const older = mergeDownloadCatalog(versions(12, windows, 1), [windows(0)]);
+  assert.equal(older.entries.at(-1).version, windows(0).version); assert.deepEqual(names(older.dropped), names([windows(1), windows(2)]));
+  // A list that is longer than that is written anew once, also when there is nothing to add.
+  const shrunk = mergeDownloadCatalog(versions(maxCatalogEntries, windows), []);
+  assert.equal(shrunk.changed, true); assert.equal(shrunk.entries.length, 10); assert.equal(shrunk.dropped.length, maxCatalogEntries - 10);
+  assert.equal(mergeDownloadCatalog(shrunk.entries, []).changed, false);
   assert.throws(() => mergeDownloadCatalog(old, [{ ...old[0], sha256: 'b'.repeat(64) }]), /Immutable/);
   assert.throws(() => mergeDownloadCatalog(Array.from({ length: 900 }, (_, i) => ({ ...windows(i), changelog: '\n'.repeat(7000) })), []), /exceeds limit/);
 });

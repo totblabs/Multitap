@@ -28,7 +28,8 @@ function fixture({ coarse = true, userAgent = 'Fixture browser', vm = undefined,
   const fetch = async (path) => {
     if (ime.state !== undefined && path === `/console/api/desktops/pve-170/sessions/${leaseId}/ime`) {
       ime.reads++; ime.paths.push(path);
-      return { status: 200, ok: true, json: async () => (ime.state === null ? {} : { imeKorean: ime.state }) };
+      const answer = ime.state === null ? {} : { imeKorean: ime.state }; ime.answered?.();
+      return { status: 200, ok: true, json: async () => answer };
     }
     return { status: 401, ok: false, json: async () => ({ error: { code: 'unauthorized' } }) };
   };
@@ -175,6 +176,32 @@ test('the Host cannot tell: Latin letters, digits and symbols go without 한/영
     assert.equal(f.note(), '한글은 데스크톱에 로그인돼 있어야 보낼 수 있어요. 로그인돼 있으면 Host를 업데이트하세요.');
     assert.equal(f.$('touch-keys').value, '  ');
   }
+});
+
+// A Windows tablet or touch laptop has a keyboard of its own beside the page's 키보드 button.
+test('a key of the PC\'s own keyboard ends what the Host said of the mode: the next character asks again', async () => {
+  const f = fixture({ vm: true }); f.connect(); f.click('touch-keyboard'); await f.settled();
+  f.type('  한'); await f.settled(); assert.deepEqual(f.codes(), ['g', 'k', 's']);
+  // 한/영 on that keyboard, in the picture: noVNC sends it to the VM (here by hand), which is in English now.
+  const canvas = f.document.createElement('canvas'); f.$('remote').append(canvas);
+  const press = new f.dom.Event('keydown', { bubbles: true, cancelable: true }); press.code = 'AltRight'; press.key = 'Alt';
+  canvas.dispatchEvent(press); f.ime.state = false;
+  f.sent.length = 0; f.type('  한글'); await f.settled();
+  assert.deepEqual(f.codes(), ['한영', 'r', 'm', 'f'], 'the VM is switched back first: no 한글 as Latin letters');
+  assert.equal(f.ime.state, true);
+});
+
+test('an answer that was on its way when such a key was pressed is not used', async () => {
+  const f = fixture({ vm: true }); f.connect();
+  const canvas = f.document.createElement('canvas'); f.$('remote').append(canvas);
+  // The Host is asked, the key is pressed before its answer is here.
+  f.ime.answered = () => {
+    f.ime.answered = null;
+    const press = new f.dom.Event('keydown', { bubbles: true, cancelable: true }); press.code = 'AltRight'; press.key = 'Alt';
+    canvas.dispatchEvent(press); f.ime.state = false;
+  };
+  f.type('  글'); await f.settled();
+  assert.deepEqual(f.codes(), ['한영', 'r', 'm', 'f']); assert.equal(f.ime.state, true);
 });
 
 test('there is no 한/영 전환 in the menu and no floating 한/영 button', () => {

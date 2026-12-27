@@ -24,6 +24,9 @@
   X(ErrorDetail, L"\n\n오류 번호: {0}\n기록 파일: {1}", L"\n\nError number: {0}\nLog file: {1}") \
   /* The status window: what the installer is doing while Windows Installer's own progress window is not on screen. */ \
   X(StatusUnpacking, L"설치 파일을 준비하고 있어요", L"Getting the setup files ready") \
+  /* Another program's installation runs (Windows Installer takes one at a time). The second row is the line below the bar then. */ \
+  X(StatusTurn, L"다른 프로그램의 설치가 끝나기를 기다리고 있어요", L"Waiting for another installation to finish") \
+  X(StatusTurnClose, L"끝나면 이어서 설치해요. 그만두려면 이 창을 닫아 주세요.", L"Setup continues when it is done. To stop, close this window.") \
   X(StatusClosing, L"실행 중인 Multitap Host를 닫고 있어요", L"Closing Multitap Host programs that are running") \
   X(StatusStarting, L"Windows Installer를 시작하고 있어요", L"Starting Windows Installer") \
   X(StatusInstalling, L"Multitap Host를 설치하고 있어요", L"Installing Multitap Host") \

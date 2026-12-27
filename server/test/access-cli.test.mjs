@@ -31,10 +31,10 @@ test('show prints the addresses in use and what the container fixes; set replace
   const f = await install(t);
   const shown = await f.run('show');
   assert.equal(shown.code, 0);
-  assert.deepEqual(shown.values, { ok: '1', source: 'env', revision: f.load().accessRevision, primary: lan, https: '', http: lan, trustedProxies: '127.0.0.1,::1', follow: '0', followed: '', followOffered: '1',
+  assert.deepEqual(shown.values, { ok: '1', source: 'env', revision: f.load().selfAccess.revision, primary: lan, https: '', http: lan, trustedProxies: '127.0.0.1,::1', follow: '0', followed: '', followOffered: '1',
     tlsMode: 'proxy', publishedHost: '0.0.0.0', publishedPort: '18480', serverAddress: '192.0.2.10', pending: '', envAddressesIgnored: '0',
-    // Media over UDP: the saved switch, what .env fixes instead, and what a start uses (udp-derived-relays.test.mjs).
-    udpMedia: '0', udpMediaEnv: '', udpMediaInUse: 'off' });
+    // Media over UDP: the switch (on where nobody was ever asked), what .env fixes instead, and what a start uses: this one runs no relay (udp-derived-relays.test.mjs).
+    udpMedia: '1', udpMediaEnv: '', udpMediaInUse: 'off' });
   assert.deepEqual(await f.files(), [], 'reading writes nothing');
 
   // The HTTPS address is the primary one unless another is named, as the .env lines have it.
@@ -71,7 +71,7 @@ test('show prints the addresses in use and what the container fixes; set replace
 test('set on an install that only has its .env lines saves them as the policy, and a refused address changes nothing', async t => {
   const f = await install(t);
   const same = await f.run('set', lan);
-  assert.equal(same.values.changed, '0'); assert.equal(same.values.source, 'saved'); assert.equal(same.values.revision, f.load().accessRevision);
+  assert.equal(same.values.changed, '0'); assert.equal(same.values.source, 'saved'); assert.equal(same.values.revision, f.load().selfAccess.revision);
   const before = await readFile(join(f.directory, 'access', 'policy.json'), 'utf8');
   for (const [argv, code] of [
     [['set', 'ftp://192.0.2.10'], 'server_access_origin_invalid'], [['set', lan, lan], 'server_access_origin_invalid'],

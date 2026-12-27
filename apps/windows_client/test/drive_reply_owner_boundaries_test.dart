@@ -227,9 +227,9 @@ void main() {
         _write(fixture, id, 0);
       }
       await _pump(tester);
-      // All eight are admitted; with two folders shared one folder runs
-      // drivePerFolderRunning of them at a time and the rest wait their turn.
-      expect(files.admittedWrites - before, drivePerFolderRunning);
+      // All eight are admitted; with two folders shared one file takes all
+      // but one of its folder's drivePerFolderRunning turns and the rest wait.
+      expect(files.admittedWrites - before, drivePerFolderRunning - 1);
       expect(fixture.drive.active, 8);
       _write(fixture, 599, 0);
       await _pump(tester);

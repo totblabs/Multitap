@@ -5,29 +5,41 @@ import { newToken, tokenHash } from './security.mjs';
 import { ConsoleRfb, ConsoleWriteQueue, ConsoleProtocolError } from './console-rfb.mjs';
 import { ConsoleReadBudget, consoleReadLimits } from './console-read-budget.mjs';
 import { relocatableErrors } from './vm-relocate.mjs';
+import { forwardClock } from './session-access.mjs';
 
 export const consoleRelayProtocol = 'rfb-none-v1';
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 const machineUuid = value => uuid(value) && !/^(?:0{32}|f{32})$/i.test(value.replaceAll('-', ''));
 const stamp = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
-const auditEndCodes = new Set(['authorization_revoked', 'server_stopping', 'console_taken_over', 'console_auth_failed', 'console_backpressure', 'console_busy', 'console_cancelled', 'console_certificate_error', 'console_clipboard_denied', 'console_crypto_unavailable', 'console_identity_changed', 'console_identity_unavailable', 'console_invalid_upstream', 'console_limit_reached', 'console_limits_exceeded', 'console_permission_denied', 'console_protocol_error', 'console_rfb_unsupported', 'console_timeout', 'console_transport_closed', 'console_unavailable', 'console_vm_unavailable', 'console_no_display']);
+// Proxmox said nothing about the VM: it could not be reached, did not answer in time, or the answer was no answer.
+const unanswered = new Set(['proxmox_unreachable', 'proxmox_request_failed', 'proxmox_invalid_response']);
+const auditEndCodes = new Set(['authorization_revoked', 'session_expired', 'server_stopping', 'console_taken_over', 'console_auth_failed', 'console_backpressure', 'console_busy', 'console_cancelled', 'console_certificate_error', 'console_clipboard_denied', 'console_crypto_unavailable', 'console_identity_changed', 'console_identity_unavailable', 'console_idle', 'console_invalid_upstream', 'console_limit_reached', 'console_limits_exceeded', 'console_permission_denied', 'console_protocol_error', 'console_proxmox_silent', 'console_rfb_unsupported', 'console_timeout', 'console_transport_closed', 'console_unavailable', 'console_vm_unavailable', 'console_vm_restarting', 'console_no_display']);
 for (const reason of ['inactive', 'state_missing', 'state_invalid', 'identity_changed', 'foreign_changed', 'unavailable', 'cancelled', 'busy', 'timeout']) auditEndCodes.add('console_display_' + reason);
 const auditLimitScopes = new Set(['input_rate', 'identity_buffer', 'rfb_parser', 'output_queue']);
 const auditEndPhases = new Set(['preparing', 'issued', 'auth', 'opening', 'rfb', 'active']);
-const auditEndTriggers = new Set(['grant_deadline', 'auth_deadline', 'handshake_deadline', 'session_deadline', 'pong_deadline', 'identity_check', 'client_close', 'client_error', 'upstream_close', 'upstream_error']);
+const auditEndTriggers = new Set(['grant_deadline', 'auth_deadline', 'handshake_deadline', 'pong_deadline', 'input_deadline', 'identity_check', 'client_close', 'client_error', 'upstream_close', 'upstream_error', 'upstream_silent']);
+// Why a Console cannot be opened now, in fixed words: the page says it, and waits for what ends by itself.
+const busy = (reason, more) => new HttpError(409, 'console_busy', 'console_busy', { reason, ...more });
+// The same of what assertDisplayIdle (relay.mjs) refuses.
+const busyReasons = { session_cleanup_pending: 'cleanup', display_in_progress: 'display', host_update_in_progress: 'host_update', vm_audio_busy: 'vm_config' };
+export { code as endCode };
 function code(error) {
   if (error instanceof ConsoleProtocolError) return error.code;
   if (error?.code === 'proxmox_permission_denied') return 'console_permission_denied';
   if (error?.code === 'proxmox_certificate_error') return 'console_certificate_error';
   if (error instanceof HttpError && /^console_[a-z_]+$/.test(error.code)) return error.code;
-  if (error?.code === 'desktop_not_found' || error?.code === 'session_expired') return 'authorization_revoked';
+  if (error?.code === 'desktop_not_found') return 'authorization_revoked';
+  if (error?.code === 'session_expired') return 'session_expired';
   return 'console_unavailable';
 }
 
 export class ConsoleRelay {
-  constructor(relay, { now = Date.now, grantMs = 30000, authMs = 5000, handshakeMs = 10000, identityMs = 5000, readSetTimer = setTimeout, readClearTimer = clearTimeout } = {}) {
-    this.r = relay; this.now = now; this.grantMs = grantMs; this.authMs = authMs; this.handshakeMs = handshakeMs; this.identityMs = identityMs;
+  constructor(relay, { now = Date.now, grantMs = 30000, authMs = 5000, handshakeMs = 10000, identityMs = 5000, unansweredMs = 60000, whyMs = 3000, idleMs = 3600000, readSetTimer = setTimeout, readClearTimer = clearTimeout } = {}) {
+    this.r = relay; this.now = now; this.grantMs = grantMs; this.authMs = authMs; this.handshakeMs = handshakeMs; this.identityMs = identityMs; this.unansweredMs = unansweredMs; this.whyMs = whyMs;
+    // The time without input is counted on a clock that never goes back, the one of the sign-in (http.mjs sets it):
+    // somebody who types is not cut because the server's clock was put right.
+    this.idleMs = idleMs; this.inputClock = forwardClock(now);
     this.readSetTimer = readSetTimer; this.readClearTimer = readClearTimer;
     this.grants = new Map(); this.attempts = new Map(); this.closed = false;
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false, maxFragments: 256, closeTimeout: 1000 });
@@ -61,8 +73,10 @@ export class ConsoleRelay {
   }
   authorize(value, readOnly = false) {
     const user = this.r.consoleAuthenticate ? this.r.consoleAuthenticate(value.tokenHash, value.desktopId, value.origin, readOnly) : this.r.store.authenticate(value.tokenHash);
-    const desktop = user && user.id === value.userId && !user.must_change_credentials && this.r.store.assignedDesktop(user.id, value.desktopId);
+    const desktop = this.r.store.assignedDesktop(value.userId, value.desktopId);
     if (!desktop || desktop.kind !== 'vm') throw new HttpError(404, 'desktop_not_found');
+    // The desktop is still the account's: the sign-in the Console was opened from is over (signed out, idle, used elsewhere).
+    if (!user || user.id !== value.userId || user.must_change_credentials) throw new HttpError(401, 'session_expired');
     if (desktop.pve_node !== value.node || desktop.pve_vmid !== value.vmid || desktop.pve_machine_uuid?.toLowerCase() !== value.machineUuid) throw new HttpError(409, 'console_identity_changed');
     if (value.profile === 'novnc') {
       const current = this.r.store.clipboardPolicy(value.userId, value.desktopId);
@@ -71,13 +85,31 @@ export class ConsoleRelay {
     return desktop;
   }
   idle(value) {
-    if (this.r.powerBusy?.(value.desktopId) || [...this.r.sessions.values()].some(session => session.desktopId === value.desktopId) || this.blocked(value.desktopId, value.id)) throw new HttpError(409, 'console_busy');
+    // A power action refuses a Console that is being opened. One that is open goes on: whoever restarts the desktop
+    // from it, or beside it, watches Windows go down and come up.
+    if (value.state !== 'active' && this.r.powerBusy?.(value.desktopId)) throw busy('power', { action: this.r.powerAction?.(value.desktopId) ?? undefined });
+    if ([...this.r.sessions.values()].some(session => session.desktopId === value.desktopId)) throw busy('stream');
+    const others = [...this.grants.values()].filter(other => other.desktopId === value.desktopId && other.id !== value.id);
+    if (others.length) throw this.inUse(value, others.find(other => !other.closed));
     // QEMU-display preparation does not replace capture cleanup. Keep the
     // existing strict stop/capability barrier; only this grant's exact QEMU
     // reservation may pass its own display mutation lock.
     const reservation = this.r.qemuConsole?.owns(value) ? value.qemuOperation : undefined;
     try { this.r.assertDisplayIdle(value.desktopId, 'stream', value.id, reservation); }
-    catch { throw new HttpError(409, 'console_busy'); }
+    catch (error) {
+      // The Host puts the display back after the last Console: that is the end of a connection, not a change.
+      const reason = busyReasons[error?.code], operation = this.r.displayBusy.get(value.desktopId);
+      throw busy(reason === 'display' && operation?.kind === 'qemu-console' && operation.status === 'releasing' ? 'cleanup' : reason);
+    }
+  }
+  // Whose Console has the desktop, for whoever may use the desktop and is about to open one: the name of another account
+  // (as the list names it for a stream) or only that it is one's own, in another window or on another device. One that has
+  // ended keeps its place until its connections are closed.
+  inUse(value, open) {
+    if (!open) return busy('cleanup');
+    if (open.userId === value.userId) return busy('console', { mine: true });
+    const account = this.r.store.db.prepare('SELECT username FROM users WHERE id=?').get(open.userId)?.username;
+    return busy('console', typeof account === 'string' ? { mine: false, account } : { mine: false });
   }
   current(value) {
     if (this.closed || value.closed || this.grants.get(value.id) !== value) throw new HttpError(409, 'console_cancelled');
@@ -103,6 +135,41 @@ export class ConsoleRelay {
     this.current(value);
     if (fresh.machineUuid !== value.machineUuid || fresh.vmid !== value.vmid || (value.snapshot && (fresh.node !== value.snapshot.node || fresh.model !== value.snapshot.model))) throw new HttpError(409, 'console_identity_changed');
     value.snapshot = fresh; value.checkedAt = this.now();
+  }
+  // Every identityMs Proxmox is asked whether the VM of an open Console is still the one, and whether it may be shown.
+  // An answer that something is wrong ends the Console at once. A question that stays without an answer says nothing
+  // about the VM whose picture still flows (Proxmox takes ten seconds while many VMs start): it is asked again, and
+  // only unansweredMs without a good answer end the Console. What opens one (create, open) must be answered.
+  async recheck(value) {
+    try { await this.snapshot(value); }
+    catch (error) {
+      value.unansweredAt = this.now();
+      if (unanswered.has(error?.code) && value.unansweredAt - value.checkedAt < this.unansweredMs) return;
+      this.retire(value, this.endReason(value, error), undefined, { trigger: 'identity_check' });
+    }
+  }
+  // Proxmox says that the VM is off: what its Host held is gone with it, and one that a restart turned off comes back by itself.
+  endReason(value, error) {
+    const reason = code(error);
+    if (reason !== 'console_vm_unavailable') return reason;
+    this.r.qemuConsole?.vmOff(value.desktopId);
+    return this.r.powerReturning?.(value.desktopId) ? 'console_vm_restarting' : reason;
+  }
+  // The connection to the VM's screen of an open Console ended. QEMU ends with a VM that is turned off, also in the
+  // middle of a restart by Proxmox (a shutdown and a start), so Proxmox is asked once whether the VM is off. Until the
+  // answer (whyMs at most) the last picture stays, without input. Whatever ends the Console meanwhile, this is how it
+  // ended, unless a look that was under way (recheck) is the first to say that the VM is off. A Proxmox that is late with
+  // its answer does not hide a power action: the page waits for the end of a restart, and asks which other action it is.
+  async upstreamEnded(value, diagnostic) {
+    if (value.closed || value.ended) { this.collect(value); return; }
+    value.ended = diagnostic;
+    if (value.state !== 'active') { this.retire(value, 'console_transport_closed', undefined, diagnostic); return; }
+    const action = this.r.powerAction?.(value.desktopId);
+    let reason = action === 'reboot' ? 'console_vm_restarting' : action ? 'console_busy' : 'console_transport_closed'; ++value.pending;
+    try { await this.r.proxmox.consoleSnapshot(value.config, value.vmid, { node: value.node, expectedUuid: value.machineUuid, signal: AbortSignal.any([value.abort.signal, AbortSignal.timeout(this.whyMs)]) }); }
+    catch (error) { if (code(error) === 'console_vm_unavailable') reason = this.endReason(value, error); }
+    finally { --value.pending; }
+    this.retire(value, reason, undefined, diagnostic);
   }
   // vm-config-sweep item 5: nobody signed in and unlocked (signed out, locked)
   // or a security prompt open, so the Host can only park its virtual display
@@ -133,13 +200,13 @@ export class ConsoleRelay {
     const ticket = newToken(), config = this.r.config();
     const policy = profile === 'novnc' ? this.r.store.clipboardPolicy(user.id, desktopId) : null;
     const clipboardPolicy = profile === 'novnc' ? { textToRemote: policy?.textToRemote === true, textToLocal: policy?.textToLocal === true } : null;
-    const value = { id: randomUUID(), userId: user.id, createdAt: now, tokenHash: hash, desktopId, origin, profile, clipboardPolicy, node: desktop.pve_node, vmid: desktop.pve_vmid,
+    const value = { id: randomUUID(), userId: user.id, createdAt: now, inputAt: this.inputClock(), tokenHash: hash, desktopId, origin, profile, clipboardPolicy, node: desktop.pve_node, vmid: desktop.pve_vmid,
       machineUuid: desktop.pve_machine_uuid.toLowerCase(), config, configStamp: stamp(config), abort: new AbortController(),
       ticketHash: tokenHash(ticket), state: 'preparing', expiresAt: now + this.grantMs, pending: 1, closed: false };
     this.authorize(value); this.idle(value);
     // Counted only once the desktop is free: a refusal above (console_busy while a stream ends) does no Proxmox
     // work, and the page asks again every second until the stream's cleanup is over ('스트리밍 끊고 연결').
-    if (!bucket) this.attempts.set(user.id, { started: now, count: 1 }); else ++bucket.count;
+    const attempt = bucket ?? { started: now, count: 0 }; ++attempt.count; this.attempts.set(user.id, attempt);
     this.grants.set(value.id, value); this.r.activityAt = Date.now(); this.r.hostAutoUpdate?.used(value.desktopId);
     const abort = () => this.retire(value, 'console_cancelled');
     signal?.addEventListener('abort', abort, { once: true });
@@ -155,11 +222,18 @@ export class ConsoleRelay {
       this.audit('console_granted', value);
       return { id: value.id, ticket, relayPath: '/relay/console/' + value.id, expiresAt: new Date(value.expiresAt).toISOString(), ...(profile === 'novnc' ? { clipboardPolicy: { ...clipboardPolicy } } : {}), ...(qemuConsolePreparation ? { qemuConsolePreparation: this.r.qemuConsole.preparation(value) } : {}), ...(value.consoleHint ? { consoleHint: value.consoleHint } : {}) };
     } catch (error) {
-      this.retire(value, code(error)); throw new HttpError(code(error) === 'console_permission_denied' ? 403 : 409, code(error));
+      this.retire(value, this.endReason(value, error));
+      // What ended it first: a power action, for instance, that began while Proxmox or the Host was asked.
+      const reason = value.reason;
+      if (reason === 'console_busy') this.idle(value);
+      // Off in the middle of a restart: refused like the power action it is part of, and the page asks again until the VM is on.
+      if (reason === 'console_vm_restarting') { --attempt.count; throw busy('power', { action: this.r.powerReturning(desktopId) }); }
+      throw new HttpError(reason === 'session_expired' ? 401 : reason === 'console_permission_denied' ? 403 : 409, reason);
     } finally { signal?.removeEventListener('abort', abort); --value.pending; this.collect(value); }
   }
   // Ends every console connection on this desktop for an assigned account's
-  // stream ('Console 끊고 연결'). Returns how many were ended.
+  // stream ('Console 끊고 연결') or its own Console ('콘솔 끊고 연결').
+  // Returns how many were ended.
   release(user, desktopId) {
     const values = [...this.grants.values()].filter(value => value.desktopId === desktopId && !value.closed);
     for (const value of values) this.retire(value, 'console_taken_over');
@@ -177,8 +251,9 @@ export class ConsoleRelay {
     if (!value || value.closed || value.profile !== 'novnc' || value.userId !== user.id ||
         value.tokenHash !== hash || value.desktopId !== desktopId || value.origin !== origin) throw new HttpError(404, 'console_session_not_found');
     this.authorize(value, true);
-    const deadline = ['preparing', 'issued'].includes(value.state) ? value.expiresAt : value.state === 'active' ? value.sessionDeadline : value.deadline;
-    if (!Number.isFinite(deadline) || now >= deadline) throw new HttpError(404, 'console_session_not_found');
+    // An open Console has no deadline to look at here: it goes on while the sign-in does (authorize) and somebody uses it (revalidate).
+    const deadline = ['preparing', 'issued'].includes(value.state) ? value.expiresAt : value.deadline;
+    if (value.state !== 'active' && (!Number.isFinite(deadline) || now >= deadline)) throw new HttpError(404, 'console_session_not_found');
     return value;
   }
   preparationStatus(user, hash, desktopId, id, origin) {
@@ -237,7 +312,7 @@ export class ConsoleRelay {
     socket.on('pong', () => { value.pongAt = this.now(); });
     socket.on('message', (data, binary) => {
       try {
-        this.current(value);
+        this.current(value); if (value.ended) return;
         const now = this.now(); if (!value.rateAt || now - value.rateAt >= 1000) { value.rateAt = now; value.messages = value.inputBytes = 0; }
         if (++value.messages > 1000 || (value.inputBytes += data.length) > 1024 * 1024) { this.retire(value, 'console_limits_exceeded', 'input_rate'); return; }
         if (value.state === 'auth') {
@@ -250,7 +325,7 @@ export class ConsoleRelay {
         else {
           try { value.rfb.downstream(data); }
           catch (error) { this.retire(value, code(error), code(error) === 'console_limits_exceeded' ? 'rfb_parser' : undefined); return; }
-          if (value.rfb.clientReady && value.state !== 'active') { value.state = 'active'; value.sessionDeadline = now + 3600000; value.pongAt = now; }
+          if (value.rfb.clientReady && value.state !== 'active') { value.state = 'active'; value.pongAt = now; }
         }
       } catch (error) { this.retire(value, code(error)); }
     });
@@ -261,8 +336,10 @@ export class ConsoleRelay {
       await this.snapshot(value);
       const connection = await this.r.proxmox.openConsole(value.config, value.snapshot, { signal: value.abort.signal });
       value.upstream = connection.socket;
-      value.upstream.on('close', transportCode => { this.retire(value, 'console_transport_closed', undefined, { trigger: 'upstream_close', transportCode }); this.collect(value); });
-      value.upstream.on('error', () => this.retire(value, 'console_transport_closed', undefined, { trigger: 'upstream_error' }));
+      value.upstream.on('close', transportCode => void this.upstreamEnded(value, { trigger: 'upstream_close', transportCode }));
+      value.upstream.on('error', () => void this.upstreamEnded(value, { trigger: 'upstream_error' }));
+      // Any word of Proxmox is a sign of life; only one that has answered a ping is missed when it says nothing (revalidate).
+      value.unheard = 0; value.upstream.on('pong', () => { value.unheard = 0; value.answersPings = true; });
       value.upstream.on('unexpected-response', (_request, response) => {
         const status = response.statusCode; response.destroy();
         this.retire(value, status === 401 || status === 403 ? 'console_permission_denied' : 'console_unavailable');
@@ -273,12 +350,12 @@ export class ConsoleRelay {
       let verifiedAfterDial = false, bufferedBytes = 0;
       const buffered = [];
       value.rfb = new ConsoleRfb({ password: connection.password, qemuKeyboard: true, profile: value.profile, clipboardPolicy: value.clipboardPolicy,
-        acceptedInput: () => this.r.consoleInputAccepted?.(value) !== false,
+        acceptedInput: () => { if (this.r.consoleInputAccepted?.(value) === false) return false; value.inputAt = this.inputClock(); return true; },
         upstream: bytes => value.upstreamQueue.push(bytes), downstream: bytes => value.clientQueue.push(bytes),
         ready: () => { this.current(value); value.state = 'rfb'; value.deadline = this.now() + this.handshakeMs;
           // Upstream RFB ServerInit is verified; client pixels/Windows login
           // and eventual transport cleanup are separate observations.
-          if (!value.readyAudited) { value.readyAudited = true; this.audit('console_ready', value); }
+          if (!value.readyAudited) { value.readyAudited = true; this.audit('console_ready', value); this.r.consoleLast?.set(value.desktopId, { userId: value.userId, at: this.now() }); }
           if (value.profile !== 'novnc') value.clientQueue.push(JSON.stringify({ type: 'console-ready', protocol: consoleRelayProtocol, keyboardProtocol: 'qemu-keyboard-v1' }), false); },
       });
       const deliver = data => {
@@ -287,7 +364,7 @@ export class ConsoleRelay {
           // current account/VM. A credit timer conveys no authorization.
           this.current(value);
           value.rfb.upstream(data);
-          if (!value.closed && value.rfb.clientReady && value.state !== 'active') { value.state = 'active'; value.sessionDeadline = this.now() + 3600000; value.pongAt = this.now(); }
+          if (!value.closed && value.rfb.clientReady && value.state !== 'active') { value.state = 'active'; value.pongAt = this.now(); }
         } catch (error) { this.retire(value, code(error), code(error) === 'console_limits_exceeded' ? 'rfb_parser' : undefined); }
       };
       value.readBudget = new ConsoleReadBudget(value.upstream, deliver,
@@ -297,6 +374,7 @@ export class ConsoleRelay {
           // readiness envelope/ServerInit replacement and rectangle headers.
           canConsume: () => value.clientQueue.hasCapacity(2 * consoleReadLimits.chunk, 2) });
       const consume = (data, binary) => {
+        value.unheard = 0;
         try {
           this.current(value); if (!binary) throw new ConsoleProtocolError();
           if (!data.length) return;
@@ -313,12 +391,13 @@ export class ConsoleRelay {
       await this.snapshot(value); this.current(value); verifiedAfterDial = true;
       for (const bytes of buffered) consume(bytes, true);
       buffered.length = 0;
-    } catch (error) { this.retire(value, code(error)); }
+    } catch (error) { this.retire(value, this.endReason(value, error)); }
     finally { --value.pending; this.collect(value); }
   }
   retire(value, reason, limitScope, diagnostic) {
     const first = !value.closed;
-    if (first) { value.closed = true; value.ticketHash = null; value.config = null;
+    if (first && value.ended && diagnostic !== value.ended) { if (!/^console_vm_/.test(reason)) reason = 'console_transport_closed'; limitScope = undefined; diagnostic = value.ended; }
+    if (first) { value.closed = true; value.reason = reason; value.ticketHash = null; value.config = null;
       this.r.qemuConsole?.cancelGrant(value);
       // Admission is retired exactly once. collect() still waits for actual
       // async/transport completion; this row does not acknowledge that cleanup.
@@ -354,17 +433,28 @@ export class ConsoleRelay {
       try {
         this.current(value);
         const grant = value.state === 'issued' || value.state === 'preparing';
-        if (grant ? now >= value.expiresAt : value.state !== 'active' ? now >= value.deadline : now >= value.sessionDeadline) {
-          const trigger = grant ? 'grant_deadline' : value.state === 'active' ? 'session_deadline' : value.state === 'auth' ? 'auth_deadline' : 'handshake_deadline';
+        if (value.state !== 'active' && now >= (grant ? value.expiresAt : value.deadline)) {
+          const trigger = grant ? 'grant_deadline' : value.state === 'auth' ? 'auth_deadline' : 'handshake_deadline';
           this.retire(value, 'console_timeout', undefined, { trigger }); continue;
         }
         if (value.state === 'active') {
           if (now - value.pongAt > 30000) { this.retire(value, 'console_timeout', undefined, { trigger: 'pong_deadline' }); continue; }
-          if (!value.pingAt || now - value.pingAt > 10000) { value.pingAt = now; value.client.ping(); }
+          // Forgotten: a Console keeps its desktop from everybody else, a Host update waiting and one of the few places taken,
+          // for as long as its sign-in lives. Keys and moves of the pointer count (acceptedInput), what the page or the VM sends by itself does not.
+          if (this.inputClock() - value.inputAt >= this.idleMs) { this.retire(value, 'console_idle', undefined, { trigger: 'input_deadline' }); continue; }
+          if (!value.pingAt || now - value.pingAt > 10000) {
+            // Proxmox, or the way to it, can die without closing anything: the last picture then stayed for more than a minute
+            // and took keys. So the way to it is pinged like the one to the page, and three pings without a word end the
+            // Console, 31 to 41 seconds after the last one (a node on which many VMs start is ten seconds late). Pings are
+            // counted, not the time: a jump of the clock ends nothing. While a slow page keeps the server from reading, nothing can be heard.
+            if (value.answersPings && value.unheard >= 3) { this.retire(value, 'console_proxmox_silent', undefined, { trigger: 'upstream_silent' }); continue; }
+            value.pingAt = now; value.client.ping();
+            value.unheard = value.readBudget?.paused ? 0 : value.unheard + 1; value.upstream.ping();
+          }
         }
-        if (!value.checking && !value.pending && now - value.checkedAt >= this.identityMs) {
+        if (!value.checking && !value.pending && now - Math.max(value.checkedAt, value.unansweredAt ?? 0) >= this.identityMs) {
           value.checking = true; ++value.pending;
-          void this.snapshot(value).catch(error => this.retire(value, code(error), undefined, { trigger: 'identity_check' })).finally(() => { value.checking = false; --value.pending; this.collect(value); });
+          void this.recheck(value).finally(() => { value.checking = false; --value.pending; this.collect(value); });
         }
       } catch (error) { this.retire(value, code(error)); }
     }

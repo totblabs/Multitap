@@ -28,6 +28,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <thread>
 #include "ui_language.h"
@@ -133,6 +134,27 @@ class JobCompletion final : public IPrintDocumentPackageStatusEvent {
   std::atomic<PrintDocumentPackageCompletion> completion_{PrintDocumentPackageCompletion_InProgress};
   HANDLE done_;
 };
+// What stays of a print once its pages are sent, until the spooler has reported
+// on it or nobody waits for that any more.
+struct SentPrint {
+  ComPtr<IPrintDocumentPackageTarget> target;
+  ComPtr<ID2D1PrintControl> control;
+  ComPtr<JobCompletion> completion;
+  ComPtr<IConnectionPoint> point;
+  DWORD cookie = 0;
+  int pages = 0;
+  ~SentPrint() { if (point && cookie) point->Unadvise(cookie); }
+  LocalPrintOutcome Wait(HANDLE stop) const {
+    // Still in progress after two minutes, or the window that asked has closed:
+    // the job is the spooler's now.
+    const auto finished = cookie ? completion->Wait(120000, stop) : PrintDocumentPackageCompletion_InProgress;
+    // A printer that asks for its own dialog (Microsoft Print to PDF asks where
+    // to save) and is closed by the person: a cancel, not a failure.
+    if (finished == PrintDocumentPackageCompletion_Canceled) return {false, "print_cancelled"};
+    if (finished == PrintDocumentPackageCompletion_Failed) return {false, "print_failed"};
+    return {true, finished == PrintDocumentPackageCompletion_Completed ? "" : "print_in_progress", pages};
+  }
+};
 
 // The printer's default paper and unprintable borders, from its device
 // context (device units -> DIPs). Empty (zero) when the driver gives none.
@@ -169,6 +191,22 @@ winrt::Windows::Data::Pdf::PdfDocument OpenPdf(const std::wstring& path) {
     return nullptr;
   }
 }
+
+// The spooler's record of the named printer (PRINTER_INFO_2W), empty when it
+// cannot be asked.
+std::vector<BYTE> PrinterInfo(const std::wstring& printer) {
+  if (printer.empty() || printer.size() > 512) return {};
+  std::wstring name = printer;
+  PRINTER_DEFAULTSW defaults{nullptr, nullptr, PRINTER_ACCESS_USE};
+  HANDLE handle = nullptr;
+  if (!OpenPrinterW(name.data(), &handle, &defaults)) return {};
+  DWORD needed = 0;
+  GetPrinterW(handle, 2, nullptr, 0, &needed);
+  std::vector<BYTE> buffer(needed <= 1024 * 1024 ? needed : 0);
+  if (!buffer.empty() && !GetPrinterW(handle, 2, buffer.data(), needed, &needed)) buffer.clear();
+  ClosePrinter(handle);
+  return buffer;
+}
 }  // namespace
 
 std::vector<LocalPrinterInfo> LocalPrinters() {
@@ -199,23 +237,25 @@ const char* PrinterStatusCode(DWORD status, DWORD attributes) {
 }
 
 std::string LocalPrinterStatus(const std::wstring& printer) {
-  if (printer.empty() || printer.size() > 512) return {};
-  std::wstring name = printer;
-  PRINTER_DEFAULTSW defaults{nullptr, nullptr, PRINTER_ACCESS_USE};
-  HANDLE handle = nullptr;
-  if (!OpenPrinterW(name.data(), &handle, &defaults)) return {};
-  std::string code;
-  DWORD needed = 0;
-  GetPrinterW(handle, 2, nullptr, 0, &needed);
-  if (needed && needed <= 1024 * 1024) {
-    std::vector<BYTE> buffer(needed);
-    if (GetPrinterW(handle, 2, buffer.data(), needed, &needed)) {
-      const auto* info = reinterpret_cast<const PRINTER_INFO_2W*>(buffer.data());
-      code = PrinterStatusCode(info->Status, info->Attributes);
-    }
+  const auto buffer = PrinterInfo(printer);
+  if (buffer.empty()) return {};
+  const auto* info = reinterpret_cast<const PRINTER_INFO_2W*>(buffer.data());
+  return PrinterStatusCode(info->Status, info->Attributes);
+}
+
+bool PrinterPortAsks(const std::wstring& port) {
+  // Windows' own names: Print to PDF and the XPS writer, print to file, fax.
+  for (const wchar_t* asking : {L"PORTPROMPT:", L"FILE:", L"SHRFAX:"}) {
+    if (port.find(asking) != std::wstring::npos) return true;
   }
-  ClosePrinter(handle);
-  return code;
+  return port.empty();
+}
+
+bool LocalPrinterAsks(const std::wstring& printer) {
+  const auto buffer = PrinterInfo(printer);
+  if (buffer.empty()) return true;
+  const auto* port = reinterpret_cast<const PRINTER_INFO_2W*>(buffer.data())->pPortName;
+  return PrinterPortAsks(port ? port : L"");
 }
 
 int LocalPdfPages(const std::wstring& path) {
@@ -254,11 +294,7 @@ LocalPdfPreview PreviewLocalPdf(const std::wstring& path, int index) {
   return preview;
 }
 
-LocalPrintOutcome PrintLocalPdf(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, const PrintProgressFn& progress, HANDLE stop) {
-  return PrintLocalPdfToStream(path, printer, copies, title, nullptr, progress, stop);
-}
-
-LocalPrintOutcome PrintLocalPdfToStream(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, IStream* output, const PrintProgressFn& progress, HANDLE stop) {
+LocalPrintOutcome SendLocalPdf(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, LocalPrintReport& report, const PrintProgressFn& progress, IStream* output) {
   if (copies < 1 || copies > kMaximumCopies || printer.empty() || printer.size() > 512) return {false, "print_failed"};
   const auto printers = LocalPrinters();
   if (std::none_of(printers.begin(), printers.end(), [&](const LocalPrinterInfo& value) { return value.name == printer; })) return {false, "print_printer_unavailable"};
@@ -288,25 +324,29 @@ LocalPrintOutcome PrintLocalPdfToStream(const std::wstring& path, const std::wst
 
   // Keep printer defaults except orientation, which follows each PDF page.
   ComPtr<IPrintDocumentPackageTargetFactory> targets;
-  ComPtr<IPrintDocumentPackageTarget> target;
   if (FAILED(CoCreateInstance(__uuidof(PrintDocumentPackageTargetFactory), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&targets)))) return {false, "print_unavailable"};
   const std::wstring job = title.empty() ? L"Multitap" : title.substr(0, 200);
+  const auto sent = std::make_shared<SentPrint>();
+  auto& target = sent->target;
+  auto& control = sent->control;
+  sent->pages = static_cast<int>(pages);
   if (FAILED(targets->CreateDocumentPackageTargetForPrintJob(printer.c_str(), job.c_str(), output, nullptr, &target))) return {false, "print_printer_unavailable"};
   // Told when the job has been handed over (or failed) before letting go.
-  ComPtr<JobCompletion> completion;
-  completion.Attach(new JobCompletion());
+  sent->completion.Attach(new JobCompletion());
   ComPtr<IConnectionPointContainer> container;
-  ComPtr<IConnectionPoint> point;
-  DWORD cookie = 0;
-  if (SUCCEEDED(target.As(&container)) && SUCCEEDED(container->FindConnectionPoint(__uuidof(IPrintDocumentPackageStatusEvent), &point)) &&
-      FAILED(point->Advise(completion.Get(), &cookie))) cookie = 0;
-  struct Unadvise { IConnectionPoint* point; DWORD cookie; ~Unadvise() { if (point && cookie) point->Unadvise(cookie); } } unadvise{point.Get(), cookie};
+  if (SUCCEEDED(target.As(&container)) && SUCCEEDED(container->FindConnectionPoint(__uuidof(IPrintDocumentPackageStatusEvent), &sent->point)) &&
+      FAILED(sent->point->Advise(sent->completion.Get(), &sent->cookie))) sent->cookie = 0;
   const PaperArea paper = PrinterPaper(printer);
   D2D1_PRINT_CONTROL_PROPERTIES properties{D2D1_PRINT_FONT_SUBSET_MODE_DEFAULT, 300.0f, D2D1_COLOR_SPACE_SRGB};
-  ComPtr<ID2D1PrintControl> control;
   if (FAILED(device->CreatePrintControl(wic.Get(), target.Get(), &properties, &control))) { target->Cancel(); return {false, "print_unavailable"}; }
   const int totalPages = static_cast<int>(pages) * copies;
-  if (progress) progress(0, totalPages);
+  // The person stopped it: the spooler drops the job and what it holds of it.
+  const auto stopped = [&](int done) {
+    if (!progress || progress(done, totalPages)) return false;
+    target->Cancel();
+    return true;
+  };
+  if (stopped(0)) return {false, "print_cancelled"};
   // Collated copies: the whole document again for each copy.
   for (int copy = 0; copy < copies; ++copy) {
     for (uint32_t index = 0; index < pages; ++index) {
@@ -334,22 +374,17 @@ LocalPrintOutcome PrintLocalPdfToStream(const std::wstring& path, const std::wst
         if (FAILED(ticket->Write(ticketXml.data(), static_cast<ULONG>(ticketXml.size()), &written)) || written != ticketXml.size() ||
             FAILED(ticket->Seek({}, STREAM_SEEK_SET, nullptr))) throw std::exception();
         if (FAILED(control->AddPage(list.Get(), D2D1::SizeF(fit.paperWidth, fit.paperHeight), ticket.Get()))) throw std::exception();
-        if (progress) progress(copy * static_cast<int>(pages) + static_cast<int>(index) + 1, totalPages);
       } catch (...) {
         target->Cancel();
         return {false, "print_failed"};
       }
+      if (stopped(copy * static_cast<int>(pages) + static_cast<int>(index) + 1)) return {false, "print_cancelled"};
     }
   }
   if (FAILED(control->Close())) { target->Cancel(); return {false, "print_failed"}; }
-  // Still in progress after two minutes, or the window that asked has closed:
-  // the job is the spooler's now.
-  const auto finished = cookie ? completion->Wait(120000, stop) : PrintDocumentPackageCompletion_InProgress;
-  // A printer that asks for its own dialog (Microsoft Print to PDF asks where
-  // to save) and is closed by the person: a cancel, not a failure.
-  if (finished == PrintDocumentPackageCompletion_Canceled) return {false, "print_cancelled"};
-  if (finished == PrintDocumentPackageCompletion_Failed) return {false, "print_failed"};
-  return {true, finished == PrintDocumentPackageCompletion_Completed ? "" : "print_in_progress", static_cast<int>(pages)};
+  report.asks = !output && LocalPrinterAsks(printer);
+  report.wait = [sent](HANDLE stop) { return sent->Wait(stop); };
+  return {true, "print_in_progress", sent->pages};
 }
 
 LocalPrintOutcome SaveLocalPdf(HWND owner, const std::wstring& path, const std::wstring& suggestedName) {
@@ -417,6 +452,43 @@ struct ClientPrintChannel::State {
   bool stopped = false, finished = false; uint64_t running = 0;
   // Pages of the running print job, read by the "progress" poll on the UI thread.
   std::atomic<int> pagesDone{0}, pagesTotal{0};
+  // A print is being sent, and the "cancel" requests that wait until none of its pages follows.
+  bool sending = false; std::vector<uint64_t> cancels;
+  // No print requested up to this number sends another page.
+  std::atomic<uint64_t> cancelled{0};
+  // Prints answered before the spooler's report, by number: how it ended once
+  // that is known, and the "spooled" request that waits for it (0: none yet).
+  struct Spooling { bool known = false; std::string code; uint64_t asked = 0; };
+  std::map<uint64_t, Spooling> spooling;
+  // One for each of those reports, with whether it has come.
+  std::list<std::pair<std::thread, bool>> reports;
+  // The print has no page left to stop. With [mutex] held, as the next one.
+  void Sent() {
+    sending = false;
+    for (const uint64_t id : cancels) complete.push_back({id, "cancel", M{}, V()});
+    cancels.clear();
+  }
+  void Follow(uint64_t id, LocalPrintReport report) {
+    for (auto it = reports.begin(); it != reports.end();) {
+      if (it->second) { it->first.join(); it = reports.erase(it); } else ++it;
+    }
+    spooling[id];
+    auto& one = reports.emplace_back();
+    one.first = std::thread([this, id, &ended = one.second, wait = std::move(report.wait)]() mutable {
+      try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+      std::string code;
+      try { const auto outcome = wait(stop); if (!outcome.ok) code = outcome.code; } catch (...) {}
+      wait = nullptr;
+      winrt::uninit_apartment();
+      std::lock_guard lock(mutex);
+      ended = true;
+      auto& print = spooling[id];
+      if (!print.asked) { print.known = true; print.code = code; return; }
+      complete.push_back({print.asked, "spooled", M{}, V(code)});
+      spooling.erase(id);
+      if (!stopped) PostMessageW(window, completed_message, 0, 0);
+    });
+  }
   void Work() {
     try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
     for (;;) {
@@ -427,7 +499,9 @@ struct ClientPrintChannel::State {
         // A closed window's queued requests were answered when it closed.
         if (stopped) break;
         job = std::move(jobs.front()); jobs.pop_front(); running = job.id;
+        sending = job.method == "print";
       }
+      LocalPrintReport report;
       try {
         if (job.method == "printers") {
           flutter::EncodableList list;
@@ -450,23 +524,41 @@ struct ClientPrintChannel::State {
           const auto* printer = StringArgument(job.args, "printer");
           const auto* title = StringArgument(job.args, "title");
           pagesDone = 0; pagesTotal = 0;
-          const PrintProgressFn progress = [this](int done, int total) { pagesTotal = total; pagesDone = done; };
-          const auto outcome = !path || !printer ? LocalPrintOutcome{false, "print_failed"}
-                               : test_print ? test_print(Wide(*path), Wide(*printer), IntArgument(job.args, "copies", 0), title ? Wide(*title) : std::wstring(), progress, stop)
-                               : PrintLocalPdf(Wide(*path), Wide(*printer), IntArgument(job.args, "copies", 0), title ? Wide(*title) : std::wstring(), progress, stop);
+          const PrintProgressFn progress = [this, id = job.id](int done, int total) { pagesTotal = total; pagesDone = done; return cancelled < id; };
+          auto outcome = !path || !printer ? LocalPrintOutcome{false, "print_failed"}
+                         : test_print ? test_print(Wide(*path), Wide(*printer), IntArgument(job.args, "copies", 0), title ? Wide(*title) : std::wstring(), report, progress)
+                         : SendLocalPdf(Wide(*path), Wide(*printer), IntArgument(job.args, "copies", 0), title ? Wide(*title) : std::wstring(), report, progress);
+          if (report.wait && report.asks) {
+            // The person has the printer's own dialog in front of them: closing
+            // that is an answer to ours, too.
+            {
+              std::lock_guard lock(mutex);
+              Sent();
+              if (!stopped) PostMessageW(window, completed_message, 0, 0);
+            }
+            outcome = report.wait(stop);
+            report.wait = nullptr;
+          }
           pagesDone = 0; pagesTotal = 0;
-          job.value = V(M{{V("ok"), V(outcome.ok)}, {V("code"), V(outcome.code)}, {V("pages"), V(static_cast<int32_t>(outcome.pages))}});
+          M value{{V("ok"), V(outcome.ok)}, {V("code"), V(outcome.code)}, {V("pages"), V(static_cast<int32_t>(outcome.pages))}};
+          if (report.wait) value.emplace(V("job"), V(static_cast<int64_t>(job.id)));
+          job.value = V(std::move(value));
         }
       } catch (...) {
+        report.wait = nullptr;
         job.value = job.method == "print" ? V(M{{V("ok"), V(false)}, {V("code"), V(std::string("print_failed"))}, {V("pages"), V(0)}}) : V();
       }
       std::lock_guard lock(mutex);
       running = 0;
       // Closed meanwhile: answered then ("print_in_progress"), and the window is gone.
       if (stopped) break;
+      if (report.wait) Follow(job.id, std::move(report));
       complete.push_back(std::move(job));
+      if (sending) Sent();
       PostMessageW(window, completed_message, 0, 0);
     }
+    // The window is gone: [stop] has ended what these still waited for.
+    for (auto& report : reports) report.first.join();
     winrt::uninit_apartment();
     std::lock_guard lock(mutex);
     finished = true;
@@ -545,6 +637,40 @@ void ClientPrintChannel::Handle(const flutter::MethodCall<V>& call, std::unique_
     int done = 0, total = 0;
     Progress(done, total);
     result->Success(V(M{{V("done"), V(static_cast<int32_t>(done))}, {V("total"), V(static_cast<int32_t>(total))}}));
+    return;
+  }
+  if (method == "cancel") {
+    {
+      std::lock_guard lock(state_->mutex);
+      const uint64_t id = ++next_job_;
+      state_->cancelled = id;
+      const auto& jobs = state_->jobs;
+      if (state_->sending || std::any_of(jobs.begin(), jobs.end(), [](const State::Job& job) { return job.method == "print"; })) {
+        state_->cancels.push_back(id);
+        waiting_.emplace(id, std::make_pair(method, std::move(result)));
+        return;
+      }
+    }
+    result->Success();
+    return;
+  }
+  if (method == "spooled") {
+    // How a print ended that was answered with this "job": '' when nothing is known to be wrong.
+    std::string code;
+    {
+      std::lock_guard lock(state_->mutex);
+      const auto print = state_->spooling.find(static_cast<uint64_t>(args ? IntArgument(*args, "job", 0) : 0));
+      if (print != state_->spooling.end()) {
+        if (!print->second.known) {
+          const uint64_t id = print->second.asked = ++next_job_;
+          waiting_.emplace(id, std::make_pair(method, std::move(result)));
+          return;
+        }
+        code = print->second.code;
+        state_->spooling.erase(print);
+      }
+    }
+    result->Success(V(code));
     return;
   }
   if (method != "printers" && method != "pages" && method != "print" && method != "status" && method != "preview") { result->NotImplemented(); return; }

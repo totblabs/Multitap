@@ -163,6 +163,10 @@ class TestBroker implements BrokerApi {
       rejectLogout = false,
       networkFailure = false,
       expired = false;
+  BrokerException loginRefusal = const BrokerException(
+    'invalid_credentials',
+    401,
+  );
   int logouts = 0;
   int logins = 0;
   int passwordChanges = 0;
@@ -183,7 +187,7 @@ class TestBroker implements BrokerApi {
   Future<BrokerSession> login(String username, String password) async {
     logins++;
     lastPassword = password;
-    if (rejectLogin) throw const BrokerException('invalid_credentials', 401);
+    if (rejectLogin) throw loginRefusal;
     return BrokerSession(
       token: 'test-token',
       expiresAt: DateTime.now().add(const Duration(hours: 1)),
@@ -539,6 +543,45 @@ void main() {
     await tester.pump();
     expect(find.byKey(const Key('login-error')), findsNothing);
     expect(api.logins, 2);
+  });
+
+  // The server says so after the right password only: neither what was typed
+  // nor what is remembered is wrong.
+  testWidgets('A disabled account is told so and keeps its password', (
+    tester,
+  ) async {
+    final memory = TestLoginMemory()
+      ..entries[fixtureOrigin.origin] = const RememberedLogin(
+        username: 'alice',
+        password: 'test-password',
+      );
+    final api = TestBroker()
+      ..rejectLogin = true
+      ..loginRefusal = const BrokerException(
+        'invalid_credentials',
+        401,
+        'account_disabled',
+      );
+    await start(tester, api, memory: memory);
+    await login(tester);
+    expect(
+      tester.widget<Text>(find.byKey(const Key('login-error'))).data,
+      '사용 중지된 계정이에요. 관리자에게 문의하세요.',
+    );
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const Key('sign-in-password')))
+          .controller!
+          .text,
+      'test-password',
+    );
+    expect(memory.entries[fixtureOrigin.origin]?.password, 'test-password');
+    // Enabled again, one press signs in.
+    api.rejectLogin = false;
+    await tester.tap(find.byKey(const Key('login-submit')));
+    await pumpWork(tester);
+    expect(api.logins, 2);
+    expect(find.byKey(const Key('empty-desktops')), findsOneWidget);
   });
 
   testWidgets('Memory failures preserve the authentication error separately', (

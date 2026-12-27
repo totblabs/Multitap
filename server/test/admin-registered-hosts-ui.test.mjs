@@ -201,7 +201,7 @@ test('assignment UI and request contain registered targets only; hidden saved po
   await assert.rejects(form.action({}), /배정할 데스크톱을 고르세요/); assert.deepEqual(f.writes, [], 'nothing ticked sends nothing');
   box('pve-105').checked = true;
   await form.action({});
-  assert.deepEqual(f.writes, [{ path: '/assignments/batch', method: 'PUT', body: { username: user.username, expectedAccountId: user.id, desktopIds: [f.registered.id] } }]);
+  assert.deepEqual(f.writes, [{ path: '/assignments/batch', method: 'PUT', body: { username: user.username, expectedAccountId: user.id, changes: [{ desktopId: f.registered.id, from: null, to: {} }] } }]);
   assert.equal(f.ctx.state.data.assignments[0], saved); assert.equal(saved.clipboardPolicy.filesToLocal, true);
   // Backend preservation is a separate Store transaction acceptance gate.
 });

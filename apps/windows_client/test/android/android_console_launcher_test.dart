@@ -17,6 +17,9 @@ BrokerDesktop desktop({
   String id = 'pve-149',
   String kind = 'vm',
   String? browserProtocol = 'console-browser-v1',
+  bool hostConnected = false,
+  bool consoleInUse = false,
+  VirtualDisplayState display = const VirtualDisplayState(),
 }) => BrokerDesktop(
   id: id,
   name: 'Fixture $id',
@@ -26,7 +29,10 @@ BrokerDesktop desktop({
   status: 'host_offline',
   canConnect: false,
   canStream: false,
-  hostConnected: false,
+  hostConnected: hostConnected,
+  consoleInUse: consoleInUse,
+  display: display,
+  powerCanForceStop: true,
   consoleBrowserProtocol: browserProtocol,
   consoleWebViewProtocol: browserProtocol == 'console-browser-v1'
       ? 'console-webview-v1'
@@ -220,6 +226,59 @@ void main() {
       await tap(t, 'cancel-console-connect');
       expect(browserCalls, isEmpty);
       expect(broker.calls.contains('connect'), isFalse);
+      await finish(t);
+    },
+  );
+
+  testWidgets(
+    'beside an open Console the power is there to press, and 긴급 콘솔 too: its page says whose it is',
+    (t) async {
+      // The broker's word on the display while a Console holds it ([changing]
+      // null), and while one opens or closes.
+      BrokerDesktop held(String? changing) => desktop(
+        hostConnected: true,
+        consoleInUse: true,
+        display: VirtualDisplayState.fromJson({
+          'supported': false,
+          'activeCount': null,
+          'checkedAt': '2026-12-27T03:00:00.000Z',
+          'stale': true,
+          'busy': true,
+          'changing': changing,
+          'operation': null,
+          'error': null,
+        }),
+      );
+      bool enabled(String key) =>
+          t.widget<MenuItemButton>(find.byKey(Key(key))).onPressed != null;
+      final broker = ConsoleBroker([held('console')]);
+      await boot(t, broker);
+      await tap(t, 'desktop-power-pve-149');
+      for (final action in ['reboot', 'shutdown', 'stop']) {
+        expect(enabled('power-$action-pve-149'), isFalse, reason: action);
+        expect(
+          t
+              .widget<Text>(find.byKey(Key('power-$action-pve-149-reason')))
+              .data,
+          'Console을 열거나 닫는 중이에요.\n끝나면 전원을 쓸 수 있어요.',
+          reason: action,
+        );
+      }
+      await finish(t);
+
+      final open = ConsoleBroker([held(null)]);
+      await boot(t, open);
+      expect(find.text('Console에서 사용 중이에요'), findsOneWidget);
+      await tap(t, 'desktop-power-pve-149');
+      for (final action in ['reboot', 'shutdown', 'stop']) {
+        expect(enabled('power-$action-pve-149'), isTrue, reason: action);
+      }
+      await tap(t, 'power-reboot-pve-149');
+      await tap(t, 'confirm-power-reboot-pve-149');
+      expect(open.calls, contains('power:reboot'));
+      await request(t);
+      await tap(t, 'confirm-console-pve-149');
+      expect(browserCalls, hasLength(1));
       await finish(t);
     },
   );

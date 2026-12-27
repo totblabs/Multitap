@@ -47,6 +47,13 @@ test('password login negotiates MFA and202 never starts transport or exposes aut
   assert.equal(f.$('mfa-form').hidden,false);assert.equal(f.$('login-form').hidden,true);
   assert.equal(f.$('password').value,'');assert.equal(f.$('logout').hidden,true);assert.equal(f.requests.length,1);
 });
+test('a disabled account is told so by the Console page; any other refusal stays a wrong ID or password',async t=>{
+  const refuse=details=>({status:401,body:{error:{code:'invalid_credentials',...details}}}),responses=[refuse({details:{reason:'account_disabled'}}),refuse({details:{reason:'something_new'}}),refuse({})];
+  const f=fixture(responses);t.after(()=>f.cleanup());
+  const said=[];for(let i=0;i<3;i++){f.password();await tick();await tick();said.push(f.$('login-message').textContent);assert.equal(f.$('login-message').hidden,false);assert.equal(f.$('login-form').hidden,false);assert.equal(f.$('password').value,'');}
+  const wrong='로그인하지 못했어요\n아이디와 비밀번호를 확인하세요.';
+  assert.deepEqual(said,['사용 중지된 계정이에요\n관리자에게 문의하세요.',wrong,wrong]);
+});
 test('MFA verification uses only the challenge-scoped CSRF then adopts final session before connect',async t=>{
   const f=await begin(t,[session,prepare]);f.submit('123456');await tick();
   assert.deepEqual(f.requests.map(r=>r.path),['/console/api/login','/console/api/mfa/verify','/console/api/desktops/pve-170/connect']);

@@ -29,10 +29,12 @@ DesktopMachine _vm({
     stale: false,
   ),
   bool hostOnline = true,
+  bool consoleInUse = false,
   String? vmState,
   String? reason,
 }) => DesktopMachine(
   id: _id,
+  consoleInUse: consoleInUse,
   name: 'TESTER',
   description: '',
   kind: MachineKind.vm,
@@ -274,6 +276,34 @@ void main() {
     expect(moment.phase, TilePhase.ready);
     expect(moment.settling, isTrue);
     expect(moment.canStream, isFalse);
+  });
+
+  test('an open Console neither begins nor ends a moment', () {
+    var ends = 0;
+    final moments = DisplayMoments(() => ends++);
+    addTearDown(moments.dispose);
+    // The display is taken and not being changed (1.2.118); the Host reports
+    // that it cannot stream, for as long as the Console is open.
+    final held = _vm(
+      ready: false,
+      preparation: StreamPreparation.checking,
+      consoleInUse: true,
+      display: VirtualDisplayState.fromJson(const {
+        'supported': false,
+        'activeCount': null,
+        'stale': true,
+        'busy': true,
+        'changing': null,
+      }),
+    );
+    moments.listed([_vm()]);
+    moments.listed([held]);
+    expect(moments.holds(_id), isFalse);
+    // Closed again: the card was ready before it, and is so in a moment.
+    moments.listed([_looking(StreamPreparation.checking)]);
+    expect(moments.holds(_id), isTrue);
+    moments.listed(const []);
+    expect(ends, 0);
   });
 
   test('a changing number of monitors neither begins nor ends a moment', () {

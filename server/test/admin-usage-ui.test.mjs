@@ -60,7 +60,7 @@ function world() {
     const counts = { logins: events.filter(e => e.kind === 'login').length, connections: events.filter(e => e.kind === 'connection').length };
     // The day before today has a second page.
     const more = to === '2026-11-09' && rest[0] === undefined && page === 1;
-    if (page === 2) events = [event('login', 'lee.junho', to, '06:00', '06:30')];
+    if (page === 2) events = [event('login', 'lee.junho', to, '06:00', '06:30', { endReason: 'app_updated' })];
     return { ...zone, from, to, page, pageSize: 200, more, counts, accounts, events };
   };
   return { user, inventory, monitor: { usage }, paths, live };
@@ -222,7 +222,7 @@ test('기록: one day with per-person counts, a search over name, address and de
   assert.equal(content.querySelector('[data-focus=usage-next]').disabled, false); assert.ok(f.find(content, 'button', '오늘'));
   assert.equal(rows().length, 6); assert.equal(f.find(content, 'button', '더 보기').getAttribute('data-focus'), 'usage-more');
   f.click(content, '더 보기'); await f.settle();
-  assert.ok(w.paths.includes('/usage/events/2026-11-09/2026-11-09/page/2')); assert.equal(rows().length, 7); assert.equal(rows().at(-1)[0], '06:00 ~ 06:30'); assert.equal(f.find(content, 'button', '더 보기'), undefined);
+  assert.ok(w.paths.includes('/usage/events/2026-11-09/2026-11-09/page/2')); assert.equal(rows().length, 7); assert.equal(rows().at(-1)[0], '06:00 ~ 06:30'); assert.equal(rows().at(-1).at(-1), '앱 업데이트'); assert.equal(f.find(content, 'button', '더 보기'), undefined);
   f.change(content.querySelector('.usage-day-input'), '2026-10-01'); await f.settle();
   assert.ok(w.paths.includes('/usage/events/2026-10-01/2026-10-01')); assert.equal(content.querySelector('.usage-day').textContent, '2026-10-01 (목)');
   f.click(content, '오늘'); await f.settle(); assert.equal(content.querySelector('.usage-day').textContent, '오늘 (2026-11-10 화)');

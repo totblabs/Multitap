@@ -60,7 +60,7 @@ test('the page stays inside its CSP: no inline script or event handler attribute
 test('every console error code keeps its message', () => {
   const table = script.slice(script.indexOf('const errors = {'), script.indexOf('\n};', script.indexOf('const errors = {')));
   const codes = new Set([...table.matchAll(/^\s+([a-z_]+):/gm)].map(match => match[1]));
-  for (const code of ['invalid_credentials', 'login_failed', 'rate_limited', 'too_many_attempts', 'login_busy', 'invalid_credentials_format',
+  for (const code of ['invalid_credentials', 'account_disabled', 'login_failed', 'rate_limited', 'too_many_attempts', 'login_busy', 'invalid_credentials_format',
     'credentials_change_required', 'csrf_required', 'desktop_forbidden', 'desktop_not_found', 'forbidden', 'console_preparing', 'console_cleanup_pending',
     'console_busy', 'console_unavailable', 'console_timeout', 'console_protocol_error', 'console_disabled', 'console_limit_reached',
     'console_permission_denied', 'additional_authentication', 'cleanup_failed', 'logout_failed', 'transport_closed', 'transport_refused', 'authorization_revoked', 'server_stopping', 'protocol_error',

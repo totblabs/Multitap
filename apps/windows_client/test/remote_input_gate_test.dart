@@ -323,6 +323,111 @@ void main() {
     expect(f.sent.any((event) => event['vk'] == 0x56), isFalse);
   });
 
+  group('a refused paste with the hand still on the keys', () {
+    /// One answer for each paste, in order.
+    (RemoteInputGate, List<Map<String, dynamic>>, List<int>) asking(
+      List<bool> answers,
+    ) {
+      final sent = <Map<String, dynamic>>[], counts = [0, 0];
+      return (
+        RemoteInputGate(
+          send: (event) => sent.add(Map<String, dynamic>.from(event)),
+          preparePaste: () async => answers[counts[0]++],
+          pasteEnabled: () => true,
+          onPasteBlocked: () => counts[1]++,
+        ),
+        sent,
+        counts,
+      );
+    }
+
+    for (final (name, modifier, paste) in [
+      ('Ctrl+V', 0xa2, 0x56),
+      ('Shift+Insert', 0xa0, 0x2d),
+    ]) {
+      testWidgets('$name: the next press is a paste again and no letter, and '
+          'the repeats of the held key ask nothing', (tester) async {
+        final (gate, sent, counts) = asking([false, true]);
+        gate.add(key(modifier, true));
+        gate.add(key(paste, true));
+        await tester.pump();
+        // Down in the desktop again, as it is on the keyboard.
+        final refused = [
+          key(modifier, true),
+          reset,
+          reset,
+          key(modifier, true),
+        ];
+        expect(sent, refused);
+        for (var n = 0; n < 5; n++) {
+          gate.add(key(paste, true));
+        }
+        gate.add(key(paste, false));
+        await tester.pump();
+        expect(sent, refused);
+        expect(counts, [1, 1]);
+        gate.add(key(paste, true));
+        gate.add(key(paste, false));
+        gate.add(key(modifier, false));
+        await tester.pump();
+        expect(counts, [2, 1]);
+        expect(sent.skip(refused.length), [
+          reset,
+          key(modifier, true),
+          key(paste, true),
+          key(paste, false),
+          key(modifier, false),
+        ]);
+      });
+    }
+
+    testWidgets('another key belongs to the held Ctrl, and what was typed '
+        'after the refused paste stays out', (tester) async {
+      final (gate, sent, counts) = asking([false]);
+      gate.add(key(0x11, true));
+      gate.add(key(0x56, true));
+      gate.add(key(0x56, false));
+      gate.add(key(0x41, true));
+      gate.add(key(0x41, false));
+      await tester.pump();
+      expect(sent, [key(0x11, true), reset, reset, key(0x11, true)]);
+      gate.add(key(0x43, true));
+      gate.add(key(0x43, false));
+      gate.add(key(0x11, false));
+      expect(sent.skip(4), [
+        key(0x43, true),
+        key(0x43, false),
+        key(0x11, false),
+      ]);
+      expect(counts, [1, 1]);
+    });
+
+    testWidgets('while a transfer blocks the input, the held key follows with '
+        'the end of the block, once', (tester) async {
+      final f = InputFixture();
+      f.beginPaste();
+      f.gate.setClipboardBlocked(true);
+      f.finish(false);
+      await tester.pump();
+      expect(f.sent, [key(0x11, true), reset, reset]);
+      f.gate.setClipboardBlocked(false);
+      expect(f.sent.skip(3), [key(0x11, true)]);
+    });
+
+    testWidgets('the focus is gone: nothing is held any more', (tester) async {
+      final (gate, sent, counts) = asking([false]);
+      gate.add(key(0x11, true));
+      gate.add(key(0x56, true));
+      await tester.pump();
+      gate.add(Map.from(reset));
+      sent.clear();
+      gate.add(key(0x56, true));
+      gate.add(key(0x56, false));
+      expect(sent, [key(0x56, true), key(0x56, false)]);
+      expect(counts, [1, 1]);
+    });
+  });
+
   testWidgets(
     'timeout cannot flush late file completion into a remote desktop',
     (tester) async {
@@ -386,7 +491,8 @@ void main() {
       expect(f.blocked, 0);
       f.gate.add({'type': 'input', 'event': 'wheel', 'delta': 127});
       expect(f.blocked, 1);
-      expect(f.sent.last, reset);
+      // Ctrl is still held down.
+      expect(f.sent, [key(0x11, true), reset, reset, key(0x11, true)]);
       final afterOverflow = List<Map<String, dynamic>>.from(f.sent);
       f.finish();
       await tester.pump();

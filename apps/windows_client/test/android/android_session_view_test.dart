@@ -26,6 +26,7 @@ import 'package:multitap_client/android/android_tv.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
 import 'package:multitap_client/data/desktop_mapping.dart';
+import 'package:multitap_client/data/drive_files.dart';
 import 'package:multitap_client/data/drive_session.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/initial_viewport.dart';
@@ -34,7 +35,7 @@ import 'package:multitap_client/data/stream_size.dart';
 import 'package:multitap_client/models/stream_options.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 
-import '../drive_session_test.dart' show FakeFiles;
+import '../drive_session_test.dart' as drives show DriveSocket, FakeFiles, ready;
 import '../remote_session_test.dart' show SessionSocket;
 import 'android_session_contract_test.dart' show AndroidNativeFake;
 import 'android_session_keepalive_test.dart' show deliverNotificationStop;
@@ -79,6 +80,15 @@ class _Harness {
   Completer<BrokerConnection>? loadGate;
   final saved = <AndroidSessionSettings>[];
   final stats = <Map<String, Object>>[];
+
+  /// This phone's folders, and whether the next connects may share them
+  /// (drive-v1; [_open]'s folders).
+  final phone = drives.FakeFiles();
+  bool mayShare = true;
+
+  /// The server says that another account had the desktop last.
+  bool afterOther = false;
+  _PhoneDrive get drive => session.drive! as _PhoneDrive;
   late final AndroidNativeFake native;
   SessionSocket get socket => sockets.last;
 
@@ -136,36 +146,30 @@ class _NoticeClipboard extends ClipboardSession {
   Future<void> close({String reason = 'clipboard_transport_closed'}) async {}
 }
 
-/// Shared folders whose channel is a memory fake: [folders] of them were
-/// shared when it ends.
-class _MemoryDrive extends DriveSession {
-  _MemoryDrive(String sessionId, this.folders)
+/// The folder channel over a memory socket, with this phone's folders in
+/// memory.
+class _PhoneDrive extends DriveSession {
+  _PhoneDrive(BrokerConnection connection, drives.FakeFiles files, this.socket)
     : super(
-        url: Uri.parse(
-          'wss://fixture.invalid/api/v1/sessions/android-session/drive',
-        ),
+        url: connection.driveWebSocketUrl!,
         token: 'not-persisted',
-        sessionId: sessionId,
-        files: FakeFiles(),
+        sessionId: connection.sessionId,
+        files: files,
+        dialer: (_, _) async => socket,
       );
-  final int folders;
+  final drives.DriveSocket socket;
 
   @override
   Future<void> start() async {
-    ready = true;
-    notifyListeners();
+    await super.start();
+    socket.emit({...drives.ready, 'sessionId': sessionId});
   }
 
-  @override
-  Future<void> close({String reason = 'drive_session_closed'}) async {
-    sharesAtEnd = [
-      for (var i = 0; i < folders; i++)
-        DriveShare(id: 'share-$i', path: '/storage/emulated/0/F$i', label: 'F$i'),
-    ];
-    closed = true;
-    error ??= reason;
-    notifyListeners();
-  }
+  /// What the desktop was offered last: the id and the name of each folder.
+  List<(Object?, Object?)> get offered => [
+    for (final share in socket.lastOf('drive.shares')['shares'] as List)
+      ((share as Map)['id'], share['name']),
+  ];
 }
 
 /// A granted clipboard whose sharing the relay can end ([stopped]): for
@@ -301,9 +305,9 @@ Future<_Harness> _open(
   List<Object?> loadFailures = const [],
   bool initialViewport = false,
   ClipboardSession? clipboard,
-  // drive-v1 granted: each session's folders channel is a memory fake that
-  // ends with this many folders shared.
-  int? sharedFolders,
+  // drive-v1 granted (while h.mayShare): folders of h.phone, and a session id
+  // of its own for every connection, as the broker gives.
+  bool folders = false,
   // stream-size-v2, with this device's answer to a new picture size.
   bool streamSizeV2 = false,
   StreamAdmissionQuery? capacity,
@@ -321,6 +325,7 @@ Future<_Harness> _open(
     void Function() onHostAway,
   )?
   awaitHostReturn,
+  Future<void> Function()? askServer,
 }) async {
   tester.view.physicalSize = physical;
   tester.view.devicePixelRatio = devicePixelRatio;
@@ -354,6 +359,8 @@ Future<_Harness> _open(
       final attempt = h.requested.length;
       final sessionId = initialViewport
           ? '00000000-0000-0000-0000-${attempt.toString().padLeft(12, '0')}'
+          : folders
+          ? 'android-session-$attempt'
           : 'android-session';
       return BrokerConnection(
         reservation: BrokerSessionReservation(() async {
@@ -388,11 +395,12 @@ Future<_Harness> _open(
               )
             : null,
         viewportProvisioning: resizable,
-        driveWebSocketUrl: sharedFolders == null
-            ? null
-            : Uri.parse(
-                'wss://fixture.invalid/api/v1/sessions/android-session/drive',
-              ),
+        driveWebSocketUrl: folders && h.mayShare
+            ? Uri.parse(
+                'wss://fixture.invalid/api/v1/sessions/$sessionId/drive',
+              )
+            : null,
+        otherAccountLast: h.afterOther,
         textInput: textInput,
         touchInput: touchInput,
         inputLatency: inputLatency,
@@ -440,10 +448,8 @@ Future<_Harness> _open(
               statsSink: statsSink,
               dialer: dial,
               resumeDialer: (url, token, _) => dial(url, token),
-              driveFactory: sharedFolders == null
-                  ? null
-                  : (connection, _) =>
-                        _MemoryDrive(connection.sessionId, sharedFolders),
+              driveFactory: (connection, _) =>
+                  _PhoneDrive(connection, h.phone, drives.DriveSocket()),
               capacity: capacity,
             );
       h.session.clipboard = clipboard;
@@ -454,6 +460,7 @@ Future<_Harness> _open(
     awaitBrokerRestart: awaitBrokerRestart,
     awaitHostUpdate: awaitHostUpdate,
     awaitHostReturn: awaitHostReturn,
+    askServer: askServer,
   );
   await tester.pumpWidget(
     MaterialApp(
@@ -487,6 +494,22 @@ Future<_Harness> _open(
     }
   }
   return h;
+}
+
+/// The folder at [path] of this phone is shared (공유 폴더 → 폴더 추가).
+Future<void> _shareFolder(
+  WidgetTester tester,
+  _Harness h,
+  String path,
+  String name,
+) async {
+  h.phone.pick = DrivePick(path, name);
+  String? failure = 'still adding';
+  unawaited(h.drive.addFolder().then((code) => failure = code));
+  for (var i = 0; i < 4; i++) {
+    await tester.pump(const Duration(milliseconds: 20));
+  }
+  expect(failure, isNull);
 }
 
 /// The relay announces the picture size and one key frame arrives.
@@ -4583,13 +4606,15 @@ void main() {
       tester,
       network: network,
       resume: true,
-      sharedFolders: 1,
+      folders: true,
     );
     await tester.pump(const Duration(milliseconds: 100));
     expect(network.marks, 1);
+    await _shareFolder(tester, h, '/storage/emulated/0/DCIM', 'DCIM');
+    final offered = h.drive.offered;
     Map<String, Object> message(String type, String token) => {
       'type': type,
-      'sessionId': 'android-session',
+      'sessionId': h.session.connection.sessionId,
       'token': token,
       'graceMs': 15000,
     };
@@ -4635,6 +4660,7 @@ void main() {
     expect(chip, findsNothing);
     expect(h.session.closed, isFalse, reason: h.session.diagnosticCode);
     expect(h.requested, hasLength(1), reason: 'one stream all along');
+    expect(h.drive.offered, offered);
     expect(find.textContaining('폴더 공유를 끝냈어요'), findsNothing);
     await network.events.close();
     await _close(tester);
@@ -4699,33 +4725,90 @@ void main() {
     await _close(tester);
   });
 
-  // A new session never shares a folder by itself (a resumed stream keeps
-  // them: DriveSession.inherit), so folders shared in a session this view
-  // replaced are said to be no longer shared, once, when the picture is
-  // back, as on Windows; with the name of the menu row they are added in.
-  testWidgets('folders shared before an automatic reconnect are said once to '
-      'be no longer shared when the picture is back', (tester) async {
-    const ended = '다시 연결하면서 폴더 공유를 끝냈어요.\n공유 폴더에서 다시 추가하세요.';
-    final h = await _open(tester, sharedFolders: 1);
-    expect(h.session.drive, isA<_MemoryDrive>());
+  // folders-return-v1: a new session after a reconnect goes on with the
+  // folders this view shared before (a resumed stream keeps them itself:
+  // DriveSession.inherit). Where it cannot, that is said once, when the
+  // picture is back, as on Windows; with the name of the menu row they are
+  // added in.
+  const foldersEnded = '다시 연결하면서 폴더 공유를 끝냈어요.\n공유 폴더에서 다시 추가하세요.';
+  const notReopened = '폴더를 다시 열지 못했어요.\n공유 폴더에서 다시 시도하세요.';
+  Future<void> reconnected(WidgetTester tester, _Harness h) async {
     unawaited(h.session.networkLost());
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const Key('android-reconnecting')), findsOneWidget);
-    expect(find.text(ended), findsNothing);
+    expect(h.phone.opened, isEmpty, reason: 'nothing stays open');
     await tester.pump(const Duration(seconds: 1));
     await tester.pump(const Duration(milliseconds: 100));
     expect(h.requested, hasLength(2));
-    expect(find.text(ended), findsNothing, reason: 'not before the picture');
+    expect(h.session.drive, isNull, reason: 'not before the picture');
+    expect(find.text(foldersEnded), findsNothing);
     await _frame(tester, h);
-    expect(find.text(ended), findsOneWidget);
-    // Said once: later pictures of the new session say nothing more.
+  }
+
+  /// [text] is over the picture now, and later pictures do not bring it back.
+  Future<void> saidOnce(WidgetTester tester, _Harness h, String text) async {
+    expect(find.text(text), findsOneWidget);
     await tester.pump(const Duration(seconds: 8));
-    expect(find.text(ended), findsNothing);
+    expect(find.text(text), findsNothing);
     h.socket.incoming.add(_video(50001, key: true));
     for (var i = 0; i < 6; i++) {
       await tester.pump(const Duration(milliseconds: 40));
     }
-    expect(find.text(ended), findsNothing);
+    expect(find.text(text), findsNothing);
+  }
+
+  testWidgets('folders shared before an automatic reconnect are shared again '
+      'when the picture is back, without a word', (tester) async {
+    final h = await _open(tester, folders: true);
+    await _shareFolder(tester, h, '/storage/emulated/0/DCIM', 'DCIM');
+    await _shareFolder(tester, h, '/storage/emulated/0/Download', 'Download');
+    final offered = h.drive.offered;
+    expect(offered.map((share) => share.$2), ['DCIM', 'Download']);
+    await reconnected(tester, h);
+    expect(h.drive.sessionId, 'android-session-2');
+    expect(h.drive.offered, offered);
+    expect(h.phone.opened.keys, offered.map((share) => share.$1));
+    expect(find.text(foldersEnded), findsNothing);
+    expect(find.text(notReopened), findsNothing);
+    await _close(tester);
+  });
+
+  testWidgets('a folder that cannot be opened again after a reconnect is said '
+      'once; the other goes on', (tester) async {
+    final h = await _open(tester, folders: true);
+    await _shareFolder(tester, h, '/storage/1A2B-3C4D/Card', 'Card');
+    await _shareFolder(tester, h, '/storage/emulated/0/DCIM', 'DCIM');
+    final offered = h.drive.offered;
+    h.phone.failOpen['/storage/1A2B-3C4D/Card'] = 'drive_not_found';
+    await reconnected(tester, h);
+    expect(h.drive.offered, [offered.last]);
+    expect(h.drive.shares.first.state, DriveShareState.unavailable);
+    expect(find.text(foldersEnded), findsNothing);
+    await saidOnce(tester, h, notReopened);
+    await _close(tester);
+  });
+
+  testWidgets('a next connection that may not share folders says once that '
+      'their sharing ended', (tester) async {
+    final h = await _open(tester, folders: true);
+    await _shareFolder(tester, h, '/storage/emulated/0/DCIM', 'DCIM');
+    h.mayShare = false;
+    await reconnected(tester, h);
+    expect(h.session.drive, isNull);
+    expect(h.phone.opened, isEmpty);
+    await saidOnce(tester, h, foldersEnded);
+    await _close(tester);
+  });
+
+  testWidgets('another account was there while the network was away: not shared '
+      'again, and said once', (tester) async {
+    final h = await _open(tester, folders: true);
+    await _shareFolder(tester, h, '/storage/emulated/0/DCIM', 'DCIM');
+    h.afterOther = true;
+    await reconnected(tester, h);
+    expect(h.drive.shares, isEmpty);
+    expect(h.phone.opened, isEmpty);
+    await saidOnce(tester, h, foldersEnded);
     await _close(tester);
   });
 
@@ -5032,6 +5115,134 @@ void main() {
     await _frame(tester, h);
     expect(find.byKey(const Key('android-reconnecting')), findsNothing);
     expect(find.byKey(const Key('android-session-panel')), findsNothing);
+    await _close(tester);
+  });
+
+  // network-return-v1: the network stays away longer than the tries last.
+  for (final way in ['the question', 'Android', 'the return to the app']) {
+    testWidgets('a network away for minutes: the desktop comes back by itself, '
+        'told by $way', (tester) async {
+      const offline = BrokerException('network_error', 0, 'dns');
+      final network = _FakeNetwork();
+      var asked = 0, away = true;
+      final h = await _open(
+        tester,
+        network: network,
+        askServer: () async {
+          asked++;
+          if (away) throw offline;
+        },
+      );
+      restoreLifecycle(tester);
+      h.loadFailures.addAll(List.filled(10, offline));
+      unawaited(h.socket.incoming.close());
+      for (var i = 0; i < 90; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      final retry = find.byKey(const Key('android-retry'));
+      final waits = find.textContaining('돌아오면 자동으로 다시 연결해요.');
+      expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+      expect(retry, findsOneWidget);
+      expect(waits, findsOneWidget);
+      expect(h.requested, hasLength(11));
+      final before = asked;
+      await tester.pump(const Duration(minutes: 2));
+      expect(asked, before + 24, reason: 'every 5 s');
+      expect(h.requested, hasLength(11), reason: 'only the small question');
+      switch (way) {
+        case 'the question':
+          away = false;
+          await tester.pump(const Duration(seconds: 5));
+        case 'Android':
+          // Just asked: the next question would come 5 s later.
+          final first = asked;
+          while (asked == first) {
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          away = false;
+          network.events.add('available');
+          await tester.pump(const Duration(milliseconds: 100));
+        default:
+          // The person switches the network on in Android's settings.
+          leaveApp(tester);
+          await tester.pump();
+          final last = asked;
+          away = false;
+          await tester.pump(const Duration(minutes: 1));
+          expect(asked, last, reason: 'nothing is asked while away');
+          backToApp(tester);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+      }
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(h.requested, hasLength(12));
+      expect(retry, findsNothing);
+      await _frame(tester, h);
+      expect(find.byKey(const Key('android-session-panel')), findsNothing);
+      final over = asked;
+      await tester.pump(const Duration(seconds: 10));
+      expect(asked, over, reason: 'connected: no more questions');
+      expect(h.requested, hasLength(12));
+      await _close(tester);
+    });
+  }
+
+  testWidgets('a network that never comes back is waited for half an hour, '
+      'and a press connects at any time', (tester) async {
+    const offline = BrokerException('network_error', 0, 'timeout');
+    var asked = 0;
+    final h = await _open(
+      tester,
+      askServer: () async {
+        asked++;
+        throw offline;
+      },
+    );
+    h.loadFailures.addAll(List.filled(10, offline));
+    unawaited(h.socket.incoming.close());
+    for (var i = 0; i < 90; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    final waits = find.textContaining('돌아오면 자동으로 다시 연결해요.');
+    expect(waits, findsOneWidget);
+    await tester.pump(const Duration(minutes: 30));
+    expect(waits, findsNothing);
+    expect(find.textContaining('다시 연결하지 못했어요'), findsOneWidget);
+    final last = asked;
+    await tester.pump(const Duration(minutes: 5));
+    expect(asked, last);
+    expect(h.requested, hasLength(11));
+    await tester.tap(find.byKey(const Key('android-retry')));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(12));
+    await _frame(tester, h);
+    await _close(tester);
+  });
+
+  testWidgets('a stream that opens and ends again and again is not a missing '
+      'network: its card waits for a press', (tester) async {
+    var asked = 0;
+    final h = await _open(tester, askServer: () async => asked++);
+    // Once the network really was away, in the middle.
+    h.loadFailures.addAll([
+      null,
+      const BrokerException('network_error', 0, 'dns'),
+    ]);
+    unawaited(h.socket.incoming.close());
+    var streams = 1;
+    for (var i = 0; i < 900; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      if (h.sockets.length == streams) continue;
+      streams = h.sockets.length;
+      unawaited(h.socket.incoming.close());
+    }
+    expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    expect(find.textContaining('자동으로'), findsNothing);
+    final tries = h.requested.length;
+    await tester.pump(const Duration(minutes: 2));
+    expect((asked, h.requested.length), (0, tries));
     await _close(tester);
   });
 

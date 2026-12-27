@@ -620,6 +620,38 @@ test('resize-accept-v1: a Host refusal that changed nothing keeps the session; t
   assert.equal((await client.take(value => value.type === 'session.ended')).reason, 'resize_failed');
 });
 
+// The client skips what comes between its question and any answer: a refusal of the relay's own needs the whole picture too.
+test('A size the relay itself refuses is followed by one whole picture, except while a change runs', async t => {
+  const f = await fixture(t), { host } = await serviceHost(f, { ...resizeCapabilities, viewportProvisioning: true, resizeAcceptProtocol: 'resize-accept-v1', keyFrameProtocol: 'keyframe-v1' });
+  const { client, start } = await epochController(f, host);
+  let asked = 0; host.on('message', (data, binary) => { if (!binary && JSON.parse(data.toString()).type === 'stream.keyframe') asked++; });
+  const ask = (requestId, extra) => client.json({ type: 'stream.resize', width: 1280, height: 720, fps: 30, monitor: '0', requestId, ...extra });
+  const refused = async (requestId, reason) => assert.deepEqual(await client.take(value => value.type === 'stream.resize.failed'), { type: 'stream.resize.failed', requestId, reason, unchanged: true });
+  ask('other-monitor', { monitor: '1' }); await refused('other-monitor', 'monitor_not_available');
+  assert.deepEqual(await host.take(value => value.type === 'stream.keyframe'), { type: 'stream.keyframe', sessionId: start.sessionId });
+  const whole = epochFrame(0, 40); host.send(whole); assert.deepEqual(await client.take(Buffer.isBuffer), whole);
+  // Many in a row are one question.
+  for (const id of ['again-1', 'again-2', 'again-3']) { ask(id, { monitor: '1' }); await refused(id, 'monitor_not_available'); }
+  client.json({ type: 'ping', id: 'counted' }); await host.take(value => value.type === 'ping' && value.id === 'counted');
+  assert.equal(asked, 1);
+  // A change that runs starts at a key frame of its own.
+  await delay(550);
+  ask('running'); await host.take(value => value.type === 'stream.resize');
+  ask('second'); await refused('second', 'resize_in_progress');
+  client.json({ type: 'ping', id: 'running' }); await host.take(value => value.type === 'ping' && value.id === 'running');
+  assert.equal(asked, 1);
+});
+
+// A Host without keyframe-v1 does not know the word.
+test('A size the relay itself refuses asks nothing of a Host without keyframe-v1', async t => {
+  const f = await fixture(t), { host } = await serviceHost(f, resizeCapabilities), { client } = await epochController(f, host);
+  const words = []; host.on('message', (data, binary) => { if (!binary) words.push(JSON.parse(data.toString()).type); });
+  client.json({ type: 'stream.resize', width: 1280, height: 720, fps: 30, monitor: '1', requestId: 'old-host' });
+  assert.equal((await client.take(value => value.type === 'stream.resize.failed')).reason, 'monitor_not_available');
+  client.json({ type: 'ping', id: 'old-host' }); await host.take(value => value.type === 'ping' && value.id === 'old-host');
+  assert.equal(words.includes('stream.keyframe'), false);
+});
+
 test('resize-accept-v1: a picture before the acceptance and a refusal that may have changed something end the session; a Host without it keeps the old order', async t => {
   const f = await fixture(t), { host } = await serviceHost(f, { ...resizeCapabilities, resizeAcceptProtocol: 'resize-accept-v1' });
   const early = await epochController(f, host);

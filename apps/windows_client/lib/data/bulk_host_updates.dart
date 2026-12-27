@@ -174,7 +174,10 @@ class BulkHostUpdateRow {
       BulkHostPhase.downloading =>
         l10n.downloadingInstaller(op?.progress == null ? '' : ' ${op!.progress}%'),
       BulkHostPhase.verifying => l10n.checkingInstaller,
-      BulkHostPhase.installing => l10n.installingHost,
+      BulkHostPhase.installing =>
+        op?.code == 'installer_waiting'
+            ? hostUpdateReason(op!.code)
+            : l10n.installingHost,
       BulkHostPhase.reconnecting => l10n.hostServiceRestartedWaitingConnection,
       BulkHostPhase.completed => l10n.serverConfirmedInstallFinished,
       BulkHostPhase.rebootRequired => l10n.installedWindowsRestartNeeded,

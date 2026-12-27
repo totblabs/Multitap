@@ -7,19 +7,28 @@ import 'dart:io' show Platform;
 import '../l10n/l10n.dart';
 
 const driveProtocol = 'drive-v1';
+
+/// The newest revision of the "fs" file operations this app knows, named in
+/// its upgrade. drive.ready says when it holds: the Host may then ask
+/// `deletable`, and files have marks and exact times on the wire.
+const driveFsRevision = 2;
 const driveMaxShares = 8;
 const driveChunkBytes = 262144;
 const driveMaxInFlight = 8;
 
+/// The PC's native workers (drive_channel.cpp), one pool for every folder. A
+/// call holds one until Windows answers, which a hung network share, or a file
+/// that OneDrive is still fetching, can take minutes for.
+const driveWorkers = 4;
+
 /// File calls one shared folder runs at a time while more than one folder is
-/// shared, the 2-second folder query included. The PC serves every folder
-/// from one pool of three native workers (drive_channel.cpp): a folder that
-/// stops answering (a hung network share) then holds two of them, and the
-/// other folders keep the third. Requests over it wait (inside their
-/// deadline); they are never refused, since the Host turns a refusal into
-/// "in use" in the desktop's Explorer. A query over it waits for the next
-/// round.
-const drivePerFolderRunning = 2;
+/// shared, the 2-second folder query included: a folder that stops answering
+/// leaves one worker to the others. In the same way the calls for one file
+/// ([driveLookups] are none) leave one of their folder's to everything else in
+/// it. Requests over it wait (inside their deadline); they are never refused,
+/// since the Host turns a refusal into "in use" in the desktop's Explorer. A
+/// query over it waits for the next round.
+const drivePerFolderRunning = driveWorkers - 1;
 const driveListPage = 256;
 const driveMaxPath = 1024;
 const driveMaxName = 255;
@@ -36,6 +45,26 @@ const driveMaxListEntries = 20000;
 /// The latest valid time (9999-12-31T23:59:59.999Z) and size the wire takes.
 const driveMaxTime = 253402300799999;
 const driveMaxSize = 9007199254740991;
+
+/// The marks of a file that cross to the desktop, in Windows' own bits:
+/// READONLY 0x1, HIDDEN 0x2, SYSTEM 0x4 and ARCHIVE 0x20. A folder shows HIDDEN
+/// and SYSTEM and is given only HIDDEN.
+const driveFileMarks = 0x27, driveFolderMarks = 0x06, driveFolderGiven = 0x02;
+const driveReadOnlyMark = 0x01, driveArchiveMark = 0x20;
+
+/// What a file shows besides when its contents are not on this PC (an
+/// online-only file of OneDrive): OFFLINE 0x1000 and RECALL_ON_DATA_ACCESS
+/// 0x400000. The desktop's Explorer then does not read it for a picture of it,
+/// which would fetch it. Nobody gives a file these.
+const driveOnlineMarks = 0x401000;
+
+/// What the folder at [path] is on: a drive, a server, a memory card, an app
+/// that keeps documents. The folders of one go away and come back together.
+String driveDisk(String path) =>
+    RegExp(
+      r'^(?:[A-Za-z]:|[\\/]{2}[^\\/]+|/storage/[^/]+|content://[^/]+)',
+    ).firstMatch(path)?.group(0)?.toLowerCase() ??
+    path;
 
 /// File request outcomes a client (and the relay) may report.
 const driveErrorCodes = {
@@ -63,6 +92,10 @@ const driveMountErrorCodes = {
 };
 
 final driveShareIdPattern = RegExp(r'^[A-Za-z0-9_-]{1,32}$');
+
+/// The operations that only look: they read nothing of a file, so none of them
+/// waits for one that has to be fetched first.
+const driveLookups = {'stat', 'list'};
 
 /// The operations that change something on this PC.
 const driveModifyingOps = {

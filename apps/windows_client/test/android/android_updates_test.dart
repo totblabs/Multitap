@@ -16,7 +16,7 @@ import 'package:multitap_client/android/android_update_panel.dart';
 import 'package:multitap_client/android/android_updates.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/product_updates.dart'
-    show UpdateFailure, UpdateResponse, UpdateTransport;
+    show RangeUpdateTransport, UpdateFailure, UpdateResponse, UpdateTransport;
 
 import 'android_launcher_test.dart' show FakeBroker, MemoryStore, vm;
 import '../helpers/pump_work.dart';
@@ -47,6 +47,51 @@ class FakeTransport implements UpdateTransport {
 
   @override
   void close() => closed = true;
+}
+
+/// The server's own [file] by HTTP ranges, as server/src/downloads.mjs gives
+/// it: the rest of it while the entity tag is still its own, else all of it.
+/// The connection of the n-th request is lost after [drops][n] bytes; requests
+/// past that list get everything.
+class RangeServer implements RangeUpdateTransport {
+  RangeServer(this.file, [this.drops = const []]);
+  final List<int> file;
+  List<int> drops;
+
+  /// Answers a request for the rest instead.
+  UpdateResponse Function(int from)? rest;
+
+  /// Where each request starts, and its entity tag.
+  final asked = <(int, String?)>[];
+  @override
+  Future<UpdateResponse> get(Uri uri) => _answer(0, null);
+  @override
+  Future<UpdateResponse> getFrom(Uri uri, int from, String entityTag) =>
+      _answer(from, entityTag);
+
+  Future<UpdateResponse> _answer(int from, String? tag) async {
+    final drop = asked.length < drops.length ? drops[asked.length] : null;
+    asked.add((from, tag));
+    if (tag != null && rest != null) return rest!(from);
+    final ranged = tag == '"sha256-${sha256.convert(file)}"';
+    final bytes = ranged ? file.sublist(from) : file;
+    return UpdateResponse(
+      ranged ? 206 : 200,
+      bytes.length,
+      drop == null ? Stream.value(bytes) : _lost(bytes.sublist(0, drop)),
+      contentRange: ranged
+          ? 'bytes $from-${file.length - 1}/${file.length}'
+          : null,
+    );
+  }
+
+  static Stream<List<int>> _lost(List<int> bytes) async* {
+    if (bytes.isNotEmpty) yield bytes;
+    throw const SocketException('connection reset');
+  }
+
+  @override
+  void close() {}
 }
 
 Map<String, Object> apk(
@@ -85,15 +130,23 @@ class FakePlatform implements AndroidUpdatePlatform {
   bool allowed;
   String? installError;
   final calls = <String>[];
+
+  /// The file each [directory] was to leave, and every [keepScreenOn].
+  final kept = <String?>[];
+  final screen = <bool>[];
   final status = StreamController<String>.broadcast();
   Directory? dir;
   @override
   Future<String?> abi() async => 'arm64-v8a';
   @override
-  Future<Directory> directory() async {
+  Future<Directory> directory({String? keep}) async {
     calls.add('directory');
+    kept.add(keep);
     return dir ??= Directory.systemTemp.createTempSync('android-update-test');
   }
+
+  @override
+  Future<void> keepScreenOn(bool on) async => screen.add(on);
 
   @override
   Future<bool> canInstall() async {
@@ -128,6 +181,7 @@ class InstantUpdates extends AndroidUpdates {
     Directory directory,
     void Function(int, int) progress, {
     void Function()? verifying,
+    void Function(int attempt)? retrying,
   }) async {
     downloads++;
     progress(release.size ~/ 2, release.size);
@@ -143,6 +197,38 @@ class InstantUpdates extends AndroidUpdates {
   }
 }
 
+/// A download that goes on as the test says, and ends with [done].
+class SteppedUpdates extends InstantUpdates {
+  SteppedUpdates(super.origin);
+  late void Function(int received, int total) received;
+  void Function(int attempt)? retrying;
+  var done = Completer<void>();
+  @override
+  Future<File> download(
+    AndroidRelease release,
+    Directory directory,
+    void Function(int, int) progress, {
+    void Function()? verifying,
+    void Function(int attempt)? retrying,
+  }) async {
+    downloads++;
+    received = progress;
+    this.retrying = retrying;
+    await done.future;
+    return File('${directory.path}/${release.filename}');
+  }
+}
+
+/// The hand-off returns when [handOff] opens.
+class HeldPlatform extends FakePlatform {
+  final handOff = Completer<void>();
+  @override
+  Future<void> install(File file, AndroidRelease release) async {
+    await super.install(file, release);
+    await handOff.future;
+  }
+}
+
 class DeferredPreparationPlatform extends FakePlatform {
   var permission = Completer<bool>();
   final location = Completer<Directory>();
@@ -153,7 +239,7 @@ class DeferredPreparationPlatform extends FakePlatform {
   }
 
   @override
-  Future<Directory> directory() {
+  Future<Directory> directory({String? keep}) {
     calls.add('directory');
     return location.future;
   }
@@ -706,12 +792,8 @@ void main() {
       for (final (transport, target, code) in [
         (serving(bytes), release(sha: 'b' * 64), 'hash_mismatch'),
         (serving([...bytes, 1]), release(), 'download_failed'),
+        (serving([...bytes, 1], length: -1), release(), 'download_failed'),
         (serving(bytes.sublist(1)), release(), 'download_failed'),
-        (
-          serving(bytes, length: -1),
-          release(size: bytes.length + 1),
-          'hash_mismatch',
-        ),
         (serving(bytes, status: 302), release(), 'download_failed'),
       ]) {
         await expectLater(
@@ -723,6 +805,121 @@ void main() {
         );
         expect(dir.listSync(), isEmpty);
       }
+    });
+
+    final tag = '"sha256-$digest"', part = '$digest.part';
+    List<String> names() => [
+      for (final file in dir.listSync()) file.uri.pathSegments.last,
+    ];
+    AndroidUpdates from(UpdateTransport server) =>
+        AndroidUpdates(origin, transport: server, retryDelay: Duration.zero);
+    Future<void> fails(
+      AndroidUpdates updates,
+      String code, {
+      void Function(int, int)? progress,
+    }) => expectLater(
+      updates.download(release(), dir, progress ?? (_, _) {}),
+      throwsA(isA<UpdateFailure>().having((e) => e.code, 'code', code)),
+    );
+
+    test('an interrupted download goes on from its last byte', () async {
+      final server = RangeServer(bytes, [4000, 1000]);
+      final progress = <int>[], attempts = <int>[];
+      final file = await from(server).download(
+        release(),
+        dir,
+        (received, _) => progress.add(received),
+        retrying: attempts.add,
+      );
+      expect(await file.readAsBytes(), bytes);
+      // Only what is missing, and only while the server still has this file.
+      expect(server.asked, [(0, null), (4000, tag), (5000, tag)]);
+      expect(progress, [4000, 5000, 10000]);
+      expect(attempts, [2, 3]);
+      expect(names(), [release().filename]);
+    });
+
+    test('what arrived before a download gave up is there for the next try', () async {
+      final server = RangeServer(bytes, [4000, 0, 0, 0]);
+      final updates = from(server);
+      await fails(updates, 'download_failed');
+      expect(server.asked, [(0, null), (4000, tag), (4000, tag), (4000, tag)]);
+      expect(names(), [part]);
+      server
+        ..asked.clear()
+        ..drops = const [];
+      final progress = <int>[];
+      final file = await updates.download(
+        release(),
+        dir,
+        (received, _) => progress.add(received),
+      );
+      expect(await file.readAsBytes(), bytes);
+      expect(server.asked, [(4000, tag)]);
+      expect(progress, [4000, 10000]);
+      expect(names(), [release().filename]);
+    });
+
+    test('closing the update leaves nothing of it', () async {
+      // After a download that gave up, and in the middle of one.
+      final gaveUp = from(RangeServer(bytes, [4000, 0, 0, 0]));
+      await fails(gaveUp, 'download_failed');
+      expect(names(), [part]);
+      gaveUp.close();
+      while (names().isNotEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      final running = from(RangeServer(bytes, [4000]));
+      await fails(running, 'cancelled', progress: (_, _) => running.close());
+      expect(names(), isEmpty);
+    });
+
+    test('what is not the rest of this file leaves nothing', () async {
+      final other = [...bytes.sublist(0, 9999), bytes.last ^ 1];
+      UpdateResponse range(List<int> body, String range) =>
+          UpdateResponse(206, body.length, Stream.value(body), contentRange: range);
+      for (final (rest, code) in <(UpdateResponse Function(int), String)>[
+        // The server has another file by now, and sends all of it.
+        (
+          (_) => UpdateResponse(200, other.length, Stream.value(other)),
+          'hash_mismatch',
+        ),
+        (
+          (from) => range(other.sublist(from), 'bytes $from-9999/10000'),
+          'hash_mismatch',
+        ),
+        (
+          (from) => range(bytes.sublist(from), 'bytes 0-9999/10000'),
+          'download_failed',
+        ),
+        (
+          (_) => const UpdateResponse(404, 0, Stream.empty()),
+          'download_failed',
+        ),
+        (
+          (_) => const UpdateResponse(416, 0, Stream.empty()),
+          'download_failed',
+        ),
+      ]) {
+        final server = RangeServer(bytes, [4000])..rest = rest;
+        await fails(from(server), code);
+        expect(server.asked, [(0, null), (4000, tag)]);
+        expect(names(), isEmpty);
+      }
+    });
+
+    test('a cache that Android cleared, or another release: from the start', () async {
+      final server = RangeServer(bytes, [4000, 0, 0, 0]);
+      final updates = from(server);
+      await fails(updates, 'download_failed');
+      File('${dir.path}/$part').deleteSync();
+      File('${dir.path}/${'b' * 64}.part').writeAsBytesSync([1, 2, 3]);
+      server
+        ..asked.clear()
+        ..drops = const [];
+      final file = await updates.download(release(), dir, (_, _) {});
+      expect(await file.readAsBytes(), bytes);
+      expect(server.asked, [(0, null)]);
     });
 
     test('only https same-origin /downloads/ URLs are requested', () async {
@@ -756,6 +953,112 @@ void main() {
         expect(transport.requested, isEmpty, reason: '$at');
       }
     });
+  });
+
+  Future<void> frames(WidgetTester tester) async {
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+  }
+
+  testWidgets('a lost connection is said while the bar stays where it was', (
+    tester,
+  ) async {
+    final updates = SteppedUpdates(origin), platform = FakePlatform();
+    await openDialog(tester, updates, platform);
+    String step() => tester
+        .widget<Text>(find.byKey(const Key('android-update-progress')))
+        .data!;
+    double? bar() => tester
+        .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator))
+        .value;
+    updates.received(5, 10);
+    await tester.pump();
+    expect(step(), startsWith('받는 중 ·'));
+    updates.retrying!(2);
+    await tester.pump();
+    expect(step(), '네트워크가 끊겨 받은 부분부터 이어받고 있어요.');
+    expect(find.byKey(const Key('app-progress-detail')), findsOneWidget);
+    expect(bar(), .5);
+    updates.received(6, 10);
+    await tester.pump();
+    expect(step(), startsWith('받는 중 ·'));
+    expect(bar(), .6);
+    await tester.tap(find.byKey(const Key('android-update-cancel')));
+    await tester.pumpAndSettle();
+    platform.dir?.deleteSync(recursive: true);
+  });
+
+  testWidgets('the screen stays on from the first byte to the hand-off', (
+    tester,
+  ) async {
+    final updates = SteppedUpdates(origin), platform = HeldPlatform();
+    await openDialog(tester, updates, platform);
+    expect(platform.screen, [true]);
+    updates.done.completeError(const UpdateFailure('download_failed'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('android-update-failure')), findsOneWidget);
+    expect(platform.screen, [true, false]);
+    // 다시 시도 goes on with the same file.
+    updates.done = Completer<void>();
+    await tester.tap(find.byKey(const Key('android-update-again')));
+    await frames(tester);
+    final part = '${_release.sha256}.part';
+    expect(platform.kept, [part, part]);
+    expect(platform.screen, [true, false, true]);
+    updates.done.complete();
+    await frames(tester);
+    expect(platform.calls.last, startsWith('install:'));
+    expect(platform.screen, [true, false, true], reason: 'Android copies it');
+    platform.handOff.complete();
+    await frames(tester);
+    expect(platform.screen, [true, false, true, false]);
+    await tester.tap(find.byKey(const Key('android-update-close')));
+    await tester.pumpAndSettle();
+    expect(platform.screen, hasLength(4));
+    platform.dir?.deleteSync(recursive: true);
+  });
+
+  testWidgets(
+    'the screen may go off while the permission is missing, and after a cancel',
+    (tester) async {
+      final updates = SteppedUpdates(origin);
+      final platform = FakePlatform(allowed: false);
+      await openDialog(tester, updates, platform);
+      expect(find.byKey(const Key('android-update-permission')), findsOneWidget);
+      expect(platform.screen, isEmpty);
+      platform.allowed = true;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await frames(tester);
+      expect(platform.screen, [true]);
+      await tester.tap(find.byKey(const Key('android-update-cancel')));
+      await tester.pumpAndSettle();
+      expect(platform.screen, [true, false]);
+      platform.dir?.deleteSync(recursive: true);
+    },
+  );
+
+  testWidgets('Android is told which file stays and when the screen does', (
+    tester,
+  ) async {
+    const channel = NativeAndroidUpdatePlatform.channel;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add('${call.method} ${call.arguments}');
+      return call.method == 'directory' ? '/cache/updates/a' : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final platform = NativeAndroidUpdatePlatform();
+    final directory = await platform.directory(keep: 'aaaa.part');
+    expect(directory.path, '/cache/updates/a');
+    await platform.keepScreenOn(true);
+    await platform.keepScreenOn(false);
+    expect(calls, [
+      'directory {keep: aaaa.part}',
+      'keepScreenOn {on: true}',
+      'keepScreenOn {on: false}',
+    ]);
   });
 
   testWidgets('dialog names both versions and hands off', (tester) async {
@@ -954,8 +1257,17 @@ void main() {
         '/api/v1/downloads',
       });
       await tester.tap(find.byKey(const Key('android-update-panel-install')));
-      for (var i = 0; i < 5; i++) {
-        await tester.pump(const Duration(milliseconds: 50));
+      await frames(tester);
+      // The file it goes into is opened first, outside the test's fake clock.
+      for (
+        var i = 0;
+        i < 100 && transport.requested.last.path == '/api/v1/downloads';
+        i++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
       }
       expect(find.byKey(const Key('android-update-dialog')), findsOneWidget);
       expect(

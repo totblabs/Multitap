@@ -189,7 +189,18 @@ try {
           if ($last.status -ne 'completed' -or $last.code) { throw ($done.steps | ConvertTo-Json -Compress) }
           return [ordered]@{ asked = $true; via = $Via; downloadedMs = $installing[0].ms; goneMs = $gone.ms; backMs = $last.ms; watchedAtInstall = $installing[0].sessions; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; driver = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites.display.state; steps = $done.steps }
         }
-        $at = Get-Date; $setup = Start-Process $Installer -PassThru; if (-not $setup.WaitForExit(600000)) { Save-Screen 'update-waiting'; $setup.Kill(); throw 'the installer did not end within 10 minutes' }
+        # From 1.1.109 on the installer waits for another installation. One seems to be at work for the first 20 seconds here
+        # (Windows Installer's own lock is held): the Host has to go on streaming meanwhile.
+        $lock = $null; $serving = (Get-CimInstance Win32_Service -Filter "Name='MultitapHost'").ProcessId
+        if ([version][regex]::Match((Split-Path $Installer -Leaf), '\d+\.\d+\.\d+').Value -ge [version]'1.1.109') { $lock = [Threading.Mutex]::new($false, 'Global\_MSIExecute'); $null = $lock.WaitOne() }
+        try {
+          $at = Get-Date; $setup = Start-Process $Installer -PassThru
+          if ($lock) {
+            if ($setup.WaitForExit(20000)) { throw "the installer did not wait for another installation: exit code $($setup.ExitCode)" }
+            Save-Screen 'update-other-installation'; if ((Get-CimInstance Win32_Service -Filter "Name='MultitapHost'").ProcessId -ne $serving) { throw 'the Host service was stopped while another installation ran' }
+          }
+        } finally { if ($lock) { $lock.ReleaseMutex(); $lock.Dispose() } }
+        if (-not $setup.WaitForExit(600000)) { Save-Screen 'update-waiting'; $setup.Kill(); throw 'the installer did not end within 10 minutes' }
         $took = [int]((Get-Date) - $at).TotalSeconds; if ($setup.ExitCode -ne 0) { throw "exit code $($setup.ExitCode)" }
         $null = Wait-For 'the Host service' 30 { Get-Service MultitapHost | Where-Object Status -eq Running }
         [ordered]@{ exit = $setup.ExitCode; seconds = $took; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; driver = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites.display.state }

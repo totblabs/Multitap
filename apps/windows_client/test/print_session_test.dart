@@ -1161,6 +1161,8 @@ void main() {
       int waiting = 0,
       Completer<void>? listing,
       bool paused = true,
+      ValueChanged<Future<void> Function()?>? onRunning,
+      ValueChanged<String>? onFailedLater,
     }) async {
       final bridge = FakeLocalPrint(printers, printResult, saveResult)
         ..listing = listing
@@ -1185,6 +1187,8 @@ void main() {
                   bridge: bridge,
                   memory: memory,
                   waiting: waiting,
+                  onRunning: onRunning,
+                  onFailedLater: onFailedLater,
                 ),
                 child: const Text('open'),
               ),
@@ -1274,11 +1278,12 @@ void main() {
       bridge.hold = Completer<void>();
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pump();
-      // Under way: neither key does anything.
+      // Under way: another Enter neither prints again nor stops it.
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pump(const Duration(milliseconds: 300));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       expect(bridge.printed, hasLength(1));
+      expect(bridge.cancels, 0);
       expect(find.byKey(const Key('print-dialog')), findsOneWidget);
       bridge.hold!.complete();
       await tester.pumpAndSettle();
@@ -1543,6 +1548,122 @@ void main() {
       expect(await outcome, PrintOutcome.printed);
     });
 
+    VoidCallback? cancelButton(WidgetTester tester) => tester
+        .widget<TextButton>(find.byKey(const Key('print-cancel')))
+        .onPressed;
+    for (final key in [true, false]) {
+      testWidgets(
+        '${key ? 'Esc' : '취소'} stops a print that runs, and its document stays for another choice',
+        (tester) async {
+          final (outcome, bridge) = await show(tester);
+          bridge.hold = Completer<void>();
+          bridge.page = Completer<void>();
+          bridge.shown = const LocalPrintProgress(3, 20);
+          await tester.tap(find.byKey(const Key('print-confirm')));
+          await tester.pump(const Duration(milliseconds: 1500));
+          expect(find.text('인쇄 중 · 페이지 3/20'), findsOneWidget);
+          Future<void> cancel() => key
+              ? tester.sendKeyEvent(LogicalKeyboardKey.escape)
+              : tester.tap(find.byKey(const Key('print-cancel')));
+          await cancel();
+          await tester.pump();
+          expect(bridge.cancels, 1);
+          // The page under way still goes out; asking again changes nothing.
+          expect(find.text('인쇄를 멈추는 중…'), findsOneWidget);
+          expect(cancelButton(tester), isNull);
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(bridge.cancels, 1);
+          bridge.page.complete();
+          await tester.pumpAndSettle();
+          expect(find.byKey(const Key('print-dialog')), findsOneWidget);
+          expect(find.byKey(const Key('print-stopped')), findsOneWidget);
+          expect(find.byKey(const Key('print-error')), findsNothing);
+
+          // Printed again whole, as asked for: nothing is left of the line.
+          bridge.hold = Completer<void>();
+          bridge.printResult = const LocalPrintResult(true, pages: 20);
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(bridge.printed, hasLength(2));
+          expect(find.byKey(const Key('print-stopped')), findsNothing);
+          bridge.page = Completer<void>()..complete();
+          await cancel();
+          await tester.pumpAndSettle();
+          expect(find.byKey(const Key('print-stopped')), findsOneWidget);
+          // With nothing running it closes the dialog.
+          await cancel();
+          await tester.pumpAndSettle();
+          closed();
+          expect(await outcome, PrintOutcome.cancelled);
+        },
+        variant: windows,
+      );
+    }
+
+    testWidgets('a stop that comes too late: the print is done, not cancelled', (
+      tester,
+    ) async {
+      final (outcome, bridge) = await show(tester);
+      bridge.hold = Completer<void>();
+      bridge.late = true;
+      await tester.tap(find.byKey(const Key('print-confirm')));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.byKey(const Key('print-cancel')));
+      await tester.pump();
+      await tester.pump();
+      expect(bridge.cancels, 1);
+      expect(find.text('프린터로 보내는 중…'), findsOneWidget);
+      // Every page is out: there is nothing to press for.
+      bridge.shown = const LocalPrintProgress(2, 2);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(cancelButton(tester), isNull);
+      bridge.hold!.complete();
+      await tester.pumpAndSettle();
+      closed();
+      expect(await outcome, PrintOutcome.printed);
+    });
+
+    testWidgets('a print that fails after the dialog closed is told once', (
+      tester,
+    ) async {
+      final report = Completer<String>();
+      final failed = <String>[];
+      final (outcome, _) = await show(
+        tester,
+        printResult: LocalPrintResult(
+          true,
+          code: 'print_in_progress',
+          pages: 2,
+          report: report.future,
+        ),
+        onFailedLater: failed.add,
+      );
+      await tester.tap(find.byKey(const Key('print-confirm')));
+      await tester.pumpAndSettle();
+      closed();
+      expect(await outcome, PrintOutcome.printed);
+      expect(failed, isEmpty);
+      report.complete('print_failed');
+      await tester.pump();
+      expect(failed, ['print_failed']);
+    });
+
+    testWidgets('a window that closes is told how to stop the print', (
+      tester,
+    ) async {
+      final running = <Future<void> Function()?>[];
+      final (_, bridge) = await show(tester, onRunning: running.add);
+      bridge.hold = Completer<void>();
+      await tester.tap(find.byKey(const Key('print-confirm')));
+      await tester.pump();
+      expect(running, hasLength(1));
+      unawaited(running.single!());
+      await tester.pumpAndSettle();
+      expect(bridge.cancels, 1);
+      expect(running, [isNotNull, isNull]);
+    });
+
     testWidgets('a short print finishes without ever showing a bar', (
       tester,
     ) async {
@@ -1679,6 +1800,22 @@ class FakeLocalPrint implements LocalPrintBridge {
   LocalPrintProgress? shown;
   @override
   Future<LocalPrintProgress?> progress() async => shown;
+
+  /// A stop ends the held print as cancelled once [page] is out, or changes
+  /// nothing where every page was sent already ([late]).
+  Completer<void> page = Completer<void>()..complete();
+  bool late = false;
+  int cancels = 0;
+  @override
+  Future<void> cancel() async {
+    cancels++;
+    if (late) return;
+    await page.future;
+    printResult = const LocalPrintResult(false, code: 'print_cancelled');
+    if (hold?.isCompleted == false) hold!.complete();
+    // The print's own answer comes first.
+    await Future<void>.delayed(Duration.zero);
+  }
 
   /// When set, printers() waits for it.
   Completer<void>? listing;

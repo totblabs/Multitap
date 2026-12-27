@@ -115,7 +115,7 @@ bool NoticePrepared(const NoticeValue* value,const multitap::NoticeStamp& state)
 
 bool SessionCloseReason(const std::string& reason) {
   return reason == "logout" || reason == "session_expired" ||
-      reason == "update" || reason == "application_close";
+      reason == "application_close";
 }
 
 std::wstring SessionWindowTitle(const std::string& value) {
@@ -1674,10 +1674,9 @@ bool FlutterWindow::OnCreate() {
     }
     if (call.method_name() == "verifyUpdate" || call.method_name() == "installUpdate") {
       const bool install = call.method_name() == "installUpdate";
+      // Open remote windows are no hindrance: Windows is asked first, and they
+      // close when the installer accepted the update (close_message).
       if (session_owner_) { result->Error("invalid_update", "Only the main window installs updates."); return; }
-      if (install && (HasSessionWindows() || sessions_closing_)) {
-        result->Error("session_windows_open", "Close remote sessions before installing an update."); return;
-      }
       const auto* args=std::get_if<flutter::EncodableMap>(call.arguments());
       if(!args){result->Error("invalid_update","Update information is required.");return;}
       const auto field=[args](const char* key){const auto it=args->find(flutter::EncodableValue(key));if(it==args->end())return std::string();const auto* value=std::get_if<std::string>(&it->second);return value?*value:std::string();};
@@ -2202,7 +2201,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         default: break;
       }
     }
-    // A plain WM_CLOSE is a request to exit: ?꾩쟾 醫낅즺, the installer, Task
+    // A plain WM_CLOSE is a request to exit: 완전 종료, the installer, Task
     // Manager. Nothing open: exit now. Connections that would end: confirm.
     if (message == WM_CLOSE && !session_owner_) {
       switch (multitap::close::Decide(multitap::close::Origin::kQuitRequest, CloseState())) {
@@ -2337,9 +2336,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
   if(message==multitap::ProductUpdateTask::completed_message){if(update_worker_)update_worker_->Complete();return 0;}
   // The installer accepted the update: close now, without the close
-  // questions (no remote session is open; the update was the confirmed step).
+  // questions (the update was the confirmed step, and it said that open
+  // connections end). It asks this app itself too (setup-close-v1, below), and
+  // that can come first: an exit under way is left to finish.
   if(message==multitap::ProductUpdateTask::close_message){
-    if(!session_owner_&&update_worker_&&update_worker_->Busy()){
+    if(!session_owner_&&update_worker_&&update_worker_->Busy()&&!quiet_exit_pending_){
       // With a remote window open, staying open would let the installer
       // terminate the app mid-stream (mouse lock, cursor and pending
       // clipboard left behind for the relaunched version). So every remote

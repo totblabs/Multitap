@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cwchar>
 #include <set>
+#include <thread>
 #include <winternl.h>
 
 #include "zone_identifier.h"
@@ -12,6 +13,7 @@ namespace multitap::drive {
 namespace {
 
 constexpr int64_t kMaxTime = 253402300799999LL;  // 9999-12-31T23:59:59.999Z
+constexpr uint64_t kUnixEpoch = 116444736000000000ULL;  // 1970 in the 100 ns steps of a FILETIME
 constexpr uint64_t kMaxFileSize = 9007199254740991ULL;
 
 struct Handle {
@@ -56,17 +58,17 @@ std::wstring Join(const std::vector<std::wstring>& segments) {
   return out;
 }
 
-int64_t Milliseconds(const FILETIME& time) {
-  const uint64_t ticks = (uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime;
-  if (ticks <= 116444736000000000ULL) return 0;
-  return std::min<int64_t>(static_cast<int64_t>((ticks - 116444736000000000ULL) / 10000ULL), kMaxTime);
+// ms since the Unix epoch and the 100 ns steps inside that ms; a time the wire does not have is the nearest one it has.
+void ReadTime(const FILETIME& time, int64_t& ms, int& ticks) {
+  const uint64_t all = (uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+  const uint64_t since = std::min<uint64_t>(all > kUnixEpoch ? all - kUnixEpoch : 0, uint64_t(kMaxTime) * 10000ULL);
+  ms = static_cast<int64_t>(since / 10000ULL);
+  ticks = static_cast<int>(since % 10000ULL);
 }
 
-FILETIME FileTime(int64_t ms) {
-  const uint64_t ticks = uint64_t(std::clamp<int64_t>(ms, 0, kMaxTime)) * 10000ULL + 116444736000000000ULL;
-  FILETIME out{};
-  out.dwLowDateTime = static_cast<DWORD>(ticks);
-  out.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+LARGE_INTEGER FileTime(int64_t ms, int ticks) {
+  LARGE_INTEGER out{};
+  out.QuadPart = std::clamp<int64_t>(ms, 0, kMaxTime) * 10000LL + std::clamp(ticks, 0, 9999) + static_cast<int64_t>(kUnixEpoch);
   return out;
 }
 
@@ -75,10 +77,29 @@ Entry FromAttributes(std::wstring name, DWORD attributes, uint64_t size, const F
   entry.name = std::move(name);
   entry.dir = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
   entry.size = entry.dir ? 0 : std::min<uint64_t>(size, 9007199254740991ULL);
-  entry.modified = Milliseconds(written);
-  entry.created = Milliseconds(created);
+  ReadTime(written, entry.modified, entry.modifiedTicks);
+  ReadTime(created, entry.created, entry.createdTicks);
   entry.readOnly = !entry.dir && (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+  entry.attributes = MarksOf(attributes);
   return entry;
+}
+
+// The attributes of what has `now` once it is given `marks`: every bit that does not cross stays (offline, not indexed, ...).
+DWORD Marked(DWORD now, uint32_t marks) {
+  const DWORD given = (now & FILE_ATTRIBUTE_DIRECTORY) ? kFolderGiven : kFileMarks;
+  const DWORD out = (now & ~(given | FILE_ATTRIBUTE_NORMAL)) | (marks & given);
+  return out ? out : FILE_ATTRIBUTE_NORMAL;
+}
+
+BY_HANDLE_FILE_INFORMATION Information(HANDLE handle) {
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(handle, &info)) FailLast();
+  return info;
+}
+
+// Through an opened file with the right to it; a time or marks of 0 in `basic` stay as they are.
+void SetBasic(HANDLE handle, FILE_BASIC_INFO basic) {
+  if (!SetFileInformationByHandle(handle, FileBasicInfo, &basic, sizeof(basic))) FailLast();
 }
 
 // The long (\\?\) form of an absolute local or UNC path.
@@ -98,6 +119,14 @@ struct Walk {
 };
 
 }  // namespace
+
+// Windows says that a file is online-only with one or the other of kFileOnline, and in a listing also with RECALL_ON_OPEN. (The same
+// bit is called FILE_ATTRIBUTE_EA, but a file with extended attributes is listed without it.)
+uint32_t MarksOf(DWORD attributes) {
+  if (attributes & FILE_ATTRIBUTE_DIRECTORY) return attributes & kFolderMarks;
+  const bool online = (attributes & (kFileOnline | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0;
+  return (attributes & kFileMarks) | (online ? kFileOnline : 0);
+}
 
 bool SafeName(const std::wstring& name, size_t max) {
   if (name.empty() || name.size() > max) return false;
@@ -211,6 +240,15 @@ std::wstring LeafOf(const std::wstring& final) {
   return slash == std::wstring::npos ? final : final.substr(slash + 1);
 }
 
+// What an opened file or folder is like now, by the name it has on the PC (one the wire cannot carry: the asked one).
+Entry OpenedEntry(HANDLE handle, const std::wstring& final, const std::vector<std::wstring>& segments) {
+  const auto info = Information(handle);
+  Entry entry = FromAttributes(segments.empty() ? std::wstring() : LeafOf(final), info.dwFileAttributes,
+                               (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, info.ftLastWriteTime, info.ftCreationTime);
+  if (!segments.empty() && !SafeName(entry.name)) entry.name = segments.back();
+  return entry;
+}
+
 // Every existing component below the root: never a link; every component
 // before the last must be a directory.
 Walk CheckComponents(const std::wstring& prefix, const std::vector<std::wstring>& segments) {
@@ -315,6 +353,9 @@ bool InRecycleBin(const std::wstring& final) {
   return false;
 }
 
+// A folder on a server: its path says which one it is.
+bool OnServer(const std::wstring& final) { return final.rfind(L"\\\\?\\UNC\\", 0) == 0; }
+
 }  // namespace
 
 // The Win32 errors a handle on a pulled device or a dropped network share
@@ -322,6 +363,8 @@ bool InRecycleBin(const std::wstring& final) {
 static bool DeviceGone(DWORD error) {
   switch (error) {
     case ERROR_DEVICE_NOT_CONNECTED: case ERROR_NO_SUCH_DEVICE: case ERROR_UNRECOGNIZED_VOLUME: case ERROR_NOT_READY:
+    // The volume under the handle is no longer the one it was opened on, or its device was removed.
+    case ERROR_FILE_INVALID: case ERROR_WRONG_DISK: case ERROR_DEVICE_REMOVED:
     case ERROR_BAD_NETPATH: case ERROR_NETNAME_DELETED: case ERROR_DEV_NOT_EXIST: case ERROR_NETWORK_UNREACHABLE:
     case ERROR_HOST_UNREACHABLE: case ERROR_VC_DISCONNECTED: case ERROR_UNEXP_NET_ERR: case ERROR_CONNECTION_UNAVAIL:
     case ERROR_GEN_FAILURE: case ERROR_BAD_NET_NAME: case ERROR_INVALID_DRIVE: case ERROR_PATH_NOT_FOUND:
@@ -342,15 +385,16 @@ static void NarrowId(const BY_HANDLE_FILE_INFORMATION& info, FILE_ID_INFO& id) {
 
 // Re-reads where the root folder is now through the handle kept since Open.
 // Called WITHOUT the mutex (it may wait for a network share's timeout).
-void Files::Refresh(Root& root) {
+void Files::Refresh(Root& root) const {
   if (root.deleted) return;
   HANDLE handle = root.handle.get();
   FILE_STANDARD_INFO standard{};
+  DWORD error = away_.error ? away_.error(handle) : 0;
+  if (!error && !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard))) error = GetLastError();
   // A failed query is not a deletion (that would end and forget the share on
   // a hiccup): keep the last known state; the next operation tells. A handle
   // whose device is gone is "offline" (not deleted: it may come back).
-  if (!GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard))) {
-    const DWORD error = GetLastError();
+  if (error) {
     root.offline = DeviceGone(error);
     root.offlineError = root.offline ? error : 0;
     return;
@@ -443,14 +487,10 @@ bool Files::Has(const std::string& share) const {
   return !Retired() && roots_.count(share) != 0;
 }
 
-std::wstring Files::Open(const std::string& share, const std::wstring& path, bool readOnly) {
-  if (Retired()) Fail("drive_share_unknown");
-  if (share.empty() || share.size() > 32 || share.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos) Fail("drive_invalid_path");
-  const auto full = LongPath(path);
-  // The root the user picked may itself be a link; it is resolved once here.
+Files::Root Files::Opened(const std::wstring& path, const std::function<bool(HANDLE, FILE_ID_INFO&)>& wideIdOf) {
   // The handle stays open (share-all, so the PC can still rename or delete the
   // folder) and is what the share follows.
-  HANDLE opened = CreateFileW(full.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  HANDLE opened = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (opened == INVALID_HANDLE_VALUE) FailLast();
   Root root;
   root.handle = std::shared_ptr<void>(opened, [](void* value) { CloseHandle(value); });
@@ -459,10 +499,114 @@ std::wstring Files::Open(const std::string& share, const std::wstring& path, boo
   if (!IsDirectory(info.dwFileAttributes)) Fail("drive_not_directory");
   // FAT and exFAT keep no 128-bit file ID (FileIdInfo fails there): the
   // volume serial and file index read above identify the folder instead.
-  root.wideId = wideIdOf_ ? wideIdOf_(opened, root.id) : GetFileInformationByHandleEx(opened, FileIdInfo, &root.id, sizeof(root.id)) != FALSE;
+  root.wideId = wideIdOf ? wideIdOf(opened, root.id) : GetFileInformationByHandleEx(opened, FileIdInfo, &root.id, sizeof(root.id)) != FALSE;
   if (!root.wideId) NarrowId(info, root.id);
+  root.created = info.ftCreationTime;
   root.final = FinalPath(opened);
   root.prefix = root.final.back() == L'\\' ? root.final : root.final + L'\\';
+  return root;
+}
+
+// Whether this folder, opened again, is the one shared before. The ID alone does not tell that everywhere: on FAT it is only a place
+// in the folder above, which one deleted and made again gets back; so the time it was made counts too. Not that of a folder on a
+// server: Samba makes one up from the folder's other times where it has none, and that one changes with what is saved there. Where no
+// IDs are kept every folder has 0, and only a whole volume is known without one, by its serial number.
+bool Files::Root::SameFolder(const Root& other) const {
+  static constexpr FILE_ID_128 none{};
+  const bool server = OnServer(final), volume = final.back() == L'\\' && !server && id.VolumeSerialNumber != 0;
+  if (!volume && std::memcmp(&id.FileId, &none, sizeof(none)) == 0) return false;
+  return wideId == other.wideId && id.VolumeSerialNumber == other.id.VolumeSerialNumber &&
+         std::memcmp(&id.FileId, &other.id.FileId, sizeof(id.FileId)) == 0 && (server || CompareFileTime(&created, &other.created) == 0);
+}
+
+// One look for a folder whose device is away. Its thread owns it together with the share, which may be closed long before a network
+// share that does not answer lets go of the thread.
+struct Files::Look {
+  ULONGLONG from = 0;              // when it opens the path (GetTickCount64)
+  Root found;                      // without a handle: the folder is not back
+  std::atomic<bool> ended{false};  // `found` is not read before
+};
+
+std::shared_ptr<Files> Files::Back(const std::string& share) {
+  constexpr ULONGLONG kEvery = 3000;
+  std::shared_ptr<Look> last;  // let go of outside the lock: it may hold a handle
+  {
+    std::lock_guard lock(mutex_);
+    const auto at = roots_.find(share);
+    if (Retired() || at == roots_.end()) return nullptr;
+    Root& root = at->second;
+    if (root.look && !root.look->ended) return nullptr;
+    last = std::move(root.look);
+    if (root.deleted || !root.offline) return nullptr;
+    if (!last || !last->found.handle) {
+      // Whoever this thread acts for (the desktop's user when the program runs with more rights) opens the folder there too.
+      std::shared_ptr<void> user;
+      HANDLE token = nullptr;
+      if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_IMPERSONATE, TRUE, &token)) user.reset(token, [](void* value) { CloseHandle(value); });
+      else if (GetLastError() != ERROR_NO_TOKEN) return nullptr;
+      auto look = std::make_shared<Look>();
+      look->from = last ? std::max(GetTickCount64(), last->from + kEvery) : GetTickCount64();
+      Root lost = root;
+      lost.handle.reset();
+      try {
+        std::thread([look, lost, user, wideIdOf = wideIdOf_, looking = away_.looking] {
+          SetThreadErrorMode(SEM_FAILCRITICALERRORS, nullptr);  // no "insert a disk" window for a card reader
+          const auto now = GetTickCount64();
+          if (look->from > now) Sleep(static_cast<DWORD>(look->from - now));
+          if (!user || SetThreadToken(nullptr, user.get())) {
+            try {
+              if (looking) looking();
+              Root found = Opened(lost.final, wideIdOf);
+              if (found.SameFolder(lost) && InRecycleBin(found.final) == InRecycleBin(lost.final)) {
+                found.readOnly = lost.readOnly;
+                look->found = std::move(found);
+              }
+            } catch (...) {
+              // Not there, or not to be opened now: the next look tells.
+            }
+          }
+          look->ended = true;
+        }).detach();
+        root.look = std::move(look);
+      } catch (...) {
+        // No thread to be had now: asked again with the next query.
+      }
+      return nullptr;
+    }
+  }
+  auto fresh = std::make_shared<Files>(beforeRename_, wideIdOf_, parentPinned_, away_);
+  fresh->roots_.emplace(share, std::move(last->found));
+  return fresh;
+}
+
+std::string Files::Mark(const Root& root) {
+  if (OnServer(root.final)) return {};
+  std::string mark;
+  const auto add = [&mark](const void* data, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+      const auto byte = static_cast<const uint8_t*>(data)[i];
+      mark += "0123456789abcdef"[byte >> 4];
+      mark += "0123456789abcdef"[byte & 15];
+    }
+  };
+  add(&root.id.VolumeSerialNumber, sizeof(root.id.VolumeSerialNumber));
+  if (root.wideId) add(&root.id.FileId, sizeof(root.id.FileId));
+  return mark;
+}
+
+std::string Files::MarkOf(const std::string& share) const {
+  std::lock_guard lock(mutex_);
+  const auto found = roots_.find(share);
+  if (Retired() || found == roots_.end()) Fail("drive_share_unknown");
+  return Mark(found->second);
+}
+
+std::wstring Files::Open(const std::string& share, const std::wstring& path, bool readOnly, const std::string& only) {
+  if (Retired()) Fail("drive_share_unknown");
+  if (share.empty() || share.size() > 32 || share.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos) Fail("drive_invalid_path");
+  // The root the user picked may itself be a link; it is resolved once here.
+  Root root = Opened(LongPath(path), wideIdOf_);
+  if (!only.empty() && Mark(root) != only) Fail("drive_not_found");
   root.readOnly = readOnly;
   const std::wstring label = LabelOf(root.final);
   {
@@ -478,19 +622,27 @@ void Files::Close(const std::string& share) {
   roots_.erase(share);
 }
 
-Entry Files::Stat(const std::string& share, const std::wstring& path) {
+Entry Files::Stat(const std::string& share, const std::wstring& path, bool write) {
   const auto root = RootOf(share);
+  if (write && root.readOnly) Fail("drive_read_only");
   const auto segments = Segments(path);
-  if (CheckComponents(root.prefix, segments).existing < segments.size()) Fail("drive_not_found");
+  const auto walk = CheckComponents(root.prefix, segments);
+  if (walk.existing < segments.size()) Fail("drive_not_found");
   const auto full = segments.empty() ? root.final : root.prefix + Join(segments);
+  if (write && !IsDirectory(walk.attributes)) {
+    if (ShellMetadataName(segments.back())) Fail("drive_denied");
+    // As Write() opens it, and nothing more.
+    if (!(MarksOf(walk.attributes) & kFileOnline)) {
+      Handle writer(CreateFileW(full.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+      if (!writer.valid()) FailLast();
+      (void)RequireWithin(root.final, root.prefix, writer.value);
+    }
+  }
   Handle handle(CreateFileW(full.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
                             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
   if (!handle.valid()) FailLast();
   const auto final = RequireWithin(root.final, root.prefix, handle.value);
-  BY_HANDLE_FILE_INFORMATION info{};
-  if (!GetFileInformationByHandle(handle.value, &info)) FailLast();
-  Entry entry = FromAttributes(segments.empty() ? std::wstring() : LeafOf(final), info.dwFileAttributes,
-                               (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, info.ftLastWriteTime, info.ftCreationTime);
+  Entry entry = OpenedEntry(handle.value, final, segments);
   if (segments.empty()) {
     entry.name.clear();
     entry.dir = true;
@@ -501,8 +653,6 @@ Entry Files::Stat(const std::string& share, const std::wstring& path) {
       entry.free = std::min<uint64_t>(available.QuadPart, 9007199254740991ULL);
       entry.total = std::min<uint64_t>(total.QuadPart, 9007199254740991ULL);
     }
-  } else if (!SafeName(entry.name)) {
-    entry.name = segments.back();
   }
   return entry;
 }
@@ -641,7 +791,7 @@ void Files::Flush(const std::string& share, const std::wstring& path) {
   if (!FlushFileBuffers(handle.value)) FailLast();
 }
 
-void Files::Create(const std::string& share, const std::wstring& path, bool dir, bool truncate) {
+void Files::Create(const std::string& share, const std::wstring& path, bool dir, bool truncate, std::optional<uint32_t> attributes) {
   const auto root = RootOf(share);
   if (root.readOnly) Fail("drive_read_only");
   if (dir && truncate) Fail("drive_invalid_path");
@@ -658,17 +808,20 @@ void Files::Create(const std::string& share, const std::wstring& path, bool dir,
     if (exists) Fail("drive_exists");
     RequireCurrent(share, root);
     if (!CreateDirectoryW(full.c_str(), nullptr)) FailLast();
-    Handle handle(CreateFileW(full.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
+    const uint32_t marks = attributes.value_or(0) & kFolderGiven;
+    Handle handle(CreateFileW(full.c_str(), FILE_READ_ATTRIBUTES | (marks ? FILE_WRITE_ATTRIBUTES : 0), kShareAll, nullptr, OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
     if (!handle.valid()) FailLast();
     (void)RequireWithin(root.final, root.prefix, handle.value);
+    if (marks) SetBasic(handle.value, {{}, {}, {}, {}, Marked(Information(handle.value).dwFileAttributes, marks)});
     return;
   }
   if (exists && IsDirectory(walk.attributes)) Fail(truncate ? "drive_is_directory" : "drive_exists");
   if (exists && !truncate) Fail("drive_exists");
   RequireCurrent(share, root);
+  const uint32_t marks = attributes.value_or(0) & kFileMarks;
   Handle handle(CreateFileW(full.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
-                            truncate ? OPEN_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+                            truncate ? OPEN_ALWAYS : CREATE_NEW, Marked(0, marks & ~FILE_ATTRIBUTE_READONLY), nullptr));
   if (!handle.valid()) FailLast();
   (void)RequireWithin(root.final, root.prefix, handle.value);
   RequireCurrent(share, root);
@@ -676,6 +829,11 @@ void Files::Create(const std::string& share, const std::wstring& path, bool dir,
   if (truncate) {
     RequireCurrent(share, root);
     SetLength(handle.value, 0);
+  }
+  // Last: of a read-only file Windows opens no stream for writing, the one of the zone mark neither.
+  if (marks & FILE_ATTRIBUTE_READONLY) {
+    RequireCurrent(share, root);
+    SetBasic(handle.value, {{}, {}, {}, {}, Marked(Information(handle.value).dwFileAttributes, marks)});
   }
 }
 
@@ -754,21 +912,26 @@ void Files::Remove(const std::string& share, const std::wstring& path, bool only
   if (!SetFileInformationByHandle(handle.value, FileDispositionInfo, &disposition, sizeof(disposition))) FailLast();
 }
 
-void Files::Touch(const std::string& share, const std::wstring& path, int64_t modified) {
+Entry Files::Touch(const std::string& share, const std::wstring& path, const Change& change) {
   const auto root = RootOf(share);
   if (root.readOnly) Fail("drive_read_only");
   const auto segments = Segments(path);
   if (segments.empty()) Fail("drive_is_directory");
   const auto walk = CheckComponents(root.prefix, segments);
   if (walk.existing < segments.size()) Fail("drive_not_found");
-  if (IsDirectory(walk.attributes)) Fail("drive_is_directory");
+  if (IsDirectory(walk.attributes) && (change.modified || change.created)) Fail("drive_is_directory");
+  if (change.attributes && ShellMetadataName(segments.back())) Fail("drive_denied");
   Handle handle(CreateFileW((root.prefix + Join(segments)).c_str(), FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
   if (!handle.valid()) FailLast();
-  (void)RequireWithin(root.final, root.prefix, handle.value);
-  const FILETIME time = FileTime(modified);
+  const auto final = RequireWithin(root.final, root.prefix, handle.value);
+  FILE_BASIC_INFO basic{};
+  if (change.modified) basic.LastWriteTime = FileTime(*change.modified, change.modifiedTicks);
+  if (change.created) basic.CreationTime = FileTime(*change.created, change.createdTicks);
+  if (change.attributes) basic.FileAttributes = Marked(Information(handle.value).dwFileAttributes, *change.attributes);
   RequireCurrent(share, root);
-  if (!SetFileTime(handle.value, nullptr, nullptr, &time)) FailLast();
+  SetBasic(handle.value, basic);
+  return OpenedEntry(handle.value, final, segments);
 }
 
 }  // namespace multitap::drive

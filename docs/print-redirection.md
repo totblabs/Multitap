@@ -130,13 +130,16 @@ before the next stream's printer comes, or at the next start of the Host.
 | Printer error | Same | `프린터에 문제가 있어요. 프린터 상태를 확인해 주세요.` |
 | The printer disappeared between listing and printing | Refused before anything is sent | `선택한 프린터를 찾을 수 없어요. …` |
 | The person cancels (취소 or Esc) | The document is deleted and the Host hears `cancelled`; the VM-side job had already finished, so a toast says so | `인쇄를 취소했어요 · 필요하면 VM에서 다시 인쇄해 주세요` |
-| The PC printer is "Microsoft Print to PDF" and its save dialog is closed | A cancel, not a failure: the print dialog stays open | none |
+| The person cancels while pages are being sent (취소, Esc) | No page follows the one under way and Windows drops the job; the printer may have begun with what it got. The document stays in the dialog for another choice | `인쇄를 멈췄어요. 이미 보낸 페이지는 나올 수 있어요.` |
+| The person closes the session window while pages are being sent | Stopped in the same way, then the document goes with the window. A window that the app closes itself (its own update, a sign-out) leaves the print to its end | the question before closing counts the document |
+| The PC printer is "Microsoft Print to PDF" and its save dialog is closed | A cancel, not a failure: the print dialog stays open. For such a printer (its port asks something first: `PORTPROMPT:`, `FILE:`, fax) the dialog waits until the spooler has reported | none |
 | PDF로 저장 | Windows' save dialog; a link or a file with several names is refused; closing the save dialog keeps the print dialog open | `PDF로 저장했어요.` |
 | Paper size and orientation differ | Scaled down to the printable area, centred, paper turned to the page; never enlarged | none |
 | Colour, duplex, paper tray, quality | The printer's own defaults (Windows printing preferences) | `용지·색상·양면은 프린터의 기본 설정을 따라요.` |
 | Copies | 1 to 20, collated | stepper tooltip |
 | The PDF cannot be opened | Print refused; saving still works | `문서를 열 수 없어요.` |
-| A long print | The dialog shows page progress after 1.2 s; after the last page the job belongs to the spooler | progress bar |
+| A long print | The dialog shows page progress after 1.2 s; after the last page it closes and the job belongs to the spooler | progress bar, then `프린터로 보냈어요` |
+| The spooler reports a failure within two minutes after that | Said on the session window; the document is gone from the PC by then | `프린터가 문서를 인쇄하지 못했어요. 데스크톱에서 다시 인쇄하세요.` |
 | The session window is behind other windows or minimised | The taskbar button flashes; nothing is moved or activated | flash |
 | The PC's disk is full or the folder cannot be written | That document is declined (`print.cancel`); the printer and later documents stay | `이 PC의 저장 공간이 부족하거나 쓸 수 없어서 문서를 받지 못했어요.` |
 | 16 unprocessed documents | The 17th is declined | `아직 처리하지 않은 인쇄가 많아 새 문서를 받지 않았어요.` |

@@ -12,7 +12,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** App-private preferences; only explicitly remembered passwords enter AES-GCM storage. */
+/** App-private preferences; only explicitly remembered passwords and the note for an update enter AES-GCM storage. */
 class AndroidStore(context: Context, engine: FlutterEngine) {
     private val prefs = context.getSharedPreferences("multitap", Context.MODE_PRIVATE)
     private val alias = "me.multitap.login.v1"
@@ -64,6 +64,23 @@ class AndroidStore(context: Context, engine: FlutterEngine) {
                             check(prefs.edit().putString("password:$origin", encrypted).commit())
                         }
                         result.success(null)
+                    }
+                    // update-sign-in-v1 (AndroidUpdateNote in android_store.dart): for the version Android is about
+                    // to put in this one's place. It holds a one-time code, so it is sealed as a password is.
+                    "saveUpdateNote" -> {
+                        val note = call.argument<String>("note")
+                        check(prefs.edit().remove("updateNote").commit())
+                        if (note != null) {
+                            require(AndroidTransportPolicy.passwordMemoryAllowed(origin) && note.length <= 1024)
+                            check(prefs.edit().putString("updateNote", encrypt(note, "updateNote", "")).commit())
+                        }
+                        result.success(null)
+                    }
+                    // Gone with the read, whatever it holds.
+                    "takeUpdateNote" -> {
+                        val sealed = prefs.getString("updateNote", null)
+                        if (sealed != null) check(prefs.edit().remove("updateNote").commit())
+                        result.success(sealed?.let { try { decrypt(it, "updateNote", "") } catch (_: Exception) { null } })
                     }
                     // UI choices only; credential entries never enter this response.
                     "preferences" -> result.success(AndroidPreferencePolicy.read(prefs.all))

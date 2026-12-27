@@ -40,12 +40,31 @@ PC: DriveSession (lib/data/drive_session.dart) ─ method channel ─ native wor
 * The Host side runs in the Session-0 service, not in the streaming worker, and
   the drive channel is its own TLS WebSocket (like the clipboard), so large
   copies never share a pipe or a socket with video or input.
-* Shares last for one streaming session. Nothing is shared until the user picks
-  a folder in that session, and nothing is shared again automatically on the
-  next connection.
+* Shares last as long as their window. Nothing is shared until the user picks a
+  folder there, the choice is kept in the app's memory only, and a window opened
+  later begins with nothing shared.
 * While the stream lives, a drive channel that was lost is dialled again by
   itself and the same folders are offered again under the same ids
   (channel-resume-v1, `lib/data/channel_redial.dart`).
+* A window that connects again to the same desktop (다시 연결, a network that was
+  away, a new quality or screen mode) gets a new session, and the person goes on
+  working in it. So the folders shared in the last one are offered again as soon
+  as its picture is there, under the same ids (**folders-return-v1**,
+  `DriveSession.goOnFrom`, `lib/data/folder_carry.dart`). Not when another
+  account had the desktop meanwhile, by a stream or its Console, when sharing had
+  ended by itself (a permission taken away, a refusal), or when the new session
+  may not share folders: the window says once that sharing has ended. It need not
+  have seen the other account: the answer to `connect` carries
+  `otherAccountLast: true` beside the drive grant when the last one to have the
+  desktop was another account (`otherAccountLast` in `server/src/relay.mjs`).
+* **Only the folder that was shared** is opened again by itself, in either of
+  these two ways. A path does not tell that: another USB stick can have the
+  letter by then. On a disk of the PC the app compares the volume's serial number
+  and, where the file system gives lasting ones (NTFS, ReFS), the folder's ID; a
+  folder on a server and one on a phone are what their path says
+  (`Files::MarkOf`). A folder that is not there, or is another one, stays in the
+  panel with 다시 시도, which opens what is there then. After folders-return-v1
+  the window says so once.
 * A WinFsp drive outlives that loss (**drive-hold-v1**, `drive_redirection.hpp`,
   `drive_requests.hpp`): for up to 45 s its letter and the programs' open
   files stay and what they ask for waits. When the client has offered the
@@ -137,25 +156,28 @@ the broker closes the pair (`drive_timeout`).
 
 | op | extra fields | success response |
 |---|---|---|
-| `stat` | — | `entry` (root: optional `space:{free,total}`) |
+| `stat` | r2: `write` (always true, not for the root) | `entry` (root: optional `space:{free,total}`) |
 | `list` | `cursor` | `entries` (≤ 256 and ≤ 60,000 bytes of JSON), `next` when more |
 | `read` | `offset`, `length` (1-262144) | binary kind 1 |
-| `create` | `dir`, `truncate` (false for folders) | — |
+| `create` | `dir`, `truncate` (false for folders); r2: `attributes` | — |
 | `rename` | `to` (same share, not root), `replace` | — |
 | `delete` | — (a file or an **empty** folder) | — |
-| `touch` | `modified` (ms since epoch) | — |
+| `touch` | `modified` (ms since epoch); r2: at least one of `modified`, `created` and `attributes`, with `modifiedTicks`, `createdTicks` | — (r2: `entry`, as `stat` gives it) |
 | `write` | binary kind 2 | — |
 | `setsize` | `size` (`driveFs` only; truncate or zero-extend) | — |
 | `flush` | — (`driveFs` only; FlushFileBuffers on a file, no-op otherwise) | — |
-| `deletable` | — (`driveFs` only, and only where `drive.ready` offered it: would `delete` work now? Nothing is changed) | — |
+| `deletable` | — (r2, or [by its own word](#revision-2-of-the-file-operations): would `delete` work now? Nothing is changed) | — |
+
+r2 marks what exists only where [revision 2](#revision-2-of-the-file-operations) holds.
 
 Responses are `{"type":"drive.response","id":N,"ok":true,…}` or
 `{"type":"drive.response","id":N,"ok":false,"error":"<code>"}`.
-`entry = {name, dir, size, modified, created, readOnly}`. Links and other
-name-surrogate reparse points, and names that are not safe segments, are left
-out of listings. The client lists a folder once for cursor 0 and serves later
-pages from that snapshot (kept ≤ 30 s, ≤ 20,000 entries). Sizes and offsets
-are JSON safe integers, so files above 4 GiB work.
+`entry = {name, dir, size, modified, created, readOnly}`, r2 also `attributes`,
+`modifiedTicks` and `createdTicks`. Links and other name-surrogate reparse points,
+and names that are not safe segments, are left out of listings. The client
+lists a folder once for cursor 0 and serves later pages from that snapshot
+(kept ≤ 30 s, ≤ 20,000 entries). Sizes and offsets are JSON safe integers, so
+files above 4 GiB work.
 
 Binary messages (little-endian):
 
@@ -176,9 +198,9 @@ Error codes: `drive_not_found`, `drive_exists`, `drive_not_empty`,
 `session_ended`, `server_stopping`. Mapping errors: `drive_webclient_unavailable`,
 `drive_letter_unavailable`, `drive_map_failed`, `no_interactive_session`.
 
-### Notices, opening a share, asking before a deletion
+### Notices, opening a share
 
-Three optional additions are negotiated without changing older shapes:
+Two optional additions are negotiated without changing older shapes:
 
 * **Notices** (`drive.notice`, Host → client, `drive_webclient_old_limit` or
   `drive_file_too_large`, once per session and code, never a name or size).
@@ -193,11 +215,46 @@ Three optional additions are negotiated without changing older shapes:
   answers `drive.opened {id, share, ok, error?}` (`drive_open_unavailable`,
   `drive_open_failed`, `drive_open_unknown`, `drive_busy`, …). No path,
   command or executable is ever accepted from the client.
-* **Asking before a deletion** (`deletable`). A client that answers it says
-  `X-Multitap-Drive-Deletable: 1` in its upgrade; the broker then adds
-  `"deletable":true` to the Host's `drive.ready` of a `driveFs` session. To any
-  other client the Host never sends it, and a deletion the PC refuses is seen
-  only when the file is back in the next listing.
+
+### Revision 2 of the file operations
+
+Client and Host each say the newest revision they know in their upgrade,
+`X-Multitap-Drive-Fs: 2`. When both did and the session has `driveFs`, the
+broker adds `"fsRevision":2` to the `drive.ready` of both, and what follows
+holds for that pair. With an older client, broker or Host nothing of it is said,
+sent or accepted, and every message is the same as without it: a field nobody
+negotiated ends the pair, as any other violation does.
+
+* **Asking before a deletion** (`deletable`): whether `delete` would work now.
+  Without it a deletion the PC refuses is seen only when the file is back in the
+  next listing. This one question also goes without revision 2. A client names
+  it by itself, `X-Multitap-Drive-Deletable: 1`, and the broker then adds
+  `"deletable":true` to the Host's `drive.ready` where revision 2 does not hold.
+  So a client or a Host that knows no revision still asks it.
+* **Asking before a file is written** (`stat` with `write`): the same answer as
+  `stat`, but only when the PC would let the file be written now; otherwise the
+  error a write would get (`drive_busy`, `drive_denied`, `drive_read_only`).
+  The PC opens the file as a write does and closes it again: nothing of it
+  changes, and no handle is kept. A folder is answered as without `write`, and so
+  is an online-only file, because opening it could fetch it.
+* **Marks** (`attributes`), Windows' own bits: of a file READONLY 0x1, HIDDEN
+  0x2, SYSTEM 0x4 and ARCHIVE 0x20; a folder shows HIDDEN and SYSTEM and is given
+  HIDDEN only, because SYSTEM and READONLY are what makes Explorer follow a
+  folder's `desktop.ini`. The PC drops every other bit, and a message with one
+  is a violation. An `entry` without `attributes` is an ordinary one: a file
+  with ARCHIVE (and READONLY as `readOnly` says), a folder without marks.
+  `create` may name the marks the new file or folder has from the start.
+* **Online-only files**: a file whose contents are not on the PC (OneDrive and
+  the like) also shows OFFLINE 0x1000 and RECALL_ON_DATA_ACCESS 0x400000, always
+  both, whichever of them Windows uses there, so that Explorer in the desktop
+  does not read it for its picture, which would fetch it. Nobody gives these two:
+  in `create` and `touch` they are a violation.
+* **Times to 100 ns**: `modifiedTicks` and `createdTicks` (0-9999, left out
+  when 0) are the 100 ns steps inside the millisecond of `modified` and
+  `created`. `touch` may give a file either time alone, or none and only marks.
+* **What `touch` left behind**: its answer carries the `entry` the file has
+  then. A PC or phone that keeps less than it was asked for (FAT keeps 2 s, a
+  document provider no time at all) says so there, and the desktop shows that.
 
 ### Flow control, revocation and end
 
@@ -252,13 +309,14 @@ sharing ended.
 | WinFsp | drive-v1 |
 |---|---|
 | GetSecurityByName / Open / GetFileInfo | `stat`, cached 1 s (`FileInfoTimeout`), negative answers too; any change through the volume clears the cache; errors are never cached |
+| Open of a file for writing (`FILE_WRITE_DATA` or `FILE_APPEND_DATA`) | also `stat` with `write` (r2), asked each time: a program is told at once that a program on the PC keeps the file for itself (Office then offers to open it read-only), not at its first save |
 | Names (Open, Create) | Windows is told how the name is spelled on the PC (`NormalizedName`), whatever letters the program used. Without it Windows takes capitals: programs that ask for a file's path get `Z:\DOCS\REPORT.TXT`, and a rename that changes only a name's letters is dropped. Each folder on the way is asked for once (`stat`) and remembered: Windows compares these names letter by letter when it tells a folder's window what changed, so a folder keeps one spelling while something in it is open, also when its letters change on the PC |
-| Create (file / folder) | `create` |
-| Read | aligned 256 KiB blocks via `read`, all blocks of one request in flight together; sequential reads prefetch up to 8 blocks; a 48-block (12 MiB) cache per share keyed by path, size and modified time, dropped on any write |
-| Write | 256 KiB `write` frames, up to 8 in flight; constrained I/O and write-to-end handled |
-| SetFileSize / Overwrite | `setsize` |
+| Create (file / folder) | `create`, with the marks the program asked for (r2). ARCHIVE every new file has and is not said by itself |
+| Read | aligned 256 KiB blocks via `read`, all blocks of one request in flight together; sequential reads prefetch up to 8 blocks, and before a program reads nothing of a file is asked for; a 48-block (12 MiB) cache per share keyed by path, size and modified time, dropped on any write |
+| Write | 256 KiB `write` frames, up to 8 in flight; constrained I/O and write-to-end handled. Where the PC refuses one of them (a full disk) the whole write fails with that error, as on a local disk, never with a smaller count. The other frames may be there: how large the file is now only the PC knows, and it is asked before a program is told |
+| SetFileSize / Overwrite | `setsize`; the marks a file is overwritten with come to those it has, or take their place when it is superseded: a `touch`, only where that changes something |
 | Flush (`FlushFileBuffers`) | `flush`: the PC's disk has the data. Closing a file sends nothing: every write was answered by the PC before the program heard of it, and as on a local disk only a program that asks waits for the disk |
-| SetBasicInfo | last write time → `touch`; other attributes and times are accepted and ignored |
+| SetBasicInfo | one `touch` with the last write time, the creation time and the marks the program set (r2); a mark that is so already is not sent. READONLY given to a file that a program of the desktop still has open for writing goes to the PC when the last of them closes it, because the PC opens the file anew for each write; the desktop shows it at once. The times of the last access and the last change are accepted and ignored, and so are a folder's times. Without r2 only the last write time is sent, to the millisecond |
 | Rename | `rename` with `replace` (also case-only) |
 | SetDelete / CanDelete + Cleanup | `deletable`, whose answer the deleting program gets as Windows' own error (open in a program on the PC, no right to it, a folder with something in it), then `delete` at cleanup, which has no way to say that it failed. Once the PC has agreed the program does not wait for that one (at most 8 are on their way), so the question adds no waiting. What asks for the name, for a folder above it or for something in it does wait, and so does whatever makes a name. With a client that does not answer it: `list` (empty-folder check), and a `delete` that is waited for |
 | ReadDirectory | all `list` pages (≤ 20,000 entries) into WinFsp's directory buffer |
@@ -455,29 +513,62 @@ NTSTATUS). Never names, paths or bytes.
   answered `drive_busy`, never queued. File data moves in ≤ 256 KiB requests
   and is never buffered beyond one request.
 * `windows/runner/drive_channel.cpp` and `drive_files_core.cpp` (method channel
-  `multitap/drive`): three worker threads. Every existing component below the
-  share root is opened with `FILE_FLAG_OPEN_REPARSE_POINT` and refused when it
-  is a symbolic link, junction or mount point; before anything changes, the
-  opened object's final path must lie under the share root's final path;
+  `multitap/drive`): four worker threads. What does not answer leaves one of
+  them free: with several folders shared one folder runs at most three calls at
+  a time, and one file (`stat` and `list` aside) one call less than its folder
+  may. Every existing component below the share root is opened with
+  `FILE_FLAG_OPEN_REPARSE_POINT` and refused when it is a symbolic link,
+  junction or mount point; before anything changes, the opened object's final
+  path must lie under the share root's final path;
   deletes and renames go through checked handles (rename uses
   `NtSetInformationFile` relative to a checked parent; `deletable` marks the
   handle for deletion as `delete` does and takes the mark back). Every path is
-  opened in the `\\?\` long form. Cloud placeholders (OneDrive) are not links
-  and hydrate on first read. The folder picker only allows file-system folders.
+  opened in the `\\?\` long form. Cloud placeholders (OneDrive) are not links;
+  they show the marks of an online-only file and hydrate on first read. The
+  folder picker only allows file-system folders.
 * **Files the desktop writes.** Every file the VM creates or writes into gets
   a Mark-of-the-Web (`Zone.Identifier`, ZoneId=3, fixed `about:internet`
   URLs) before content lands, so SmartScreen and Protected View apply on the
   PC; an existing Internet or Restricted zone mark is kept. Volumes without
   named streams (FAT, exFAT) cannot carry it. The VM may not create, write or
   rename to shell metadata names (`desktop.ini`, `autorun.inf`, `*.lnk`,
-  `*.url`, `*.scf`, `*.library-ms`, `*.searchConnector-ms`): `drive_denied`.
+  `*.url`, `*.scf`, `*.library-ms`, `*.searchConnector-ms`), nor change their
+  marks: `drive_denied`.
+* **Marks and times** are set through one checked handle
+  (`FileBasicInfo`); what is not named, and every attribute that does not cross
+  (compressed, not indexed, …), stays as it is. A file made read-only gets that
+  mark last, after its zone mark: Windows opens no stream of a read-only file
+  for writing.
 * **Unreachable folders.** A root that answers a device-gone error (a pulled
   USB stick, a dropped network share) makes the share offline: the VM's
   requests get `drive_not_found` at once, the letter stays, and the row offers
   다시 시도. A request unanswered for 40 s is answered `drive_io_failed` (the
   relay would otherwise end the whole pair at 60 s); two in a row mark the
-  folder offline. A shared folder renamed or moved on the PC keeps working; a
-  deleted one ends its share and is never picked up again by name.
+  folder offline. Several for one file count as one, because it may be an
+  online-only file that is still being fetched; a `stat`, a `list` or another
+  file that runs out of time as well is the folder. A shared folder renamed or
+  moved on the PC keeps working; a deleted one ends its share and is never
+  picked up again by name.
+* **Folders that are back.** A handle does not come back with its device, so
+  the app looks at the folder's last path at most every 3 s while it is
+  offline, each time on a thread of its own: a server that is off can hold it
+  for long, and neither other folders nor the panel wait for that. The
+  share goes on by itself only with the very same folder: the same volume, the
+  same file ID of the same kind (128-bit, or the 64-bit index of FAT and exFAT)
+  and the same creation time, because on FAT an ID is only a place in the folder
+  above, which a folder made anew can get. A server's creation times are not
+  compared: Samba makes one up from the folder's other times where it has none,
+  so it changes with what is saved there. Where the file system gives no IDs
+  only a whole local volume is known again, by its serial number. Any other
+  folder at that path stays unshared until the person presses 다시 시도, which
+  opens what is there then and lets go of the lost folder only when it can. The
+  folder that is back is a new opening: a request from before the loss belongs
+  to the old one and ends with it (`drive_share_unknown`), so a write cannot
+  land in the folder after the desktop was told that it failed.
+* **What is said of them.** Every folder is looked at every 2 s. The session
+  window has one line when a folder is still out of reach at the second look in
+  a row, and one when it is back. The folders of one drive or server (on a
+  phone: of one memory card or app) go and come together and are one line.
 * **Panel.** The session toolbar's **공유 폴더** opens a panel (a dialog when
   there is no room): each folder with its VM drive letter and state, **열기**
   (where the Host supports it), a **읽기 전용** switch (applied at once: the
@@ -486,7 +577,9 @@ NTSTATUS). Never names, paths or bytes.
   folder is shared read-write after one confirmation that says so; folders that
   deserve a warning (a whole drive, Windows or program folders, the whole
   profile or AppData, a network folder) are named in that confirmation, which
-  never refuses. A lost channel or a revocation shows one toast.
+  never refuses. A lost channel or a revocation shows one toast, and so do
+  folders that are out of reach, folders that are back, and what a window that
+  connected again could not share again.
 * Client diagnostics, event `drive`: `stage` (1 ready, 2 shares sent, 3 Host
   mapping result, 4 ended, 5 add started, 6 picker cancelled, 7 confirmation
   declined, 8 native open failed with the Win32 code, 9 folder offered, 11 add
@@ -500,8 +593,11 @@ The Android app shares a folder the person picks with Android's own folder
 picker (`ACTION_OPEN_DOCUMENT_TREE`). It asks for no storage permission: it
 reaches only the picked tree, through the Storage Access Framework, with the
 grant the picker gave (taken as a persistable grant, given back when the share
-ends; grants left by an earlier run are given back at start). Nothing is shared
-again on the next connection. The wire protocol, the broker and the Host are
+ends; grants left by an earlier run are given back at start). While Android
+keeps the app's screen, a folder picked in it can be opened again without the
+picker, so folders-return-v1 holds here too: what was shared goes on when the
+screen that lost its connection has it again, and a desktop opened later begins
+with nothing shared. The wire protocol, the broker and the Host are
 unchanged: the same `DriveSession` runs over `AndroidDriveFileSystem`
 (`lib/android/android_drive.dart`), channel `multitap/android/drive`
 (`AndroidDrive.kt`); a share's path is the tree URI, shown as a place in words.
@@ -544,8 +640,9 @@ cancelled after 35 s.
 | Replacing a file by a rename (no atomic replace) | the old file is kept under a temporary name until the new one has its name, and put back if that fails |
 | A rename that changes capitalisation only | through a temporary name where the provider would invent another |
 | Deleting a folder is recursive | a folder with anything in it is `drive_not_empty` first |
-| Setting a modified time | `touch` is accepted and changes nothing: the time is the time of writing |
-| Creation time, free space | creation = modified; free space only for the device's own shared storage |
+| Setting a modified time | a real file (Android 11+, `FileDriveStore`) gets it, to the millisecond; a document keeps the time of writing. The answer to `touch` says which time the file has, and the desktop shows that one |
+| Marks, creation time | none: every entry says `attributes` 0, setting them is accepted and changes nothing |
+| Creation time, free space, shown | creation = modified; free space only for the device's own shared storage |
 | Case: a volume may or may not tell `A` from `a` | an exact name first, else the only name differing in capitalisation; two such names are both listed and only an exact name opens either |
 | File locking | none: two writers are not kept apart (as with any shared folder) |
 | Virtual or still downloading documents, names Windows cannot open | not listed |
@@ -553,10 +650,11 @@ cancelled after 35 s.
 The picked folder itself is checked every 2 s. Access taken back (the person
 or Android revoked the grant) ends that share at once; a folder the provider
 no longer finds is offline for one check and ends at the second; a provider
-that does not answer is offline, never ended. The share's drive is removed in
-the desktop and the app says which it was (`‘<name>’ 폴더를 열 권한이 없어져서
-공유를 끝냈어요` / `… 찾을 수 없어서 …`). A folder renamed or moved on the device
-is "gone" (its document id is its path in Android's own storage provider).
+that does not answer is offline, never ended, and goes on when it answers. When
+a share ends, its drive is removed in the desktop and the app says which it was
+(`‘<name>’ 폴더를 열 권한이 없어져서 공유를 끝냈어요` / `… 찾을 수 없어서 …`). A
+folder renamed or moved on the device is "gone" (its document id is its path in
+Android's own storage provider).
 
 A written document is closed after 2 s without a write, and before a rename
 or a deletion; a provider that keeps data only on close reports a failure
@@ -567,35 +665,47 @@ Not tried on a device: the mapping is tested against a fake provider only.
 
 ## Cases
 
-Messages are the Korean strings of `lib/ui/drive_panel.dart`.
+Messages are the Korean strings of `lib/l10n/app_ko.arb` that `lib/ui/drive_panel.dart` shows.
 
 | Case | What happens | Message |
 |---|---|---|
 | The same folder twice | Refused (case, slash and trailing-slash insensitive) | `이미 공유한 폴더예요.` |
 | The same folder through another alias (junction, `subst`, UNC), or a folder inside a shared one | Not detected; both shares work independently | none |
 | More than 8 folders | Button disabled with its reason | `폴더는 8개까지 공유할 수 있어요.` |
-| No permission on the folder | Not added | `이 PC 사용자 권한으로 열 수 없는 폴더예요. …` |
+| No permission on the folder | Not added | `PC 사용자 권한으로 열 수 없는 폴더예요. …` |
 | The folder cannot be found (renamed, deleted, drive not connected) | Not shared | `PC에서 폴더를 찾을 수 없어요. …` |
-| No Explorer shell on the PC while the client runs elevated | Sharing refused, never run with administrator rights | `이 PC의 로그인한 사용자(바탕 화면)를 확인하지 못해 공유할 수 없어요. …` |
-| A USB stick pulled or a network share dropped while shared | Offline row, VM gets "not found", 다시 시도 re-opens it | `PC에서 폴더에 접근할 수 없어요 · …` |
+| No Explorer shell on the PC while the client runs elevated | Sharing refused, never run with administrator rights | `PC에 로그인한 사용자를 확인하지 못해 공유하지 못했어요. …` |
+| A USB stick pulled or a network share dropped while shared | Offline row, VM gets "not found"; the same folder is shared again by itself within seconds of being back | row `PC에서 폴더를 열 수 없어요. …`; `‘<name>’ 폴더를 지금 열 수 없어요. …`, then `‘<name>’ 폴더가 다시 연결됐어요` |
+| Another folder under the same path (a different stick with the same letter, a folder deleted and made again) | Stays offline until 다시 시도 | the same row |
+| The window connects again to the same desktop | What was shared is shared again; a folder that cannot be opened, or is another one, stays in the panel with 다시 시도 | none, or `폴더를 다시 열지 못했어요. 폴더·USB에서 다시 시도하세요.` |
+| The same, but another account used the desktop meanwhile, or the new connection may not share folders | Nothing is shared | `다시 연결하면서 폴더 공유를 끝냈어요. 폴더·USB에서 다시 추가하세요.` |
 | The folder is deleted on the PC while shared | The share ends and the VM drive is removed | `‘<name>’ 폴더가 삭제돼서 공유를 끝냈어요` |
-| A listing above 20,000 entries | Cut at 20,000 | `파일이 20,000개를 넘는 폴더는 VM에서 처음 20,000개만 보여요. …` |
-| No free drive letter in the VM | `drive_letter_unavailable` | `VM에 남은 드라이브 문자가 없어요. …` |
-| No signed-in Windows user in the VM | drive-v1 is not advertised; a session lost mid-way fails `no_interactive_session` | `VM에 로그인한 Windows 사용자가 없어요. …` |
-| WebClient disabled and no WinFsp | The button is disabled with the reason | `VM의 WebClient 서비스가 꺼져 있거나 없어서 …` |
-| `WNetAddConnection2` fails (WebDAV) | `drive_map_failed`, the Windows error recorded | `VM에서 드라이브를 연결하지 못했어요. …` |
-| A file of 4 GB or more on the WebDAV fallback | The copy fails in Windows; the notice is shown once | `파일 하나가 4GB를 넘으면 공유 폴더로 옮길 수 없어요. 클립보드 복사·붙여넣기로 옮기세요.` |
-| A file locked by a PC program | `drive_busy` (sharing violation / HTTP 423), also when it is deleted or cut (`deletable`) | the VM program's own message |
+| A listing above 20,000 entries | Cut at 20,000 | `파일이 20,000개를 넘는 폴더는 데스크톱에서 처음 20,000개만 보여요. …` |
+| No free drive letter in the VM | `drive_letter_unavailable` | `데스크톱에 남은 드라이브 문자가 없어요. …` |
+| No signed-in Windows user in the VM | drive-v1 is not advertised; a session lost mid-way fails `no_interactive_session` | `데스크톱에 로그인돼 있지 않아요. …` |
+| WebClient disabled and no WinFsp | The button is disabled with the reason | `데스크톱 WebClient가 꺼져 있어요. …` |
+| `WNetAddConnection2` fails (WebDAV) | `drive_map_failed`, the Windows error recorded | `데스크톱에서 드라이브를 연결하지 못했어요. …` |
+| A file of 4 GB or more on the WebDAV fallback | The copy fails in Windows; the notice is shown once | `파일 하나가 4 GB를 넘으면 공유 폴더로 옮길 수 없어요. 클립보드 복사·붙여넣기로 옮기세요.` |
+| A program on the PC has the file open and lets nobody else write | `drive_busy` (sharing violation / HTTP 423): on WinFsp already when a VM program opens the file for writing (`stat` with `write`), and when it is deleted or cut (`deletable`). Opening it to read works where the PC program allows that | the VM program's own message |
+| A program in the VM has the file open first | A program on the PC does not see that: the PC holds the file only while a request runs. The one that saves last wins, as between two PCs without a file lock | none |
 | Disk full on the PC | `drive_no_space` (disk full / HTTP 507) | the VM program's own message |
+| A file marked read-only on the PC | The desktop shows the mark, so Windows itself refuses to write to it or to delete it. Clearing it there (Properties, `attrib -r`, Explorer's own question) clears it on the PC | the VM program's own message |
 | A save interrupted by a network drop or PC sleep | The file is written in place, so a half-written file can remain on the PC (as with a network share or RDP drive) | the connection-lost toast (next row) |
-| The PC sleeps or the network drops | The pair closes. WinFsp drives, open files and running calls wait for up to 45 s and go on with the session's next pair (drive-hold-v1); WebDAV drives are removed. When the stream goes on later than that, the folders come back by themselves | none; when they cannot come back, `공유 폴더 연결이 끊겼어요 · 다시 연결한 뒤 공유할 폴더를 선택해 주세요` |
-| The administrator removes `drives` | The pair closes, the stream continues | `공유 폴더 연결이 끝났어요 · 관리자가 권한을 해제했어요` |
+| The PC sleeps or the network drops | The pair closes. WinFsp drives, open files and running calls wait for up to 45 s and go on with the session's next pair (drive-hold-v1); WebDAV drives are removed. When the stream goes on later than that, the folders come back by themselves | none; when they cannot come back, `공유 폴더 연결이 끊겼어요. 데스크톱에 다시 연결한 뒤 폴더를 다시 고르세요.` |
+| The administrator removes `drives` | The pair closes, the stream continues | `관리자가 공유 폴더 권한을 해제했어요.` |
 | The VM user disconnects the mapped drive in Explorer | The panel keeps showing it until the session ends | none |
 
 ## Known limits
 
-* Attributes other than read-only, creation and access times, ACLs, streams,
-  hard links and reparse points are not carried; hidden files look normal.
+* The time of the last access, a folder's times (they stay the PC's), other
+  attributes than the marks above, ACLs, streams, hard links and reparse points
+  are not carried. The WebDAV fallback carries neither marks nor creation times.
+* A phone keeps whole milliseconds, so `robocopy` to its folder finds a file
+  unchanged only with `/FFT`.
+* A folder that is out of reach is looked for at its last path only: a drive
+  that is back under another letter, or a folder moved meanwhile, has to be
+  added again. When the sharing channel itself is replaced meanwhile, the folder
+  cannot be opened for the new one and its row offers 다시 시도.
 * Names Windows cannot open safely (device names, trailing dot or space, lone
   surrogates) are not listed; alternate data streams are refused.
 * Deleting from Explorer is permanent; there is no recycle bin for the PC's

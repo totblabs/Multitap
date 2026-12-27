@@ -51,14 +51,18 @@ export async function loadAdmin(t, suffix, user, inventory, { origin = 'https://
     }
     let batchResult;
     if (path === '/assignments/batch' && options.method === 'PUT') {
-      // Fixture of the server contract: an omitted per-VM policy keeps the saved value.
-      const input = JSON.parse(options.body), ids = input.assignments ? input.assignments.map(a => a.desktopId) : input.desktopIds;
-      const prior = inventory.assignments.filter(a => a.username === input.username), old = new Set(prior.map(a => a.desktop_id));
-      batchResult = { ok: true, added: ids.filter(id => !old.has(id)).length, removed: [...old].filter(id => !ids.includes(id)).length, count: ids.length, preservedUnavailable: 0 };
-      inventory.assignments = inventory.assignments.filter(a => a.username !== input.username).concat(ids.map(id => {
-        const saved = prior.find(a => a.desktop_id === id), entry = input.assignments?.find(a => a.desktopId === id);
-        return { username: input.username, desktop_id: id, clipboardPolicy: entry?.clipboardPolicy ?? saved?.clipboardPolicy, devicePolicy: entry?.devicePolicy ?? saved?.devicePolicy, soundCardAdd: entry?.soundCardAdd ?? saved?.soundCardAdd ?? false };
-      }));
+      // Fixture of the server contract (store.mjs changeAssignments): only the named assignments change, and one that is
+      // not as the page showed it is refused (admin-two-administrators.test.mjs has the real server).
+      const { username, changes } = JSON.parse(options.body), policies = value => JSON.stringify([clipDenyFixture, deviceDenyFixture].map((deny, i) => ({ ...deny, ...[value?.clipboardPolicy, value?.devicePolicy][i] })));
+      const own = id => inventory.assignments.find(a => a.username === username && a.desktop_id === id);
+      if (changes.some(({ desktopId, from }) => own(desktopId) ? !from || policies(own(desktopId)) !== policies(from) : from)) return ok({ error: { code: 'assignment_changed' } }, 409);
+      const next = inventory.assignments.filter(a => a.username !== username || !changes.some(change => change.desktopId === a.desktop_id && !change.to));
+      batchResult = { ok: true, added: changes.filter(change => !change.from).length, removed: changes.filter(change => !change.to).length, count: changes.length, policiesChanged: changes.filter(change => change.from && change.to).length };
+      for (const { desktopId, from, to } of changes) {
+        if (!from) next.push({ username, desktop_id: desktopId, clipboardPolicy: { ...clipDenyFixture, ...to.clipboardPolicy }, devicePolicy: { ...deviceDenyFixture, ...to.devicePolicy }, soundCardAdd: false });
+        else if (to) next[next.findIndex(a => a.username === username && a.desktop_id === desktopId)] = { soundCardAdd: false, ...own(desktopId), ...to };
+      }
+      inventory.assignments = next;
     }
     const onboarding = inventory.onboarding ? { onboarding: inventory.onboarding } : {};
     // 모니터링 (server/src/usage.mjs): `monitor.usage` may answer a path; otherwise an install without history.

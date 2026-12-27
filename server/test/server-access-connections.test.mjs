@@ -116,6 +116,16 @@ test('a save ends a connected session the way a stopping server does, records ho
   assert.equal(f.store.auditLog().filter(row => row.event === 'server_access_connections_ended').length, 1);
 });
 
+// The page names the desktops whose Host would lose its address with a save (js/server-access.js hostsLeft).
+test('the server access status says at which address each connected Host came in, and how many registered ones are not connected', { timeout: 30000 }, async t => {
+  const f = await fixture(t), hosts = async () => (await f.admin('/server-access')).body.hosts;
+  assert.deepEqual(await hosts(), { connected: [], away: 1 });
+  const host = await f.host();
+  assert.deepEqual(await hosts(), { connected: [{ origin, desktopIds: ['pve-149'] }], away: 0 });
+  host.close(); await settle(async () => (await hosts()).away === 1);
+  assert.deepEqual(await hosts(), { connected: [], away: 1 });
+});
+
 test('the console cancels a waiting save: only its own operation, audited, and the server takes connections again', { timeout: 30000 }, async t => {
   const f = await fixture(t), host = await f.host();
   const saved = await f.admin('/server-access/save', 'POST', { config: {}, testId: 'b'.repeat(64), baseRevision: '0'.repeat(64), confirm: true });

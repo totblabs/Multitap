@@ -984,23 +984,40 @@ class ClipboardSession extends ChangeNotifier {
   void pasteBlocked() {
     if (_closed) return;
     // The automatic copy of what is being pasted failed quietly (a folder, a
-    // locked file...): say why now that the user asks for it.
+    // locked file...): say why now that the user asks for it, and again each
+    // time the same copy is asked for.
     final quiet = _quietFailure;
     if (!busy && quiet != null && quiet != 'clipboard_empty') {
-      _quietFailure = null;
       error = quiet;
       errorDetail = _quietFailureDetail;
       failureQuiet = false;
-      status = _failureStatus(quiet, _quietFailureDetail);
+      status = _pasteRefused(quiet, _quietFailureDetail);
       pasteNotice = status;
       notifyListeners();
       return;
     }
+    final failed = error;
     status = busy
         ? l10n.clipboardBeingTransferredPasteAgain
+        : _cardless && failed != null
+        ? _pasteRefused(failed, errorDetail)
         : l10n.couldntPrepareContentPasteCopy;
+    // Nothing else says it where there is no transfer card.
+    if (_cardless) pasteNotice = status;
     notifyListeners();
   }
+
+  /// Why a paste in the desktop did not go. A phone sends only text by a
+  /// paste (its pictures and files are shared to the app), and less of it.
+  String _pasteRefused(String code, String? detail) => switch (code) {
+    'unsupported_clipboard_format' when _cardless =>
+      takesDrops && filesToRemote
+          ? l10n.contentCantMovedShareInstead
+          : l10n.contentCantMovedPasteText,
+    'clipboard_limits_exceeded' when _cardless && detail == 'text' =>
+      l10n.textTooLongYouCan(ClipboardLimits.size(clipboardPhoneTextBytes)),
+    _ => _failureStatus(code, detail),
+  };
 
   Future<void> _waitIdle() async {
     final transfer = _transfer;
@@ -2464,6 +2481,7 @@ class ClipboardSession extends ChangeNotifier {
             receivedRemoteSequence: _inheritedRemoteSequence,
             sendLocal: () => sendLocal(automatic: true),
             sendLocalByUser: () => sendLocal(),
+            picturesStay: bridge is NativeClipboardBridge && bridge.android,
             receiveRemote: () => receiveRemote(automatic: true),
             // Such a Host announces a copy only after 250 ms of quiet; another
             // 300 ms here only delayed a file copy.
@@ -3705,7 +3723,8 @@ class ClipboardSession extends ChangeNotifier {
           code != null &&
           transfer.automatic &&
           _quietWhenAutomatic.contains(code);
-      if (failureQuiet) {
+      // (Only a copy going to the desktop is what a paste there waits for.)
+      if (failureQuiet && transfer.sending) {
         _quietFailure = code;
         _quietFailureDetail = detail;
       }

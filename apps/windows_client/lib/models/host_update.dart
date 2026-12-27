@@ -218,6 +218,9 @@ class HostUpdateState {
       'downloading' =>
         l10n.updatingHostDownloading(op.progress == null ? '' : ' ${op.progress}%'),
       'verifying' => l10n.updatingHostCheckingFile,
+      // Its installer waits for another one on that desktop; the Host runs on.
+      'installing' when connected && op.code == 'installer_waiting' =>
+        l10n.hostUpdateWaitsForInstallation,
       'installing' => l10n.updatingHostInstalling,
       'dispatched' || 'accepted' => l10n.hostUpdating,
       'completed' =>
@@ -326,6 +329,8 @@ String hostUpdateReason(String code) => switch (code) {
   'existing_install_required' => l10n.noExistingHost,
   'install_result_missing' => l10n.didntReceiveInstallResult,
   'install_failed' => l10n.couldntFinishInstalling,
+  'installer_waiting' => l10n.waitingForAnotherInstallation,
+  'installer_busy' => l10n.anotherInstallationStillRunning,
   'host_no_response' ||
   'host_no_progress' ||
   'host_not_returned' => l10n.noResponseFromHost,

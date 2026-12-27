@@ -7,7 +7,7 @@
 // Needs bash (Git Bash on Windows); skipped without it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync, mkdirSync, chmodSync, rmSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, mkdirSync, chmodSync, rmSync, truncateSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VERSION } from '../src/restore-cli.mjs';
@@ -30,8 +30,7 @@ test('status and address print the addresses the server itself has, and say wher
   const status = m.run(['status']);
   assert.equal(status.status, 0, status.out);
   assert.match(status.out, new RegExp('Multitap server ' + VERSION.replaceAll('.', '\\.') + ' is running and answering')); assert.match(status.out, /Addresses \(admin console > Server access\)\n\s+http:\/\/192\.0\.2\.20:18480 \(primary\)/);
-  assert.match(status.out, /Free disk space: [0-9.]+ GB/); assert.doesNotMatch(status.out, /Disk space is low/);
-  assert.match(m.run(['status'], { FAKE_DF_FREE_KB: '1048576' }).out, /Free disk space: 1\.0 GB[^\n]*\n\s+⚠ Disk space is low\. Updates and backups need room\./);
+  assert.match(status.out, /Free disk space: [0-9.]+ GB/); assert.doesNotMatch(status.out, /may not fit/);
 
   // No address yet: where the first setup opens, from what the container is told.
   const fresh = commandMachine(t, { version: VERSION, env: seeded('') });
@@ -42,6 +41,27 @@ test('status and address print the addresses the server itself has, and say wher
   const olderStatus = m.run(['status'], { FAKE_NO_ACCESS_CLI: VERSION });
   assert.equal(olderStatus.status, 0); assert.match(olderStatus.out, /is running and answering/); assert.match(olderStatus.out, /Addresses: Server [0-9.]+ does not know this command yet/);
   assert.equal(m.run(['address', '--help']).status, 0);
+});
+
+test('status says when the next update would not fit and what takes the room; a backup names the setup files that go into it', { skip }, t => {
+  const m = commandMachine(t, { version: VERSION, env: seeded() }), downloads = join(m.volume, 'downloads'), size = 100 * 1024 * 1024;
+  // Without setup files to count from (or with an image from before this): the free space alone.
+  assert.match(m.run(['status'], { FAKE_DF_FREE_KB: '524288' }).out, /Free disk space: 0\.5 GB \([^\n]*\)\n(?!\s+⚠)/);
+  mkdirSync(downloads);
+  const list = ['client', 'host'].map(product => ({ product, version: '1.0.1', filename: `Multitap${product === 'host' ? '-Host' : ''}-1.0.1-windows-x64.exe`, size, sha256: 'a'.repeat(64) }));
+  for (const { filename } of list) { writeFileSync(join(downloads, filename), ''); truncateSync(join(downloads, filename), size); }
+  writeFileSync(join(downloads, 'releases.json'), JSON.stringify(list));
+  // 400 MB and three times the 200 MB offered here (src/update-space.mjs), as the server itself counts it.
+  assert.match(m.run(['status'], { FAKE_DF_FREE_KB: '524288' }).out, /Free disk space: 0\.5 GB[^\n]*\n\s+⚠ The next update may not fit\. It needs about 1\.0 GB of free space\.\n\s+App and Host setup files: 0\.2 GB   Backups in [^\n]*backups: 0\.0 GB\n\s+Delete backups you no longer need, or enlarge the server's disk\.\n/);
+  const enough = m.run(['status'], { FAKE_DF_FREE_KB: '1048576' });
+  assert.match(enough.out, /Free disk space: 1\.0 GB/); assert.doesNotMatch(enough.out, /may not fit/);
+  assert.match(enough.calls, /run --rm --network none --user 1000:1000 --read-only [^\n]*:\/var\/lib\/multitap:ro --entrypoint node [^\n]*update-space-cli\.mjs/, 'it only reads');
+  const copy = m.run(['backup']);
+  assert.equal(copy.status, 0, copy.out); assert.equal(copy.state, 'running');
+  assert.match(copy.out, /Copying and compressing the data\.\n\s+All app and Host setup files go in too: 0\.2 GB\n\s+The server is stopped until this is done\.\n\s+✔ Data backed up:/);
+  writeFileSync(join(m.fake, 'state'), 'stopped\n'); rmSync(downloads, { recursive: true });
+  const bare = m.run(['backup']);
+  assert.equal(bare.status, 0, bare.out); assert.equal(bare.state, 'stopped'); assert.match(bare.out, /Copying and compressing the data\.\n\s+✔ Data backed up:/);
 });
 
 test('status says what the container is doing when the server does not answer, with the last log lines and never the setup code', { skip }, t => {

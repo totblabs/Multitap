@@ -3,7 +3,7 @@ import { requestLanguage } from './i18n.mjs';
 import { tokenHash, hashPassword, verifyPassword } from './security.mjs';
 import { clientDiagnostics } from './client-diagnostics.mjs';
 import { activeSessions, enrolledHosts, streamStatsSessions } from './admin-monitoring.mjs';
-import { connectionCounts } from './activity.mjs';
+import { connectionCounts, hostAddresses } from './activity.mjs';
 import { usageLive, usageEvents, usageSummaryShared } from './usage.mjs';
 import { auditPage } from './audit-log.mjs';
 import { approvedPcSql } from './local-pc.mjs';
@@ -257,8 +257,8 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         if (path === '/api/v1/admin/server-access') {
           if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
           result = await accessRuntime.status({ ...context, listener: serverInfo.listener, deploymentKind: serverInfo.deployment?.kind, udpPort: serverInfo.udpPort ?? null, udpMedia: relay?.udp?.describe?.() ?? null });
-          // How many people a save would cut off right now (counts only).
-          if (relay?.sessions) result = { ...result, connections: connectionCounts(relay) };
+          // How many people a save would cut off right now (counts only), and which address each Host uses.
+          if (relay?.sessions) result = { ...result, connections: connectionCounts(relay), hosts: hostAddresses(relay, store) };
           // host-route-v1: the address Hosts in this network are sent to, and whether .env decides it (host-route.mjs).
           if (hostRoute) result = { ...result, hostRoute: hostRoute.describe() };
         } else if (path.endsWith('/cancel')) {
@@ -294,11 +294,19 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         if (req.method !== 'GET') throw new HttpError(405, 'server_update_not_available');
         let update=serverInfo.update;
         if(serverUpdate){try{update=await (serverUpdate.discover?serverUpdate.discover({authorize:currentAdmin}):serverUpdate.status());}catch{update={state:'unavailable',feedConfigured:true,applySupported:false,errorCode:'server_update_unavailable'};}}
+        // update-space-v1 (update-space.mjs): 홈 says when the next update would not fit on the disk, and what takes the room.
+        const space = await resources?.server.updateSpace(), short = !!space && space.freeBytes < space.neededBytes;
         currentAdmin();
         // server-auto-update-v1: where the switch stands (server-auto-update.mjs).
         if (serverAutoUpdate) update = { ...update, auto: serverAutoUpdate.view() };
+        // Whether picture and sound go over UDP was never answered, where the console has the switch for it (js/server-access.js udpPanel): 홈 asks.
+        const udpUnanswered = accessRuntime?.udpUnanswered === true && relay?.udp?.available === true;
+        // They go over UDP although nobody chose it, and the kernel gave the relay far less than the 4 MB it asks for (udp-relay.mjs describe): 0.4 MB on
+        // a stock Linux, which a fast picture overruns. 홈 says so. Whoever saved the switch had it said beside the switch, and is not told again.
+        const buffer = accessRuntime?.udpByDefault === true && relay?.udp?.available === true ? relay.udp.buffers.recvBuffer : null;
+        const udpSmallBuffer = buffer !== null && buffer < 1024 * 1024 ? buffer : null;
         // tls-expiry-v1: the presented certificate's expiry, as last checked (certificate-expiry.mjs).
-        send(200, { ...serverInfo, update, ...(backup?.available ? { backup: backup.reminder() } : {}), tlsCertificate: certificates?.status() ?? { state: 'not_applicable' }, checkedAt: new Date().toISOString() }); return true;
+        send(200, { ...serverInfo, update, ...(backup?.available ? { backup: backup.reminder() } : {}), ...(udpUnanswered ? { udpUnanswered } : {}), ...(udpSmallBuffer ? { udpSmallBuffer } : {}), ...(short ? { updateSpace: space } : {}), tlsCertificate: certificates?.status() ?? { state: 'not_applicable' }, checkedAt: new Date().toISOString() }); return true;
       }
       if (path === '/api/v1/admin/server-update/check' || path === '/api/v1/admin/server-update/apply') {
         if(req.method!=='POST')throw new HttpError(405,'method_not_allowed');
@@ -631,15 +639,19 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         // One atomic update of a user's VMs and each VM's own permissions:
         // assignments: [{ desktopId, clipboardPolicy?, devicePolicy?, soundCardAdd? }]
         // (omitted policy: keep an existing assignment's / deny a new one), or
-        // the legacy desktopIds: [id] that keeps existing permissions.
-        const input = await body(req, 262144); fields(input, ['username', 'expectedAccountId', 'desktopIds', 'assignments']);
-        if ((input.desktopIds === undefined) === (input.assignments === undefined)) throw new HttpError(400, 'invalid_desktop_ids');
+        // the legacy desktopIds: [id] that keeps existing permissions. Both
+        // name the whole list and take every other desktop away. The console
+        // names only what was changed in its window, with what it showed:
+        // changes: [{ desktopId, from, to }] (store.changeAssignments).
+        const input = await body(req, 524288); fields(input, ['username', 'expectedAccountId', 'desktopIds', 'assignments', 'changes']);
+        if (['desktopIds', 'assignments', 'changes'].filter(key => input[key] !== undefined).length !== 1) throw new HttpError(400, 'invalid_desktop_ids');
         if (input.desktopIds !== undefined && (!Array.isArray(input.desktopIds) || input.desktopIds.some(id => typeof id !== 'string'))) throw new HttpError(400, 'invalid_desktop_ids');
         if (input.assignments !== undefined && (!Array.isArray(input.assignments) || input.assignments.some(entry => !entry || typeof entry !== 'object' || Array.isArray(entry)))) throw new HttpError(400, 'invalid_assignment_entry');
         if (input.assignments?.some(entry => entry.soundCardAdd !== undefined && typeof entry.soundCardAdd !== 'boolean')) throw new HttpError(400, 'invalid_sound_card_add');
         currentAdmin();
         const expected = expectedAccountId(input);
-        const result = store.replaceVmAssignments(input.username, input.assignments ?? input.desktopIds, actor, expected, { registeredOnly: true });
+        const result = input.changes !== undefined ? store.changeAssignments(input.username, input.changes, actor, expected)
+          : store.replaceVmAssignments(input.username, input.assignments ?? input.desktopIds, actor, expected, { registeredOnly: true });
         // Only sessions whose own VM grant was restricted end; removed
         // assignments end through the authorization sweep as before.
         const changed = result.policiesChanged ? expected : undefined;
@@ -652,8 +664,10 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         // One atomic update of several accounts' permissions on this one VM:
         // permissions: [{ username, clipboardPolicy?, devicePolicy?, soundCardAdd? }].
         // Every account must already have the VM; nothing is assigned or removed.
+        // `from` in an entry (the policies its window showed): refused when they
+        // were changed meanwhile.
         if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed');
-        const input = await body(req, 262144); fields(input, ['permissions']);
+        const input = await body(req, 524288); fields(input, ['permissions']);
         currentAdmin();
         const id = managedHostDesktop(desktopPermissions[1]).id;
         if (!Array.isArray(input.permissions) || !input.permissions.length || input.permissions.length > 500) throw new HttpError(400, 'invalid_permission_entries');

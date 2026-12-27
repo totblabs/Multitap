@@ -24,11 +24,11 @@ export function validateDeploymentKind(value = 'unknown') {
 // server at, on the UDP port Docker publishes (MULTITAP_UDP_PUBLISHED_PORT, as
 // compose passes it). Not derived while that port is not told or is published
 // on loopback only: sessions stay on WebSocket, as with empty lists anywhere.
-// Media goes over UDP only where it is turned on: MULTITAP_UDP_MEDIA where it
-// is set (`on`, `off` or a list of desktops), else the switch a self-managed
-// install saves with its access settings (`saved`), else off. With it off the
+// Whether media goes over UDP: MULTITAP_UDP_MEDIA where it is set (`on`, `off`
+// or a list of desktops), else the switch of a self-managed install (`on`; on
+// where nobody was ever asked, configuration() below), else off. With it off the
 // relay still answers, so whether its port is reached can be seen first.
-function udpRelayConfiguration(env, selfManaged = false, saved = false) {
+function udpRelayConfiguration(env, selfManaged = false, on = false) {
   const port = env.MULTITAP_UDP_PORT, host = env.MULTITAP_UDP_HOST || '0.0.0.0';
   if (!port) return null;
   if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) throw Error('invalid_udp_port');
@@ -40,7 +40,7 @@ function udpRelayConfiguration(env, selfManaged = false, saved = false) {
   const relays = { host: parseUdpRelays(env.MULTITAP_UDP_HOST_RELAYS), client: parseUdpRelays(env.MULTITAP_UDP_CLIENT_RELAYS) };
   const published = selfManaged && !relays.host.length && !relays.client.length ? /^(?:(\d{1,3}(?:\.\d{1,3}){3}):)?([1-9]\d{0,4})$/.exec(env.MULTITAP_UDP_PUBLISHED_PORT ?? '') : null;
   const derivedPort = published && Number(published[2]) <= 65535 && (published[1] === undefined || (isIPv4(published[1]) && !published[1].startsWith('127.'))) ? Number(published[2]) : null;
-  return { port: Number(port), host, allowPeerDirect: false, stun, media: env.MULTITAP_UDP_MEDIA ? parseUdpMediaScope(env.MULTITAP_UDP_MEDIA) : saved === true, relays, ...(derivedPort !== null ? { derivedPort } : {}) };
+  return { port: Number(port), host, allowPeerDirect: false, stun, media: env.MULTITAP_UDP_MEDIA ? parseUdpMediaScope(env.MULTITAP_UDP_MEDIA) : on, relays, ...(derivedPort !== null ? { derivedPort } : {}) };
 }
 // What .env fixes for media over UDP, as the console names it; null where it says nothing.
 const udpMediaEnv = env => !env.MULTITAP_UDP_MEDIA ? null : env.MULTITAP_UDP_MEDIA === 'on' ? 'on' : env.MULTITAP_UDP_MEDIA === 'off' ? 'off' : 'desktops';
@@ -205,6 +205,10 @@ export function configuration(env = process.env, { readAccessFile = readProtecte
   } else if (bytes !== null) {
     try { saved = decodeServerAccessState(JSON.parse(bytes)); } catch { throw Error('server_access_state_invalid'); }
   }
+  // The switch for media over UDP. No saved policy: nobody was ever asked, so it is on, and the first policy that is
+  // saved says so. A saved one without the word (null) is from a version that wrote only "on": somebody may have
+  // turned it off there, so it stays off until it is answered. One that does not load says nothing either.
+  if (self) self.udpMedia = bytes === null ? true : self.udpMedia ?? null;
   // The privileged apply writes this explicit file reference into its owned
   // environment only with a saved policy. Its disappearance is not legacy or
   // bootstrap and must not reopen the old unscoped admin-cookie fallback.
@@ -247,13 +251,13 @@ export function configuration(env = process.env, { readAccessFile = readProtecte
     deploymentKind,
     updateSocket: env.MULTITAP_UPDATE_SOCKET || null,
     // Set for a self-managed Docker install only: where it keeps its policy,
-    // what the container fixes, whether it follows the public IP, whether its
-    // saved switch lets media go over UDP (`udpMedia`; `udpSwitch`: whether the
-    // relay runs here at all, and the value .env fixes instead), the .env
-    // address lines of now (`envSeed`) and of the last save (`savedEnvSeed`),
-    // and whether lines edited since then are being ignored.
-    selfAccess: self ? { ...self, saved: saved !== null, unreadable, publicIp: self.publicIp ?? { follow: false, origin: null }, udpMedia: self.udpMedia === true, udpSwitch: { relay: udp !== null, env: udpMediaEnv(env) },
-      revision: selfPolicyRevision(accessConfig, self.publicIp, self.udpMedia === true),
+    // what the container fixes, whether it follows the public IP, whether media
+    // may go over UDP (`udpMedia`, null while the saved policy does not say;
+    // `udpSwitch`: whether the relay runs here at all, and the value .env fixes
+    // instead), the .env address lines of now (`envSeed`) and of the last save
+    // (`savedEnvSeed`), and whether lines edited since then are being ignored.
+    selfAccess: self ? { ...self, saved: saved !== null, unreadable, publicIp: self.publicIp ?? { follow: false, origin: null }, udpSwitch: { relay: udp !== null, env: udpMediaEnv(env) },
+      revision: selfPolicyRevision(accessConfig, self.publicIp, self.udpMedia),
       envSeed: selfEnvSeed(env), savedEnvSeed: self.savedEnvSeed ?? null, envAddressesIgnored: saved !== null && ignoredEnvAddresses(env, saved, self.fixed, self.savedEnvSeed ?? null) } : null,
     // Docker Compose installs without an updater socket: the signed public
     // release feed that docker-update-check.mjs reads (null = no check).

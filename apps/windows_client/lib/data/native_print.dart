@@ -16,13 +16,22 @@ class LocalPrinter {
 
 /// The outcome of one native print or save (fixed codes, never paths).
 class LocalPrintResult {
-  const LocalPrintResult(this.ok, {this.code = '', this.pages = 0});
+  const LocalPrintResult(
+    this.ok, {
+    this.code = '',
+    this.pages = 0,
+    this.report,
+  });
   final bool ok;
 
-  /// '' on success; print_cancelled when the user closed the save dialog;
-  /// otherwise a fixed print_* failure code.
+  /// '' on success; print_cancelled when the user stopped the print or closed
+  /// the save dialog; otherwise a fixed print_* failure code.
   final String code;
   final int pages;
+
+  /// The printer has every page and its spooler goes on alone: the code of
+  /// what goes wrong with it after all, or '' when nothing is known to.
+  final Future<String>? report;
   bool get cancelled => code == 'print_cancelled';
 }
 
@@ -70,6 +79,11 @@ abstract interface class LocalPrintBridge {
   /// Asks where to save (Windows' save dialog, [suggestedName]) and copies.
   Future<LocalPrintResult> save(String path, {required String suggestedName});
 
+  /// Stops the print now running before its next page: it then ends as
+  /// cancelled. Completes once none of its pages follows any more, also when
+  /// it came too late to stop one.
+  Future<void> cancel();
+
   /// Page progress of the print now running, or null when none is known
   /// (nothing running, or a build without progress).
   Future<LocalPrintProgress?> progress();
@@ -90,14 +104,37 @@ class NativeLocalPrint implements LocalPrintBridge, LocalPrintPreviewBridge {
     if (value is! Map) {
       return const LocalPrintResult(false, code: 'print_failed');
     }
-    final code = value['code'];
+    final code = value['code'], job = value['job'];
     return LocalPrintResult(
       value['ok'] == true,
       code: code is String && RegExp(r'^(|print_[a-z_]{1,40})$').hasMatch(code)
           ? code
           : 'print_failed',
       pages: value['pages'] is int ? value['pages'] as int : 0,
+      report: job is int ? _spooled(job) : null,
     );
+  }
+
+  static Future<String> _spooled(int job) async {
+    try {
+      final code = await _channel.invokeMethod<Object?>('spooled', {'job': job});
+      return code is String && code.isNotEmpty ? _code(code) : '';
+    } on PlatformException {
+      return '';
+    } on MissingPluginException {
+      return '';
+    }
+  }
+
+  @override
+  Future<void> cancel() async {
+    try {
+      await _channel.invokeMethod<Object?>('cancel');
+    } on PlatformException {
+      // The print goes on and says itself how it ended.
+    } on MissingPluginException {
+      // Nothing prints where there is no printing.
+    }
   }
 
   @override

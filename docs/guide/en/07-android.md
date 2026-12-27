@@ -303,7 +303,7 @@ It appears in the menu only on connections where your administrator allows share
 
 On Android 10 and older, Android's own folder picker opens instead of the app's list.
 Programs on the desktop can read and change the files in the folder you choose, so choose only the folders you need.
-Sharing ends when you disconnect.
+Sharing ends when you disconnect. If the connection is lost and comes back, sharing goes on.
 
 ## Settings
 
@@ -355,6 +355,7 @@ To send Korean, Windows on the desktop must be signed in.
 On the sign-in screen and the lock screen, only English letters, digits and symbols are sent.
 
 While Console is open, only the VM's basic (Proxmox) display is on. When you close Console, the other displays come back.
+Console closes after an hour without input. Tap **Reconnect** to open it again.
 If there is no picture, see [Troubleshooting](09-troubleshooting.md#console-does-not-open-or-is-black).
 
 [Guide contents](README.md)

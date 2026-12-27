@@ -198,7 +198,10 @@ Future<DesktopMachine> waitForStreamDisplayControl(
                     // both failed at once as display_not_supported and
                     // connected a second later. A count somebody is changing
                     // is not waited for here: that request says display_busy.
-                    (recovering || !value.display.busy) &&
+                    // Nor is a Console, which keeps the display for as long
+                    // as it is open: the caller says so (console_busy).
+                    (recovering ||
+                        !(value.display.busy || value.consoleInUse)) &&
                     streamPreparationTransient(value.streamPreparation));
 
   var latest = machine;

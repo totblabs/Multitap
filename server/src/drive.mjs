@@ -46,6 +46,12 @@ export function requestedDriveFs(mode, protocol, fs) {
   if (fs !== true || protocol === undefined || mode !== 'stream') throw new HttpError(400, 'invalid_drive_protocol');
   return true;
 }
+// Revision 2 of those file operations: the op `deletable`, the marks of a file and its times to 100 ns. The app and the Host each
+// name the newest revision they know in a header of their upgrade, and drive.ready tells both which one holds. A peer that names
+// none is an older one: with it nothing of this is on the wire, the word `fsRevision` included. `deletable` is older than the
+// revision and has a word of its own, which an app or a Host of that time still goes by: the app names it, drive.ready tells the Host.
+export const driveFsRevision = 2;
+const knownRevision = header => /^[1-9][0-9]?$/.test(header ?? '') ? Math.min(Number(header), driveFsRevision) : 1;
 // Connect body field. Malformed requests are refused before any session.
 export function requestedDrive(mode, protocol) {
   if (protocol === undefined) return false;
@@ -69,13 +75,23 @@ export function safeDrivePath(path) {
   const segments = path.split('/');
   return segments.length <= driveLimits.maxDepth && segments.every(segment => safeDriveName(segment));
 }
-function entry(value, root, stat) {
+// The marks that cross (Windows' own bits): READONLY 0x1, HIDDEN 0x2, SYSTEM 0x4 and ARCHIVE 0x20 of a file; a folder shows HIDDEN and
+// SYSTEM, and is given only HIDDEN. A file whose contents are not on the PC (an online-only one) shows OFFLINE 0x1000 and
+// RECALL_ON_DATA_ACCESS 0x400000 besides, which nobody gives.
+const fileMarks = 0x27, fileShown = fileMarks | 0x401000, folderMarks = 0x06, folderGiven = 0x02;
+// Revision 2, where the caller let them in: marks, and the 100 ns steps inside the millisecond of a time that is there itself.
+function details(value, marks) {
+  if (Object.hasOwn(value, 'attributes')) require(integer(value.attributes, 0, marks) && (value.attributes & ~marks) === 0);
+  for (const time of ['modified', 'created']) if (Object.hasOwn(value, time + 'Ticks')) require(Object.hasOwn(value, time) && integer(value[time + 'Ticks'], 0, 9999));
+}
+function entry(value, root, stat, second = false) {
   require(object(value));
-  const keys = Object.keys(value), allowed = ['name', 'dir', 'size', 'modified', 'created', 'readOnly', ...(root && stat ? ['space'] : [])];
+  const keys = Object.keys(value), allowed = ['name', 'dir', 'size', 'modified', 'created', 'readOnly', ...(root && stat ? ['space'] : []), ...(second ? ['attributes', 'modifiedTicks', 'createdTicks'] : [])];
   require(['name', 'dir', 'size', 'modified', 'created', 'readOnly'].every(key => Object.hasOwn(value, key)) && keys.every(key => allowed.includes(key)));
   require(root && stat ? value.name === '' : safeDriveName(value.name));
   require(typeof value.dir === 'boolean' && typeof value.readOnly === 'boolean' && integer(value.size, 0, maxSize) && (!value.dir || value.size === 0) && integer(value.modified, 0, maxTime) && integer(value.created, 0, maxTime));
   if (Object.hasOwn(value, 'space')) require(object(value.space) && exact(value.space, ['free', 'total']) && integer(value.space.free, 0, maxSize) && integer(value.space.total, 0, maxSize) && value.space.free <= value.space.total);
+  details(value, value.dir ? folderMarks : fileShown);
 }
 function shares(value) {
   require(exact(value, ['type', 'shares']) && Array.isArray(value.shares), 'drive_invalid_message');
@@ -100,18 +116,24 @@ function mounted(value) {
 // A Host request's operation fields (beyond type/id/op/share/path).
 const requestFields = { stat: [], list: ['cursor'], read: ['offset', 'length'], create: ['dir', 'truncate'], rename: ['to', 'replace'], delete: [], touch: ['modified'], setsize: ['size'], flush: [], deletable: [] };
 const fsOps = new Set(['setsize', 'flush']);
-function request(value, fs = false, deletable = false) {
+// Revision 2: each of these only where it is wanted; `touch` then says any of the times and the marks, at least one. A `stat` with
+// `write` asks whether the file could be written now.
+const secondFields = { stat: ['write'], create: ['attributes'], touch: ['modified', 'modifiedTicks', 'created', 'createdTicks', 'attributes'] };
+function request(value, fs = false, second = false, deletable = false) {
   require((!fsOps.has(value.op) || fs === true) && (value.op !== 'deletable' || deletable === true));
-  const fields = requestFields[value.op];
-  require(typeof value.op === 'string' && Object.hasOwn(requestFields, value.op) && exact(value, ['type', 'id', 'op', 'share', 'path', ...fields]));
+  require(typeof value.op === 'string' && Object.hasOwn(requestFields, value.op));
+  const added = second && Object.hasOwn(secondFields, value.op) ? secondFields[value.op].filter(key => Object.hasOwn(value, key)) : [];
+  require(exact(value, ['type', 'id', 'op', 'share', 'path', ...(second && value.op === 'touch' ? [] : requestFields[value.op]), ...added]));
   require(typeof value.share === 'string' && shareId.test(value.share) && safeDrivePath(value.path));
+  if (Object.hasOwn(value, 'write')) require(value.write === true && value.path !== '');
   if (value.op === 'list') require(integer(value.cursor, 0, 0xffffffff));
   if (value.op === 'read') require(integer(value.offset, 0, maxSize) && integer(value.length, 1, driveLimits.chunkBytes));
   if (value.op === 'create') require(typeof value.dir === 'boolean' && typeof value.truncate === 'boolean' && !(value.dir && value.truncate) && value.path !== '');
   if (value.op === 'rename') require(typeof value.replace === 'boolean' && value.path !== '' && value.to !== '' && safeDrivePath(value.to) && value.to !== value.path);
   if (value.op === 'delete' || value.op === 'deletable') require(value.path !== '');
-  if (value.op === 'touch') require(value.path !== '' && integer(value.modified, 0, maxTime));
+  if (value.op === 'touch') require(value.path !== '' && ['modified', 'created', 'attributes'].some(key => Object.hasOwn(value, key)) && ['modified', 'created'].every(key => !Object.hasOwn(value, key) || integer(value[key], 0, maxTime)));
   if (value.op === 'setsize') require(value.path !== '' && integer(value.size, 0, maxSize));
+  details(value, value.op === 'create' && value.dir ? folderGiven : fileMarks);
 }
 
 // Optional bilateral extension. No path/command is ever accepted from the client.
@@ -168,9 +190,10 @@ export class DriveRelay {
     if (!pair) { pair = { session, signinOwner: this.relay.signinRedirectOwner?.(session) ?? null, createdAt: Date.now(), ready: false, closed: false, shares: new Map(), mapped: new Map(), open: null, lastOpenId: 0, lastId: 0, outstanding: new Map() }; session.drivePair = pair; this.pairs.add(pair); }
     pair[role] = ws; pair[role + 'Alive'] = true;
     pair[role + 'Open'] = req?.headers?.['x-multitap-drive-open'] === driveOpenProtocol;
+    pair[role + 'Fs'] = knownRevision(req?.headers?.['x-multitap-drive-fs']);
     // A client that understands drive.notice says so in a header (an older client
-    // never does, and would close the pair on a message it does not know); one that
-    // answers the op `deletable` in another.
+    // never does, and would close the pair on a message it does not know), and one
+    // that answers the op `deletable` in another.
     if (role === 'client') { pair.clientNotices = req?.headers?.['x-multitap-drive-notices'] === '1'; pair.clientDeletable = req?.headers?.['x-multitap-drive-deletable'] === '1'; }
     const rate = { at: Date.now(), messages: 0, bytes: 0 };
     ws.on('pong', () => { if (this.current(pair, role, ws)) pair[role + 'Alive'] = true; });
@@ -202,10 +225,14 @@ export class DriveRelay {
       const ready = { type: 'drive.ready', sessionId: session.id, protocol: driveProtocol, limits: driveLimits };
       pair.openEnabled = pair.clientOpen === true && pair.hostOpen === true;
       if (pair.openEnabled) ready.openProtocol = driveOpenProtocol;
-      // The Host is told it may send notices, and whether it may ask `deletable`, which
-      // only its WinFsp volumes do (released Hosts ignore the extra fields).
-      pair.deletable = pair.clientDeletable === true && session.driveFs === true;
-      this.send(pair, 'client', ready); this.send(pair, 'host', { ...ready, notices: true, ...(pair.deletable ? { deletable: true } : {}) });
+      // Only the Host's WinFsp volumes use it, so only in a session that has them.
+      pair.second = session.driveFs === true && pair.clientFs >= 2 && pair.hostFs >= 2;
+      if (pair.second) ready.fsRevision = driveFsRevision;
+      const deletable = !pair.second && session.driveFs === true && pair.clientDeletable === true;
+      pair.deletable = pair.second || deletable;
+      // The Host is told it may send notices, and whether it may ask `deletable` without revision 2 (a released Host ignores a
+      // field it does not know).
+      this.send(pair, 'client', ready); this.send(pair, 'host', { ...ready, notices: true, ...(deletable ? { deletable: true } : {}) });
     }
   }
   // Stop reading this peer's socket for ms; the sender's TCP window fills and it waits.
@@ -276,8 +303,8 @@ export class DriveRelay {
       pair.mapped = current; this.send(pair, 'client', value); return;
     }
     if (role === 'host' && value.type === 'drive.request') {
-      request(value, pair.session.driveFs === true, pair.deletable === true); this.admit(pair, value.id);
-      const refused = this.refusal(pair, value.op, value.share);
+      request(value, pair.session.driveFs === true, pair.second, pair.deletable); this.admit(pair, value.id);
+      const refused = this.refusal(pair, value.write ? 'write' : value.op, value.share);
       if (refused) { this.send(pair, 'host', { type: 'drive.response', id: value.id, ok: false, error: refused }); return; }
       pair.outstanding.set(value.id, { op: value.op, path: value.path, length: value.length ?? 0, cursor: value.cursor ?? 0, at: Date.now() });
       this.send(pair, 'client', value); return;
@@ -288,11 +315,12 @@ export class DriveRelay {
       if (value.ok === false) require(exact(value, ['type', 'id', 'ok', 'error']) && errors.has(value.error));
       else {
         require(value.ok === true && pending.op !== 'read');
-        if (pending.op === 'stat') { require(exact(value, ['type', 'id', 'ok', 'entry'])); entry(value.entry, pending.path === '', true); }
+        // `touch` of revision 2 is answered with what the file has now: a phone or a coarser disk may not keep all that was asked.
+        if (pending.op === 'stat' || (pending.op === 'touch' && pair.second)) { require(exact(value, ['type', 'id', 'ok', 'entry'])); entry(value.entry, pending.path === '', true, pair.second); }
         else if (pending.op === 'list') {
           require((exact(value, ['type', 'id', 'ok', 'entries']) || exact(value, ['type', 'id', 'ok', 'entries', 'next'])) && Array.isArray(value.entries));
           require(value.entries.length <= driveLimits.listPage, 'drive_limits_exceeded');
-          for (const item of value.entries) entry(item, false, false);
+          for (const item of value.entries) entry(item, false, false, pair.second);
           if (Object.hasOwn(value, 'next')) require(integer(value.next, pending.cursor + 1, 0xffffffff));
         } else require(exact(value, ['type', 'id', 'ok']));
       }

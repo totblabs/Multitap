@@ -25,6 +25,28 @@ String? stopUnavailableReason(DesktopMachine m) => !m.canStop && m.canShutdown
     ? l10n.stopIsntAvailableServerYet
     : null;
 
+/// Why the power waits for the display of [m] (null: it does not), by what
+/// the broker says is done with it.
+String? displayPowerReason(DesktopMachine m) => !m.display.busy
+    ? null
+    : switch (m.display.changing) {
+        'monitors' => l10n.numberMonitorsChangingPowerAvailable,
+        'console' => l10n.consoleOpeningClosingPowerAvailable,
+        // A broker up to 1.2.117 refuses the power for as long as a Console
+        // is open.
+        null when m.consoleInUse => l10n.useConsole,
+        _ => l10n.screenBeingSetUpPowerAvailable,
+      };
+
+/// The same of a power request that was not taken: [changing] is the reason
+/// that came with the refusal.
+String displayPowerRefusal(String? changing, String label) =>
+    switch (changing) {
+      'monitors' => l10n.numberMonitorsChangingSoRequest(label),
+      'console' => l10n.consoleOpeningClosingTryAgain,
+      _ => l10n.screenBeingSetUpTryAgain,
+    };
+
 /// What a person answered to the question before a power action.
 enum PowerAnswer {
   /// 취소, Esc or a click beside the question: nothing is sent.

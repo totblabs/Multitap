@@ -294,6 +294,48 @@ void main() {
   );
 
   testWidgets(
+    'Over a 모든 모니터 window that is not in front the wheel scrolls the output under the pointer',
+    (t) async {
+      await _connected(t, (session, socket) async {
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        await t.pump();
+        expect(session.captured, isFalse);
+        socket.sent.clear();
+        for (final at in const [
+          Offset(160, 90),
+          Offset(1280, 180),
+          // Below the smaller monitor: no output there.
+          Offset(160, 600),
+        ]) {
+          await t.sendEventToBinding(
+            PointerScrollEvent(
+              position: at,
+              scrollDelta: const Offset(0, 100),
+              kind: PointerDeviceKind.mouse,
+            ),
+          );
+        }
+        await t.pump(const Duration(milliseconds: 100));
+        Map<String, Object> wheel(String track, double x, double y) => {
+          'type': 'input',
+          'event': 'wheel',
+          'delta': -120,
+          'x': x,
+          'y': y,
+          'topologyEpoch': 1,
+          'track': track,
+          'epoch': 1,
+        };
+        expect(
+          socket.sent.where((e) => '${e['type']}'.startsWith('input')).toList(),
+          [wheel('0', .25, .25), wheel('1', .5, .25)],
+        );
+        expect(session.captured, isFalse);
+      });
+    },
+  );
+
+  testWidgets(
     'A monitor change made while the Host is away is applied once it is back',
     (t) async {
       var second = (1280, 720);

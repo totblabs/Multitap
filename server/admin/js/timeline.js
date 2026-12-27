@@ -3,7 +3,7 @@
 // diagnostics events. Each entry keeps its source; times are as reported by
 // that source (client/Host PCs use their own clocks).
 import { el, button, stateDot, facts, board, detailWindow, clock, day, date, emptyState, fixed, integer, ms } from './dom.js';
-import { own, messages, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, endReasons, eventLabel, windowsStopDetail, auditFailures, hostUpdateCodeText, serverUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostLiveReportKinds, hostLiveReportCodes, hostLiveReportText, hostLiveReportUsuallyText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostDisplayCallText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, consoleProofCodeText } from './labels.js';
+import { own, messages, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, endReasons, eventLabel, windowsStopDetail, auditFailures, hostUpdateCodeText, serverUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostLiveReportKinds, hostLiveReportCodes, hostLiveReportText, hostLiveReportUsuallyText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostDisplayCallText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, loginFailureAdvice, consoleProofCodeText } from './labels.js';
 import { t } from './i18n.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -13,13 +13,15 @@ const powerActions = { start: t('common.150'), shutdown: t('timeline.1'), reboot
 export const routineAudit = e => e.event === 'proxmox_synchronized' || (e.event === 'registered_hosts_refreshed' && !String(e.subject ?? '').includes(':')) || (e.event === 'integration_updated' && ['proxmox_sync', 'proxmox_token_status'].includes(e.subject));
 const settingNames = { proxmox: t('timeline.3'), proxmox_sync: t('timeline.4'), proxmox_token_status: t('timeline.5'), proxmox_initialized: t('timeline.6') };
 
+// Why the server itself closed an open Console (server/src/console-relay.mjs); the other ends of a Console have no words here.
+const consoleEnds = { console_idle: t('timeline.consoleIdle'), console_proxmox_silent: t('timeline.consoleProxmoxSilent') };
 export function auditEntry(e, usersById, desktopsById) {
   const entry = { key: 'audit:' + e.id, time: e.created_at, source: 'audit', event: e.event, title: eventLabel(e.event), detail: [], failure: auditFailures.has(e.event), desktopId: null, userId: null, account: null, routine: routineAudit(e) };
   const actor = usersById.get(e.actor);
   entry.actor = actor ? actor.username : ['host_enrolled', 'host_channel_closed', 'host_machine_changed', 'windows_stopped'].includes(e.event) ? 'Host' : ['server-admin', 'server'].includes(e.actor) ? t('common.146') : ['unverified-host', 'request-owner'].includes(e.actor) ? t('timeline.7') : uuid.test(e.actor) ? t('common.71') : e.actor;
   entry.actorId = actor?.id ?? null;
   let tokens = [];
-  if (e.subject?.startsWith('{')) { try { const value = JSON.parse(e.subject); tokens = [value.desktopId]; if (value.mode) entry.detail.push(t('common.67')); if (value.status) entry.detail.push(String(value.status)); } catch { tokens = []; } }
+  if (e.subject?.startsWith('{')) { try { const value = JSON.parse(e.subject); tokens = [value.desktopId]; if (value.mode) entry.detail.push(t('common.67')); if (value.status) entry.detail.push(String(value.status)); if (e.event === 'console_ended' && own(consoleEnds, value.code)) { entry.code = value.code; entry.codeLabel = consoleEnds[value.code]; entry.detail.push(entry.codeLabel); } } catch { tokens = []; } }
   else tokens = String(e.subject ?? '').split(':');
   for (const token of tokens) {
     if (!entry.desktopId && desktopsById.has(token)) entry.desktopId = token;
@@ -74,7 +76,7 @@ export function auditEntry(e, usersById, desktopsById) {
   else if (e.event === 'proxmox_synchronized') entry.detail.push(t('timeline.16', { subject: e.subject }));
   // threshold:expiry date:fingerprint prefix (certificate-expiry.mjs).
   else if (e.event === 'tls_certificate_expiring') entry.detail.push(t('timeline.17', { value: tokens[0] }), t('timeline.18', { value: tokens[1] ?? t('common.17') }));
-  else if (e.event === 'login_failed' && e.actor) entry.detail.push(t('timeline.19', { actor: e.actor }));
+  else if (e.event === 'login_failed') { entry.code = e.subject || null; if (e.actor) entry.detail.push(t('timeline.19', { actor: e.actor })); }
   // userId:count (failed codes within one minute) and userId:minutes | userId:day (server/src/mfa.mjs).
   else if (e.event === 'mfa_failed' && /^\d{1,6}$/.test(rest[0] ?? '')) entry.detail.push(t('timeline.mfaFailed', { count: Number(rest[0]) }));
   else if (e.event === 'mfa_locked' && rest[0] === 'day') entry.detail.push(t('timeline.mfaLockedDay'));
@@ -547,7 +549,7 @@ const idNames = { sessionId: t('timeline.211'), operationId: t('timeline.212'), 
 // code without advice is named by its label (or 원인 미확인) and never suggests a fix.
 export function failureAdviceFor(entry) {
   if (!entry.failure) return null;
-  if (entry.source === 'audit') return entry.event === 'login_failed' ? failureAdvice.login_failed : null;
+  if (entry.source === 'audit') return entry.event !== 'login_failed' ? null : entry.code ? own(loginFailureAdvice, entry.code) ?? null : failureAdvice.login_failed;
   if (entry.source !== 'client') return null;
   const known = entry.code ? failureAdvice[entry.code] : null;
   if (known) return known;

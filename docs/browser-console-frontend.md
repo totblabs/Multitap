@@ -24,7 +24,14 @@ python tools/vendor-novnc.py --install --fetch     # recreate missing files from
 
 The page keeps the CSRF token in memory and relies on the broker's HttpOnly console cookie. It stores no token, password or theme in browser storage and puts no authority in a URL. The password field is cleared after every attempt. Requests are same-origin, `no-store`, without redirects, with a 15-second timeout; writes send `X-Multitap-Console-CSRF`.
 
-Opening the page checks the session, shows the Multitap sign-in if needed, then connects once. A refusal, a pending cleanup or a failure shows a fixed message and a **다시 연결** button; there is no automatic reconnect loop. Retrying first closes the old RFB connection and releases the old grant. Server error text and WebSocket close reasons are never inserted into the page; only known fixed codes select local messages, with the code behind **자세히**. Logout releases the grant and then calls the broker's logout; only its 204 counts as logged out, a failure keeps the session and offers a retry, and a 401 returns to sign-in.
+Opening the page checks the session, shows the Multitap sign-in if needed, then connects. A refusal, a pending cleanup or a failure shows a fixed message and a **다시 연결** button, and nothing is tried again by itself. Two things are different, by the reason the broker gives with `console_busy`:
+
+- What ends by itself is waited for: a power action (also the restart that ended the picture, `console_vm_restarting`), a display change, a Host update, a change of the VM's settings. The card says what is going on and has no button; the page asks every three seconds and connects as soon as it is over. A desktop that has just been turned on and does not show its screen yet is tried again every ten seconds. After five minutes it stops asking and offers **다시 시도**. The end of the last connection (202 `console_cleanup_pending`) is asked for every second, for 20 seconds.
+- A connection in the way is ended with one press, and not before it: **스트리밍 끊고 연결** for a stream, **콘솔 끊고 연결** for a console. The card of a console says who has it (the account's name, or that it is this account's own somewhere else).
+
+A console that the broker closed after an hour without input (`console_idle`) shows a card that says so, as an end and not as a fault, with **다시 연결**. The page does not come back by itself.
+
+Retrying first closes the old RFB connection and releases the old grant. Server error text and WebSocket close reasons are never inserted into the page; only known fixed codes select local messages, with the code behind **자세히**. The one value shown is the name of the account that has the console, as plain text. Logout releases the grant and then calls the broker's logout; only its 204 counts as logged out, a failure keeps the session and offers a retry, and a 401 returns to sign-in.
 
 noVNC receives the same-origin binary WebSocket directly ([noVNC API](https://novnc.com/noVNC/docs/API.html)). An unexpected VNC credential or server-verification request ends the attempt. noVNC's logger is turned off so clipboard and transport content are not logged.
 
@@ -44,11 +51,11 @@ The page tracks the keys and mouse buttons pressed on its canvas. Window blur, h
 
 Both directions are denied unless the assignment allows them. Received VM text appears in the clipboard dialog only when that direction is allowed, up to 65,536 characters, and is copied to the PC only with **내 PC에 복사**. Text goes to the VM only with **VM으로 보내기**. The VNC clipboard is Latin-1, so other characters (Korean included) are refused with a fixed message instead of being turned into question marks. The broker enforces the same permissions against modified pages.
 
-Ordinary physical keyboard input goes through noVNC unchanged, with one repair for the Windows Korean toggle key ([browser-console-hangul.md](browser-console-hangul.md)). Shortcuts that the browser reserves stay on the local PC; the help recommends the installed client for full key forwarding.
+Ordinary physical keyboard input goes through noVNC unchanged, except for the Korean keyboard's own 한/영 and 한자 keys, which a VM's keyboard does not have ([browser-console-hangul.md](browser-console-hangul.md)). Shortcuts that the browser reserves stay on the local PC; the help recommends the installed client for full key forwarding.
 
 ## Tests
 
-- `server/test/browser-console-ui.test.mjs`: the page against a mock API.
+- `server/test/browser-console-ui.test.mjs` and `browser-console-states.test.mjs`: the page against a mock API (the second one: its cards and when it asks again).
 - `tools/test-browser-console.mjs`: drives the page in a headless Chromium browser against a loopback fixture with a real RFB WebSocket server (no guest, no live broker). It needs an existing Playwright module and browser, and installs nothing:
 
   ```powershell

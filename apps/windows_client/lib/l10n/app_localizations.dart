@@ -422,6 +422,30 @@ abstract class AppLocalizations {
   /// **'모니터 수를 바꾸는 중이에요. 끝나면 전원을 쓸 수 있어요.'**
   String get numberMonitorsChangingPowerAvailable;
 
+  /// No description provided for @consoleOpeningClosingPowerAvailable.
+  ///
+  /// In ko, this message translates to:
+  /// **'Console을 열거나 닫는 중이에요.\n끝나면 전원을 쓸 수 있어요.'**
+  String get consoleOpeningClosingPowerAvailable;
+
+  /// No description provided for @screenBeingSetUpPowerAvailable.
+  ///
+  /// In ko, this message translates to:
+  /// **'화면을 구성하는 중이에요.\n끝나면 전원을 쓸 수 있어요.'**
+  String get screenBeingSetUpPowerAvailable;
+
+  /// No description provided for @consoleOpeningClosingTryAgain.
+  ///
+  /// In ko, this message translates to:
+  /// **'Console을 열거나 닫는 중이에요.\n끝난 뒤 다시 시도하세요.'**
+  String get consoleOpeningClosingTryAgain;
+
+  /// No description provided for @screenBeingSetUpTryAgain.
+  ///
+  /// In ko, this message translates to:
+  /// **'화면을 구성하는 중이에요.\n끝난 뒤 다시 시도하세요.'**
+  String get screenBeingSetUpTryAgain;
+
   /// No description provided for @refresh.
   ///
   /// In ko, this message translates to:
@@ -3546,6 +3570,12 @@ abstract class AppLocalizations {
   /// **'아이디 또는 비밀번호를 확인해 주세요.'**
   String get checkUsernamePassword;
 
+  /// No description provided for @accountDisabledAskAdministrator.
+  ///
+  /// In ko, this message translates to:
+  /// **'사용 중지된 계정이에요. 관리자에게 문의하세요.'**
+  String get accountDisabledAskAdministrator;
+
   /// No description provided for @tooManyAttemptsTryAgain.
   ///
   /// In ko, this message translates to:
@@ -4864,6 +4894,18 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'이 내용은 옮길 수 없어요. 텍스트, 이미지, 파일, 폴더만 옮길 수 있어요.'**
   String get contentCantMovedOnlyText;
+
+  /// No description provided for @contentCantMovedShareInstead.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 내용은 옮길 수 없어요.\n사진과 파일은 공유하기로 보내세요.'**
+  String get contentCantMovedShareInstead;
+
+  /// No description provided for @contentCantMovedPasteText.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 내용은 옮길 수 없어요.\n텍스트만 붙여넣을 수 있어요.'**
+  String get contentCantMovedPasteText;
 
   /// No description provided for @onlyTextFilesCanMoved.
   ///
@@ -8091,6 +8133,12 @@ abstract class AppLocalizations {
   /// **'Host 업데이트 중 · 설치'**
   String get updatingHostInstalling;
 
+  /// No description provided for @hostUpdateWaitsForInstallation.
+  ///
+  /// In ko, this message translates to:
+  /// **'Host 업데이트 대기 · 다른 프로그램 설치 중'**
+  String get hostUpdateWaitsForInstallation;
+
   /// No description provided for @hostUpdatedWindowsRestartNeeded.
   ///
   /// In ko, this message translates to:
@@ -8246,6 +8294,18 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'설치를 완료하지 못했어요'**
   String get couldntFinishInstalling;
+
+  /// No description provided for @waitingForAnotherInstallation.
+  ///
+  /// In ko, this message translates to:
+  /// **'다른 프로그램의 설치가 끝나기를 기다려요'**
+  String get waitingForAnotherInstallation;
+
+  /// No description provided for @anotherInstallationStillRunning.
+  ///
+  /// In ko, this message translates to:
+  /// **'다른 프로그램의 설치가 끝나지 않았어요'**
+  String get anotherInstallationStillRunning;
 
   /// No description provided for @noResponseFromHost.
   ///
@@ -10733,6 +10793,42 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'‘{name}’ 폴더가 삭제돼서 공유를 끝냈어요'**
   String wasDeletedSoSharingEnded(Object name);
+
+  /// No description provided for @sharedFolderNotReopened.
+  ///
+  /// In ko, this message translates to:
+  /// **'폴더를 다시 열지 못했어요. 폴더·USB에서 다시 시도하세요.'**
+  String get sharedFolderNotReopened;
+
+  /// No description provided for @folderNotReopened.
+  ///
+  /// In ko, this message translates to:
+  /// **'폴더를 다시 열지 못했어요.\n공유 폴더에서 다시 시도하세요.'**
+  String get folderNotReopened;
+
+  /// No description provided for @sharedFolderAway.
+  ///
+  /// In ko, this message translates to:
+  /// **'‘{name}’ 폴더를 지금 열 수 없어요.\n다시 연결되면 이어서 공유해요.'**
+  String sharedFolderAway(Object name);
+
+  /// No description provided for @sharedFoldersAway.
+  ///
+  /// In ko, this message translates to:
+  /// **'공유 폴더 {count}개를 지금 열 수 없어요.\n다시 연결되면 이어서 공유해요.'**
+  String sharedFoldersAway(Object count);
+
+  /// No description provided for @sharedFolderBack.
+  ///
+  /// In ko, this message translates to:
+  /// **'‘{name}’ 폴더가 다시 연결됐어요'**
+  String sharedFolderBack(Object name);
+
+  /// No description provided for @sharedFoldersBack.
+  ///
+  /// In ko, this message translates to:
+  /// **'공유 폴더 {count}개가 다시 연결됐어요'**
+  String sharedFoldersBack(Object count);
 
   /// No description provided for @shareFolderDesktopAsDrive.
   ///
@@ -15235,6 +15331,18 @@ abstract class AppLocalizations {
   /// **'인쇄 준비 중…'**
   String get preparingPrint;
 
+  /// No description provided for @stoppingPrint.
+  ///
+  /// In ko, this message translates to:
+  /// **'인쇄를 멈추는 중…'**
+  String get stoppingPrint;
+
+  /// No description provided for @printingStoppedPagesAlreadySent.
+  ///
+  /// In ko, this message translates to:
+  /// **'인쇄를 멈췄어요. 이미 보낸 페이지는 나올 수 있어요.'**
+  String get printingStoppedPagesAlreadySent;
+
   /// No description provided for @text27.
   ///
   /// In ko, this message translates to:
@@ -16084,7 +16192,7 @@ abstract class AppLocalizations {
   /// No description provided for @allOpenConnectionsClosedDesktops.
   ///
   /// In ko, this message translates to:
-  /// **'열린 연결이 모두 끊겨요.\n데스크톱과 실행 중인 작업은 그대로 유지돼요.'**
+  /// **'업데이트가 시작되면 열린 연결이 모두 끊겨요.\n데스크톱과 실행 중인 작업은 그대로 유지돼요.'**
   String get allOpenConnectionsClosedDesktops;
 
   /// No description provided for @disconnectUpdate2.
@@ -16534,8 +16642,14 @@ abstract class AppLocalizations {
   /// No description provided for @printed.
   ///
   /// In ko, this message translates to:
-  /// **'인쇄했어요'**
+  /// **'프린터로 보냈어요'**
   String get printed;
+
+  /// No description provided for @printerCouldntPrintDocument.
+  ///
+  /// In ko, this message translates to:
+  /// **'프린터가 문서를 인쇄하지 못했어요. 데스크톱에서 다시 인쇄하세요.'**
+  String get printerCouldntPrintDocument;
 
   /// No description provided for @savedAsPdf.
   ///
@@ -16716,6 +16830,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'연결이 끊겨 다시 연결하고 있어요'**
   String get connectionLostReconnecting;
+
+  /// No description provided for @networkAwayReconnects.
+  ///
+  /// In ko, this message translates to:
+  /// **'네트워크를 확인해 주세요.\n돌아오면 자동으로 다시 연결해요.'**
+  String get networkAwayReconnects;
 
   /// No description provided for @couldNotChangeScreenSize.
   ///
@@ -18285,8 +18405,14 @@ abstract class AppLocalizations {
   /// No description provided for @administratorApprovalWasCancelledSo.
   ///
   /// In ko, this message translates to:
-  /// **'관리자 승인을 취소해 업데이트하지 않았어요.\n{kept}\n다시 시도할 때 승인 창에서 ‘예’를 선택하세요.'**
-  String administratorApprovalWasCancelledSo(Object kept);
+  /// **'관리자 승인을 취소해서 업데이트하지 않았어요.'**
+  String get administratorApprovalWasCancelledSo;
+
+  /// No description provided for @updateNeedsPcAdministrator.
+  ///
+  /// In ko, this message translates to:
+  /// **'업데이트하려면 PC 관리자가 승인해야 해요.'**
+  String get updateNeedsPcAdministrator;
 
   /// No description provided for @fileServerIsntNewerThan.
   ///
@@ -18299,12 +18425,6 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'설치 프로그램이 업데이트를 시작하기 전에 종료됐어요. {kept}'**
   String installerClosedBeforeUpdateStarted(Object kept);
-
-  /// No description provided for @couldntCloseOpenConnectionsDisconnect.
-  ///
-  /// In ko, this message translates to:
-  /// **'열린 연결을 끊지 못했어요. 연결을 끊은 뒤 다시 시도하세요.'**
-  String get couldntCloseOpenConnectionsDisconnect;
 
   /// No description provided for @couldntCheckRunningVersionRestart.
   ///

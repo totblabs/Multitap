@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { hostEntries } from '../admin/js/timeline.js';
 import * as labels from '../admin/js/labels.js';
 import { safeDiagnosticReport } from '../src/host-diagnostics.mjs';
+import { hostUpdateCodes } from '../src/host-update.mjs';
 
 // The administrator's Host diagnostics must say what a record means in the product's words: a Console
 // park (215), the input counts (200 stage 246) and the finish of an install (276) are not bare numbers, and the
@@ -56,6 +57,16 @@ test('A Console park says what happened and why no worker could act', () => {
   assert.equal(shown({ action: 215, stage: 4, ok: true }).text, '로그인하거나 잠금을 풀어 가상 화면을 되돌림');
   // A number this console does not know is shown as a number, never as another meaning.
   assert.match(shown({ action: 215, stage: 1, ok: false, cause: 9, error: 7, changed: false }).text, /오류 번호 7.*내부 원인 번호 9/);
+});
+
+test('The fixed codes of a Host update are the same in the Host, the server and this console, and each has its words', () => {
+  const header = read('../../apps/windows_host/src/host_update.hpp');
+  const recorded = /void recordHostUpdateEvent[\s\S]*?std::array<const char\*, (\d+)> codes\{([^}]*)\}/.exec(header), names = text => [...text.matchAll(/"([a-z0-9_]*)"/g)].map(match => match[1]);
+  assert.deepEqual(names(recorded[2]), labels.hostUpdateEventCodes, 'the recorded number is the index'); assert.equal(Number(recorded[1]), labels.hostUpdateEventCodes.length);
+  const known = names(/bool hostUpdateCode\(const std::string& code\) \{\s*static const std::set<std::string> codes\{([^}]*)\}/.exec(header)[1]);
+  assert.deepEqual([...known].sort(), [...labels.hostUpdateEventCodes].sort());
+  for (const code of known) assert.ok(hostUpdateCodes.has(code), `the server drops ${code}`);
+  for (const code of hostUpdateCodes) if (code) assert.ok(labels.hostUpdateCodeText[code], `${code} has no words`);
 });
 
 test('Every documented input-count kind has a label, and every label is a documented kind', () => {

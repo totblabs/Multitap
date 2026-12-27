@@ -114,8 +114,22 @@ A finished preparation is not yet a reservation of the display:
 
 - The Host holds the console layout under a 30 s lease. The broker renews it
   every 10 s with `host.qemu-console.renew` and an increasing sequence; the
-  Host answers `host.qemu-console.held`, and an answer must arrive within 5 s.
-  Reading the status never renews it.
+  Host answers `host.qemu-console.held`. Reading the status never renews it.
+- An answer that has not come after 5 s makes the status `unknown` and leaves
+  the console open: a silent Host says nothing about the picture Proxmox still
+  sends. The next renewal waits for that answer; a late one makes the status
+  `isolated` again, and the lease counts from the sending of the renewal
+  either way. If the lease ends first, or the Host says that its own hold ran
+  out (`qemu_console_timeout`), the broker releases the hold, keeps the console
+  and asks for the layout again with one of the Host's next reports, as it does
+  when a lost Host comes back and for a console that was opened while no Host
+  could answer.
+- A hold does not refuse a power action; the preparation and the release do,
+  each within its own 25 s. While a power action runs the broker asks for no
+  layout, and a refusal of the Host costs only the proof: Windows is on its way
+  out, not the console. A restart by Proxmox ends QEMU and the hold with it, so
+  the broker drops the reservation as soon as Proxmox says that the VM is off,
+  and asks for the layout again when the Host is back and somebody is signed in.
 - While the hold lasts, the Host's idle display activation and automatic
   display recovery leave the topology alone, and a stream start is refused
   with `host_maintenance`. A Windows lock does not end the hold.

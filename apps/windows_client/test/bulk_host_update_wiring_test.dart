@@ -155,9 +155,6 @@ class _Platform extends UpdatePlatform {
   @override
   Future<bool> hasRemoteSessions() async => false;
   @override
-  Future<void> closeRemoteSessions() async =>
-      fail('No remote sessions in fixture');
-  @override
   Future<void> install(
     DownloadedUpdate update,
     UpdateInstallMode mode, {

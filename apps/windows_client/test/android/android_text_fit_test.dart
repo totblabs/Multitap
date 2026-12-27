@@ -117,8 +117,16 @@ void main() {
     // clipboard-redial-v1: the two notices over the picture.
     _Fit('reconnectingClipboard', 13, 296),
     _Fit('clipboardConnectedAgain', 13, 296),
+    // A paste in the desktop of what this phone cannot paste (two lines).
+    _Fit('contentCantMovedShareInstead', 13, 296),
+    _Fit('contentCantMovedPasteText', 13, 296),
     // A session this view replaced had folders shared (two lines at most).
     _Fit('folderSharingEndedAddAgain', 13, 296),
+    _Fit('folderNotReopened', 13, 296),
+    _Fit('sharedFolderAway', 13, 296, sample: 'Documents'),
+    _Fit('sharedFoldersAway', 13, 296, sample: '8'),
+    _Fit('sharedFolderBack', 13, 296, sample: 'Documents'),
+    _Fit('sharedFoldersBack', 13, 296, sample: '8'),
     // phone-share-v1: the line over the picture or the list (336 less its
     // icon, gaps, cross and what it does), and what is told (two lines).
     _Fit('sharedPictures', 13, 140, bold: true, sample: '1000'),
@@ -168,6 +176,12 @@ void main() {
     _Fit('bringScreenIntoStreamingConnect', 12.5, 210, sample: 'Documents'),
     _Fit('passwordEncryptedKeptDevice', 12, 290, sample: 'Documents'),
     _Fit('stopIsntAvailableServerYet', 12, 187, sample: 'Documents'),
+    // Why the power waits for the display (two lines under a greyed row), and
+    // why a request for it was not taken (a notice of two lines).
+    _Fit('consoleOpeningClosingPowerAvailable', 12, 187),
+    _Fit('screenBeingSetUpPowerAvailable', 12, 187),
+    _Fit('consoleOpeningClosingTryAgain', 13, 296),
+    _Fit('screenBeingSetUpTryAgain', 13, 296),
     _Fit('plannedMaintenance', 12, 109, bold: true, sample: 'Documents'),
     _Fit('recommended2', 12, 58, bold: true),
     _Fit('couldntConfirmShortcutWasSent', 13, 228, bold: true),

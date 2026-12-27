@@ -36,6 +36,11 @@ class DriveShare {
   /// Where the folder is now on this PC (a rename or move there is followed).
   String path;
 
+  /// What the folder at [path] is known by ([DriveFileSystem.open]). Opened
+  /// again by itself it must still be that one; 다시 시도 takes whatever is
+  /// there.
+  String? _mark;
+
   /// The name shown for it; follows the folder, while [label] is what the VM
   /// was offered.
   late String shownName = label;
@@ -51,12 +56,29 @@ class DriveShare {
 
   /// The folder's device is gone (a pulled USB stick, a dropped network
   /// share, or a request that never came back): the VM's requests for it get
-  /// drive_not_found at once, and 다시 시도 opens the folder again.
+  /// drive_not_found at once. The same folder comes back by itself
+  /// ([DriveSession.checkFolders]); 다시 시도 opens whatever is there then.
   bool offline = false;
 
+  /// Its being away was taken note of ([DriveSession._sayAway]).
+  bool _away = false;
+
   /// Requests of this folder in a row that ran out of time (a slow disk or a
-  /// OneDrive download is not offline; two in a row is).
+  /// OneDrive download is not offline; two in a row is). However many of them
+  /// are for one file, that is one: the file is slow, not the folder.
   int stalls = 0;
+  String? _stalledPath;
+  void _stalled(String path, {required bool lookup}) {
+    if (path == _stalledPath && !lookup) return;
+    _stalledPath = path;
+    stalls++;
+  }
+
+  void _answered() {
+    _stalledPath = null;
+    stalls = 0;
+  }
+
   // Only a choice already offered in this stream may survive an interruption.
   // An inherited share can be opening again when the next channel drops.
   bool _chosen = false;
@@ -146,11 +168,14 @@ class DriveSession extends ChangeNotifier {
     url,
     token,
     maxPayloadLength: 288 * 1024,
-    // This client understands drive.notice and answers `deletable` (an older
-    // one would close the pair).
+    // This client understands drive.notice (an older one would close the
+    // pair) and names the newest revision of the file operations it knows.
+    // `deletable` is named beside it, for a broker or a Host that knows that
+    // one word of it and no revision.
     headers: const {
       'X-Multitap-Drive-Notices': '1',
       'X-Multitap-Drive-Open': 'drive.open-v1',
+      'X-Multitap-Drive-Fs': '$driveFsRevision',
       'X-Multitap-Drive-Deletable': '1',
     },
   );
@@ -165,6 +190,12 @@ class DriveSession extends ChangeNotifier {
   /// may also send `setsize`, `flush` and `deletable`. Without it they are
   /// unknown ops.
   final bool fs;
+
+  /// The broker and the Host know revision 2 of those operations as well
+  /// (drive.ready): marks and exact times go both ways, and the Host may ask
+  /// whether a file can be written. An older one of them would end the pair
+  /// on any of it.
+  bool _second = false;
 
   /// The broker origin and VM the remembered folders belong to.
   final String? server, desktopId;
@@ -197,11 +228,11 @@ class DriveSession extends ChangeNotifier {
   bool _adding = false;
   int requests = 0, failedRequests = 0, active = 0;
 
-  /// File calls running per folder, and the calls waiting for one of its
-  /// [drivePerFolderRunning] turns (completed with true to run, false when
-  /// the session ends first).
-  final _running = <String, int>{};
-  final _waiting = <String, List<Completer<bool>>>{};
+  /// File calls running per folder, each by the file it is for (null: it only
+  /// looks, [driveLookups]), and the calls waiting for a turn (completed with
+  /// true to run, false when they never will).
+  final _running = <String, List<String?>>{};
+  final _waiting = <String, List<(String?, Completer<bool>)>>{};
 
   /// One terminal reply per admitted action, retained until both the actual
   /// action and its deadline observer finish. Admission bounds this map too.
@@ -302,7 +333,8 @@ class DriveSession extends ChangeNotifier {
   }
 
   /// The folders that were shared when this channel ended, for the channel
-  /// that replaces it in the same session ([inherit]).
+  /// that replaces it in the same session ([inherit]) or in the next session
+  /// of the same window ([goOnFrom]).
   List<DriveShare> sharesAtEnd = const [];
   List<DriveShare> _inherited = const [];
 
@@ -322,12 +354,99 @@ class DriveSession extends ChangeNotifier {
       return;
     }
     _inherited = previous.sharesAtEnd.where((share) => share._chosen).toList();
+    _returning = previous._returning;
   }
+
+  /// The sharing ended with its stream, not by a refusal or because its
+  /// permission went.
+  bool get endedWithStream =>
+      closed &&
+      !dialRefused &&
+      (const {
+            'drive_session_closed',
+            'session_ended',
+            'server_stopping',
+          }.contains(error) ||
+          channelEndTransient('drive', error));
+
+  /// folders-return-v1: a window that connects again to the same desktop
+  /// (다시 연결, a network that was away, a new quality or screen mode) is a
+  /// new session to the server and the same work to the person. What was
+  /// shared in the last one ([previous]) is shared again, as [inherit] does
+  /// it within one session. Only from this window's memory: a window opened
+  /// later begins with nothing shared. Returns whether a folder comes along.
+  /// Call before [start].
+  bool goOnFrom(DriveSession previous) {
+    if (_starting != null ||
+        closed ||
+        previous.server != server ||
+        previous.desktopId != desktopId ||
+        previous.sessionId == sessionId ||
+        !previous.endedWithStream) {
+      return false;
+    }
+    _inherited = previous.sharesAtEnd.where((share) => share._chosen).toList();
+    return _returning = _inherited.isNotEmpty;
+  }
+
+  bool _returning = false;
+
+  /// Folders of [goOnFrom] that could not be opened again (a USB stick that
+  /// was pulled, a folder that is gone): they stand in the panel with 다시
+  /// 시도. Set once, when all of them were tried.
+  int lostOnReturn = 0;
 
   /// Folders whose sharing ended because the folder was deleted on this PC
   /// (the newest name in [lastGone]; [goneCount] counts them for toasts).
   String? lastGone;
   int goneCount = 0;
+
+  /// Folders that went out of reach while they were shared (a pulled USB
+  /// stick, a server that is off) and ones that are back, for one line each:
+  /// their names, and counts for toasts.
+  List<String> lastAway = const [], lastBack = const [];
+  int awayCount = 0, backCount = 0;
+
+  /// The disks said to be away, until one of their folders is back.
+  final _awayDisks = <String>{};
+
+  /// A disk takes all its folders along, though one round of looks may not
+  /// find them all ([checkFolders]): it is said once, and so is its return.
+  void _sayAway(List<DriveShare> away, List<DriveShare> back) {
+    String disk(DriveShare share) => driveDisk(share.path);
+    for (final share in _shares) {
+      if (!share.offline) share._away = false;
+    }
+    final went = {
+      for (final share in away)
+        if (!share._away) disk(share),
+    }..removeAll(_awayDisks);
+    for (final share in away) {
+      share._away = true;
+    }
+    final came = [
+      for (final share in back)
+        if (_awayDisks.contains(disk(share))) share,
+    ];
+    if (went.isNotEmpty) {
+      lastAway = [
+        for (final share in _shares)
+          if (share.offline && went.contains(disk(share))) share.shownName,
+      ];
+      awayCount++;
+    }
+    if (came.isNotEmpty) {
+      lastBack = [for (final share in came) share.shownName];
+      backCount++;
+    }
+    _awayDisks
+      ..addAll(went)
+      ..removeAll(came.map(disk))
+      ..removeWhere(
+        (at) => !_shares.any((share) => share.offline && disk(share) == at),
+      );
+    if (went.isNotEmpty || came.isNotEmpty) notifyListeners();
+  }
 
   /// The person's next action in the panel (add, end, retry, open): what the
   /// panel still said about an earlier one (a folder that was deleted, a
@@ -463,15 +582,18 @@ class DriveSession extends ChangeNotifier {
       case 'drive.ready':
         final limits = value['limits'];
         if (ready ||
-            !(_exact(value, ['type', 'sessionId', 'protocol', 'limits']) ||
-                (_exact(value, [
-                      'type',
-                      'sessionId',
-                      'protocol',
-                      'limits',
-                      'openProtocol',
-                    ]) &&
-                    value['openProtocol'] == 'drive.open-v1')) ||
+            !_exact(value, [
+              'type',
+              'sessionId',
+              'protocol',
+              'limits',
+              for (final offer in ['openProtocol', 'fsRevision'])
+                if (value.containsKey(offer)) offer,
+            ]) ||
+            (value.containsKey('openProtocol') &&
+                value['openProtocol'] != 'drive.open-v1') ||
+            (value.containsKey('fsRevision') &&
+                (!fs || value['fsRevision'] != driveFsRevision)) ||
             value['sessionId'] != sessionId ||
             value['protocol'] != driveProtocol ||
             limits is! Map<String, dynamic> ||
@@ -494,6 +616,7 @@ class DriveSession extends ChangeNotifier {
           throw const FormatException();
         }
         openSupported = value['openProtocol'] == 'drive.open-v1';
+        _second = value['fsRevision'] == driveFsRevision;
         ready = true;
         _readyTimer?.cancel();
         _folderTimer = Timer.periodic(
@@ -612,6 +735,32 @@ class DriveSession extends ChangeNotifier {
     'deletable': <String>[],
   };
 
+  /// Revision 2: each of these only where it is wanted. `touch` then says any
+  /// of the times and the marks, at least one.
+  static const _secondFields = {
+    'stat': ['write'],
+    'create': ['attributes'],
+    'touch': [
+      'modified',
+      'modifiedTicks',
+      'created',
+      'createdTicks',
+      'attributes',
+    ],
+  };
+
+  /// The marks among [marks], and 100 ns steps only beside their own time.
+  static bool _details(Map<String, dynamic> value, int marks) {
+    bool ticks(String time) =>
+        !value.containsKey('${time}Ticks') ||
+        (value.containsKey(time) && _integer(value['${time}Ticks'], 0, 9999));
+    final given = value['attributes'];
+    return ticks('modified') &&
+        ticks('created') &&
+        (!value.containsKey('attributes') ||
+            (given is int && given >= 0 && given & ~marks == 0));
+  }
+
   /// The share a request may use, or the fixed refusal.
   (DriveShare?, String?) _shareFor(String share, String op) {
     final found = _shares
@@ -666,6 +815,7 @@ class DriveSession extends ChangeNotifier {
     final requestId = id as int;
     if (_replyOwners.containsKey(requestId)) throw const FormatException();
     final share = value['share'], path = value['path'];
+    final said = _second ? _secondFields[op] : null;
     final validShape =
         _exact(value, [
           'type',
@@ -673,12 +823,21 @@ class DriveSession extends ChangeNotifier {
           'op',
           'share',
           'path',
-          ..._requestFields[op]!,
+          if (said == null || op != 'touch') ..._requestFields[op]!,
+          for (final field in said ?? const <String>[])
+            if (value.containsKey(field)) field,
         ]) &&
+        _details(
+          value,
+          value['dir'] == true ? driveFolderGiven : driveFileMarks,
+        ) &&
         share is String &&
         driveShareIdPattern.hasMatch(share) &&
         driveSafePath(path) &&
         switch (op) {
+          'stat' =>
+            !value.containsKey('write') ||
+                (value['write'] == true && path != ''),
           'list' => _integer(value['cursor'], 0, 0xffffffff),
           'read' =>
             _integer(value['offset'], 0, driveMaxSize) &&
@@ -695,7 +854,14 @@ class DriveSession extends ChangeNotifier {
                 driveSafePath(value['to']) &&
                 value['to'] != path,
           'delete' || 'deletable' => path != '',
-          'touch' => path != '' && _integer(value['modified'], 0, driveMaxTime),
+          'touch' =>
+            path != '' &&
+                ['modified', 'created', 'attributes'].any(value.containsKey) &&
+                ['modified', 'created'].every(
+                  (time) =>
+                      !value.containsKey(time) ||
+                      _integer(value[time], 0, driveMaxTime),
+                ),
           'setsize' => path != '' && _integer(value['size'], 0, driveMaxSize),
           _ => true,
         };
@@ -703,7 +869,9 @@ class DriveSession extends ChangeNotifier {
       _fail(requestId, 'drive_invalid_path');
       return;
     }
-    final (target, refusal) = _shareFor(share, op);
+    // Asking whether a file could be written needs what writing it needs.
+    final write = value['write'] == true;
+    final (target, refusal) = _shareFor(share, write ? 'write' : op);
     if (target == null) {
       _fail(requestId, refusal!);
       return;
@@ -713,7 +881,7 @@ class DriveSession extends ChangeNotifier {
       _fail(requestId, 'drive_busy');
       return;
     }
-    unawaited(_serve(requestId, op, target, path as String, value));
+    unawaited(_serve(requestId, op, target, path as String, value, write));
   }
 
   Future<void> _serve(
@@ -722,25 +890,16 @@ class DriveSession extends ChangeNotifier {
     DriveShare target,
     String relative,
     Map<String, dynamic> value,
-  ) => _run(requestId, target: target, op: op, (root) async {
+    bool write,
+  ) => _run(requestId, target: target, op: op, path: relative, write: write, (
+    root,
+  ) async {
     final share = target.id;
     switch (op) {
       case 'stat':
-        final entry = await files.stat(share, relative);
+        final entry = await files.stat(share, relative, write: write);
         if (!_allowReadReply(requestId, target, root)) return;
-        _send({
-          'type': 'drive.response',
-          'id': requestId,
-          'ok': true,
-          'entry': _entryJson(
-            entry,
-            root: relative.isEmpty,
-            // Never a name the relay would refuse: the asked one instead.
-            name: driveSafeName(entry.name)
-                ? entry.name
-                : relative.split('/').last,
-          ),
-        });
+        _sendEntry(requestId, relative, entry);
       case 'list':
         final page = await _page(
           requestId,
@@ -774,6 +933,7 @@ class DriveSession extends ChangeNotifier {
           relative,
           dir: value['dir'] as bool,
           truncate: value['truncate'] as bool,
+          attributes: value['attributes'] as int?,
         );
         _ok(requestId);
       case 'rename':
@@ -790,8 +950,22 @@ class DriveSession extends ChangeNotifier {
         _dropSnapshots(root);
         _ok(requestId);
       case 'touch':
-        await files.touch(share, relative, value['modified'] as int);
-        _ok(requestId);
+        final now = await files.touch(
+          share,
+          relative,
+          DriveTouch(
+            modified: value['modified'] as int?,
+            modifiedTicks: value['modifiedTicks'] as int? ?? 0,
+            created: value['created'] as int?,
+            createdTicks: value['createdTicks'] as int? ?? 0,
+            attributes: value['attributes'] as int?,
+          ),
+        );
+        if (_second) {
+          _sendEntry(requestId, relative, now);
+        } else {
+          _ok(requestId);
+        }
       case 'setsize':
         await files.setSize(share, relative, value['size'] as int);
         _dropSnapshots(root);
@@ -856,7 +1030,7 @@ class DriveSession extends ChangeNotifier {
     }
     final offset = header['offset'] as int, relative = path as String;
     unawaited(
-      _run(id, target: target, op: 'write', (_) async {
+      _run(id, target: target, op: 'write', path: relative, (_) async {
         await files.write(share, relative, offset, payload, truncate: truncate);
         _ok(id);
       }),
@@ -868,39 +1042,42 @@ class DriveSession extends ChangeNotifier {
     Future<void> Function(Object root) action, {
     required DriveShare target,
     required String op,
+    required String path,
+    bool write = false,
   }) async {
     final share = target.id;
     final root = target._root;
+    final lookup = driveLookups.contains(op);
+    final file = lookup ? null : path;
     requests++;
     active++;
     final owner = _ReplyOwner();
     _replyOwners[id] = owner;
-    // One folder takes at most drivePerFolderRunning native workers while
-    // other folders are shared; the rest of its calls wait for a turn. A
-    // call whose deadline passed while it waited was already answered as a
-    // failure and never runs (a write must not land after "failed").
+    // A folder, and one file of it, take only so many native workers
+    // (_mayRun); the rest of the calls wait for a turn. A call whose deadline
+    // passed while it waited was already answered as a failure and never runs
+    // (a write must not land after "failed").
     var answered = false;
+    final waiting = Completer<bool>();
     Future<void> turn() async {
-      if (_shares.length > 1 &&
-          (_running[share] ?? 0) >= drivePerFolderRunning) {
-        final wait = Completer<bool>();
-        (_waiting[share] ??= []).add(wait);
-        if (!await wait.future) return;
+      if (_mayRun(share, file)) {
+        (_running[share] ??= []).add(file);
       } else {
-        _running[share] = (_running[share] ?? 0) + 1;
+        (_waiting[share] ??= []).add((file, waiting));
+        if (!await waiting.future) return;
       }
       try {
         if (answered || closed) return;
         // The folder can be withdrawn, unplugged or made read-only while
         // this call waits behind other I/O. Never dispatch a stale write.
-        final (_, refusal) = _shareFor(share, op);
+        final (_, refusal) = _shareFor(share, write ? 'write' : op);
         if (refusal != null || !_ownsRoot(target, root)) {
           _fail(id, refusal ?? 'drive_share_unknown', counted: true);
           return;
         }
         await action(root);
       } finally {
-        _leave(share);
+        _leave(share, file);
       }
     }
 
@@ -912,20 +1089,24 @@ class DriveSession extends ChangeNotifier {
       owner.actualDone = true;
       _forgetReplyOwner(id, owner);
     });
-    if (!const {'stat', 'list', 'read'}.contains(op)) target._track(operation);
+    if (!lookup && op != 'read') target._track(operation);
     try {
       await operation.timeout(requestDeadline);
-      if (_ownsRoot(target, root)) target.stalls = 0;
+      if (_ownsRoot(target, root)) target._answered();
     } on TimeoutException {
       answered = true;
+      _giveUp(share, waiting);
       // The folder hangs (a network share that stopped answering). Answered
       // now so the relay never reaches its own 60 s limit and ends every
       // drive; after two in a row the folder counts as offline until it
       // answers again.
       _fail(id, 'drive_io_failed', counted: true);
-      if (_ownsRoot(target, root) && ++target.stalls >= 2 && !target.offline) {
-        target.offline = true;
-        notifyListeners();
+      if (_ownsRoot(target, root)) {
+        target._stalled(path, lookup: lookup);
+        if (target.stalls >= 2 && !target.offline) {
+          target.offline = true;
+          notifyListeners();
+        }
       }
     } on DriveFileException catch (failure) {
       _fail(id, failure.code, counted: true);
@@ -940,22 +1121,45 @@ class DriveSession extends ChangeNotifier {
     }
   }
 
-  /// A file call of [share] ended: its turn passes to the oldest waiting
-  /// call of that folder, or the folder runs one call fewer.
-  void _leave(String share) {
+  /// Whether [share] may run one more call now, for [file] (null: one that
+  /// only looks).
+  bool _mayRun(String share, String? file) {
+    final running = _running[share] ?? const <String?>[];
+    final several = _shares.length > 1;
+    if (several && running.length >= drivePerFolderRunning) return false;
+    if (file == null) return true;
+    final most = (several ? drivePerFolderRunning : driveWorkers) - 1;
+    return running.where((other) => other == file).length < most;
+  }
+
+  /// A file call of [share] ended: the waiting calls that may run now get
+  /// their turns, the oldest first.
+  void _leave(String share, String? file) {
+    final running = _running[share]!..remove(file);
+    final queue = _waiting[share] ?? [];
+    for (var i = 0; i < queue.length;) {
+      final (next, turn) = queue[i];
+      if (_mayRun(share, next)) {
+        queue.removeAt(i);
+        running.add(next);
+        turn.complete(true);
+      } else {
+        i++;
+      }
+    }
+    if (queue.isEmpty) _waiting.remove(share);
+    if (running.isEmpty) _running.remove(share);
+  }
+
+  /// A call whose time ran out before its turn came leaves the queue at once:
+  /// its place is free for a request that can still be answered.
+  void _giveUp(String share, Completer<bool> waiting) {
     final queue = _waiting[share];
-    if (queue != null && queue.isNotEmpty) {
-      final next = queue.removeAt(0);
-      if (queue.isEmpty) _waiting.remove(share);
-      next.complete(true);
-      return;
-    }
-    final left = (_running[share] ?? 1) - 1;
-    if (left > 0) {
-      _running[share] = left;
-    } else {
-      _running.remove(share);
-    }
+    final at = queue?.indexWhere((one) => identical(one.$2, waiting)) ?? -1;
+    if (at < 0) return;
+    queue!.removeAt(at);
+    if (queue.isEmpty) _waiting.remove(share);
+    waiting.complete(false);
   }
 
   void _forgetReplyOwner(int id, _ReplyOwner owner) {
@@ -992,7 +1196,37 @@ class DriveSession extends ChangeNotifier {
     });
   }
 
-  static Map<String, Object> _entryJson(
+  /// The answer to `stat`, and of revision 2 to `touch`.
+  void _sendEntry(int id, String path, DriveEntry entry) => _send({
+    'type': 'drive.response',
+    'id': id,
+    'ok': true,
+    'entry': _entryJson(
+      entry,
+      root: path.isEmpty,
+      // Never a name the relay would refuse: the asked one instead.
+      name: driveSafeName(entry.name) ? entry.name : path.split('/').last,
+    ),
+  });
+
+  /// The marks as the wire has them, or null where they are what the desktop
+  /// shows without them (an ordinary file has ARCHIVE, a folder none): long
+  /// listings stay short. The top of a shared folder is a plain folder: where
+  /// the person hid it on the PC, or it is a whole drive, it is still the
+  /// drive the person asked for.
+  static int? _marks(DriveEntry entry, {required bool root}) {
+    final all = entry.attributes;
+    if (all == null || root) return null;
+    if (entry.dir) {
+      final marks = all & driveFolderMarks;
+      return marks == 0 ? null : marks;
+    }
+    final read = entry.readOnly ? driveReadOnlyMark : 0;
+    final marks = all & (driveFileMarks | driveOnlineMarks) | read;
+    return marks == driveArchiveMark | read ? null : marks;
+  }
+
+  Map<String, Object> _entryJson(
     DriveEntry entry, {
     required bool root,
     String? name,
@@ -1005,6 +1239,11 @@ class DriveSession extends ChangeNotifier {
       'modified': entry.modified.clamp(0, driveMaxTime),
       'created': entry.created.clamp(0, driveMaxTime),
       'readOnly': entry.readOnly,
+      if (_second) ...{
+        'attributes': ?_marks(entry, root: root),
+        if (entry.modifiedTicks > 0) 'modifiedTicks': entry.modifiedTicks,
+        if (entry.createdTicks > 0) 'createdTicks': entry.createdTicks,
+      },
       if (root &&
           free != null &&
           total != null &&
@@ -1153,14 +1392,21 @@ class DriveSession extends ChangeNotifier {
   Future<void> _release(DriveShare share) =>
       share._changeRoot(() => files.close(share.id).catchError((Object _) {}));
 
-  /// Opens [share] natively; null when it can be offered, else the code.
+  /// Opens [share] natively; null when it can be offered, else the code. Only
+  /// the folder it was before, unless the person takes [whatever] is there.
   Future<String?> _open(
     DriveShare share, {
     bool record = true,
+    bool whatever = false,
   }) => share._changeRoot(() async {
     if (closed || !_shares.contains(share)) return 'drive_session_closed';
     try {
-      await files.open(share.id, share.path, readOnly: share.readOnly);
+      share._mark = await files.open(
+        share.id,
+        share.path,
+        readOnly: share.readOnly,
+        only: whatever ? null : share._mark,
+      );
       if (closed || !_shares.contains(share)) return 'drive_session_closed';
       if (share.state == DriveShareState.opening ||
           share.state == DriveShareState.unavailable) {
@@ -1168,7 +1414,7 @@ class DriveSession extends ChangeNotifier {
       }
       share.error = null;
       share.offline = false;
-      share.stalls = 0;
+      share._answered();
       return null;
     } catch (failure) {
       // Removal or teardown has already queued its own close. A late error
@@ -1249,7 +1495,7 @@ class DriveSession extends ChangeNotifier {
         ..letter = null
         ..error = null
         ..offline = false
-        ..stalls = 0;
+        .._answered();
       _shares.add(share);
       reopening.add(reopen(share));
     }
@@ -1257,6 +1503,12 @@ class DriveSession extends ChangeNotifier {
     _restoreReport?.cancel();
     _restoreReport = null;
     if (closed) return;
+    if (_returning) {
+      _returning = false;
+      lostOnReturn = inherited
+          .where((share) => share._chosen && !share.offered)
+          .length;
+    }
     if (inherited.isNotEmpty) {
       _record(
         10,
@@ -1394,10 +1646,12 @@ class DriveSession extends ChangeNotifier {
   /// working and its name and path are updated; a deleted one (or one moved
   /// to the Recycle Bin) ends its share: the VM drive is unmapped and the
   /// folder is forgotten. A folder recreated under the same name is never
-  /// shared again by itself.
+  /// shared again by itself. One whose disk went away stays shared and is back
+  /// when the same folder is.
   Future<void> checkFolders() async {
     if (_checking || closed) return;
     _checking = true;
+    final away = <DriveShare>[], back = <DriveShare>[];
     try {
       for (final share in List.of(_shares)) {
         final root = share._root;
@@ -1407,28 +1661,29 @@ class DriveSession extends ChangeNotifier {
         // the folder's turns. A folder whose calls hold every turn is asked
         // on a later round, once they end.
         final id = share.id;
-        if (_shares.length > 1 &&
-            (_running[id] ?? 0) >= drivePerFolderRunning) {
-          continue;
-        }
-        _running[id] = (_running[id] ?? 0) + 1;
+        if (!_mayRun(id, null)) continue;
+        (_running[id] ??= []).add(null);
         final DriveRootStatus status;
         try {
           status = await files.status(id);
         } catch (_) {
           continue;
         } finally {
-          _leave(id);
+          _leave(id, null);
         }
         if (closed) return;
         if (!_ownsRoot(share, root)) continue;
         if (status.deleted) {
           await _rootGone(share);
         } else if (status.offline != share.offline) {
-          // The device went, or a folder that hung answers again. A pulled USB
-          // stick stays offline until 다시 시도 (its old handle is dead).
           share.offline = status.offline;
+          if (!share.offline) back.add(share);
           notifyListeners();
+        } else if (share.offline) {
+          // Said at the second look in a row: a stutter is not worth a line,
+          // and a folder a phone no longer finds is away at one look and
+          // deleted at the next.
+          away.add(share);
         } else if (status.path.isNotEmpty && status.path != share.path) {
           final named = share.shownName == driveLabelFor(share.path);
           share.path = status.path;
@@ -1436,6 +1691,7 @@ class DriveSession extends ChangeNotifier {
           notifyListeners();
         }
       }
+      if (!closed) _sayAway(away, back);
     } finally {
       _checking = false;
     }
@@ -1455,7 +1711,7 @@ class DriveSession extends ChangeNotifier {
     await _release(share);
   }
 
-  /// Retries a remembered folder that could not be shared.
+  /// Retries a folder that could not be shared, or whose disk is away.
   Future<String?> retry(String id) async {
     final share = _shares.where((share) => share.id == id).firstOrNull;
     if (share == null ||
@@ -1464,21 +1720,47 @@ class DriveSession extends ChangeNotifier {
       return null;
     }
     final prior = share.state, wasOffline = share.offline;
+    final letter = share.letter;
     _acted();
-    final failure = await _open(share);
+    if (wasOffline && prior != DriveShareState.unavailable) {
+      // Opening the share again lets go of the folder that is away, and with
+      // it of what brings it back by itself. Only a folder that can be opened
+      // now may take its place.
+      final failure = await _canOpen(share);
+      if (failure != null || closed || !_shares.contains(share)) return failure;
+      if (!share.offline) return null; // back by itself meanwhile
+    }
+    final failure = await _open(share, whatever: true);
     if (closed || !_shares.contains(share)) return failure;
     if (failure == null) {
       _sendShares();
     } else if (wasOffline && prior != DriveShareState.unavailable) {
-      // Still gone: the drive stays in the VM (answering "not found") and the
+      // Gone again: the drive stays in the VM (answering "not found") and the
       // panel keeps offering 다시 시도, instead of withdrawing it.
       share
         ..state = prior
+        ..letter = letter
         ..offline = true
         ..error = null;
     }
     notifyListeners();
     return failure;
+  }
+
+  /// Whether the folder of [share] opens now, with the share itself left as
+  /// it is; null, or the fixed code.
+  Future<String?> _canOpen(DriveShare share) async {
+    final trial = _newId();
+    try {
+      await files.open(trial, share.path, readOnly: share.readOnly);
+      return null;
+    } on DriveFileException catch (failure) {
+      return failure.code;
+    } catch (_) {
+      return 'drive_io_failed';
+    } finally {
+      await files.close(trial).catchError((Object _) {});
+    }
   }
 
   // ---- end --------------------------------------------------------------
@@ -1500,11 +1782,11 @@ class DriveSession extends ChangeNotifier {
     _restoreReport?.cancel();
     _restoreReport = null;
     _snapshots.clear();
-    // Calls still waiting for a folder's turn never run on a closed session.
+    // Calls still waiting for a turn never run on a closed session.
     final waiting = [for (final queue in _waiting.values) ...queue];
     _waiting.clear();
-    for (final wait in waiting) {
-      wait.complete(false);
+    for (final (_, turn) in waiting) {
+      turn.complete(false);
     }
     unawaited(_subscription?.cancel());
     final socket = _socket;
@@ -1540,7 +1822,8 @@ class DriveSession extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Ends sharing and forgets every choice; a new session starts empty.
+  /// Ends sharing. A new session starts empty, unless its window goes on in
+  /// it ([goOnFrom]).
   Future<void> close({String reason = 'drive_session_closed'}) async {
     _close(reason);
     await _forgetRemembered();

@@ -37,7 +37,7 @@ class Channel {
         Internet request(WinHttpOpenRequest(connection.handle, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, origin.flags()));
         DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER; winCheck(WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)), "Drive relay redirects");
         winCheck(WinHttpSetOption(request.handle, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0), "Drive relay WebSocket");
-        const auto authorization = L"Authorization: Host " + wide(credentials.token) + L"\r\nX-Multitap-Drive-Open: drive.open-v1\r\n";
+        const auto authorization = L"Authorization: Host " + wide(credentials.token) + L"\r\nX-Multitap-Drive-Open: drive.open-v1\r\nX-Multitap-Drive-Fs: 2\r\n";
         RoutedSideDial dial(request.handle, RouteSide::drive, &stopped_);
         winCheck(WinHttpSendRequest(request.handle, authorization.c_str(), DWORD(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0), "Drive relay connect");
         winCheck(WinHttpReceiveResponse(request.handle, nullptr), "Drive relay response"); dial.answered();

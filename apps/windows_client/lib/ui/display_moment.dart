@@ -44,8 +44,9 @@ class DisplayMoments {
     final ids = <String>{};
     for (final m in machines) {
       ids.add(m.id);
-      // The number of monitors is being changed: what comes after it counts.
-      if (m.display.busy) continue;
+      // The number of monitors is being changed, or a Console has the
+      // display: what comes after it counts.
+      if (m.display.busy || m.consoleInUse) continue;
       if (m.isReady || (m.sessionCleanup.pending && !m.cleanupStalled)) {
         _running.remove(m.id)?.cancel();
         _ready.add(m.id);

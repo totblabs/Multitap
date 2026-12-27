@@ -136,6 +136,14 @@
   "@checkingDesktopsPowerStateRefresh": {},
   "numberMonitorsChangingPowerAvailable": "모니터 수를 바꾸는 중이에요. 끝나면 전원을 쓸 수 있어요.",
   "@numberMonitorsChangingPowerAvailable": {},
+  "consoleOpeningClosingPowerAvailable": "Console을 열거나 닫는 중이에요.\n끝나면 전원을 쓸 수 있어요.",
+  "@consoleOpeningClosingPowerAvailable": {},
+  "screenBeingSetUpPowerAvailable": "화면을 구성하는 중이에요.\n끝나면 전원을 쓸 수 있어요.",
+  "@screenBeingSetUpPowerAvailable": {},
+  "consoleOpeningClosingTryAgain": "Console을 열거나 닫는 중이에요.\n끝난 뒤 다시 시도하세요.",
+  "@consoleOpeningClosingTryAgain": {},
+  "screenBeingSetUpTryAgain": "화면을 구성하는 중이에요.\n끝난 뒤 다시 시도하세요.",
+  "@screenBeingSetUpTryAgain": {},
   "refresh": "새로고침",
   "@refresh": {},
   "checkingList": "목록을 확인하는 중이에요",
@@ -1515,6 +1523,8 @@
   "@changeInitialUsernamePasswordAdmin": {},
   "checkUsernamePassword": "아이디 또는 비밀번호를 확인해 주세요.",
   "@checkUsernamePassword": {},
+  "accountDisabledAskAdministrator": "사용 중지된 계정이에요. 관리자에게 문의하세요.",
+  "@accountDisabledAskAdministrator": {},
   "tooManyAttemptsTryAgain": "시도가 너무 많아요. 1분 후 다시 시도하세요.",
   "@tooManyAttemptsTryAgain": {},
   "serverBusyTryAgainMoment": "서버가 처리 중이에요. 잠시 후 다시 시도하세요.",
@@ -2034,6 +2044,10 @@
   "@nothingCopiedNoTextFile": {},
   "contentCantMovedOnlyText": "이 내용은 옮길 수 없어요. 텍스트, 이미지, 파일, 폴더만 옮길 수 있어요.",
   "@contentCantMovedOnlyText": {},
+  "contentCantMovedShareInstead": "이 내용은 옮길 수 없어요.\n사진과 파일은 공유하기로 보내세요.",
+  "@contentCantMovedShareInstead": {},
+  "contentCantMovedPasteText": "이 내용은 옮길 수 없어요.\n텍스트만 붙여넣을 수 있어요.",
+  "@contentCantMovedPasteText": {},
   "onlyTextFilesCanMoved": "지금은 텍스트와 파일만 옮길 수 있어요. 폴더는 {sharedFolders}. 이미지와 폴더는 앱과 데스크톱의 Host가 최신이어야 옮길 수 있어요.",
   "@onlyTextFilesCanMoved": {
     "placeholders": {
@@ -3424,6 +3438,8 @@
   "@updatingHostCheckingFile": {},
   "updatingHostInstalling": "Host 업데이트 중 · 설치",
   "@updatingHostInstalling": {},
+  "hostUpdateWaitsForInstallation": "Host 업데이트 대기 · 다른 프로그램 설치 중",
+  "@hostUpdateWaitsForInstallation": {},
   "hostUpdatedWindowsRestartNeeded": "Host {targetVersion} 설치됨 · Windows 다시 시작 필요",
   "@hostUpdatedWindowsRestartNeeded": {
     "placeholders": {
@@ -3508,6 +3524,10 @@
   "@didntReceiveInstallResult": {},
   "couldntFinishInstalling": "설치를 완료하지 못했어요",
   "@couldntFinishInstalling": {},
+  "waitingForAnotherInstallation": "다른 프로그램의 설치가 끝나기를 기다려요",
+  "@waitingForAnotherInstallation": {},
+  "anotherInstallationStillRunning": "다른 프로그램의 설치가 끝나지 않았어요",
+  "@anotherInstallationStillRunning": {},
   "noResponseFromHost": "Host 응답이 없어요",
   "@noResponseFromHost": {},
   "hostConnectionLost": "Host 연결이 끊겼어요",
@@ -4589,6 +4609,34 @@
   "@wasDeletedSoSharingEnded": {
     "placeholders": {
       "name": {}
+    }
+  },
+  "sharedFolderNotReopened": "폴더를 다시 열지 못했어요. 폴더·USB에서 다시 시도하세요.",
+  "@sharedFolderNotReopened": {},
+  "folderNotReopened": "폴더를 다시 열지 못했어요.\n공유 폴더에서 다시 시도하세요.",
+  "@folderNotReopened": {},
+  "sharedFolderAway": "‘{name}’ 폴더를 지금 열 수 없어요.\n다시 연결되면 이어서 공유해요.",
+  "@sharedFolderAway": {
+    "placeholders": {
+      "name": {}
+    }
+  },
+  "sharedFoldersAway": "공유 폴더 {count}개를 지금 열 수 없어요.\n다시 연결되면 이어서 공유해요.",
+  "@sharedFoldersAway": {
+    "placeholders": {
+      "count": {}
+    }
+  },
+  "sharedFolderBack": "‘{name}’ 폴더가 다시 연결됐어요",
+  "@sharedFolderBack": {
+    "placeholders": {
+      "name": {}
+    }
+  },
+  "sharedFoldersBack": "공유 폴더 {count}개가 다시 연결됐어요",
+  "@sharedFoldersBack": {
+    "placeholders": {
+      "count": {}
     }
   },
   "shareFolderDesktopAsDrive": "이 폴더를 공유할까요?",
@@ -6352,6 +6400,10 @@
   },
   "preparingPrint": "인쇄 준비 중…",
   "@preparingPrint": {},
+  "stoppingPrint": "인쇄를 멈추는 중…",
+  "@stoppingPrint": {},
+  "printingStoppedPagesAlreadySent": "인쇄를 멈췄어요. 이미 보낸 페이지는 나올 수 있어요.",
+  "@printingStoppedPagesAlreadySent": {},
   "text27": "{pages}페이지",
   "@text27": {
     "placeholders": {
@@ -6712,7 +6764,7 @@
   "@deviceType": {},
   "disconnectUpdate": "연결을 끊고 업데이트할까요?",
   "@disconnectUpdate": {},
-  "allOpenConnectionsClosedDesktops": "열린 연결이 모두 끊겨요.\n데스크톱과 실행 중인 작업은 그대로 유지돼요.",
+  "allOpenConnectionsClosedDesktops": "업데이트가 시작되면 열린 연결이 모두 끊겨요.\n데스크톱과 실행 중인 작업은 그대로 유지돼요.",
   "@allOpenConnectionsClosedDesktops": {},
   "disconnectUpdate2": "연결 끊고 업데이트",
   "@disconnectUpdate2": {},
@@ -6906,8 +6958,10 @@
   },
   "printerConnectionWasLostReconnect2": "프린터 연결이 끊겼어요. 데스크톱에 다시 연결하면 인쇄할 수 있어요.",
   "@printerConnectionWasLostReconnect2": {},
-  "printed": "인쇄했어요",
+  "printed": "프린터로 보냈어요",
   "@printed": {},
+  "printerCouldntPrintDocument": "프린터가 문서를 인쇄하지 못했어요. 데스크톱에서 다시 인쇄하세요.",
+  "@printerCouldntPrintDocument": {},
   "savedAsPdf": "PDF로 저장했어요.",
   "@savedAsPdf": {},
   "printingCanceledPrintAgainFrom": "인쇄를 취소했어요. 필요하면 데스크톱에서 다시 인쇄하세요.",
@@ -6992,6 +7046,8 @@
   "@hostConnectionLostReconnecting": {},
   "connectionLostReconnecting": "연결이 끊겨 다시 연결하고 있어요",
   "@connectionLostReconnecting": {},
+  "networkAwayReconnects": "네트워크를 확인해 주세요.\n돌아오면 자동으로 다시 연결해요.",
+  "@networkAwayReconnects": {},
   "couldNotChangeScreenSize": "화면 크기를 바꾸지 못해 다시 연결하고 있어요",
   "@couldNotChangeScreenSize": {},
   "monitorSetupChangedDisconnectThen": "모니터 구성이 변경됐어요. 연결을 끊은 뒤 화면 모드를 다시 선택하세요.",
@@ -7692,12 +7748,10 @@
       "kept": {}
     }
   },
-  "administratorApprovalWasCancelledSo": "관리자 승인을 취소해 업데이트하지 않았어요.\n{kept}\n다시 시도할 때 승인 창에서 ‘예’를 선택하세요.",
-  "@administratorApprovalWasCancelledSo": {
-    "placeholders": {
-      "kept": {}
-    }
-  },
+  "administratorApprovalWasCancelledSo": "관리자 승인을 취소해서 업데이트하지 않았어요.",
+  "@administratorApprovalWasCancelledSo": {},
+  "updateNeedsPcAdministrator": "업데이트하려면 PC 관리자가 승인해야 해요.",
+  "@updateNeedsPcAdministrator": {},
   "fileServerIsntNewerThan": "이 서버의 파일이 지금 실행 중인 버전보다 새롭지 않아 설치하지 않았어요. {kept}",
   "@fileServerIsntNewerThan": {
     "placeholders": {
@@ -7710,8 +7764,6 @@
       "kept": {}
     }
   },
-  "couldntCloseOpenConnectionsDisconnect": "열린 연결을 끊지 못했어요. 연결을 끊은 뒤 다시 시도하세요.",
-  "@couldntCloseOpenConnectionsDisconnect": {},
   "couldntCheckRunningVersionRestart": "실행 중인 버전을 확인하지 못했어요. 앱을 다시 시작한 뒤 업데이트를 확인하세요.",
   "@couldntCheckRunningVersionRestart": {},
   "updateAlreadyBeingPreparedTry": "이미 업데이트를 준비하고 있어요. 잠시 후 다시 시도하세요.",

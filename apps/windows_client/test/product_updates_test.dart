@@ -892,15 +892,21 @@ void main() {
   );
 
   testWidgets(
-    'remote windows: one confirmation closes them before the handoff',
+    'remote windows: one confirmation, and nothing closes before the installer accepted',
     (tester) async {
-      final platform = FakeUpdatePlatform(sessions: true);
+      final hold = Completer<void>();
+      final platform = FakeUpdatePlatform(sessions: true, hold: hold);
       await open(tester, apiFor([entry()]), platform: platform);
       await toReady(tester);
       await tester.tap(find.byKey(const Key('apply-product-update')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('연결을 끊고 업데이트할까요?'), findsOneWidget);
+      // Windows is asked first, so nothing "is closed" yet.
+      expect(
+        find.text('업데이트가 시작되면 열린 연결이 모두 끊겨요.\n데스크톱과 실행 중인 작업은 그대로 유지돼요.'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('취소'));
       await tester.pump(const Duration(milliseconds: 300));
       expect(platform.calls, ['verify', 'sessions']);
@@ -911,13 +917,83 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       await tester.tap(find.byKey(const Key('confirm-update-sessions')));
       await pumpRealUntil(tester, () => platform.calls.last == 'install:apply');
+      // Windows asks for its approval now, with every connection still open.
       expect(platform.calls, [
         'verify',
         'sessions',
         'sessions',
-        'close-sessions',
         'install:apply',
       ]);
+      expect(title(tester), '업데이트 적용 중');
+      const closing = Key('update-closing-sessions');
+      expect(find.byKey(closing), findsNothing);
+
+      // Accepted: this app closes, the remote windows first.
+      hold.complete();
+      await pumpRealUntil(
+        tester,
+        () => find.byKey(closing).evaluate().isNotEmpty,
+      );
+      expect(
+        tester.widget<Text>(find.byKey(closing)).data,
+        '열려 있는 원격 창을 닫는 중이에요',
+      );
+      expect(title(tester), '업데이트 적용 중');
+      await discardDownloads(tester);
+    },
+  );
+
+  for (final (code, message) in [
+    ('elevation_cancelled', '관리자 승인을 취소해서 업데이트하지 않았어요.'),
+    ('elevation_administrator_required', '업데이트하려면 PC 관리자가 승인해야 해요.'),
+  ]) {
+    testWidgets(
+      'not approved ($code): the connections stay, one line says why, and trying again does not ask twice',
+      (tester) async {
+        final platform = FakeUpdatePlatform(
+          sessions: true,
+          installFailure: code,
+        );
+        await open(tester, apiFor([entry()]), platform: platform);
+        await toReady(tester);
+        await tester.tap(find.byKey(const Key('apply-product-update')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.byKey(const Key('confirm-update-sessions')));
+        await pumpRealUntil(
+          tester,
+          () => find.byKey(const Key('update-failure')).evaluate().isNotEmpty,
+        );
+        expect(platform.calls, ['verify', 'sessions', 'install:apply']);
+        expect(find.byKey(const Key('update-closing-sessions')), findsNothing);
+        expect(find.text(message), findsOneWidget);
+        expect(find.text('코드 $code'), findsOneWidget);
+
+        // Said once: what is open ends only when Windows is answered Yes.
+        await tester.tap(find.byKey(const Key('retry-product-update')));
+        await pumpRealUntil(
+          tester,
+          () => platform.calls.where((c) => c == 'install:apply').length == 2,
+        );
+        expect(find.byKey(const Key('update-sessions-confirm')), findsNothing);
+        await discardDownloads(tester);
+      },
+    );
+  }
+
+  testWidgets(
+    'the installer window: opening it closes no connection, its own page does',
+    (tester) async {
+      final platform = FakeUpdatePlatform(sessions: true);
+      await open(tester, apiFor([entry()]), manual: true, platform: platform);
+      await toReady(tester);
+      await tester.tap(find.byKey(const Key('apply-product-update')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const Key('confirm-update-sessions')));
+      await pumpRealUntil(tester, () => title(tester) == '설치 프로그램을 열었어요');
+      expect(platform.calls, ['verify', 'sessions', 'install:manual']);
+      expect(find.byKey(const Key('update-closing-sessions')), findsNothing);
       await discardDownloads(tester);
     },
   );
@@ -1722,9 +1798,6 @@ class FakeUpdatePlatform extends UpdatePlatform {
     calls.add('sessions');
     return sessions;
   }
-
-  @override
-  Future<void> closeRemoteSessions() async => calls.add('close-sessions');
 
   @override
   Future<void> install(

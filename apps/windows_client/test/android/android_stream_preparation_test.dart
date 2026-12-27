@@ -57,8 +57,10 @@ BrokerDesktop desktop({
   bool profileTracks = false,
   bool hostConnected = true,
   int? maxBitrate,
+  bool consoleInUse = false,
 }) => BrokerDesktop(
   id: 'pve-149',
+  consoleInUse: consoleInUse,
   name: 'TESTER',
   kind: 'vm',
   description: '',
@@ -743,6 +745,29 @@ void main() {
       expect(api.calls, ['inventory', 'inventory', 'inventory', 'connect']);
     },
   );
+
+  test('a Console that is open is said at once, not waited for', () async {
+    var now = DateTime.utc(2026, 12, 27);
+    final api = FakeApi()
+      ..inventory = () async => [
+        desktop(display: state(stale: true), consoleInUse: true),
+      ];
+    await expectLater(
+      AndroidStreamPreparation(
+        api: api,
+        authorized: () => true,
+        now: () => now,
+        wait: (duration) async => now = now.add(duration),
+        settleTimeout: const Duration(seconds: 2),
+      ).connect('token', 'pve-149', options),
+      throwsA(
+        isA<BrokerException>()
+            .having((e) => e.code, 'code', 'console_busy')
+            .having((e) => e.message, 'message', 'Console에서 사용 중이에요'),
+      ),
+    );
+    expect(api.calls, ['inventory']);
+  });
 
   test(
     'an ongoing busy display has a bounded observation with no new command',

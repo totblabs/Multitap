@@ -54,11 +54,13 @@ class SyncFixture {
     bool observeInitialLocalOnly = false,
     int? receivedRemoteSequence,
     bool sendsByUser = false,
+    bool picturesStay = false,
   }) {
     sync = ClipboardSync(
       owner: 'owned-session',
       bridge: bridge,
       policy: policy,
+      picturesStay: picturesStay,
       observeInitialLocalOnly: observeInitialLocalOnly,
       receivedRemoteSequence: receivedRemoteSequence,
       // A transfer the user started: it reads the copy whatever its mark.
@@ -474,10 +476,64 @@ void main() {
         expect(f.captures, [1]);
         expect(await f.sync.preparePaste(), isFalse);
         expect(f.captures, [1], reason: 'a refusal is not sent again');
-        // A copy made inside the desktop (announced even when it may not
-        // come to this PC).
+        // A copy made inside the desktop, where it is announced.
         f.sync.remoteChanged(7);
         expect(await f.sync.preparePaste(), isTrue);
+        expect(f.captures, [1]);
+        await f.close(tester);
+      }
+    },
+  );
+
+  testWidgets(
+    'where the desktop\'s copies may not come here, none is announced: a '
+    'refused PC copy holds one paste back, then the desktop\'s own paste',
+    (tester) async {
+      final f = SyncFixture(policy: _toDesktopOnly)
+        ..captureEnds.add('unsupported_clipboard_format');
+      await f.sync.setActive(true);
+      await debounce(tester);
+      expect(f.remoteWatches, isEmpty, reason: 'the relay refuses the watch');
+      expect(await f.sync.preparePaste(), isFalse);
+      expect(await f.sync.preparePaste(), isTrue);
+      expect(await f.sync.nothingToSend(), isTrue);
+      expect(f.captures, [1]);
+      // Each such copy of this PC holds back once.
+      f.bridge.change(2);
+      f.captureEnds.add('unsupported_clipboard_format');
+      await debounce(tester);
+      expect(await f.sync.preparePaste(), isFalse);
+      expect(await f.sync.preparePaste(), isTrue);
+      await f.close(tester);
+      // With both ways, what the desktop copies is heard: held back until then.
+      final both = SyncFixture(policy: _textOnly)
+        ..captureEnds.add('unsupported_clipboard_format');
+      await both.sync.setActive(true);
+      await debounce(tester);
+      for (var n = 0; n < 3; n++) {
+        expect(await both.sync.preparePaste(), isFalse);
+      }
+      await both.close(tester);
+    },
+  );
+
+  testWidgets(
+    'a picture on a phone holds one paste back whatever the directions, a '
+    'copy that may not leave the phone every one',
+    (tester) async {
+      for (final (end, once) in [
+        ('unsupported_clipboard_format', true),
+        ('clipboard_policy_denied', false),
+      ]) {
+        final f = SyncFixture(policy: _textOnly, picturesStay: true)
+          ..captureEnds.add(end);
+        await f.sync.setActive(true);
+        await debounce(tester);
+        expect(await f.sync.preparePaste(), isFalse);
+        expect(await f.sync.nothingToSend(), once);
+        for (var n = 0; n < 2; n++) {
+          expect(await f.sync.preparePaste(), once);
+        }
         expect(f.captures, [1]);
         await f.close(tester);
       }

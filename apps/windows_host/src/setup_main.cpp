@@ -502,7 +502,9 @@ multitap::payload::Roots setupRoots(){
   // administrator-only folder whatever this process inherited.
   if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_ProgramFiles))roots.programFiles=folder->wstring();
   roots.localAppData=environmentPath(L"LOCALAPPDATA");
-  if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_Desktop))roots.ownDesktop=folder->wstring();
+  // Its path even when the folder is gone or cannot be reached from here: placeIcon then knows why, and the log says it.
+  PWSTR ownDesktop=nullptr;if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop,KF_FLAG_DONT_VERIFY,nullptr,&ownDesktop)))roots.ownDesktop=ownDesktop;
+  CoTaskMemFree(ownDesktop);
   if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_CommonPrograms))roots.startMenu=folder->wstring();
   if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_PublicDesktop))roots.publicDesktop=folder->wstring();
   multitap::payload::placeIcon(roots,approvedByAnotherAccount());

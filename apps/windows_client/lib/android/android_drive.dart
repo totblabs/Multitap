@@ -216,13 +216,17 @@ class AndroidDriveFileSystem implements DriveFileSystem {
   }
 
   @override
-  Future<String> open(String share, String path, {required bool readOnly}) =>
-      _files.open(share, path, readOnly: readOnly);
+  Future<String?> open(
+    String share,
+    String path, {
+    required bool readOnly,
+    String? only,
+  }) => _files.open(share, path, readOnly: readOnly, only: only);
   @override
   Future<void> close(String share) => _files.close(share);
   @override
-  Future<DriveEntry> stat(String share, String path) =>
-      _files.stat(share, path);
+  Future<DriveEntry> stat(String share, String path, {bool write = false}) =>
+      _files.stat(share, path, write: write);
   @override
   Future<List<DriveEntry>> list(String share, String path) =>
       _files.list(share, path);
@@ -248,7 +252,14 @@ class AndroidDriveFileSystem implements DriveFileSystem {
     String path, {
     required bool dir,
     required bool truncate,
-  }) => _files.create(share, path, dir: dir, truncate: truncate);
+    int? attributes,
+  }) => _files.create(
+    share,
+    path,
+    dir: dir,
+    truncate: truncate,
+    attributes: attributes,
+  );
   @override
   Future<void> rename(
     String share,
@@ -262,8 +273,8 @@ class AndroidDriveFileSystem implements DriveFileSystem {
   Future<void> deletable(String share, String path) =>
       _files.deletable(share, path);
   @override
-  Future<void> touch(String share, String path, int modified) =>
-      _files.touch(share, path, modified);
+  Future<DriveEntry> touch(String share, String path, DriveTouch change) =>
+      _files.touch(share, path, change);
 }
 
 /// One level of this app's own folder list ([AndroidDriveFileSystem.storageFolders]).
@@ -291,12 +302,16 @@ DriveSession androidDriveSession(
   BrokerConnection connection,
   String token, {
   AndroidDriveFileSystem? files,
+  String? server,
+  String? desktopId,
 }) => DriveSession(
   url: connection.driveWebSocketUrl!,
   token: token,
   sessionId: connection.sessionId,
   files: files ?? androidDriveFiles,
   fs: connection.driveFs,
+  server: server,
+  desktopId: desktopId,
 );
 
 /// What the user reads for a fixed drive code on Android: this device's own

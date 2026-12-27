@@ -52,11 +52,16 @@ class AndroidUpdateDialog extends StatefulWidget {
     required this.current,
     required this.updates,
     required this.platform,
+    this.install,
   });
   final AndroidRelease release;
   final String current;
   final AndroidUpdates updates;
   final AndroidUpdatePlatform platform;
+
+  /// The hand-off where the app has something to do just before it; null:
+  /// the [platform]'s own.
+  final Future<void> Function(File file, AndroidRelease release)? install;
   @override
   State<AndroidUpdateDialog> createState() => _AndroidUpdateDialogState();
 }
@@ -65,6 +70,13 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     with WidgetsBindingObserver {
   _Stage _stage = _Stage.preparing;
   int _received = 0;
+
+  /// The connection dropped, and the download goes on where it stopped.
+  bool _resuming = false;
+
+  /// The screen stays on while the file comes and is handed over: a phone that
+  /// goes to sleep stops the download.
+  bool _awake = false;
 
   /// Bytes copied into Android's install session of [_copyTotal], as the
   /// platform reported them; 0 before the copy starts.
@@ -89,8 +101,16 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     if (_closing) return;
     _closing = true;
     ++_request;
+    _keepAwake(false);
     widget.updates.close();
     unawaited(_discard());
+  }
+
+  void _keepAwake(bool on) {
+    if (_awake == on) return;
+    _awake = on;
+    // The update goes on without it, so a refusal is not one of its failures.
+    unawaited(widget.platform.keepScreenOn(on).catchError((Object _) {}));
   }
 
   void _close() {
@@ -197,6 +217,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       _stage = _Stage.preparing;
       _failure = _note = null;
       _received = 0;
+      _resuming = false;
       _copied = _copyTotal = 0;
       _confirmOpen = _awayForConfirm = false;
       _earlyResult = null;
@@ -216,17 +237,27 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         if (mounted) setState(() => _stage = _Stage.permission);
         return;
       }
-      final directory = await widget.platform.directory();
+      final directory = await widget.platform.directory(
+        keep: widget.release.unfinished,
+      );
       if (!_current(request)) return;
       setState(() => _stage = _Stage.downloading);
+      _keepAwake(true);
       final file = _file = await widget.updates.download(
         widget.release,
         directory,
         (received, _) {
-          if (_current(request)) setState(() => _received = received);
+          if (!_current(request)) return;
+          setState(() {
+            _received = received;
+            _resuming = false;
+          });
         },
         verifying: () {
           if (_current(request)) setState(() => _stage = _Stage.verifying);
+        },
+        retrying: (_) {
+          if (_current(request)) setState(() => _resuming = true);
         },
       );
       if (!_current(request)) {
@@ -236,7 +267,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       }
       setState(() => _stage = _Stage.installing);
       // The native side deletes the file after the hand-off or a failure.
-      await widget.platform.install(file, widget.release);
+      await (widget.install ?? widget.platform.install)(file, widget.release);
       _file = null;
       if (_current(request)) {
         setState(() => _stage = _Stage.handedOff);
@@ -264,6 +295,8 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           if (preparing) _note = l10n.couldntCheckInstallPermissionDownload;
         });
       }
+    } finally {
+      if (_current(request)) _keepAwake(false);
     }
   }
 
@@ -338,10 +371,15 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         ),
       if (_stage == _Stage.downloading)
         step(
-          l10n.downloadingMb(_megabytes(_received), _megabytes(total), total > 0 ? (_received * 100 ~/ total) : 0),
+          _resuming
+              ? l10n.networkDroppedSoDownloadResumes
+              : l10n.downloadingMb(_megabytes(_received), _megabytes(total), total > 0 ? (_received * 100 ~/ total) : 0),
           const Key('android-update-progress'),
           // Measured: the bytes received of the catalog's size.
           value: total > 0 ? (_received / total).clamp(0.0, 1.0) : null,
+          detail: _resuming
+              ? '${_megabytes(_received)} / ${_megabytes(total)} MB'
+              : null,
         ),
       if (_stage == _Stage.verifying)
         step(

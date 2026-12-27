@@ -15,7 +15,7 @@ class Link final : public Backend {
   Link(Mem& pc, std::chrono::microseconds rtt, double bytesPerSecond) : pc_(pc), rtt_(rtt), bytesPerSecond_(bytesPerSecond) {
     for (size_t i = 0; i < maxInFlight; ++i) workers_.emplace_back([this] { run(); });
   }
-  bool asks = true;  // the app answers `deletable`; an older one is never asked (Requests::deletable)
+  bool asks = true;  // the app answers `deletable`; an older one is never asked (Requests::revision)
   ~Link() override { { std::lock_guard lock(mutex_); stop_ = true; } wake_.notify_all(); for (auto& t : workers_) t.join(); }
   std::future<Result> submit(Call call) override {
     if (call.op == Op::deletable && !asks) return readyResult("drive_unsupported");
@@ -93,6 +93,52 @@ void scenarios(int rttMs) {
       v.cleanup(c, path.c_str(), FspCleanupDelete); v.close(c);
     }
     line(asks ? "delete-100-asked" : "delete-100", rttMs, msSince(start), link.total() - before);
+  });
+  // One open as Windows asks for it: the lookup, then the open with what the program wants to do.
+  const auto open = [](Vol& v, const std::wstring& path, UINT32 access) {
+    UINT32 attr = 0; PVOID c = nullptr; FSP_FSCTL_FILE_INFO info{}; v.sec(path.c_str(), &attr);
+    if (v.answered([&](FSP_FSCTL_FILE_INFO* i) { return v.t->Open(v.fs, const_cast<PWSTR>(path.c_str()), 0, access, &c, i); }, &info)) throw std::runtime_error("open");
+    return c;
+  };
+  const auto make = [](Vol& v, const std::wstring& path, const std::string& bytes) {
+    UINT32 attr = 0; PVOID c = nullptr; FSP_FSCTL_FILE_INFO info{}; v.sec(path.c_str(), &attr); if (v.create(path.c_str(), false, &c, &info)) throw std::runtime_error("create");
+    for (size_t at = 0; at < bytes.size(); at += 65536) if (v.write(c, bytes.substr(at, 65536), at, &info)) throw std::runtime_error("write");
+    return c;
+  };
+  const auto done = [](Vol& v, PVOID c, const std::wstring& path, ULONG flags = 0) { v.cleanup(c, path.c_str(), flags); v.close(c); };
+  const UINT32 reads = FILE_READ_DATA | FILE_READ_ATTRIBUTES, writes = reads | FILE_WRITE_DATA | FILE_APPEND_DATA;
+  // 100 small files read one after the other.
+  fresh([&](Vol& v, Link& link) {
+    const auto start = Clock::now(); std::string out;
+    for (int i = 0; i < 100; ++i) { const auto path = L"\\folder\\f" + std::to_wstring(i) + L".txt"; PVOID c = open(v, path, reads); if (v.read(c, out, 0, 4096)) throw std::runtime_error("read"); done(v, c, path); }
+    line("read-100-small", rttMs, msSince(start), link.total());
+  });
+  // A document of 300 KB saved as Word does it (a new file beside it, the old one put aside, the new one takes its name, the old one
+  // goes), and by an editor that writes into the file itself.
+  const std::string document(300 * 1000, 'd');
+  fresh([&](Vol& v, Link& link) {
+    pc.file("report.docx", "old"); std::wstring doc = L"\\report.docx", next = L"\\~WRD0001.tmp", aside = L"\\~WRL0001.tmp"; const auto start = Clock::now();
+    done(v, make(v, next, document), next);
+    PVOID c = open(v, doc, reads | DELETE); if (v.t->Rename(v.fs, c, doc.data(), aside.data(), FALSE)) throw std::runtime_error("rename"); done(v, c, aside);
+    c = open(v, next, reads | DELETE); if (v.t->Rename(v.fs, c, next.data(), doc.data(), FALSE)) throw std::runtime_error("rename"); done(v, c, doc);
+    c = open(v, aside, reads | DELETE); if (v.t->SetDelete(v.fs, c, aside.data(), TRUE)) throw std::runtime_error("SetDelete"); done(v, c, aside, FspCleanupDelete);
+    line("save-word", rttMs, msSince(start), link.total());
+  });
+  fresh([&](Vol& v, Link& link) {
+    pc.file("notes.txt", "old"); const std::wstring path = L"\\notes.txt"; const auto start = Clock::now(); FSP_FSCTL_FILE_INFO info{};
+    PVOID c = open(v, path, writes); if (v.t->Overwrite(v.fs, c, FILE_ATTRIBUTE_ARCHIVE, FALSE, 0, &info)) throw std::runtime_error("overwrite");
+    for (size_t at = 0; at < document.size(); at += 65536) if (v.write(c, document.substr(at, 65536), at, &info)) throw std::runtime_error("write");
+    done(v, c, path);
+    line("save-in-place", rttMs, msSince(start), link.total());
+  });
+  // 100 files of 20 KB copied into a folder: each is made, written and given its time.
+  fresh([&](Vol& v, Link& link) {
+    pc.dir("copied"); const std::string bytes(20000, 'c'); const auto start = Clock::now(); FSP_FSCTL_FILE_INFO info{};
+    for (int i = 0; i < 100; ++i) {
+      const auto path = L"\\copied\\f" + std::to_wstring(i) + L".jpg"; PVOID c = make(v, path, bytes);
+      if (v.t->SetBasicInfo(v.fs, c, INVALID_FILE_ATTRIBUTES, 0, 0, fs::toFileTime(1700000000000) + 1234, 0, &info)) throw std::runtime_error("SetBasicInfo"); done(v, c, path);
+    }
+    line("copy-100", rttMs, msSince(start), link.total());
   });
   // Sequential reads of a 64 MiB file, as an application (64 KiB) and as a copy (1 MiB) reads it.
   for (const ULONG size : {ULONG(64 << 10), ULONG(1 << 20)}) fresh([&](Vol& v, Link& link) {

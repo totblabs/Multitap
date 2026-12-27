@@ -11,6 +11,9 @@
 // window (StatusWindow below) while it unpacks the package, closes running Host programs and,
 // afterwards, tidies up and opens Host settings; Windows Installer's own progress window
 // (msiexec /qb, the real progress of the package) in between. Nothing is drawn in service mode.
+// Windows Installer runs one installation at a time. While another one runs, this one waits before
+// it stops or closes anything (waitForTurn below) and says so: in the status window, which can be
+// closed as long as it waits, or in service mode with the file `waiting` in its working directory.
 // The package holds files and the service only. What a first install needs besides them (the
 // virtual display driver with its one certificate consent, WinFsp) is finished by the installed
 // Host settings, which an interactive install therefore opens when it succeeds
@@ -27,6 +30,7 @@
 #include <msi.h>
 #include <msiquery.h>
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -300,8 +304,73 @@ DWORD runMsiexec(const fs::path& package, const fs::path& log, bool quiet, bool 
 
 bool succeeded(DWORD code) { return code == ERROR_SUCCESS || code == ERROR_SUCCESS_REBOOT_REQUIRED; }
 
+// Windows Installer runs one installation at a time, and the second one ends with 1618. If the Host
+// service were stopped before that is known, every stream of this Host would be cut for nothing: so
+// another installation is waited for before anything is stopped. Windows Installer holds this mutex
+// while it installs.
+const wchar_t* const kWindowsInstallerLock = L"Global\\_MSIExecute";
+bool windowsInstallerBusy(const wchar_t* name = kWindowsInstallerLock) {
+  const HANDLE lock = OpenMutexW(SYNCHRONIZE, FALSE, name);
+  if (!lock) return false;  // nothing installs (or it cannot be asked: then msiexec says it)
+  const DWORD got = WaitForSingleObject(lock, 0);
+  if (got == WAIT_OBJECT_0 || got == WAIT_ABANDONED) ReleaseMutex(lock);
+  CloseHandle(lock);
+  return got == WAIT_TIMEOUT;
+}
+// A setup of several packages lets the mutex go for a moment between two of them. Only when it has
+// been free for this long is the other installation taken to be over.
+constexpr DWORD kInstallerFreeMs = 3000, kInstallerPollMs = 250;
+// Service mode gives up after this long, all attempts together. The broker lets nobody connect to the
+// desktop meanwhile, not even the person who could answer a question the other installation stands at:
+// long enough for an ordinary installation, and no longer. An interactive run waits until the person
+// closes the window.
+constexpr ULONGLONG kServiceTurnMs = 2ull * 60 * 1000, kNoDeadline = ~0ull;
+struct TurnAccess {
+  std::function<bool()> busy, cancelled;
+  std::function<ULONGLONG()> now = [] { return GetTickCount64(); };
+  std::function<void(DWORD ms)> sleep = [](DWORD ms) { Sleep(ms); };
+};
+// ours: nothing else installs. busy: something still did at [deadline]. cancelled: the window was closed.
+enum class Turn { ours, busy, cancelled };
+// [refused]: msiexec has just said that another installation runs, whatever the mutex looks like now.
+// [waits] is told once, when there is something to wait for.
+Turn waitForTurn(const TurnAccess& access, ULONGLONG deadline, bool refused, const std::function<void()>& waits) {
+  if (!refused && !access.busy()) return Turn::ours;
+  waits();
+  bool free = false; ULONGLONG since = 0;
+  for (;;) {
+    if (access.cancelled()) return Turn::cancelled;
+    const bool busy = access.busy(); const ULONGLONG now = access.now();
+    if (busy) free = false; else if (!free) { free = true; since = now; }
+    if (free && now - since >= kInstallerFreeMs) return Turn::ours;
+    if (now >= deadline) return free ? Turn::ours : Turn::busy;
+    access.sleep(kInstallerPollMs);
+  }
+}
+// The steps of one install, in their order. Another installation can still begin between the last look
+// at the mutex and msiexec: then msiexec ends with 1618, the service is put back and that one is waited
+// for as well.
+struct InstallSteps {
+  std::function<Turn(bool refused)> turn;
+  std::function<void()> stop;      // the Host service, then its programs
+  std::function<DWORD()> install;  // msiexec's exit code
+  std::function<void()> restart;   // the service that stop() stopped runs again
+};
+constexpr int kInstallAttempts = 4;
+DWORD installInTurn(const InstallSteps& steps) {
+  for (int attempt = 1;; ++attempt) {
+    const Turn turn = steps.turn(attempt > 1);
+    if (turn == Turn::cancelled) return ERROR_INSTALL_USEREXIT;
+    if (turn == Turn::busy) return ERROR_INSTALL_ALREADY_RUNNING;
+    steps.stop();
+    const DWORD code = steps.install();
+    steps.restart();
+    if (code != ERROR_INSTALL_ALREADY_RUNNING || attempt == kInstallAttempts) return code;
+  }
+}
+
 // The single-instance lock Global\MultitapHostInstaller (also read by the Host's removal cleanup,
-// host_removal_native.hpp). Any user may create a named object in Global\ first,
+// host_removal_native.hpp, and by its service, host_update.hpp hostInstallerRuns). Any user may create a named object in Global\ first,
 // so it is created with a SYSTEM/Administrators list, and one that already exists counts
 // as another installer of ours only when its owner is SYSTEM or Administrators. One that is not ours,
 // or cannot be opened at all, is noted and ignored: it never blocks an install or an update.
@@ -566,6 +635,23 @@ bool updateStage(fs::path& stage) {
   return guid && !root.empty() && _wcsicmp(stage.parent_path().c_str(), root.c_str()) == 0;
 }
 
+// The service that started this one says in the environment it gives (host_update.hpp
+// hostUpdateEnvironmentFromEntries) that it knows of an installer that waits. An older one takes a
+// result with a code it does not know for no result at all.
+bool serviceKnowsWaiting() { wchar_t value[8]{}; return GetEnvironmentVariableW(L"MULTITAP_HOST_UPDATE_WAIT", value, 8) == 1 && value[0] == L'1'; }
+const char* serviceFailure(DWORD code, bool knowsWaiting) {
+  if (code == ERROR_PRODUCT_VERSION) return "not_newer";
+  // Another installation was in the way to the end: the Host is as it was.
+  return code == ERROR_INSTALL_ALREADY_RUNNING && knowsWaiting ? "installer_busy" : "install_failed";
+}
+// Held for as long as another installation is waited for: this is how the service sees that its
+// installer waits (host_update.hpp hostInstallerWaits). The file goes with its handle, however this
+// program ends.
+HANDLE holdWaitingFile(const fs::path& stage) {
+  const HANDLE file = CreateFileW((stage / L"waiting").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  return file == INVALID_HANDLE_VALUE ? nullptr : file;
+}
+
 void writeServiceResult(bool completed, bool reboot, const char* code) {
   fs::path stage;
   if (!updateStage(stage)) return;
@@ -588,7 +674,8 @@ void writeServiceResult(bool completed, bool reboot, const char* code) {
 // step, whose length this program cannot know, a short piece runs along it.
 // The install runs on its own thread and only posts to this window, so the window always
 // answers Windows (never "응답 없음"). It has no close button: closing it would not stop
-// Windows Installer.
+// Windows Installer. Only while another installation is waited for it has one (closable): nothing
+// has been changed yet, and closing the window gives the install up.
 struct StatusView { Text stage = Text::StatusUnpacking; bool measured = false; double fraction = 0; };
 struct StatusColors {
   static constexpr COLORREF canvas = RGB(0x14, 0x1C, 0x21), ink = RGB(0xE9, 0xF1, 0xF3), muted = RGB(0x9A, 0xAD, 0xB6),
@@ -625,7 +712,7 @@ void paintStatus(HDC dc, const RECT& client, const StatusView& view, UINT dpi, U
   if (to > from) { RECT bar{track.left + from, track.top, track.left + to, track.bottom}; const HBRUSH amber = CreateSolidBrush(StatusColors::amber); FillRect(dc, &bar, amber); DeleteObject(amber); }
   SelectObject(dc, body); SetTextColor(dc, StatusColors::muted);
   line = RECT{left, px(94), right, px(114)};
-  DrawTextW(dc, text(Text::StatusWait), -1, &line, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+  DrawTextW(dc, text(view.stage == Text::StatusTurn ? Text::StatusTurnClose : Text::StatusWait), -1, &line, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
   SelectObject(dc, before); DeleteObject(title); DeleteObject(body);
 }
 
@@ -636,6 +723,9 @@ class StatusWindow {
   void bytes(DWORD done, DWORD total) { set([&](StatusView& v) { v.measured = total != 0; v.fraction = total ? double(done) / double(total) : 0; }); }
   void hide() { if (window_) SendMessageW(window_, kVisible, FALSE, 0); }
   void show(Text id) { stage(id); if (window_) SendMessageW(window_, kVisible, TRUE, 0); }
+  // The close button comes and goes with this. closed(): the person has used it.
+  void closable(bool value) { if (window_) SendMessageW(window_, kClosable, value ? TRUE : FALSE, 0); }
+  bool closed() const { return closed_; }
   StatusView view() { std::lock_guard<std::mutex> lock(mutex_); return view_; }
 
   // The window's thread: makes the window, runs [work] on another thread and answers Windows
@@ -677,7 +767,7 @@ class StatusWindow {
   }
 
  private:
-  static constexpr UINT kChanged = WM_APP + 1, kVisible = WM_APP + 2;
+  static constexpr UINT kChanged = WM_APP + 1, kVisible = WM_APP + 2, kClosable = WM_APP + 3;
   template <class Change> void set(Change&& change) {
     { std::lock_guard<std::mutex> lock(mutex_); change(view_); }
     if (window_) PostMessageW(window_, kChanged, 0, 0);
@@ -708,11 +798,22 @@ class StatusWindow {
         SetWindowPos(window, nullptr, suggested->left, suggested->top, suggested->right - suggested->left, suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
       }
-      case WM_CLOSE: return 0;  // Alt+F4: the install goes on, so does its window
+      case kClosable: {
+        if (self) self->closable_ = wp != 0;
+        const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+        SetWindowLongPtrW(window, GWL_STYLE, wp ? style | LONG_PTR(WS_SYSMENU) : style & ~LONG_PTR(WS_SYSMENU));
+        SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+      }
+      case WM_CLOSE:  // Alt+F4 at any other time: the install goes on, so does its window
+        if (self && self->closable_) self->closed_ = true;
+        return 0;
     }
     return DefWindowProcW(window, message, wp, lp);
   }
   std::mutex mutex_; StatusView view_; HWND window_ = nullptr;
+  bool closable_ = false;  // the window's thread only
+  std::atomic<bool> closed_{false};
 };
 StatusWindow* statusWindow = nullptr;  // the interactive install's window; null in service mode
 
@@ -764,7 +865,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   HANDLE single = nullptr;
   const SingleInstance instance = takeSingleInstance(single);
   if (instance == SingleInstance::running) {
-    if (quiet) writeServiceResult(false, false, "launch_failed"); else show(text(Text::AlreadyRunning), MB_ICONINFORMATION);
+    // Another Host installer at work (a person runs one there) is in the way as any other installation is.
+    if (quiet) writeServiceResult(false, false, serviceKnowsWaiting() ? "installer_busy" : "launch_failed"); else show(text(Text::AlreadyRunning), MB_ICONINFORMATION);
     return ERROR_INSTALL_ALREADY_RUNNING;
   }
   if (!elevated()) {
@@ -792,31 +894,63 @@ int installPackage(bool quiet, bool foreignLock) {
     return ERROR_WRITE_FAULT;
   }
   const fs::path log = folder / L"install.log";
-  // Running the installer of the installed version again repairs it.
   const std::wstring productCode = packageProductCode(package);
-  const bool repair = installedProduct(productCode);
-  note(folder, productCode.empty() ? "package: ProductCode not read, installed as a new version" : repair ? "this version is installed: repaired" : "this version is not installed: installed");
   if (foreignLock) note(folder, "Global\\MultitapHostInstaller exists but is not owned by SYSTEM or Administrators (or cannot be opened): not ours, ignored");
-  status.stage(Text::StatusClosing);
-  // The service first, then the session programs: nothing of the Host runs when msiexec starts.
-  const ULONGLONG stopBegan = GetTickCount64();
-  const ServiceStop serviceStop = stopHostService(kServiceStopWaitMs);
-  note(folder, (std::string("Host service: ") + (serviceStop == ServiceStop::stopped ? "stopped before msiexec" : serviceStop == ServiceStop::idle ? "was not running" :
-      serviceStop == ServiceStop::absent ? "not installed" : "did not stop before msiexec (not in time, or not allowed): Windows Installer stops it") +
-      ", " + std::to_string(GetTickCount64() - stopBegan) + " ms").c_str());
-  const std::vector<DWORD> traySessions = closeSessionProcesses();
-  // Until Windows Installer's own progress window is on screen this one stays; then it steps
-  // aside (one progress window at a time) and comes back when msiexec has ended.
-  status.stage(Text::StatusStarting);
-  const ULONGLONG msiexecBegan = GetTickCount64();
-  const DWORD code = runMsiexec(package, log, quiet, repair, [&](bool shown) { if (shown) status.hide(); else status.stage(Text::StatusInstalling); });
-  note(folder, ("msiexec: exit " + std::to_string(code) + ", " + std::to_string(GetTickCount64() - msiexecBegan) + " ms").c_str());
-  // The service stopped above runs again whatever msiexec did: started by the package, or here.
-  if (serviceStop == ServiceStop::stopped) {
+  TurnAccess access;
+  access.busy = [] { return windowsInstallerBusy(); };
+  access.cancelled = [&] { return status.closed(); };
+  const ULONGLONG deadline = quiet ? GetTickCount64() + kServiceTurnMs : kNoDeadline;
+  std::vector<DWORD> traySessions; bool stoppedHere = false, closedPrograms = false;
+  InstallSteps steps;
+  steps.turn = [&](bool refused) {
+    HANDLE waiting = nullptr; bool waited = false; const ULONGLONG began = GetTickCount64();
+    Turn turn = waitForTurn(access, deadline, refused, [&] {
+      waited = true; note(folder, "another installation runs: waited for, nothing of the Host is stopped meanwhile");
+      status.show(Text::StatusTurn); status.closable(true);
+      fs::path stage; if (quiet && updateStage(stage)) waiting = holdWaitingFile(stage);
+    });
+    // The window cannot be closed from here on; a close of the last moment still counts.
+    status.closable(false);
+    if (turn == Turn::ours && status.closed()) turn = Turn::cancelled;
+    if (waiting) CloseHandle(waiting);
+    if (waited) note(folder, (std::string(turn == Turn::ours ? "the other installation is over" : turn == Turn::busy ? "the other installation still runs, given up" : "the window was closed, given up") +
+        ": waited " + std::to_string(GetTickCount64() - began) + " ms").c_str());
+    return turn;
+  };
+  steps.stop = [&] {
+    status.stage(Text::StatusClosing);
+    // The service first, then the session programs: nothing of the Host runs when msiexec starts.
+    const ULONGLONG stopBegan = GetTickCount64();
+    const ServiceStop serviceStop = stopHostService(kServiceStopWaitMs);
+    note(folder, (std::string("Host service: ") + (serviceStop == ServiceStop::stopped ? "stopped before msiexec" : serviceStop == ServiceStop::idle ? "was not running" :
+        serviceStop == ServiceStop::absent ? "not installed" : "did not stop before msiexec (not in time, or not allowed): Windows Installer stops it") +
+        ", " + std::to_string(GetTickCount64() - stopBegan) + " ms").c_str());
+    if (serviceStop == ServiceStop::stopped) stoppedHere = true;
+    for (const DWORD session : closeSessionProcesses())
+      if (std::find(traySessions.begin(), traySessions.end(), session) == traySessions.end()) traySessions.push_back(session);
+    closedPrograms = true;
+  };
+  steps.install = [&] {
+    // Running the installer of the installed version again repairs it. Asked only now: what was waited
+    // for may have been the removal of this very product.
+    const bool repair = installedProduct(productCode);
+    note(folder, productCode.empty() ? "package: ProductCode not read, installed as a new version" : repair ? "this version is installed: repaired" : "this version is not installed: installed");
+    // Until Windows Installer's own progress window is on screen this one stays; then it steps
+    // aside (one progress window at a time) and comes back when msiexec has ended.
+    status.stage(Text::StatusStarting);
+    const ULONGLONG msiexecBegan = GetTickCount64();
+    const DWORD ended = runMsiexec(package, log, quiet, repair, [&](bool shown) { if (shown) status.hide(); else status.stage(Text::StatusInstalling); });
+    note(folder, ("msiexec: exit " + std::to_string(ended) + ", " + std::to_string(GetTickCount64() - msiexecBegan) + " ms").c_str());
+    return ended;
+  };
+  steps.restart = [&] {
+    // The service stopped above runs again whatever msiexec did: started by the package, or here.
+    if (!stoppedHere) return;
     const ServiceStart back = startHostService(kServiceStartWaitMs);
     note(folder, back == ServiceStart::running ? "Host service: running after msiexec" : back == ServiceStart::started ? "Host service: msiexec left it stopped, started again" :
         "Host service: msiexec left it stopped and it could not be started again");
-  }
+  };
+  const DWORD code = installInTurn(steps);
   // Back only for what follows a successful install. After a failure or a cancel nothing
   // long follows: the message box (or nothing, for a cancel) is next.
   if (succeeded(code)) status.show(Text::StatusFinishing); else status.hide();
@@ -843,8 +977,8 @@ int installPackage(bool quiet, bool foreignLock) {
       show(done + text(Text::OpenSettings), MB_ICONINFORMATION);
     return 0;
   }
-  restartTray(); // the previous version is back after a rollback
-  if (quiet) writeServiceResult(false, false, code == ERROR_PRODUCT_VERSION ? "not_newer" : "install_failed");
+  if (closedPrograms) restartTray(); // the previous version is back after a rollback
+  if (quiet) writeServiceResult(false, false, serviceFailure(code, serviceKnowsWaiting()));
   else if (code != ERROR_INSTALL_USEREXIT)
     show(reason(code) + multitap::ui::fill(text(Text::ErrorDetail), {std::to_wstring(code), log.wstring()}), MB_ICONERROR);
   return int(code);

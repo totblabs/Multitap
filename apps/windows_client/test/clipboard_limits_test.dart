@@ -389,7 +389,8 @@ void main() {
       }
     });
 
-    test('a paste after a quiet failure explains why once', () async {
+    test('a paste after a quiet failure explains why, and so does each '
+        'further paste of the same copy', () async {
       await connectSharing();
       bridge.captureFailure = PlatformException(
         code: 'unsupported_clipboard_format',
@@ -399,13 +400,24 @@ void main() {
         throwsA(base.code('unsupported_clipboard_format')),
       );
       expect(session.pasteNotice, isNull);
-      session.pasteBlocked();
-      expect(session.takePasteNotice(), contains('지금은 텍스트와 파일만 옮길 수 있어요'));
-      expect(session.takePasteNotice(), isNull);
-      // Nothing left to explain: the ordinary blocked-paste text.
+      for (var n = 0; n < 2; n++) {
+        session.pasteBlocked();
+        expect(session.takePasteNotice(), contains('지금은 텍스트와 파일만 옮길 수 있어요'));
+        expect(session.takePasteNotice(), isNull);
+      }
+      // Another copy went: nothing to explain about it, the ordinary
+      // blocked-paste text.
+      bridge.captureFailure = null;
+      final sending = session.sendLocal(automatic: true);
+      final begin = await socket.nextMessage('clipboard.begin');
       session.pasteBlocked();
       expect(session.pasteNotice, isNull);
-      expect(session.status, contains('다시 복사'));
+      expect(session.status, contains('옮기는 중'));
+      socket.emit({
+        'type': 'clipboard.cancel',
+        'requestId': begin['requestId'],
+      });
+      await expectLater(sending, throwsA(isA<ClipboardTransferException>()));
     });
 
     test('an empty clipboard is explained to no one', () async {

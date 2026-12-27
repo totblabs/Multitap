@@ -1,4 +1,5 @@
 import { safeClientDiagnosticReport } from './client-diagnostics.mjs';
+import { terminalSessionReason } from './session-access.mjs';
 
 // Usage history for the console's 모니터링 page: who signed in, and who was
 // connected to which desktop from when until when. The broker knows connected
@@ -145,10 +146,12 @@ export function backfillUsage(store, now = Date.now()) {
 // request that signed in, the platform the app names there (the Android app
 // signs in under the Windows app's one-sign-in rule, so the issuer alone says
 // "windows"; a browser sign-in stays "web"), and the version a client names in
-// its own reports.
-export function noteLogin(store, hash, { address, platform } = {}) {
+// its own reports. The times of a sign-in follow a clock that can be ahead
+// (session-access.mjs); `at` is when it really was.
+export function noteLogin(store, hash, { address, platform, at } = {}) {
   try {
     if (!hashPattern.test(hash ?? '')) return;
+    if (Number.isSafeInteger(at)) store.db.prepare('UPDATE usage_logins SET started_at=min(started_at,?) WHERE token_hash=?').run(at, hash);
     if (safeAddress(address)) store.db.prepare('UPDATE usage_logins SET address=? WHERE token_hash=?').run(safeAddress(address), hash);
     if (platform === 'android' || platform === 'windows') store.db.prepare("UPDATE usage_logins SET platform=? WHERE token_hash=? AND issuer IS NOT 'browser-console'").run(platform, hash);
   } catch { /* History never blocks a sign-in. */ }
@@ -167,6 +170,14 @@ export function noteClientReport(store, hash, userId, report) {
     const ids = new Set((Array.isArray(report.events) ? report.events : []).map(event => event?.sessionId).filter(id => typeof id === 'string' && sessionIdPattern.test(id)));
     for (const id of ids) store.db.prepare('UPDATE usage_connections SET client_version=? WHERE session_id=? AND user_id=? AND client_version IS NOT ?').run(version, id.toLowerCase(), userId, version);
   } catch { /* A report is stored whether or not history could use it. */ }
+}
+// Whether the account's next sign-in is for a person to make: its last one ended because nobody used it, or because the
+// account signed in elsewhere. An app does not undo either by itself (http.mjs); a person who signed in since makes it
+// history. The last one is the one that began last by the order of the rows: ends can share a moment, and a clock can be
+// set back. The reason is still here when its row in session_end_reasons is gone (7 days), and it travels in a backup.
+export function loginAsksForPerson(store, userId) {
+  const last = store.db.prepare("SELECT end_reason FROM usage_logins WHERE user_id=? AND source='server' ORDER BY id DESC LIMIT 1").get(userId);
+  return terminalSessionReason(last?.end_reason) !== null;
 }
 // Sign-ins whose `sessions` row says they are over although it still exists
 // (expired, replaced), and any left without a row at all.
@@ -191,6 +202,8 @@ const lateReasons = new Set(['client_timeout', 'client_backpressure', 'client_er
 // - a broker that stopped without closing its sessions (crash, power loss)
 //   leaves rows open: the next start ends them at their last heartbeat, marked
 //   estimated. A connection's time therefore never grows after it died.
+// The last connection that began on a desktop, as far as the rows are kept: { userId, at }.
+export const lastConnection = (store, desktopId) => store.db.prepare('SELECT user_id AS userId,started_at AS at FROM usage_connections WHERE desktop_id=? ORDER BY started_at DESC,id DESC LIMIT 1').get(desktopId);
 export class UsageRecorder {
   constructor({ store, relay = null, now = Date.now, heartbeatMs = 20000 }) {
     Object.assign(this, { store, relay, now, heartbeatMs, open: new Map(), addresses: new Map(), timer: null });
@@ -311,10 +324,10 @@ export function usageLive(store, relay, now = Date.now()) {
   }).sort((a, b) => Date.parse(a.since ?? 0) - Date.parse(b.since ?? 0));
   const perToken = new Map(); for (const session of sessions) perToken.set(session.tokenHash, (perToken.get(session.tokenHash) ?? 0) + 1);
   // Nothing about a person's input is read here (input time is not measured).
-  const logins = db.prepare(`SELECT s.token_hash,s.created_at,s.issuer,u.username,l.platform,l.client_version,l.address
+  const logins = db.prepare(`SELECT s.token_hash,coalesce(l.started_at,s.created_at) AS since,s.issuer,u.username,l.platform,l.client_version,l.address
     FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN usage_logins l ON l.token_hash=s.token_hash
     WHERE s.purpose='client' AND s.replaced_at IS NULL AND s.expires_at>? AND u.disabled=0 ORDER BY s.created_at DESC LIMIT 500`).all(now)
-    .map(row => ({ account: row.username, since: iso(row.created_at), platform: row.platform ?? ({ 'windows-pc-v1': 'windows', 'browser-console': 'web', legacy: 'android' })[row.issuer] ?? null,
+    .map(row => ({ account: row.username, since: iso(row.since), platform: row.platform ?? ({ 'windows-pc-v1': 'windows', 'browser-console': 'web', legacy: 'android' })[row.issuer] ?? null,
       version: row.client_version ?? null, address: row.address ?? null, connections: perToken.get(row.token_hash) ?? 0 }));
   const count = table => Number(db.prepare(`SELECT count(*) n FROM ${table} WHERE started_at>=? AND started_at<?`).get(start, end).n);
   return { protocol: usageProtocol, checkedAt: iso(now), ...zone(now), today: { date: today, logins: count('usage_logins'), connections: count('usage_connections') },

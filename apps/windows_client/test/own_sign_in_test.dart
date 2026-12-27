@@ -146,6 +146,31 @@ void main() {
     }
   });
 
+  test('open until the server has ended it, and nobody else\'s', () async {
+    final kept = Kept();
+    expect(await kept.open().open(origin, 'alice'), isFalse);
+    await kept.open().remember(origin, 'bob', started);
+    await kept.open().remember(origin, 'alice', started);
+    // The next run, with the ID as the person writes it.
+    expect(await kept.open().open(origin, ' Alice '), isTrue);
+    expect(await kept.open().open(origin, 'carol'), isFalse);
+    expect(
+      await kept.open().open(Uri.parse('https://other.invalid'), 'alice'),
+      isFalse,
+    );
+
+    // The end of an earlier sign-in, told late, leaves the one after it.
+    final later = started.add(const Duration(hours: 1));
+    await kept.open().remember(origin, 'alice', later);
+    await kept.open().forget(origin, 'alice', started);
+    expect(await kept.open().open(origin, 'alice'), isTrue);
+
+    await kept.open().forget(origin, 'alice', later);
+    expect(await kept.open().open(origin, 'alice'), isFalse);
+    expect(await kept.open().open(origin, 'bob'), isTrue);
+    expect(kept.value, matches(RegExp(r'^[0-9a-f]{24}:[0-9]+$')));
+  });
+
   test('a damaged or unwritable copy only means the question is asked', () async {
     for (final value in ['', 'x', 'zz:1', '${'a' * 24}:', '${'a' * 24}:${'9' * 40}']) {
       final own = (Kept()..value = value).open();
@@ -188,8 +213,10 @@ void main() {
     );
     await open().remember(origin, 'alice', started);
     expect(await open().covers(origin, existing([started])), isTrue);
+    expect(await open().open(origin, 'alice'), isTrue);
     other = true;
     expect(await open().covers(origin, existing([started])), isFalse);
+    expect(await open().open(origin, 'alice'), isFalse);
   });
 
   test('the lock is held until the run that has it ends', () async {

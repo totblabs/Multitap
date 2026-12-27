@@ -28,6 +28,11 @@ class AndroidClipboardFake {
 
   /// The clip carries this app's mark (a VM copy this app placed).
   bool marked = false;
+
+  /// Its app marked it sensitive (a password manager), or it is no text at
+  /// all (a picture): what is answered then is ClipboardFound's, tested in
+  /// ClipboardFoundTest.kt.
+  bool sensitive = false, picture = false;
   int stamp = 0, seen = -1, sequence = 1;
   bool focused = true;
   String? watching;
@@ -39,8 +44,10 @@ class AndroidClipboardFake {
   void uninstall() => _messenger.setMockMethodCallHandler(_channel, null);
 
   /// Copied in another app: Android's listener runs only while watched.
-  void copyElsewhere(String value) {
+  void copyElsewhere(String? value, {bool sensitive = false}) {
     text = value;
+    this.sensitive = sensitive;
+    picture = value == null;
     marked = false;
     stamp++;
     if (watching != null) _observe();
@@ -91,7 +98,22 @@ class AndroidClipboardFake {
       case 'capture':
         final automatic = args['skipOwn'] == true;
         if (automatic && marked) return {'own': true, 'sequence': sequence};
+        if (automatic && sensitive) {
+          throw PlatformException(
+            code: 'clipboard_policy_denied',
+            message: 'protected',
+          );
+        }
+        if (picture) {
+          throw PlatformException(code: 'unsupported_clipboard_format');
+        }
         final value = text;
+        if (value != null && utf8.encode(value).length > 128 * 1024) {
+          throw PlatformException(
+            code: 'clipboard_limits_exceeded',
+            message: 'text',
+          );
+        }
         if (value == null) {
           if (automatic) return {'own': true, 'sequence': sequence};
           throw PlatformException(code: 'clipboard_empty');
@@ -131,6 +153,7 @@ class AndroidClipboardFake {
           // Only the plain text reaches the phone's clipboard.
           text = utf8.decode(_parts!.first.toBytes());
           marked = true;
+          sensitive = picture = false;
           stamp++;
           sequence = (sequence + 1) & 0xffffffff;
           if (watching != null) _observe();
@@ -158,12 +181,16 @@ class AndroidClipboardFake {
   }
 }
 
-Map<String, bool> _policy({bool toRemote = true, bool toLocal = true}) => {
+Map<String, bool> _policy({
+  bool toRemote = true,
+  bool toLocal = true,
+  bool filesToRemote = true,
+}) => {
   'textToRemote': toRemote,
   'textToLocal': toLocal,
   // Files are granted: a copy of files still never moves to or from a phone
   // (only what is shared to the app goes, android_share_test.dart).
-  'filesToRemote': true,
+  'filesToRemote': filesToRemote,
   'filesToLocal': true,
 };
 
@@ -194,7 +221,7 @@ void main() {
 
   /// The relay's ready for the headers this session dialled: the on-paste
   /// pair (and settled reads) only when it announced them, as server/src/clipboard.mjs.
-  Future<void> connect(Map<String, bool> policy) async {
+  Future<void> connect(Map<String, bool> policy, {bool drops = true}) async {
     final headers = session.dialHeaders;
     final onPaste = headers.containsKey(clipboardOnPasteHeader);
     final starting = session.start();
@@ -208,7 +235,7 @@ void main() {
         'clipboardSettled': clipboardSettledProtocol,
       if (onPaste && headers.containsKey(clipboardDeferredHeader))
         'clipboardDeferred': clipboardDeferredProtocol,
-      if (onPaste && headers.containsKey(clipboardDropHeader))
+      if (drops && onPaste && headers.containsKey(clipboardDropHeader))
         'clipboardDrop': clipboardDropProtocol,
     });
     await starting;
@@ -285,6 +312,40 @@ void main() {
     await socket.nextMessage('clipboard.applied');
     socket.emit({'type': 'clipboard.complete', 'requestId': id});
     await _pause(20);
+  }
+
+  /// The desktop takes the text this device sends next.
+  Future<String> taken() async {
+    final begin = await socket.nextMessage('clipboard.begin');
+    final id = begin['requestId'];
+    expect(begin['format'], 'text');
+    final bytes = BytesBuilder();
+    while (bytes.length < (begin['size'] as int)) {
+      final chunk = await socket.nextMessage('clipboard.chunk');
+      bytes.add(base64Decode(chunk['data'] as String));
+      socket.emit({
+        'type': 'clipboard.chunk.ack',
+        'requestId': id,
+        'index': 0,
+        'offset': bytes.length,
+      });
+    }
+    await socket.nextMessage('clipboard.item.end');
+    socket.emit({'type': 'clipboard.item.ack', 'requestId': id, 'index': 0});
+    await socket.nextMessage('clipboard.commit');
+    socket.emit({'type': 'clipboard.complete', 'requestId': id});
+    await _pause(20);
+    return utf8.decode(bytes.toBytes());
+  }
+
+  /// Ctrl+V in the desktop, as RemoteInputGate asks: whether the key goes on,
+  /// and what the person is told when it does not.
+  Future<(bool, String?)> paste() async {
+    final goes = await session.preparePaste().timeout(
+      const Duration(seconds: 3),
+    );
+    if (!goes) session.pasteBlocked();
+    return (goes, session.takePasteNotice());
   }
 
   /// Another app in front, then Multitap again: Android releases input on
@@ -418,6 +479,125 @@ void main() {
       await awayAndBack(meanwhile: () => phone.copyElsewhere('비밀'));
       expect(sent('clipboard.begin'), isEmpty);
       expect(phone.calls, isNot(contains('capture')));
+    });
+  });
+
+  // A clip that cannot go used to be answered as "nothing to share": the
+  // paste went on and put in what the desktop had got before it.
+  group('what was copied last cannot be pasted', () {
+    setUp(() async {
+      phone.copyElsewhere('먼저 복사한 글');
+    });
+
+    test('a copy its app marked sensitive is not sent when it is copied; the '
+        'paste sends it, never the text before it', () async {
+      await connect(_policy());
+      final first = activate();
+      expect(await taken(), '먼저 복사한 글');
+      await first;
+      await awayAndBack(
+        meanwhile: () => phone.copyElsewhere('표시된 글', sensitive: true),
+      );
+      expect(sent('clipboard.begin'), isEmpty);
+      final pasted = paste();
+      expect(await taken(), '표시된 글');
+      expect(await pasted, (true, null));
+      // The desktop has it now.
+      expect(await paste(), (true, null));
+      expect(sent('clipboard.begin'), isEmpty);
+    });
+
+    // Many phones put every screenshot on the clipboard. One taken after a
+    // copy in the desktop must not keep that copy from being pasted.
+    test('a picture holds one paste back and says so; the next one is the '
+        'desktop\'s own, and a later copy of either side pastes', () async {
+      await connect(_policy());
+      final first = activate();
+      expect(await taken(), '먼저 복사한 글');
+      await first;
+      await awayAndBack(meanwhile: () => phone.copyElsewhere(null));
+      expect(session.takePasteNotice(), isNull, reason: 'copying is silent');
+      expect(await paste(), (
+        false,
+        '이 내용은 옮길 수 없어요.\n사진과 파일은 공유하기로 보내세요.',
+      ));
+      for (var n = 0; n < 2; n++) {
+        expect(await paste(), (true, null));
+      }
+      expect(sent('clipboard.begin'), isEmpty);
+      // Copied inside the desktop: its own copy pastes.
+      final read = await vmCopied(7);
+      expect(await paste(), (true, null));
+      await push(read, [('text', '데스크톱의 글')]);
+      // A picture again, then text on this device.
+      await awayAndBack(meanwhile: () => phone.copyElsewhere(null));
+      expect((await paste()).$1, isFalse);
+      phone.copyElsewhere('나중에 복사한 글');
+      expect(await taken(), '나중에 복사한 글');
+      expect(await paste(), (true, null));
+    });
+
+    for (final (why, policy, drops) in [
+      ('files may not go there', _policy(filesToRemote: false), true),
+      ('an older Host takes none', _policy(), false),
+    ]) {
+      test('sharing is not named where it does not help ($why)', () async {
+        await connect(policy, drops: drops);
+        final first = activate();
+        await taken();
+        await first;
+        phone.copyElsewhere(null);
+        await _pause(200);
+        expect(await paste(), (
+          false,
+          '이 내용은 옮길 수 없어요.\n텍스트만 붙여넣을 수 있어요.',
+        ));
+      });
+    }
+
+    test('text longer than this device sends is said with its own limit', () async {
+      await connect(_policy());
+      final first = activate();
+      await taken();
+      await first;
+      phone.copyElsewhere('a' * (128 * 1024 + 1));
+      await _pause(200);
+      // Somebody copied it: never the text before it instead.
+      for (var n = 0; n < 2; n++) {
+        expect(await paste(), (
+          false,
+          '텍스트가 너무 길어요. 한 번에 128 KB까지 옮길 수 있어요.',
+        ));
+      }
+      expect(sent('clipboard.begin'), isEmpty);
+    });
+
+    test('where the desktop\'s copies may not come here, nothing says that it '
+        'copied something itself: the paste is held back once, told, and is '
+        'the desktop\'s own after that', () async {
+      await connect(_policy(toLocal: false));
+      final first = activate();
+      await taken();
+      await first;
+      phone.copyElsewhere(null);
+      await _pause(200);
+      expect(sent('clipboard.watch'), isEmpty);
+      expect((await paste()).$1, isFalse);
+      expect(await paste(), (true, null));
+      // Another picture is another copy.
+      phone.copyElsewhere(null);
+      await _pause(200);
+      expect((await paste()).$1, isFalse);
+    });
+
+    test('an empty clipboard keeps no paste back', () async {
+      phone
+        ..text = null
+        ..picture = false;
+      await connect(_policy());
+      await activate();
+      expect(await paste(), (true, null));
+      expect(sent('clipboard.begin'), isEmpty);
     });
   });
 

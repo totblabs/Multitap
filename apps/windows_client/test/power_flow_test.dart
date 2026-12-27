@@ -441,6 +441,64 @@ void main() {
     },
   );
   testWidgets(
+    'The signed-in app sends 다시 시작 beside an open Console, and refuses one meanwhile being opened with that reason',
+    (tester) async {
+      BrokerDesktop console(String? changing) => BrokerDesktop(
+        id: 'qa-vm',
+        name: 'QA VM',
+        kind: 'vm',
+        description: '',
+        os: 'Windows',
+        status: 'ready',
+        canConnect: false,
+        hostConnected: true,
+        consoleInUse: true,
+        display: VirtualDisplayState.fromJson({
+          'supported': false,
+          'activeCount': null,
+          'checkedAt': null,
+          'stale': true,
+          'busy': true,
+          'changing': changing,
+          'operation': null,
+          'error': null,
+        }),
+        power: BrokerPowerSnapshot(
+          state: 'running',
+          stale: false,
+          checkedAt: DateTime.utc(2026, 12, 27),
+        ),
+        powerCanForceStop: true,
+      );
+      final api = PowerBroker()..assigned = [console('console')];
+      await login(tester, api);
+      WorkspaceShell shell() =>
+          tester.widget<WorkspaceShell>(find.byType(WorkspaceShell));
+      await expectLater(
+        shell().onPower!('qa-vm', 'reboot'),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.code, 'code', 'display_busy')
+              .having((e) => e.reason, 'reason', 'console'),
+        ),
+      );
+      expect(api.submitted, 0);
+      api.assigned = [console(null)];
+      shell().onRefresh();
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('desktop-power-qa-vm')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('power-reboot-qa-vm')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('confirm-power-reboot-qa-vm')));
+      await tester.pump();
+      expect(api.submitted, 1);
+      expect(api.action, 'reboot');
+      await tester.pump(const Duration(seconds: 1));
+      await pumpWork(tester);
+    },
+  );
+  testWidgets(
     'The restart of a frozen Windows is followed past two minutes, shown as a restart, and only its end is told',
     (tester) async {
       final api = CycleBroker()..assigned = [CycleBroker.frozen()];

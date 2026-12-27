@@ -160,6 +160,33 @@ void main() {
     expect(most, lessThan(0xffffffff));
   });
 
+  test('a connection does not wait for a display that an open Console keeps', () async {
+    final machine = DesktopMachine(
+      id: 'pve-149',
+      name: 'TESTER',
+      description: '',
+      kind: MachineKind.vm,
+      status: MachineStatus.awaitingHost,
+      specification: 'Windows',
+      accent: Colors.blue,
+      hostOnline: true,
+      interactiveSession: true,
+      virtualDisplayReady: false,
+      streamPreparation: StreamPreparation.checking,
+      virtualMonitorControl: true,
+      consoleInUse: true,
+    );
+    // Handed back at once: the caller says that a Console has it.
+    expect(
+      await waitForStreamDisplayControl(
+        machine,
+        refresh: () async => throw StateError('the list is read again'),
+        current: () => true,
+      ),
+      same(machine),
+    );
+  });
+
   test('single-window entry reduces two owned outputs to one before admitting capture', () async {
     final pending = Completer<DesktopMachine>(), calls = <int>[];
     final result = prepareSingleStreamDisplay(entryMachine(2), (count) {

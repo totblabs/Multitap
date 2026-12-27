@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 
 import 'package:flutter/material.dart';
 
@@ -25,6 +26,7 @@ class AndroidUpdatePanel extends StatefulWidget {
     required this.current,
     required this.updates,
     required this.platform,
+    this.install,
     this.onChecked,
     this.readCurrent,
     this.isCurrent,
@@ -56,6 +58,9 @@ class AndroidUpdatePanel extends StatefulWidget {
   /// A fresh catalog reader per use (each one is closed by its owner).
   final AndroidUpdates Function() updates;
   final AndroidUpdatePlatform platform;
+
+  /// See [AndroidUpdateDialog.install].
+  final Future<void> Function(File file, AndroidRelease release)? install;
 
   /// The newer release this check found (null: none), for the header badge.
   final void Function(AndroidRelease? newer)? onChecked;
@@ -163,6 +168,7 @@ class _AndroidUpdatePanelState extends State<AndroidUpdatePanel> {
         current: current,
         updates: widget.updates(),
         platform: widget.platform,
+        install: widget.install,
       ),
     );
   }

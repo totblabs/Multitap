@@ -31,7 +31,7 @@ class Wire extends EventEmitter {
   pause() {} resume() {} ping() {}
   packet(value) { this.emit('message', Buffer.from(JSON.stringify(value)), false); }
 }
-async function fixture(t, { childMs = 3600000, authorizationMs = 3600000 } = {}) {
+async function fixture(t, { authorizationMs = 3600000 } = {}) {
   const reservation = createServer(); await new Promise(resolve => reservation.listen(0, '127.0.0.1', resolve));
   const port = reservation.address().port; await new Promise(resolve => reservation.close(resolve));
   const access = normalizeServerAccess({ protocol: 'server-access-v1', primaryOrigin: origin,
@@ -48,7 +48,7 @@ async function fixture(t, { childMs = 3600000, authorizationMs = 3600000 } = {})
   const proxmox = { consoleSnapshot: async (_config, vmid) => ({ node: 'fixture', vmid, machineUuid: machine(vmid) }),
     openConsole: async () => ({ socket: new Wire(), password: 'SYNTHETIC_VNC_ONLY' }) };
   const server = await buildServer({ store, vault, proxmox, publicOrigin: origin, accessConfig: access, trustedProxies: access.trustedProxies,
-    initialSetupOptions: { announce: () => {} }, browserConsoleOptions: { webviewOptions: { now: () => clock.time, childMs } },
+    initialSetupOptions: { announce: () => {} }, browserConsoleOptions: { webviewOptions: { now: () => clock.time } },
     relayOptions: { authorizationMs, heartbeatMs: 3600000, consoleOptions: { now: () => clock.time }, qemuConsoleOptions: { now: () => clock.time } },
     logger: { error: value => assert.fail(JSON.stringify(value)) } });
   await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
@@ -74,8 +74,10 @@ async function fixture(t, { childMs = 3600000, authorizationMs = 3600000 } = {})
     return { issued, response, cookie, csrf: session.body.csrfToken, session };
   }
   const connect = (auth, id = 'pve-149') => call('/console/api/desktops/' + id + '/connect', { method: 'POST', data: {}, cookie: auth.cookie, csrf: auth.csrf });
+  // The app's sign-in is over by the clock, as at its last renewal's end.
+  const expire = as => store.db.prepare('UPDATE sessions SET expires_at=? WHERE token_hash=?').run(Date.now() - 1, tokenHash(tokens[as]));
   function socket(id, auth) { return new WebSocket(`ws://127.0.0.1:${port}/console/ws/${id}`, { headers: { Host: new URL(origin).host, 'X-Forwarded-Proto': 'https', Origin: origin, Cookie: auth.cookie } }); }
-  return { store, server, relay: server.relay, tokens, clock, call, issue, attach, child, connect, socket };
+  return { store, server, relay: server.relay, tokens, clock, call, issue, attach, child, connect, expire, socket };
 }
 
 test('Native login hands off through one-use POST into a scoped secure cookie without a second login or Store session', async t => {
@@ -133,13 +135,16 @@ test('A child cannot enter another VM, use native/admin APIs, or manage account 
   assert.equal((await f.call('/console/api/session', { cookie: child.cookie, browserOrigin: 'https://foreign.invalid' })).status, 403);
 });
 
-test('Child reads never renew its parent and fixed child expiry retires an already issued console grant', async t => {
-  const f = await fixture(t, { childMs: 1000 }), child = await f.child();
+test('A Console view lives as long as the sign-in it was opened from: it has no hour of its own, never renews that sign-in, and ends an issued grant with it', async t => {
+  const f = await fixture(t), child = await f.child();
   const parentHash = tokenHash(f.tokens.alice), before = f.store.authenticate(parentHash).expires_at;
-  const connected = await f.connect(child); assert.equal(connected.status, 200); assert.equal(f.relay.console.grants.size, 1);
+  assert.equal(child.session.body.consoleWebView.expiresAt, new Date(before).toISOString());
+  // Five hours on the clock of the views; the sign-in itself is still good.
+  f.clock.time += 5 * 3600000; f.relay.revalidate();
   assert.equal((await f.call('/console/api/session', { cookie: child.cookie })).status, 200); assert.equal(f.store.authenticate(parentHash).expires_at, before);
-  f.clock.time += 1001; f.relay.revalidate(); assert.equal(f.relay.console.grants.size, 0);
-  assert.equal((await f.call('/console/api/session', { cookie: child.cookie })).status, 401); assert.equal(f.store.authenticate(parentHash).expires_at, before);
+  const connected = await f.connect(child); assert.equal(connected.status, 200); assert.equal(f.relay.console.grants.size, 1);
+  f.expire('alice'); f.relay.revalidate(); assert.equal(f.relay.console.grants.size, 0);
+  assert.equal((await f.call('/console/api/session', { cookie: child.cookie })).status, 401);
 });
 
 for (const revoke of ['logout', 'assignment', 'disabled', 'expired']) test(`Parent ${revoke} revokes an attached WebSocket and every derived grant`, async t => {
@@ -154,12 +159,24 @@ for (const revoke of ['logout', 'assignment', 'disabled', 'expired']) test(`Pare
   assert.ok(f.store.authenticate(tokenHash(f.tokens.bobby)), 'an unrelated account session is unchanged');
 });
 
-test('The normal authorization sweep closes an expired child socket without a later HTTP request', async t => {
-  const f = await fixture(t, { childMs: 1000, authorizationMs: 10 }), child = await f.child(), grant = await f.connect(child);
-  const ws = f.socket(grant.body.id, child); await once(ws, 'open', { signal: AbortSignal.timeout(2000) });
-  const closed = once(ws, 'close', { signal: AbortSignal.timeout(2000) });
-  f.clock.time += 1001; await closed; await collected(f.relay);
-  assert.ok(f.store.authenticate(tokenHash(f.tokens.alice)), 'the launcher login is still valid');
+test('The normal authorization sweep closes the socket of an ended sign-in without a later HTTP request, and says that the sign-in is over', async t => {
+  for (const [end, reason] of [[f => f.expire('alice'), 'session_expired'], [f => f.store.revoke('alice', 'pve-149'), 'authorization_revoked']]) {
+    const f = await fixture(t, { authorizationMs: 10 }), child = await f.child(), grant = await f.connect(child);
+    const ws = f.socket(grant.body.id, child); await once(ws, 'open', { signal: AbortSignal.timeout(2000) });
+    const closed = once(ws, 'close', { signal: AbortSignal.timeout(2000) });
+    end(f); const [code, text] = await closed; await collected(f.relay);
+    assert.deepEqual([code, String(text)], [1008, reason]);
+  }
+});
+
+test('A sign-in that ends while Proxmox still answers is told as an ended sign-in, not as a missing assignment', async t => {
+  const f = await fixture(t), child = await f.child(); let release;
+  f.relay.proxmox.consoleSnapshot = () => new Promise(resolve => { release = resolve; });
+  const connecting = f.connect(child);
+  for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  f.expire('alice'); release({ node: 'fixture', vmid: 149, machineUuid: machine(149) });
+  const refused = await connecting; assert.equal(refused.status, 401); assert.equal(refused.body.error.code, 'session_expired');
+  assert.equal(f.relay.console.grants.size, 0);
 });
 
 test('Scoped close retires only the same parent/VM/origin children and unused codes', async t => {
@@ -228,9 +245,57 @@ test('Parent revocation cancels an in-flight QEMU preparation while retaining it
   for (let i = 0; i < 100; i++) { request = wire.sent.find(value => value.type === 'host.qemu-console.prepare'); if (request) break; await new Promise(resolve => setTimeout(resolve, 5)); }
   assert.ok(request); assert.equal(f.relay.displayBusy.size, 1);
   await f.call('/api/v1/auth/logout', { method: 'POST', data: {}, as: 'alice' });
-  assert.equal((await connecting).status, 409); assert.equal(f.relay.displayBusy.size, 1);
+  // The page has to hear that the sign-in is over: it asks for a new one, and does not offer to try this one again.
+  const refused = await connecting; assert.deepEqual([refused.status, refused.body.error.code], [401, 'session_expired']);
+  assert.equal(f.relay.displayBusy.size, 1);
   wire.packet({ type: 'host.qemu-console.result', protocol: 'qemu-console-v2', operationId: request.operationId, nonce: request.nonce, ok: false, attempted: false, workerQuiescent: true, reason: 'qemu_console_cancelled' });
   await pause(); assert.equal(f.relay.displayBusy.size, 0); assert.equal(f.relay.console.grants.size, 0);
+});
+
+// Views whose windows are gone without a word stay until their sign-in ends, so they have to make room for new ones.
+function views(t, accounts) {
+  const store = new Store(':memory:'); t.after(() => store.close());
+  store.syncProxmox([{ vmid: 149, node: 'fixture', name: 'VM', status: 'running', machineUuid: machine(149) }], 'fixture');
+  for (const name of accounts) { store.addUser({ name, passwordHash: 'synthetic-only' }); store.assign(name, 'pve-149'); }
+  const manager = new ConsoleWebviews(store);
+  const signIn = name => { const hash = tokenHash(newToken()); store.createSession(store.findUser(name), hash, Date.now(), 3600000, 'client'); return hash; };
+  const open = hash => manager.consume(manager.create(store.authenticate(hash), hash, 'pve-149', origin).code, 'pve-149', origin).hash;
+  // What the relay and the page's own requests do for a view that is still there.
+  const use = hash => assert.ok(manager.authenticate(hash, { origin, desktopId: 'pve-149' }));
+  return { manager, signIn, open, use, here: hash => manager.children.has(hash) };
+}
+
+test('Past 4 views of one sign-in and 16 of one account the view not seen for the longest time makes room, never the one in use', t => {
+  const f = views(t, ['alice']), first = f.signIn('alice'), used = f.open(first), left = [f.open(first), f.open(first), f.open(first)];
+  f.use(used); // Open since the morning, and still working in it.
+  const next = f.open(first);
+  assert.deepEqual([used, ...left, next].map(f.here), [true, false, true, true, true]);
+  f.use(used); const last = f.open(first);
+  assert.deepEqual([used, ...left, next, last].map(f.here), [true, false, false, true, true, true]);
+  // The same over all sign-ins of the account.
+  for (let n = 0; n < 3; n++) { const more = f.signIn('alice'); for (let i = 0; i < 4; i++) f.open(more); }
+  assert.equal(f.manager.children.size, 16);
+  f.use(used); f.open(f.signIn('alice'));
+  assert.equal(f.manager.children.size, 16); assert.equal(f.here(used), true); assert.equal(f.here(left[2]), false);
+});
+
+test('A server full of views left behind still opens one for another account, and an account at its limit takes no place from anyone else', t => {
+  const accounts = Array.from({ length: 8 }, (_, n) => 'person-' + n), f = views(t, [...accounts, 'late']), opened = new Map();
+  for (const name of accounts) {
+    opened.set(name, []);
+    for (let n = 0; n < 4; n++) { const hash = f.signIn(name); for (let i = 0; i < 4; i++) opened.get(name).push(f.open(hash)); }
+  }
+  assert.equal(f.manager.children.size, 128);
+  const count = name => opened.get(name).filter(f.here).length;
+  // An account with 16 opens more: its own oldest ones go.
+  const busy = f.signIn('person-7'); for (let i = 0; i < 4; i++) f.open(busy);
+  assert.equal(f.manager.children.size, 128); assert.equal(count('person-7'), 12);
+  for (const name of accounts.slice(0, 7)) assert.equal(count(name), 16, name);
+  // Another account: the one of all that was not seen for the longest time goes.
+  f.use(opened.get('person-0')[0]);
+  const late = f.open(f.signIn('late'));
+  assert.equal(f.here(late), true); assert.equal(f.manager.children.size, 128);
+  assert.equal(f.here(opened.get('person-0')[0]), true, 'seen just now'); assert.equal(f.here(opened.get('person-0')[1]), false);
 });
 
 test('In-memory origin scoping, issuance bounds and exact parent expiry are enforced without Store writes', async t => {
@@ -240,21 +305,22 @@ test('In-memory origin scoping, issuance bounds and exact parent expiry are enfo
   const manager = new ConsoleWebviews(store), user = store.authenticate(hash), issued = manager.create(user, hash, 'pve-149', origin), child = manager.consume(issued.code, 'pve-149', origin);
   assert.equal(manager.authenticate(child.hash, { origin: 'https://other.invalid' }), null);
   assert.ok(manager.authenticate(child.hash, { origin, desktopId: 'pve-149' })); assert.equal(manager.authenticate(child.hash, { origin, desktopId: 'pve-150' }), null);
-  assert.ok(child.expiresAt <= user.expires_at);
+  assert.equal(child.expiresAt, user.expires_at);
   for (let i = 0; i < 9; i++) manager.create(user, hash, 'pve-149', origin);
   assert.throws(() => manager.create(user, hash, 'pve-149', origin), error => error.code === 'console_webview_limit');
   assert.equal(manager.codes.size, 1); assert.equal(store.db.prepare('SELECT count(*) count FROM sessions').get().count, 1);
 });
 
 test('Derived preparation reads are scoped to the exact child and VM, and never renew the parent or retire grants', async t => {
-  const f = await fixture(t, { childMs: 10000 }), child = await f.child(), foreignChild = await f.child('pve-150'), otherParent = await f.child('pve-149', 'other');
+  const f = await fixture(t), child = await f.child(), foreignChild = await f.child('pve-150'), otherParent = await f.child('pve-149', 'other');
   const issued = await f.connect(child), grant = f.relay.console.grants.get(issued.body.id), path = `/console/api/desktops/pve-149/sessions/${issued.body.id}`;
-  const sessions = f.store.db.prepare('SELECT * FROM sessions ORDER BY token_hash').all();
+  let sessions = f.store.db.prepare('SELECT * FROM sessions ORDER BY token_hash').all();
   f.server.relay.proxmox.consoleSnapshot = async () => assert.fail('a derived preparation read cannot query PVE');
   assert.deepEqual((await f.call(path, { cookie: child.cookie })).body, { qemuConsolePreparation: { status: 'unknown' } });
   assert.equal((await f.call(path, { cookie: foreignChild.cookie })).status, 404);
   assert.equal((await f.call(path, { cookie: otherParent.cookie })).status, 404);
-  f.clock.time += 10001;
+  assert.deepEqual(f.store.db.prepare('SELECT * FROM sessions ORDER BY token_hash').all(), sessions);
+  f.expire('alice'); sessions = f.store.db.prepare('SELECT * FROM sessions ORDER BY token_hash').all();
   assert.equal((await f.call(path, { cookie: child.cookie })).status, 401);
   assert.deepEqual(f.store.db.prepare('SELECT * FROM sessions ORDER BY token_hash').all(), sessions);
   assert.equal(grant.closed, false); assert.equal(f.relay.console.grants.get(grant.id), grant);
@@ -265,12 +331,14 @@ test('Read-only derived authentication observes expiry and parent revocation wit
   store.addUser({ name: 'alice', passwordHash: 'synthetic-only' });
   store.syncProxmox([{ vmid: 149, node: 'fixture', name: 'VM', status: 'running', machineUuid: machine(149) }], 'fixture'); store.assign('alice', 'pve-149');
   const token = newToken(), hash = tokenHash(token); store.createSession(store.findUser('alice'), hash, Date.now(), 10000, 'client');
-  const clock = { time: Date.now() }, manager = new ConsoleWebviews(store, { now: () => clock.time, childMs: 1000 }), user = store.authenticate(hash);
+  const manager = new ConsoleWebviews(store), user = store.authenticate(hash);
   const issue = () => manager.consume(manager.create(user, hash, 'pve-149', origin).code, 'pve-149', origin);
-  const expired = issue(), expiredBinding = manager.children.get(expired.hash); clock.time += 1001;
+  const ends = at => store.db.prepare('UPDATE sessions SET expires_at=? WHERE token_hash=?').run(at, hash);
+  const expired = issue(), expiredBinding = manager.children.get(expired.hash); ends(Date.now() - 1);
   assert.equal(manager.authenticate(expired.hash, { origin, readOnly: true }), null);
   assert.equal(manager.children.get(expired.hash), expiredBinding);
   assert.equal(manager.authenticate(expired.hash, { origin }), null); assert.equal(manager.children.has(expired.hash), false, 'normal cleanup is preserved');
+  ends(user.expires_at);
   const revoked = issue(), revokedBinding = manager.children.get(revoked.hash); store.logout(hash);
   assert.equal(manager.authenticate(revoked.hash, { origin, readOnly: true }), null);
   assert.equal(manager.children.get(revoked.hash), revokedBinding);

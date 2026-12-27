@@ -38,6 +38,8 @@ For HTTP on an internal network, use `http://<server IP>:18480/get/host`.
 Windows may show a **Windows protected your PC** or **Unknown publisher** warning, because the installer has no purchased code signing certificate ([Troubleshooting](09-troubleshooting.md#defender-or-smartscreen-blocks-the-install)).
 You can check yourself that the downloaded installer is the published one ([Security](10-security.md#checking-a-downloaded-installer-yourself)).
 
+If another program is being installed on that Windows, setup waits until that is done and then goes on. While it waits you can close its window to stop.
+
 Host installs like any other Windows program. Later you can repair or remove it from **Apps** in Windows Settings.
 
 ### Finish installation — virtual display driver and WinFsp
@@ -74,7 +76,7 @@ Choose the language of Host settings with the **Language** button at the top: **
 4. Press **Test server connection**.
 5. For an HTTP address, read the encryption warning.
 6. If you use HTTP at that address, press **Use HTTP for this address**.
-7. Press **Request connection**.
+7. Press **Connection request**.
 8. Tell the admin the **Verification code** on the screen.
 
 An example server address is `https://vdi.example.com`.
@@ -102,7 +104,7 @@ Requests waiting for approval appear in **To do now** on **Home**, and in **Wait
 3. Compare the request's **Verification code** with the Host screen.
 4. Check that **VM found in Proxmox** is the right VM.
 5. If the codes match, press **Check and approve**.
-6. In the dialog, check **Proxmox VM to connect**.
+6. In the dialog, check **Proxmox VM to connect** and tick **The codes match**.
 7. Press **Approve connection**.
 8. Check that the desktop shows as **Available** in the list.
 
@@ -110,7 +112,7 @@ Requests waiting for approval appear in **To do now** on **Home**, and in **Wait
 > If there are several requests for the same VM, pick the one whose code matches the real Host screen.
 
 The request shows the VM the server found in Proxmox, so you do not enter a node or VM ID.
-If it says the VM was not found, press **Enter manually**, enter the Proxmox node and VM ID, and select **Check the code on the Host screen**.
+If it says the VM was not found, press **Enter manually**, enter the Proxmox node and VM ID, and tick **The codes match**.
 If it says the server is not connected to Proxmox yet, approve a VM after [connecting Proxmox](03-connect-proxmox.md). Do not register it as a local PC.
 
 Select **Replace existing Host** only when you are replacing an existing Host.
@@ -123,7 +125,7 @@ Replacing disconnects the existing Host.
 3. Compare the request's **Verification code** with the Host screen on that PC.
 4. If the codes match, press **Register as local PC** on the same request.
 5. Enter a **PC name**.
-6. Under **Check the code on the Host screen**, select **I checked that it matches the code on the Host screen**.
+6. Under **Host screen code check**, select **Checked that it matches the code on the Host screen**.
 7. Under **Register without Proxmox**, select the confirmation.
 8. Press **Register PC**.
 9. Check that the PC shows as **Available** in the list.
@@ -150,7 +152,7 @@ A Host registration is used only on the Windows it was approved on.
 On a VM made by cloning a registered VM, Host settings shows **This Windows looks like a copy of another registered desktop. Request a new connection for this desktop.**
 
 1. In Host settings on the copied VM, open **Server connection**.
-2. Press **Request connection**.
+2. Press **Connection request**.
 3. In the admin console, compare the verification codes and approve it like any other new Host.
 
 The original VM keeps its registration and connection.
@@ -176,7 +178,7 @@ Have the **real Windows account password** ready for automatic sign-in. An accou
 2. In **Windows account**, enter the local user name or `<computer name>\<user name>`.
 3. In **Windows password**, enter the account password.
 4. In **Confirm password**, enter the same password.
-5. Press **Save and turn on automatic sign-in**.
+5. Press **Save and turn on auto sign-in**.
 6. Check the account and the automatic sign-in notice in the confirmation window.
 7. Press **Save and turn on** in the confirmation window.
 8. Check the account save result and the automatic sign-in result separately.
@@ -267,7 +269,7 @@ Even if the admin console shows **Available**, check each ready item on its own.
 - **Sign-out and lock:** The Windows sign-in screen is not streamed. Sign in with **Console** in the client, or **Restart**. Windows signs in automatically with the saved account. On a VM with a PCI device such as a GPU, the sign-in screen may be on a display Console cannot show. Then **Restart**.
 - **Moving and restoring VMs:** If you move the VM to another node or restore it to a new VM ID, the desktop follows the VM ([chapter 5](05-users-and-desktops.md#when-you-move-or-restore-a-vm)).
 - **Security prompts (UAC) and administrator windows:** You can see and use prompts that appear on the normal desktop, and windows run as administrator, inside the stream. Windows UAC settings are not changed. Cases that do not work yet are listed in [Troubleshooting](09-troubleshooting.md).
-- **Removal:** Remove Multitap Host from **Apps** in Windows Settings. The virtual display driver, the signing certificate and WinFsp stay.
+- **Removal:** Remove Multitap Host from **Apps** in Windows Settings. The virtual display driver and the signing certificate that the setup added are removed with it. WinFsp, the Host registration and settings, and automatic sign-in stay.
 
 ## Before the next chapter
 

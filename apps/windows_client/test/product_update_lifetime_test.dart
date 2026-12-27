@@ -13,8 +13,10 @@ import 'helpers/pump_work.dart';
 
 class _InstallPlatform extends UpdatePlatform {
   final sessions = Completer<bool>();
-  final closedSessions = Completer<void>();
-  int checks = 0, closes = 0, installs = 0;
+
+  /// The installer's answer; null: it accepts at once.
+  Completer<void>? answer;
+  int checks = 0, installs = 0;
   UpdateInstallMode? installedMode;
 
   @override
@@ -27,12 +29,6 @@ class _InstallPlatform extends UpdatePlatform {
   }
 
   @override
-  Future<void> closeRemoteSessions() {
-    closes++;
-    return closedSessions.future;
-  }
-
-  @override
   Future<void> install(
     DownloadedUpdate update,
     UpdateInstallMode mode, {
@@ -40,6 +36,7 @@ class _InstallPlatform extends UpdatePlatform {
   }) async {
     installs++;
     installedMode = mode;
+    await answer?.future;
   }
 }
 
@@ -146,7 +143,6 @@ void main() {
       platform.sessions.complete(sessions);
       await tester.pump();
       expect(platform.installs, 0);
-      expect(platform.closes, 0);
       expect(find.byKey(const Key('update-sessions-confirm')), findsNothing);
       await cleanup(tester);
     });
@@ -163,7 +159,6 @@ void main() {
       platform.sessions.complete(sessions);
       await tester.pump();
       expect(platform.installs, 0);
-      expect(platform.closes, 0);
       expect(find.byKey(const Key('update-sessions-confirm')), findsNothing);
       await tester.pumpAndSettle();
       await cleanup(tester);
@@ -209,25 +204,6 @@ void main() {
     platform.sessions.completeError(StateError('retired query'));
     await tester.pump();
     expect(platform.installs, 0);
-    expect(platform.closes, 0);
-    await cleanup(tester);
-  });
-
-  testWidgets('closing while remote windows close prevents installer handoff', (
-    tester,
-  ) async {
-    final platform = await ready(tester);
-    platform.sessions.complete(true);
-    await tester.tap(find.byKey(const Key('apply-product-update')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('confirm-update-sessions')));
-    await pumpWork(tester);
-    expect(platform.closes, 1);
-    await tester.tap(find.byKey(const Key('close-product-update')));
-    await tester.pumpAndSettle();
-    platform.closedSessions.complete();
-    await tester.pump();
-    expect(platform.installs, 0);
     await cleanup(tester);
   });
 
@@ -242,7 +218,6 @@ void main() {
       tester.element(find.byKey(const Key('update-sessions-confirm'))),
     ).pop(false);
     await tester.pumpAndSettle();
-    expect(platform.closes, 0);
     expect(platform.installs, 0);
     await cleanup(tester);
   });
@@ -270,47 +245,33 @@ void main() {
   });
 
   testWidgets(
-    'active confirmed update waits for window closure then installs',
+    'a confirmed update goes to the installer first; the windows close once it accepted',
     (tester) async {
       final platform = await ready(tester);
+      final answer = platform.answer = Completer<void>();
       platform.sessions.complete(true);
       await tester.tap(find.byKey(const Key('apply-product-update')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('confirm-update-sessions')));
-      // The dialog moves while the windows close, so it never settles.
+      // The dialog moves while the installer is asked, so it never settles.
       await pumpWork(tester);
-      expect(platform.closes, 1);
-      expect(platform.installs, 0);
-      // The step is still "ready": the dialog says what it waits for, its
-      // icon and the pressed button's icon turn, and the button is greyed.
+      expect(platform.installs, 1);
+      expect(platform.checks, 1);
       const line = Key('update-closing-sessions');
+      expect(find.byKey(line), findsNothing);
+      // Nothing can be pressed while Windows and the installer decide.
+      expect(find.byKey(const Key('apply-product-update')), findsNothing);
+      expect(find.byKey(const Key('close-product-update')), findsNothing);
+      answer.complete();
+      await pumpWork(tester);
+      // This app closes by itself now: the dialog says what it waits for.
+      expect(platform.checks, 2);
       expect(tester.widget<Text>(find.byKey(line)).data, '열려 있는 원격 창을 닫는 중이에요');
-      expect(
-        find.descendant(
-          of: find.byKey(const Key('apply-product-update')),
-          matching: find.byKey(const Key('update-closing-sessions-mark')),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        tester
-            .widget<FilledButton>(find.byKey(const Key('apply-product-update')))
-            .onPressed,
-        isNull,
-      );
       expect(
         tester.widget<AppToneIcon>(find.byType(AppToneIcon).first).busy,
         isTrue,
       );
-      platform.closedSessions.complete();
-      await tester.pump();
-      expect(platform.installs, 1);
-      // The installer has it now: the wait's line is gone.
-      expect(find.byKey(line), findsNothing);
-      expect(
-        find.byKey(const Key('update-closing-sessions-mark')),
-        findsNothing,
-      );
+      expect(find.byKey(const Key('close-product-update')), findsNothing);
       await cleanup(tester);
     },
   );
@@ -337,26 +298,22 @@ void main() {
   );
 
   testWidgets(
-    'remote windows that could not be closed: the failure takes the place of the wait',
+    'an update that was not accepted: the failure, and nothing that says windows close',
     (tester) async {
       final platform = await ready(tester);
+      final answer = platform.answer = Completer<void>();
       platform.sessions.complete(true);
       await tester.tap(find.byKey(const Key('apply-product-update')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('confirm-update-sessions')));
       await pumpWork(tester);
-      expect(find.byKey(const Key('update-closing-sessions')), findsOneWidget);
-      platform.closedSessions.completeError(StateError('window stayed open'));
+      answer.completeError(const UpdateFailure('elevation_cancelled'));
       await tester.pump();
       await tester.pumpAndSettle();
-      expect(platform.installs, 0);
+      expect(platform.installs, 1);
       expect(find.byKey(const Key('update-failure')), findsOneWidget);
-      // Never a failure beside a mark that keeps turning.
       expect(find.byKey(const Key('update-closing-sessions')), findsNothing);
-      expect(
-        find.byKey(const Key('update-closing-sessions-mark')),
-        findsNothing,
-      );
+      // Never a failure beside a mark that keeps turning.
       expect(
         tester.widget<AppToneIcon>(find.byType(AppToneIcon).first).busy,
         isFalse,

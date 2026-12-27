@@ -1,4 +1,5 @@
 import { createHash, randomBytes as cryptoRandomBytes } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { pcLoginReplaced } from './client-session-policy.mjs';
 
 export { pcLoginReplaced };
@@ -7,10 +8,12 @@ export const sessionAccessProtocol = 'session-access-v1';
 // persistence ACK, and cannot be supplied by peer JSON or telemetry.
 export const sessionInputPersistenceDeferred = Symbol('session-input-persistence-deferred');
 export const sessionIdleTimeout = 'session_idle_timeout';
+// A sign-in its own app went on from after its update: ended, but for nobody.
+export const appUpdated = 'app_updated';
 export const sessionAccessDefaults = Object.freeze({ idleTimeoutMs: 1800000, warningMs: 60000,
   persistInputIntervalMs: 5000, maximumChallenges: 1024, challengesPerAccount: 4,
   maximumActivityEntries: 4096, sweepBatch: 1024 });
-const confirmationTtlMs = 120000, maximumSessions = 5;
+const confirmationTtlMs = 120000, updateCodeTtlMs = 900000, maximumSessions = 5;
 const hashPattern = /^[a-f0-9]{64}$/, identityPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const issuerPattern = /^[A-Za-z0-9_-]{1,64}$/, challengePattern = /^[A-Za-z0-9_-]{43}$/;
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -42,31 +45,48 @@ function newSession(value, now) {
   return Object.freeze({ tokenHash: value.tokenHash, issuer: value.issuer, purpose: 'client', createdAt: now, expiresAt: now + value.ttlMs });
 }
 
+// Time synchronisation can set the server's clock back (after a paused VM,
+// for one). A sign-in or input stored a moment ago would then lie in the
+// future, and the checks below refuse such a row as damaged: people who were
+// typing lost their stream and were signed out. This clock never goes back:
+// while the wall clock is behind the latest time it has given, it goes on
+// from there by the time that really passes. If it stood still instead, a
+// server clock that had been hours ahead for a moment would let every sign-in
+// live for as many hours longer.
+// Whoever stores or checks the times of a sign-in reads one and the same.
+// `from` is the latest time already stored, and `wall` says when a time of
+// this clock is by the wall clock: for records, and for whoever is told.
+export function forwardClock(now = Date.now, { monotonic = () => performance.now(), from = 0 } = {}) {
+  let latest = from, base = from, since = monotonic(), ahead = 0;
+  const clock = () => {
+    const at = now(), tick = monotonic(); if (!integer(at) || !Number.isFinite(tick)) fail('session_access_clock_unavailable');
+    if (at < latest || ahead) latest = base + Math.floor(tick - since);
+    if (at >= latest) { latest = base = at; since = tick; }
+    ahead = latest - at;
+    return latest;
+  };
+  clock.wall = at => { clock(); return at - ahead; };
+  return clock;
+}
+
 // This module owns no database schema, HTTP route, password verification or
 // peer-activity parser. Mandatory synchronous adapters are server authority.
 // commitLogin/endIdleCAS MUST call validateCurrent with fresh actual Store rows
 // inside the SAME transaction that changes authentication and terminal reasons.
 export class SessionAccess {
-  #authority; #now; #random; #policy; #challenges = new Map(); #direct = new WeakMap(); #activity = new Map();
-  constructor({ authority, now = Date.now, randomBytes = cryptoRandomBytes, policy = {} } = {}) {
+  #authority; #time; #run; #random; #policy; #challenges = new Map(); #direct = new WeakMap(); #activity = new Map(); #updateCodes = new Map();
+  constructor({ authority, now = Date.now, monotonic = () => performance.now(), randomBytes = cryptoRandomBytes, policy = {} } = {}) {
     for (const name of ['account', 'clientSessions', 'commitLogin', 'currentClient', 'acceptedInput', 'persistInputCAS', 'endIdleCAS', 'idleCandidates', 'setIdleEnabledCAS']) {
       if (typeof authority?.[name] !== 'function') fail('session_access_authority_required');
     }
-    if (typeof now !== 'function' || typeof randomBytes !== 'function' || !policy || typeof policy !== 'object' || Array.isArray(policy) ||
+    if (typeof now !== 'function' || typeof monotonic !== 'function' || typeof randomBytes !== 'function' || !policy || typeof policy !== 'object' || Array.isArray(policy) ||
         Object.keys(policy).some(key => !Object.hasOwn(sessionAccessDefaults, key))) fail('invalid_session_access_policy');
     const p = { ...sessionAccessDefaults, ...policy };
     if (!integer(p.idleTimeoutMs, 60000, 7 * 86400000) || !integer(p.warningMs, 0, p.idleTimeoutMs - 1) ||
         !integer(p.persistInputIntervalMs, 1, 30000) || !integer(p.maximumChallenges, 1, 10000) ||
         !integer(p.challengesPerAccount, 1, p.maximumChallenges) || !integer(p.maximumActivityEntries, 1, 100000) || !integer(p.sweepBatch, 1, 10000)) fail('invalid_session_access_policy');
-    this.#authority = authority; this.#now = now; this.#random = randomBytes; this.#policy = Object.freeze(p);
+    this.#authority = authority; this.#time = forwardClock(now); this.#run = monotonic; this.#random = randomBytes; this.#policy = Object.freeze(p);
   }
-  // Time synchronisation can set the server's clock back (after a paused VM,
-  // for one). A sign-in or input stored a moment ago would then lie in the
-  // future, and the checks below refuse such a row as damaged: people who were
-  // typing lost their stream and were signed out. This clock never goes back;
-  // it waits until the wall clock is past the latest time it has used.
-  #latest = 0;
-  #time() { const now = this.#now(); if (!integer(now)) fail('session_access_clock_unavailable'); return this.#latest = Math.max(this.#latest, now); }
   #prune(now) { for (const [key, value] of this.#challenges) if (now >= value.expiresAt || now < value.issuedAt) this.#challenges.delete(key); }
   #currentBound(bound, now) {
     const current = accountFingerprint(sync(this.#authority.account(bound.accountId, now)));
@@ -105,7 +125,7 @@ export class SessionAccess {
     this.#currentBound(bound, now);
     return sync(describe(structuredClone(bound.expectedSessions)));
   }
-  #commit(bound, value, now) {
+  #commit(bound, value, now, reason = pcLoginReplaced) {
     if (now < bound.issuedAt || now >= bound.expiresAt) fail('login_confirmation_expired');
     this.#currentBound(bound, now);
     const next = newSession(value, now);
@@ -120,10 +140,10 @@ export class SessionAccess {
       checked = true; return true;
     };
     const committed = sync(this.#authority.commitLogin({ accountId: bound.accountId, passwordFingerprint: bound.passwordFingerprint,
-      expectedSessions: structuredClone(bound.expectedSessions), newSession: next, reason: pcLoginReplaced, validateCurrent }));
+      expectedSessions: structuredClone(bound.expectedSessions), newSession: next, reason, validateCurrent }));
     if (!checked || committed !== true) fail('session_access_commit_unverified');
     for (const row of bound.expectedSessions) this.#activity.delete(row.tokenHash);
-    return { created: true, protocol: sessionAccessProtocol, replaced: bound.expectedSessions.length, reason: bound.expectedSessions.length ? pcLoginReplaced : null, expiresAt: new Date(next.expiresAt).toISOString() };
+    return { created: true, protocol: sessionAccessProtocol, replaced: bound.expectedSessions.length, reason: bound.expectedSessions.length ? reason : null, expiresAt: new Date(next.expiresAt).toISOString() };
   }
   commitDirect(admission, value) {
     const bound = admission && typeof admission === 'object' ? this.#direct.get(admission) : null;
@@ -140,6 +160,34 @@ export class SessionAccess {
   cancel(challenge) {
     if (typeof challenge !== 'string' || !challengePattern.test(challenge)) fail('login_confirmation_invalid');
     return { cancelled: this.#challenges.delete(digest(challenge)) };
+  }
+  // update-sign-in-v1. Android replaces an app without a word to it: the app
+  // cannot sign out in time, and has to stay signed in while the person may
+  // still say no. Just before, it takes a one-time code for its own sign-in;
+  // the version that starts next ends exactly that sign-in with it, without
+  // the question (continueUpdated). One per sign-in, the newest, its digest
+  // only and only here: after a restart the server asks as without one.
+  issueUpdateCode(hash) {
+    const now = this.#time(); if (!this.describe(hash)) fail('session_expired');
+    for (const [key, value] of this.#updateCodes) if (!this.#updateCodeCounts(value, now)) this.#updateCodes.delete(key);
+    const bytes = this.#random(32); if (!Buffer.isBuffer(bytes) || bytes.length !== 32) fail('session_access_random_unavailable');
+    const code = bytes.toString('base64url'); this.#updateCodes.delete(hash);
+    if (this.#updateCodes.size >= this.#policy.maximumChallenges) this.#updateCodes.delete(this.#updateCodes.keys().next().value);
+    this.#updateCodes.set(hash, { code: digest(code), until: now + updateCodeTtlMs, runUntil: this.#run() + updateCodeTtlMs });
+    return { protocol: 'update-sign-in-v1', code, expiresInMs: updateCodeTtlMs };
+  }
+  // By both clocks: this one stands still after the wall clock was set back,
+  // the monotonic one while the machine was paused.
+  #updateCodeCounts(value, now) { return now < value.until && this.#run() < value.runUntil; }
+  // The code answers begin()'s question; it proves nobody's password. Null,
+  // and nothing changed, unless it is the code of the only sign-in this
+  // account has open, and that one is still in use.
+  continueUpdated(challenge, code, value) {
+    const now = this.#time(), key = digest(challenge), bound = this.#challenges.get(key);
+    const own = bound?.expectedSessions.length === 1 ? bound.expectedSessions[0].tokenHash : null, issued = this.#updateCodes.get(own);
+    if (!issued || typeof code !== 'string' || digest(code) !== issued.code || !this.#updateCodeCounts(issued, now) || !this.describe(own)) return null;
+    this.#updateCodes.delete(own); this.#challenges.delete(key);
+    return this.#commit(bound, value, now, appUpdated);
   }
   #client(hash, now) {
     if (typeof hash !== 'string' || !hashPattern.test(hash)) fail('invalid_session_access_input');

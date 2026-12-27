@@ -1540,8 +1540,10 @@ class RemoteSession extends ChangeNotifier {
   /// from a Host without moves).
   int? losslessMoves;
 
-  /// The host reported no playback device in the VM, so no sound can play.
+  /// The Host found no playback device to take sound from. It goes on looking
+  /// (Host 1.1.108): sound that plays after all takes this back.
   bool remoteAudioMissing = false;
+  num _lastAudioPlayed = 0;
   static String get remoteAudioMissingStatus => l10n.desktopHasNoSoundDevice;
   int _lastFrames = 0, _lastStatsUs = 0, _lastMediaUs = 0;
   int _lastVideoUs = 0, _lastDecodedUs = 0;
@@ -1640,6 +1642,10 @@ class RemoteSession extends ChangeNotifier {
   /// reconnects within seconds and restores its display first, so the view
   /// reconnects once and waits quietly for that instead of failing at once.
   bool endedByHostLoss = false;
+
+  /// Another account took the desktop, or somebody unknown did (an older
+  /// server does not say who).
+  bool takenByOther = false;
   bool _hasPresentedFrame = false;
   bool get hasPresentedFrame => _hasPresentedFrame;
   bool get canRetryInitialPreparation =>
@@ -2628,6 +2634,14 @@ class RemoteSession extends ChangeNotifier {
 
   /// Folders shared with the VM (drive-v1); null when not granted.
   DriveSession? drive;
+
+  /// folders-return-v1: the folder channel of the session that this one
+  /// follows in its window (folder_carry.dart). Set before [start].
+  DriveSession? driveBefore;
+
+  /// What was shared there goes on here.
+  bool get foldersGoOn => _foldersGoOn;
+  bool _foldersGoOn = false;
   void _driveChanged() {
     final current = drive;
     if (_closed || current == null) return;
@@ -3021,6 +3035,7 @@ class RemoteSession extends ChangeNotifier {
             : SessionFailure.ended(reason);
         diagnosticCode = relayEndCode(reason, failure.code);
         endedByHostLoss = failure.code == 'host_disconnected';
+        takenByOther = failure.code == 'taken_over';
         canRetry = failure.canRetry;
         error = status = failure.message;
         await close(notifyHost: false);
@@ -3573,12 +3588,11 @@ class RemoteSession extends ChangeNotifier {
         _discardPointerInput?.call();
         if (!connection.options.audio) {
           audioStatus = l10n.off;
-        } else if (event['audio'] is Map &&
-            (event['audio'] as Map)['available'] == false) {
+        } else if (event['audio'] is Map) {
           // The host found no playback device to capture: a Proxmox VM
           // without an audio device has nothing to send.
-          audioStatus = remoteAudioMissingStatus;
-          remoteAudioMissing = true;
+          remoteAudioMissing = (event['audio'] as Map)['available'] == false;
+          if (remoteAudioMissing) audioStatus = remoteAudioMissingStatus;
         }
         _videoConfiguration(
           sourceWidth ?? w,
@@ -3831,6 +3845,12 @@ class RemoteSession extends ChangeNotifier {
           event['detail'],
         );
         endedByHostLoss = failure.code == 'host_disconnected';
+        takenByOther =
+            failure.code == 'taken_over' &&
+            !const {
+              'same_account',
+              'console_same_account',
+            }.contains(event['detail']);
         canRetry = failure.canRetry;
         // Who took it, when the server says.
         status = failure.code == 'taken_over'
@@ -4495,11 +4515,14 @@ class RemoteSession extends ChangeNotifier {
         audioErrorCode = connection.options.audio && audioError is int
             ? audioError & 0xffffffff
             : null;
+        final audioPlayed = stats['audioPlayedFrames'] as num? ?? 0;
+        if (audioPlayed > _lastAudioPlayed) remoteAudioMissing = false;
+        _lastAudioPlayed = audioPlayed;
         audioStatus = !connection.options.audio
             ? l10n.off
             : (stats['audioError'] as num? ?? 0) < 0
             ? l10n.soundOutputDeviceIsntAvailable
-            : (stats['audioPlayedFrames'] as num? ?? 0) > 0
+            : audioPlayed > 0
             ? l10n.playing
             : remoteAudioMissing
             ? remoteAudioMissingStatus
@@ -5102,8 +5125,11 @@ class RemoteSession extends ChangeNotifier {
         _closed) {
       return;
     }
-    drive = factory(connection, _token)..addListener(_driveChanged);
-    unawaited(drive!.start().catchError((Object _) {}));
+    final fresh = factory(connection, _token), before = driveBefore;
+    driveBefore = null;
+    _foldersGoOn = before != null && fresh.goOnFrom(before);
+    drive = fresh..addListener(_driveChanged);
+    unawaited(fresh.start().catchError((Object _) {}));
   }
 
   /// Starts usb-v1 with the first picture, like the clipboard: a separate
@@ -5120,7 +5146,13 @@ class RemoteSession extends ChangeNotifier {
     unawaited(usb!.start().catchError((Object _) {}));
   }
 
+  /// The channels beside the picture were opened: one that is missing now is
+  /// not granted in this session.
+  bool get channelsOpened => _channelsOpened;
+  bool _channelsOpened = false;
+
   void _startClipboard() {
+    if (!_closed) _channelsOpened = true;
     _startPrint();
     _startDrive();
     _startUsb();
@@ -5263,6 +5295,16 @@ class RemoteSession extends ChangeNotifier {
   void input(Map<String, dynamic> event) {
     if (!SessionHumanSource.inputAllowed) return;
     if (captured && !_closed && !resizing && _inputReady) _inputGate.add(event);
+  }
+
+  /// A positioned wheel over a picture that does not hold the input: its
+  /// window is not in front, or its input was given back. It holds nothing on
+  /// the desktop, so nothing is claimed for it and nothing let go of after it.
+  void wheelOver(Map<String, dynamic> event) {
+    if (!SessionHumanSource.inputAllowed) return;
+    if (!captured && !_closed && !resizing && _inputReady) {
+      _inputGate.add(event);
+    }
   }
 
   Future<bool> resizeViewport(

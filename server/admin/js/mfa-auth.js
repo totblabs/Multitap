@@ -8,6 +8,7 @@ const lifetime = value => Number.isSafeInteger(value) && value >= 1 && value <= 
 const safeCode = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,79}$/.test(value) ? value : 'mfa_request_failed';
 const texts = {
   invalid_credentials: t('mfa-auth.1'),
+  account_disabled: t('mfa-auth.accountDisabled'),
   invalid_mfa_fields: t('mfa-auth.2'),
   mfa_invalid_code: t('mfa-auth.3'),
   mfa_challenge_expired: t('common.26'),
@@ -133,6 +134,7 @@ export async function requestMfaAuthentication({ path, data, owner, isCurrent, o
     void cleanup(envelope);
     throw new MfaClientError(0, 'admin_session_changed');
   }
-  if (!response.ok) throw new MfaClientError(response.status, body?.error?.code, { passwordStep: data?.challengeToken === undefined });
+  // The one reason beside a refusal that has words of its own here (server/src/http.mjs accountDisabled).
+  if (!response.ok) throw new MfaClientError(response.status, body?.error?.details?.reason === 'account_disabled' ? 'account_disabled' : body?.error?.code, { passwordStep: data?.challengeToken === undefined });
   return response.status === 202 ? { kind: 'challenge', challenge: readAdminMfaChallenge(body, response.status) } : { kind: 'session', session: readAdminSession(body, response.status) };
 }

@@ -10,12 +10,16 @@
 //     change, replace or delete it.
 //   - the Host service is stopped before msiexec and runs again after it, whatever
 //     msiexec did (a stand-in service and clock: no real service is asked to stop
-//     or start; the real calls are made only for a name that does not exist).
+//     or start; the real calls are made only for a name that does not exist);
+//   - another installation is waited for before anything is stopped, and given up with a
+//     reason of its own (a stand-in for the installations and the clock, and a mutex with
+//     a name of this fixture's own: Windows Installer's is not opened).
 #define wWinMain hostInstallerMain
 #include "../installer/host_installer.cpp"
 #undef wWinMain
 #include <cstdio>
 #include <fstream>
+#include <thread>
 
 namespace {
 unsigned checks = 0, failed = 0;
@@ -96,18 +100,124 @@ void serviceChecks() {
   check(stopHostService(1000, none.c_str()) == ServiceStop::absent, "a service that does not exist was not reported absent");
   check(startHostService(1000, none.c_str()) == ServiceStart::failed, "a service that does not exist was reported running");
   check(std::wstring(kHostService) == L"MultitapHost" && kServiceStopWaitMs == 30000 && kServiceStartWaitMs == 30000, "the service's name or the waits changed");
-  // The install's own order (comments left out): the service stops, then the session programs close,
-  // then msiexec runs, and the service is put back before the outcome is looked at.
+  // The install's own steps (comments left out), whose order installInTurn keeps (turnChecks): the wait
+  // for another installation; the service stops, then the session programs close; msiexec runs; the
+  // service is put back. The outcome is looked at after all of them.
   std::string source;
   { std::ifstream file(MULTITAP_INSTALLER_SOURCE); std::string line;
     while (std::getline(file, line)) { const auto comment = line.find("//"); source += (comment == std::string::npos ? line : line.substr(0, comment)) + '\n'; } }
-  const auto install = source.rfind("int installPackage(bool quiet, bool foreignLock) {");
-  const auto find = [&](const char* text) { return install == std::string::npos ? std::string::npos : source.find(text, install); };
-  const auto stop = find("stopHostService(kServiceStopWaitMs)"), close = find("closeSessionProcesses()"), msiexec = find("runMsiexec(package, log, quiet"),
-    start = find("if (serviceStop == ServiceStop::stopped) {"), started = find("startHostService(kServiceStartWaitMs)"), outcome = find("if (succeeded(code)) {");
-  check(stop != std::string::npos && close != std::string::npos && msiexec != std::string::npos && stop < close && close < msiexec, "the service is not stopped before the session programs close and msiexec runs");
-  check(start != std::string::npos && started != std::string::npos && outcome != std::string::npos && msiexec < start && start < started && started < outcome,
-    "the service stopped before msiexec is not put back before the outcome is looked at (so: on every outcome)");
+  size_t from = source.rfind("int installPackage(bool quiet, bool foreignLock) {");
+  for (const char* text : {"steps.turn = [&](bool refused) {", "waitForTurn(access, deadline, refused,", "steps.stop = [&] {", "stopHostService(kServiceStopWaitMs)", "if (serviceStop == ServiceStop::stopped) stoppedHere = true;",
+         "closeSessionProcesses()", "steps.install = [&] {", "installedProduct(productCode)", "runMsiexec(package, log, quiet", "steps.restart = [&] {", "if (!stoppedHere) return;", "startHostService(kServiceStartWaitMs)",
+         "const DWORD code = installInTurn(steps);", "if (succeeded(code)) {"}) {
+    if (from != std::string::npos) from = source.find(text, from);
+    check(from != std::string::npos, (std::string("the install's steps changed at: ") + text).c_str());
+  }
+}
+
+// Other installations as Windows Installer's mutex shows them: from .. until, on the fixture's own clock.
+struct OtherInstallations {
+  std::vector<std::pair<ULONGLONG, ULONGLONG>> runs; ULONGLONG clock = 1000, closedAt = ~0ull; int told = 0;
+  Turn wait(ULONGLONG deadline, bool refused = false) {
+    TurnAccess access;
+    access.busy = [this] { for (const auto& [from, until] : runs) if (clock >= from && clock < until) return true; return false; };
+    access.cancelled = [this] { return clock >= closedAt; };
+    access.now = [this] { return clock; };
+    access.sleep = [this](DWORD ms) { clock += ms; };
+    return waitForTurn(access, deadline, refused, [this] { ++told; });
+  }
+};
+void turnChecks(const fs::path& root) {
+  {  // Nothing else installs: no wait, and nobody is told of one.
+    OtherInstallations o;
+    check(o.wait(601000) == Turn::ours && o.clock == 1000 && o.told == 0, "an install with nothing in its way waited");
+  }
+  {  // Another one runs for 40 s: said once, and this one's turn comes when it has been over for 3 s.
+    OtherInstallations o; o.runs = {{0, 41000}};
+    check(o.wait(601000) == Turn::ours && o.told == 1 && o.clock >= 41000 + 3000 && o.clock <= 41000 + 3000 + 2 * 250, "another installation was not waited for to its end");
+  }
+  {  // A setup of three packages with a second and more between them is one installation.
+    OtherInstallations o; o.runs = {{0, 11000}, {12000, 30000}, {32500, 60000}};
+    check(o.wait(601000) == Turn::ours && o.told == 1 && o.clock >= 60000 + 3000, "the gap between two packages of one setup was taken for its end");
+  }
+  {  // It never ends: given up at the limit, not before and not much later.
+    OtherInstallations o; o.runs = {{0, ~0ull}};
+    check(o.wait(601000) == Turn::busy && o.clock >= 601000 && o.clock <= 601000 + 250, "an installation that does not end did not end the wait at its limit");
+  }
+  {  // Over, but not for 3 s yet when the limit comes: tried.
+    OtherInstallations o; o.runs = {{0, 600000}};
+    check(o.wait(601000) == Turn::ours && o.clock <= 601000 + 250, "an install was given up with nothing in its way");
+  }
+  {  // A person waits: for two hours if need be, and until the window is closed.
+    OtherInstallations o; o.runs = {{0, 7201000}};
+    check(o.wait(kNoDeadline) == Turn::ours && o.clock >= 7201000, "an install with a person in front of it gave up by itself");
+    OtherInstallations closed; closed.runs = {{0, 7201000}}; closed.closedAt = 20000;
+    check(closed.wait(kNoDeadline) == Turn::cancelled && closed.clock <= 20000 + 250, "closing the window did not end the wait");
+  }
+  {  // msiexec said that one runs although the mutex is free: not tried again at once.
+    OtherInstallations o;
+    check(o.wait(601000, true) == Turn::ours && o.told == 1 && o.clock >= 1000 + 3000, "after a 1618 the install was tried again at once");
+  }
+  // The order, and what is never done: [turns] and [codes] are what the wait and msiexec say, in turn.
+  struct Run { std::string steps; DWORD code; };
+  const auto run = [](std::vector<Turn> turns, std::vector<DWORD> codes) {
+    Run r{}; size_t turn = 0, code = 0;
+    InstallSteps steps;
+    steps.turn = [&](bool refused) { r.steps += refused ? "again " : "turn "; return turns.at(turn++); };
+    steps.stop = [&] { r.steps += "stop "; };
+    steps.install = [&] { r.steps += "msiexec "; return codes.at(code++); };
+    steps.restart = [&] { r.steps += "restart "; };
+    r.code = installInTurn(steps); return r;
+  };
+  const auto is = [](const Run& r, const char* steps, DWORD code) { return r.steps == steps && r.code == code; };
+  check(is(run({Turn::ours}, {ERROR_SUCCESS}), "turn stop msiexec restart ", ERROR_SUCCESS), "an ordinary install's steps changed");
+  check(is(run({Turn::ours}, {ERROR_INSTALL_FAILURE}), "turn stop msiexec restart ", ERROR_INSTALL_FAILURE), "a failed install did not put the service back, or was tried again");
+  check(is(run({Turn::busy}, {}), "turn ", ERROR_INSTALL_ALREADY_RUNNING), "the Host was stopped although another installation was in the way");
+  check(is(run({Turn::cancelled}, {}), "turn ", ERROR_INSTALL_USEREXIT), "the Host was stopped although the window was closed");
+  check(is(run({Turn::ours, Turn::ours}, {ERROR_INSTALL_ALREADY_RUNNING, ERROR_SUCCESS}), "turn stop msiexec restart again stop msiexec restart ", ERROR_SUCCESS), "a 1618 was not waited for and tried again, with the service back meanwhile");
+  check(is(run({Turn::ours, Turn::busy}, {ERROR_INSTALL_ALREADY_RUNNING}), "turn stop msiexec restart again ", ERROR_INSTALL_ALREADY_RUNNING), "an install refused once was not given up at the limit");
+  check(is(run({Turn::ours, Turn::ours, Turn::ours, Turn::ours}, {ERROR_INSTALL_ALREADY_RUNNING, ERROR_INSTALL_ALREADY_RUNNING, ERROR_INSTALL_ALREADY_RUNNING, ERROR_INSTALL_ALREADY_RUNNING}),
+    "turn stop msiexec restart again stop msiexec restart again stop msiexec restart again stop msiexec restart ", ERROR_INSTALL_ALREADY_RUNNING), "a 1618 every time did not end after four attempts");
+  // The mutex itself, under a name of this fixture's own.
+  {
+    const std::wstring name = L"Local\\MultitapInstallerTest-" + std::to_wstring(GetCurrentProcessId());
+    check(!windowsInstallerBusy(name.c_str()), "no mutex counted as another installation");
+    const HANDLE lock = CreateMutexW(nullptr, FALSE, name.c_str());
+    const HANDLE held = CreateEventW(nullptr, TRUE, FALSE, nullptr), done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    check(lock && held && done && !windowsInstallerBusy(name.c_str()), "a mutex nobody holds counted as another installation");
+    std::thread other([&] { WaitForSingleObject(lock, INFINITE); SetEvent(held); WaitForSingleObject(done, INFINITE); ReleaseMutex(lock); });
+    // Taken by the other thread at once: the look above has let go of it.
+    check(WaitForSingleObject(held, 10000) == WAIT_OBJECT_0, "a look at the mutex kept it");
+    check(windowsInstallerBusy(name.c_str()), "a held mutex did not count as another installation");
+    SetEvent(done); other.join();
+    check(!windowsInstallerBusy(name.c_str()), "a mutex let go still counted");
+    std::thread gone([&] { WaitForSingleObject(lock, INFINITE); });  // ends without letting go, as a killed msiexec would
+    gone.join();
+    check(!windowsInstallerBusy(name.c_str()) && !windowsInstallerBusy(name.c_str()), "a mutex whose owner has ended counted for ever");
+    for (const HANDLE handle : {lock, held, done}) if (handle) CloseHandle(handle);
+  }
+  check(std::wstring(kWindowsInstallerLock) == L"Global\\_MSIExecute" && kServiceTurnMs == 120000, "Windows Installer's mutex or the wait of an unattended update changed");
+  // What the service is told: that this one waits, while it does; and why it gave up, if the service knows that word.
+  {
+    const fs::path stage = root / L"stage", waiting = stage / L"waiting";
+    CreateDirectoryW(stage.c_str(), nullptr);
+    const HANDLE file = holdWaitingFile(stage);
+    check(file && fs::exists(waiting), "an installer that waits does not say so");
+    const HANDLE other = CreateFileW(waiting.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(other == INVALID_HANDLE_VALUE, "the file of a waiting installer is not held");
+    if (other != INVALID_HANDLE_VALUE) CloseHandle(other);
+    if (file) CloseHandle(file);
+    check(!fs::exists(waiting), "an installer that does not wait any more still says so");
+    check(!holdWaitingFile(root / L"no such stage"), "a missing stage gave a file");
+  }
+  const auto is2 = [](DWORD code, bool knows, const char* wanted) { return std::string(serviceFailure(code, knows)) == wanted; };
+  check(is2(ERROR_INSTALL_ALREADY_RUNNING, true, "installer_busy") && is2(ERROR_INSTALL_ALREADY_RUNNING, false, "install_failed") && is2(ERROR_PRODUCT_VERSION, true, "not_newer") && is2(ERROR_INSTALL_FAILURE, true, "install_failed"),
+    "the service was not told why, or was told a word it does not know");
+  const auto knows = [](const wchar_t* value) { SetEnvironmentVariableW(L"MULTITAP_HOST_UPDATE_WAIT", value); const bool answer = serviceKnowsWaiting(); SetEnvironmentVariableW(L"MULTITAP_HOST_UPDATE_WAIT", nullptr); return answer; };
+  check(knows(L"1") && !knows(nullptr) && !knows(L"") && !knows(L"0") && !knows(L"12345678901234567890"), "the service's word about waiting was misread");
+  // Without a window (service mode) there is nothing to close.
+  StatusWindow none; none.show(Text::StatusTurn); none.closable(true); none.closable(false);
+  check(!none.closed() && none.view().stage == Text::StatusTurn, "an unattended install could be closed");
 }
 }
 
@@ -215,6 +325,7 @@ int wmain() {
     check(none.view().stage == Text::StatusOpening && !none.view().measured, "a new step kept the previous step's measure");
   }
   repairChecks(root);
+  turnChecks(root);
   std::error_code ignored; fs::remove_all(root, ignored);
   serviceChecks();
   // --render <folder>: the status window's picture of every step, in both languages, drawn off
@@ -224,7 +335,7 @@ int wmain() {
     const fs::path out = values[2];
     const struct { Text stage; bool measured; double fraction; const wchar_t* name; } steps[] = {
       {Text::StatusUnpacking, true, 0.42, L"1-unpacking"}, {Text::StatusClosing, false, 0, L"2-closing"}, {Text::StatusStarting, false, 0, L"3-starting"},
-      {Text::StatusFinishing, false, 0, L"4-finishing"}, {Text::StatusOpening, false, 0, L"5-opening"}};
+      {Text::StatusFinishing, false, 0, L"4-finishing"}, {Text::StatusOpening, false, 0, L"5-opening"}, {Text::StatusTurn, false, 0, L"6-another-installation"}};
     for (const auto language : {multitap::ui::Language::korean, multitap::ui::Language::english}) {
       multitap::ui::forceLanguageForTest(language);
       for (const auto& step : steps) {
@@ -253,7 +364,7 @@ int wmain() {
   if (values && count == 3 && std::wstring(values[1]) == L"--window") {
     const fs::path out = values[2];
     StatusWindow status; statusWindow = &status;
-    bool answered = true, pictured = false;
+    bool answered = true, pictured = false, closing = false;
     const int result = status.run([&]() -> int {
       const auto answers = [&] {
         const HWND window = FindWindowW(L"MultitapHostInstallerStatus", nullptr); DWORD_PTR ignored = 0;
@@ -262,6 +373,13 @@ int wmain() {
       status.stage(Text::StatusUnpacking);
       for (DWORD done = 0; done <= 40; ++done) { status.bytes(done, 40); Sleep(10); }
       answers();
+      // A close counts only while another installation is waited for, and only then is there a button for it.
+      const auto button = [] { const HWND window = FindWindowW(L"MultitapHostInstallerStatus", nullptr); return window && (GetWindowLongPtrW(window, GWL_STYLE) & WS_SYSMENU) != 0; };
+      const auto close = [] { if (const HWND window = FindWindowW(L"MultitapHostInstallerStatus", nullptr)) SendMessageW(window, WM_CLOSE, 0, 0); };
+      close(); closing = !status.closed() && !button();
+      status.show(Text::StatusTurn); status.closable(true); Sleep(250); answers(); closing = closing && button();
+      status.closable(false); closing = closing && !button(); close(); closing = closing && !status.closed();
+      status.closable(true); close(); closing = closing && status.closed(); status.closable(false); answers();
       status.stage(Text::StatusClosing); Sleep(250); answers();
       status.hide();
       { const HWND window = FindWindowW(L"MultitapHostInstallerStatus", nullptr); answered = answered && window && !IsWindowVisible(window); }
@@ -287,6 +405,7 @@ int wmain() {
     statusWindow = nullptr;
     check(result == 7, "the status window did not return what the work returned");
     check(answered, "the status window did not answer while the work ran, or was not shown and hidden when asked");
+    check(closing, "the status window can be closed at the wrong time, or not while another installation is waited for");
     check(pictured, "the status window's picture was not written");
     check(FindWindowW(L"MultitapHostInstallerStatus", nullptr) == nullptr, "the status window stayed after the work ended");
   }

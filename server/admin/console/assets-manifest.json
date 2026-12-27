@@ -9,8 +9,8 @@
     },
     {
       "path": "console-auth.js",
-      "bytes": 9401,
-      "sha256": "d98257a33cf20b02968e8cfcd713bbfaac546d5d980307d4cd41ef5c721de661"
+      "bytes": 9465,
+      "sha256": "5e47bd3a61b96c761938e1ac48c710ae930060722f4c0c6e5008f3c38c8e253f"
     },
     {
       "path": "console.css",
@@ -19,8 +19,8 @@
     },
     {
       "path": "console.js",
-      "bytes": 46575,
-      "sha256": "41cecf710bcd4773a820aa9dc0c968f28e43d79dc68d33ba182cdf7b9a85e155"
+      "bytes": 52095,
+      "sha256": "55e374fb516e35b1280816b1be8f4f6b58be3f9f8365f5fd119a9113704f49df"
     },
     {
       "path": "fonts/LICENSE.txt",
@@ -39,18 +39,18 @@
     },
     {
       "path": "hangul-key.js",
-      "bytes": 1511,
-      "sha256": "26a0e0fc92534dfe8a1fbe32d8fefb74b3174ae9b6ceeea643b1828b645e1aa1"
+      "bytes": 2545,
+      "sha256": "0a27502ba83afa63aac668c04121b93bfa8386343c15e50088eb59f2ba92f3b8"
     },
     {
       "path": "i18n.js",
-      "bytes": 30876,
-      "sha256": "44dcd8b90a67665aeae8aadc074a9c2d106b06c86fd060a40810b56be2462d55"
+      "bytes": 34931,
+      "sha256": "aeed9c00ede59693d31b152d466bbae509ceb534528d9798e49e40524436433f"
     },
     {
       "path": "index.html",
-      "bytes": 16595,
-      "sha256": "90ed8e41da295267d610cdbe28058dfaeaf4bab231c29369a449d49d254fad25"
+      "bytes": 16694,
+      "sha256": "1b12359773355194b228158ccb3084a9190630ed8d696d5652c28093d95ebfc5"
     },
     {
       "path": "vendor/novnc/1.7.0/AUTHORS",

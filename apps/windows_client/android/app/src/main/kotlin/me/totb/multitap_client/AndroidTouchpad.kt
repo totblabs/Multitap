@@ -15,7 +15,8 @@ import android.view.ViewConfiguration
  */
 internal class AndroidTouchpad(context: Context, private val onTouchpad: (Boolean) -> Unit) {
     private val pad = Touchpad(
-        ViewConfiguration.get(context).scaledTouchSlop.toFloat(), ViewConfiguration.getLongPressTimeout().toLong())
+        ViewConfiguration.get(context).scaledTouchSlop.toFloat(), ViewConfiguration.getLongPressTimeout().toLong(),
+        marks = Build.VERSION.SDK_INT >= 31)
     private var touchpad = false
     private var down: MotionEvent? = null
 

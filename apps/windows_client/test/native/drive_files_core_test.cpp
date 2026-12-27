@@ -9,16 +9,24 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <thread>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "drive_files_core.h"
 
+using multitap::drive::Away;
+using multitap::drive::Change;
 using multitap::drive::Entry;
 using multitap::drive::Failure;
 using multitap::drive::Files;
+using multitap::drive::ShareBindings;
 
 namespace {
 int failures = 0, checks = 0;
@@ -96,6 +104,67 @@ bool ClearJunction(const std::wstring& path) {
   BYTE request[8]{}; const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT; memcpy(request, &tag, sizeof(tag)); DWORD got = 0;
   const bool ok = DeviceIoControl(file, FSCTL_DELETE_REPARSE_POINT, request, sizeof(request), nullptr, 0, &got, nullptr) != FALSE;
   CloseHandle(file); return ok;
+}
+// A folder on a device that can be pulled: the handles that were open then answer `error` for good, as Windows' do, and its path is
+// gone until the device is back. A real one is not to be had here.
+struct Stick {
+  // Shared with the threads that look for the folder, which may end later than the test of it.
+  struct State {
+    DWORD error = ERROR_DEVICE_NOT_CONNECTED;
+    bool away = false;
+    std::set<HANDLE> dead;
+    std::mutex mutex;
+    std::vector<ULONGLONG> looks;  // when something looked for it
+    std::vector<bool> asSomeone;   // and whether it did so for somebody (a thread token)
+    HANDLE gate = nullptr;         // a look waits for this
+  };
+  std::wstring path, parked = path + L"-parked";
+  std::shared_ptr<State> state = std::make_shared<State>();
+  Files::Status status;
+
+  explicit Stick(std::wstring at) : path(std::move(at)) { CreateDirectoryW(path.c_str(), nullptr); }
+  std::shared_ptr<Files> Shared(bool readOnly, std::function<bool(HANDLE, FILE_ID_INFO&)> wideIdOf = {}) const {
+    Away fixture;
+    fixture.error = [stick = state](HANDLE handle) -> DWORD {
+      if (stick->away) stick->dead.insert(handle);
+      return stick->dead.count(handle) ? stick->error : 0;
+    };
+    fixture.looking = [stick = state] {
+      HANDLE token = nullptr;
+      const bool someone = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) != FALSE;
+      if (someone) CloseHandle(token);
+      {
+        std::lock_guard lock(stick->mutex);
+        stick->looks.push_back(GetTickCount64());
+        stick->asSomeone.push_back(someone);
+      }
+      if (stick->gate) WaitForSingleObject(stick->gate, INFINITE);
+    };
+    auto opening = std::make_shared<Files>(std::function<void()>{}, std::move(wideIdOf), std::function<void()>{}, std::move(fixture));
+    opening->Open("st", path, readOnly);
+    return opening;
+  }
+  bool Pull() { state->away = true; return MoveFileW(path.c_str(), parked.c_str()) != FALSE; }
+  bool Plug() { state->away = false; return MoveFileW(parked.c_str(), path.c_str()) != FALSE; }
+  // Out and in again between two looks.
+  bool Blink(Files& opening) { return Pull() && opening.StatusOf("st").offline && Plug(); }
+  size_t Looks() { std::lock_guard lock(state->mutex); return state->looks.size(); }
+  // What the channel does with each query, until the folder is back or the time is over.
+  std::shared_ptr<Files> Asked(Files& opening, DWORD ms) {
+    for (const auto until = GetTickCount64() + ms;;) {
+      status = opening.StatusOf("st");
+      if (auto back = opening.Back("st")) return back;
+      if (GetTickCount64() >= until) return nullptr;
+      Sleep(10);
+    }
+  }
+};
+bool SetCreated(const std::wstring& path, FILETIME* now, const FILETIME* then) {
+  HANDLE folder = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (folder == INVALID_HANDLE_VALUE) return false;
+  const bool ok = (!now || GetFileTime(folder, now, nullptr, nullptr)) && (!then || SetFileTime(folder, then, nullptr, nullptr));
+  CloseHandle(folder);
+  return ok;
 }
 void RemoveTree(const std::wstring& path) {
   const DWORD attributes = GetFileAttributesW(path.c_str());
@@ -189,7 +258,7 @@ int main() {
     Expect("create through junction", [&] { files.Create("s1", L"link/d", true, false); }, "drive_link_refused");
     Expect("rename into junction", [&] { files.Rename("s1", L"a.txt", L"link/a.txt", false); }, "drive_link_refused");
     Expect("delete junction", [&] { files.Delete("s1", L"link"); }, "drive_link_refused");
-    Expect("touch through junction", [&] { files.Touch("s1", L"link/secret.txt", 0); }, "drive_link_refused");
+    Expect("touch through junction", [&] { files.Touch("s1", L"link/secret.txt", Change{0}); }, "drive_link_refused");
     Check(GetFileAttributesW((outside + L"\\new.txt").c_str()) == INVALID_FILE_ATTRIBUTES, "nothing was written outside");
     Check(GetFileAttributesW((outside + L"\\d").c_str()) == INVALID_FILE_ATTRIBUTES, "nothing was created outside");
     Check(ReadFileText(outside + L"\\secret.txt") == "secret", "outside file untouched");
@@ -337,6 +406,7 @@ int main() {
     void* view = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : nullptr; Check(view != nullptr, "fixture: run.exe is mapped as a running program is");
     Expect("deletable: a program that runs", [&] { files.Deletable("s1", L"run.exe"); }, "drive_denied");
     Expect("delete: a program that runs", [&] { files.Delete("s1", L"run.exe"); }, "drive_denied");
+    Expect("stat to write: a program that runs", [&] { files.Stat("s1", L"run.exe", true); }, "drive_busy");
     if (view) UnmapViewOfFile(view);
     if (section) CloseHandle(section);
     Expect("deletable: the program ended", [&] { files.Deletable("s1", L"run.exe"); }, "ok");
@@ -350,6 +420,57 @@ int main() {
     Expect("delete the empty folder", [&] { files.Delete("s1", L"empty"); }, "ok");
   }
 
+  // stat that asks to write: what a write would answer now, and nothing of the file changes. A program here that has the file open
+  // and lets others only read it (as Office does) or not even that, one that shares everything, and this app's own reads and writes.
+  {
+    const std::wstring plan = share + L"\\plan.xlsx"; constexpr DWORD all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const auto open = [&](DWORD access, DWORD shared) { return CreateFileW(plan.c_str(), access, shared, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); };
+    const auto state = [&] { WIN32_FILE_ATTRIBUTE_DATA data{}; GetFileAttributesExW(plan.c_str(), GetFileExInfoStandard, &data); return data; };
+    Check(WriteFileText(plan, "plan"), "fixture plan.xlsx");
+    const auto before = state(); const Entry plain = files.Stat("s1", L"plan.xlsx"); Entry told;
+    Expect("stat to write: a free file", [&] { told = files.Stat("s1", L"plan.xlsx", true); }, "ok");
+    Check(told.name == L"plan.xlsx" && !told.dir && !told.readOnly && told.size == 4 && told.modified == plain.modified && told.modifiedTicks == plain.modifiedTicks && told.created == plain.created &&
+          told.createdTicks == plain.createdTicks && told.attributes == plain.attributes, "it is answered as without write");
+    struct { const char* what; DWORD access, shared; const char* code; } const cases[]{
+        {"stat to write: open here to write, others may read", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, "drive_busy"},
+        {"stat to write: open here to read, others may read", GENERIC_READ, FILE_SHARE_READ, "drive_busy"},
+        {"stat to write: open here for one program alone", GENERIC_READ, 0, "drive_busy"},
+        {"stat to write: open here with everything shared", GENERIC_READ | GENERIC_WRITE, all, "ok"},
+        {"stat to write: while this app writes it", GENERIC_WRITE | FILE_READ_ATTRIBUTES, all, "ok"},
+        {"stat to write: while this app reads it", GENERIC_READ, all, "ok"}};
+    for (const auto& one : cases) {
+      HANDLE held = open(one.access, one.shared);
+      Check(held != INVALID_HANDLE_VALUE, "fixture: a program has plan.xlsx open");
+      Expect(one.what, [&] { (void)files.Stat("s1", L"plan.xlsx", true); }, one.code);
+      if (std::string(one.code) != "ok") Expect("a write says the same", [&] { write(L"plan.xlsx", 0, "x", false); }, one.code);
+      Expect("a plain stat never asks that", [&] { (void)files.Stat("s1", L"plan.xlsx"); }, "ok");
+      CloseHandle(held);
+    }
+    const auto after = state();
+    Check(ReadFileText(plan) == "plan" && ReadFileText(plan + L":Zone.Identifier") == "<missing>" && before.dwFileAttributes == after.dwFileAttributes && CompareFileTime(&before.ftLastWriteTime, &after.ftLastWriteTime) == 0 &&
+          CompareFileTime(&before.ftCreationTime, &after.ftCreationTime) == 0, "asking changed nothing of the file and marked nothing");
+    HANDLE alone = open(GENERIC_READ | GENERIC_WRITE | DELETE, 0);
+    Check(alone != INVALID_HANDLE_VALUE, "no handle is kept for it");
+    // An online-only file is not opened for the question (Windows could fetch it), so nobody is told here who has it open.
+    CloseHandle(alone); SetFileAttributesW(plan.c_str(), FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_OFFLINE); alone = open(GENERIC_READ, 0);
+    Expect("stat to write: an online-only file is not asked", [&] { told = files.Stat("s1", L"plan.xlsx", true); }, "ok");
+    Check(told.attributes == (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS), "it says that it is online-only");
+    CloseHandle(alone); SetFileAttributesW(plan.c_str(), FILE_ATTRIBUTE_READONLY);
+    Expect("stat to write: a read-only file", [&] { (void)files.Stat("s1", L"plan.xlsx", true); }, "drive_denied");
+    SetFileAttributesW(plan.c_str(), FILE_ATTRIBUTE_NORMAL);
+    Expect("stat to write: a folder is answered as ever", [&] { told = files.Stat("s1", L"dir2", true); }, "ok");
+    Check(told.dir && told.name == L"dir2", "the folder's entry");
+    Expect("stat to write: missing", [&] { (void)files.Stat("s1", L"gone.xlsx", true); }, "drive_not_found");
+    for (const auto* name : {L"desktop.ini", L"x.lnk"}) {
+      Check(WriteFileText(share + L"\\" + name, "x"), "fixture: a name the desktop never writes");
+      Expect("stat to write: a name the desktop never writes", [&] { (void)files.Stat("s1", name, true); }, "drive_denied");
+      Expect("and it may be looked at", [&] { (void)files.Stat("s1", name); }, "ok");
+      DeleteFileW((share + L"\\" + name).c_str());
+    }
+    if (junction) Expect("stat to write: through a link", [&] { (void)files.Stat("s1", L"link/secret.txt", true); }, "drive_link_refused");
+    Expect("remove plan.xlsx", [&] { files.Delete("s1", L"plan.xlsx"); }, "ok");
+  }
+
   // delete
   Expect("delete non-empty folder", [&] { files.Delete("s1", L"dir2"); }, "drive_not_empty");
   Expect("delete file", [&] { files.Delete("s1", L"dir2/g.txt"); }, "ok");
@@ -358,11 +479,103 @@ int main() {
   Expect("delete missing", [&] { files.Delete("s1", L"dir2"); }, "drive_not_found");
   Expect("delete the root", [&] { files.Delete("s1", L""); }, "drive_denied");
 
-  // touch
-  Expect("touch", [&] { files.Touch("s1", L"a.txt", 1700000000000LL); }, "ok");
-  Expect("stat after touch", [&] { a = files.Stat("s1", L"a.txt"); }, "ok");
-  Check(a.modified == 1700000000000LL, "touch sets the modification time");
-  Expect("touch a folder", [&] { files.Touch("s1", L"sub", 0); }, "drive_is_directory");
+  // touch: times to 100 ns and marks, any of them alone, and the answer is what the file has then
+  {
+    constexpr uint64_t epoch = 116444736000000000ULL;
+    const auto on = [&](const wchar_t* name) { return share + L"\\" + name; };
+    const auto marks = [&](const wchar_t* name) { return GetFileAttributesW(on(name).c_str()); };
+    const auto time = [&](const wchar_t* name, bool created) {
+      WIN32_FILE_ATTRIBUTE_DATA data{};
+      GetFileAttributesExW(on(name).c_str(), GetFileExInfoStandard, &data);
+      const FILETIME& at = created ? data.ftCreationTime : data.ftLastWriteTime;
+      return ((uint64_t(at.dwHighDateTime) << 32) | at.dwLowDateTime) - epoch;
+    };
+    const auto entryOf = [&](const wchar_t* name) {
+      for (const auto& entry : files.List("s1", L"")) if (entry.name == name) return entry;
+      return Entry{};
+    };
+    Expect("touch", [&] { a = files.Touch("s1", L"a.txt", Change{1700000000123LL, 1690000000001LL, 4567, 9999, {}}); }, "ok");
+    Check(time(L"a.txt", false) == 17000000001234567ULL && time(L"a.txt", true) == 16900000000019999ULL, "touch sets both times to 100 ns");
+    for (const Entry& seen : {a, files.Stat("s1", L"a.txt"), entryOf(L"a.txt")}) {
+      Check(seen.name == L"a.txt" && seen.size == 5 && seen.modified == 1700000000123LL && seen.modifiedTicks == 4567 && seen.created == 1690000000001LL && seen.createdTicks == 9999,
+            "the answer, stat and list tell the times to 100 ns");
+    }
+    Expect("touch the modified time alone", [&] { files.Touch("s1", L"a.txt", Change{1700000000000LL}); }, "ok");
+    Check(time(L"a.txt", false) == 17000000000000000ULL && time(L"a.txt", true) == 16900000000019999ULL, "the creation time stays");
+    Expect("touch the creation time alone", [&] { files.Touch("s1", L"a.txt", Change{{}, 1600000000000LL, 0, 1, {}}); }, "ok");
+    Check(time(L"a.txt", false) == 17000000000000000ULL && time(L"a.txt", true) == 16000000000000001ULL, "the modified time stays");
+
+    // Marks: the four that cross, and no other is lost.
+    Check(SetFileAttributesW(on(L"a.txt").c_str(), FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED) != FALSE, "fixture not indexed");
+    for (const uint32_t wanted : {0x21u, 0x22u, 0x24u, 0x27u, 0x02u, 0x00u, 0x20u}) {
+      Expect("touch marks", [&] { a = files.Touch("s1", L"a.txt", Change{{}, {}, 0, 0, wanted}); }, "ok");
+      Check((marks(L"a.txt") & 0x27) == wanted && (marks(L"a.txt") & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED), "the file has the marks it was given, and those that do not cross");
+      Check(a.attributes == wanted && a.readOnly == ((wanted & 1) != 0) && entryOf(L"a.txt").attributes == wanted && files.Stat("s1", L"a.txt").attributes == wanted, "the answer, list and stat tell the marks");
+    }
+    Check(time(L"a.txt", false) == 17000000000000000ULL && time(L"a.txt", true) == 16000000000000001ULL, "marks leave the times alone");
+    // A read-only file takes no writes and is not deleted until its mark is cleared.
+    Check(WriteFileText(on(L"locked.txt"), "l"), "fixture locked.txt");
+    Expect("make a file read-only", [&] { files.Touch("s1", L"locked.txt", Change{{}, {}, 0, 0, 0x21u}); }, "ok");
+    Expect("write to a read-only file", [&] { write(L"locked.txt", 0, "x", false); }, "drive_denied");
+    Expect("delete a read-only file", [&] { files.Delete("s1", L"locked.txt"); }, "drive_denied");
+    Expect("clear the read-only mark", [&] { files.Touch("s1", L"locked.txt", Change{{}, {}, 0, 0, 0u}); }, "ok");
+    Check(marks(L"locked.txt") == FILE_ATTRIBUTE_NORMAL, "no mark is left");
+    Expect("write again", [&] { write(L"locked.txt", 0, "x", false); }, "ok");
+    Expect("delete it", [&] { files.Delete("s1", L"locked.txt"); }, "ok");
+
+    // Made with marks: the zone mark is there all the same, and what is written later finds the file open to it.
+    DWORD streams = 0;
+    GetVolumeInformationW(share.substr(0, 3).c_str(), nullptr, 0, nullptr, nullptr, &streams, nullptr, 0);
+    const auto zoned = [&](const wchar_t* name) { return !(streams & FILE_NAMED_STREAMS) || ReadFileText(L"\\\\?\\" + on(name) + L":Zone.Identifier").find("ZoneId=3") != std::string::npos; };
+    Expect("create a hidden file", [&] { files.Create("s1", L"~$a.docx", false, false, 0x22u); }, "ok");
+    Expect("write into the hidden file", [&] { write(L"~$a.docx", 0, "me", false); }, "ok");
+    Check((marks(L"~$a.docx") & 0x27) == 0x22 && zoned(L"~$a.docx") && ReadFileText(on(L"~$a.docx")) == "me", "a hidden file is hidden, marked and written");
+    Expect("create a hidden system file", [&] { files.Create("s1", L"hs.dat", false, false, 0x26u); }, "ok");
+    Expect("write into the hidden system file", [&] { write(L"hs.dat", 0, "hs", true); }, "ok");
+    Check((marks(L"hs.dat") & 0x27) == 0x26 && zoned(L"hs.dat"), "a hidden system file keeps its marks when it is written");
+    Expect("create a read-only file", [&] { files.Create("s1", L"ro.dat", false, false, 0x21u); }, "ok");
+    Check((marks(L"ro.dat") & 0x27) == 0x21 && zoned(L"ro.dat"), "a read-only file is made with its zone mark");
+    Expect("create an ordinary file", [&] { files.Create("s1", L"plain.dat", false, false); }, "ok");
+    Check((marks(L"plain.dat") & 0x27) == 0x20, "an ordinary file has ARCHIVE");
+    for (const auto* name : {L"~$a.docx", L"hs.dat", L"ro.dat", L"plain.dat"}) Check(SetFileAttributesW(on(name).c_str(), FILE_ATTRIBUTE_NORMAL) && DeleteFileW(on(name).c_str()), "remove a fixture");
+
+    // A file whose contents are only online shows both marks of that, whichever Windows says it with, and keeps them. Only a sync
+    // program makes one; OFFLINE any program may set, and nothing here is read for it.
+    constexpr uint32_t online = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, archive = FILE_ATTRIBUTE_ARCHIVE;
+    for (const DWORD said : {FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, 0x501600}) {
+      Check(multitap::drive::MarksOf(said | archive) == (online | archive) && multitap::drive::MarksOf(said | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN) == FILE_ATTRIBUTE_HIDDEN, "an online-only file shows both marks, a folder none");
+    }
+    Check(multitap::drive::MarksOf(archive | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_COMPRESSED) == archive, "a file that is here shows neither");
+    Check(WriteFileText(on(L"online.jpg"), "jpeg") && SetFileAttributesW(on(L"online.jpg").c_str(), archive | FILE_ATTRIBUTE_OFFLINE), "fixture online.jpg");
+    Check(entryOf(L"online.jpg").attributes == (online | archive) && files.Stat("s1", L"online.jpg").attributes == (online | archive), "list and stat tell that a file is online-only");
+    Expect("hide an online-only file", [&] { a = files.Touch("s1", L"online.jpg", Change{{}, {}, 0, 0, 0x22u}); }, "ok");
+    Check(a.attributes == (online | 0x22u) && marks(L"online.jpg") == (0x22u | FILE_ATTRIBUTE_OFFLINE), "it stays online-only");
+    Check(DeleteFileW(on(L"online.jpg").c_str()) != FALSE, "remove online.jpg");
+
+    // A folder is hidden or not; SYSTEM and READONLY, which make Explorer follow its desktop.ini, are never given. Its times are its own.
+    Expect("create a hidden folder", [&] { files.Create("s1", L"hidden", true, false, 0x02u); }, "ok");
+    Check(marks(L"hidden") == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN), "the folder is hidden");
+    Expect("show the folder", [&] { a = files.Touch("s1", L"hidden", Change{{}, {}, 0, 0, 0u}); }, "ok");
+    Check(marks(L"hidden") == FILE_ATTRIBUTE_DIRECTORY && a.dir && a.name == L"hidden" && a.attributes == 0, "the folder shows again");
+    Expect("give a folder every mark", [&] { files.Touch("s1", L"hidden", Change{{}, {}, 0, 0, 0x27u}); }, "ok");
+    Check(marks(L"hidden") == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN), "a folder takes HIDDEN only");
+    Check(SetFileAttributesW(on(L"hidden").c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != FALSE, "fixture system folder");
+    Check(entryOf(L"hidden").attributes == 0x06 && files.Stat("s1", L"hidden").attributes == 0x06, "a folder shows HIDDEN and SYSTEM");
+    Expect("show the system folder", [&] { a = files.Touch("s1", L"hidden", Change{{}, {}, 0, 0, 0u}); }, "ok");
+    Check(marks(L"hidden") == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_SYSTEM) && a.attributes == 0x04, "its SYSTEM mark is not the desktop's to clear");
+    Check(RemoveDirectoryW(on(L"hidden").c_str()) != FALSE, "remove the folder");
+    Expect("touch a folder's time", [&] { files.Touch("s1", L"sub", Change{0}); }, "drive_is_directory");
+    Expect("touch the root", [&] { files.Touch("s1", L"", Change{{}, {}, 0, 0, 0x02u}); }, "drive_is_directory");
+    Expect("touch missing", [&] { files.Touch("s1", L"gone.txt", Change{0}); }, "drive_not_found");
+
+    // Marks open no way to the names Explorer reads as instructions.
+    Expect("a desktop.ini with its usual marks", [&] { files.Create("s1", L"desktop.ini", false, false, 0x26u); }, "drive_denied");
+    Check(marks(L"desktop.ini") == INVALID_FILE_ATTRIBUTES && WriteFileText(on(L"desktop.ini"), "x") && SetFileAttributesW(on(L"desktop.ini").c_str(), FILE_ATTRIBUTE_HIDDEN), "fixture PC desktop.ini");
+    Expect("marks of a PC desktop.ini", [&] { files.Touch("s1", L"desktop.ini", Change{{}, {}, 0, 0, 0x26u}); }, "drive_denied");
+    Check(marks(L"desktop.ini") == FILE_ATTRIBUTE_HIDDEN, "its marks are as they were");
+    Expect("the time of a PC desktop.ini", [&] { files.Touch("s1", L"desktop.ini", Change{0}); }, "ok");
+    Check(SetFileAttributesW(on(L"desktop.ini").c_str(), FILE_ATTRIBUTE_NORMAL) && DeleteFileW(on(L"desktop.ini").c_str()), "remove the PC desktop.ini");
+  }
 
   // setsize / flush (the "fs" revision) and write beyond the end
   {
@@ -581,7 +794,10 @@ int main() {
   Expect("read-only rename", [&] { files.Rename("ro", L"a.txt", L"b.txt", false); }, "drive_read_only");
   Expect("read-only delete", [&] { files.Delete("ro", L"a.txt"); }, "drive_read_only");
   Expect("read-only deletable", [&] { files.Deletable("ro", L"a.txt"); }, "drive_read_only");
-  Expect("read-only touch", [&] { files.Touch("ro", L"a.txt", 0); }, "drive_read_only");
+  Expect("read-only stat to write", [&] { (void)files.Stat("ro", L"a.txt", true); }, "drive_read_only");
+  Expect("read-only stat", [&] { (void)files.Stat("ro", L"a.txt"); }, "ok");
+  Expect("read-only touch", [&] { files.Touch("ro", L"a.txt", Change{0}); }, "drive_read_only");
+  Expect("read-only marks", [&] { files.Touch("ro", L"a.txt", Change{{}, {}, 0, 0, 0x22u}); }, "drive_read_only");
   Expect("read-only setsize", [&] { files.SetSize("ro", L"a.txt", 1); }, "drive_read_only");
   Expect("read-only flush is a no-op", [&] { files.Flush("ro", L"a.txt"); }, "ok");
   Check(ReadFileText(share + L"\\a.txt") == "hello", "read-only share left the file unchanged");
@@ -763,6 +979,200 @@ int main() {
     Expect("status after the FAT folder was deleted", [&] { status = narrow.StatusOf("fat"); }, "ok");
     Check(status.deleted, "a deleted FAT folder is reported");
     narrow.Close("fat");
+  }
+
+  // A folder whose device goes away and comes back: it is looked for by itself, and only the very same folder is taken. What was
+  // asked before the loss ends with the opening it was asked of.
+  {
+    const auto save = [](Files& to, const char* text) {
+      to.Write("st", L"note.txt", 0, reinterpret_cast<const uint8_t*>(text), std::strlen(text), true);
+    };
+    {
+      Stick stick(base + L"\\away");
+      Check(WriteFileText(stick.path + L"\\note.txt", "before"), "fixture away note.txt");
+      ShareBindings shares;
+      const auto plain = shares.BeginOpen("st", true);
+      const auto first = stick.Shared(false);
+      Check(shares.Replace("st", plain, first), "a shared folder on a stick");
+      Check(!stick.Asked(*first, 50) && !stick.status.offline && stick.Looks() == 0, "a folder that is there is not looked for");
+      const auto queued = shares.Bind("st");
+      Check(stick.Pull(), "fixture pull");
+      Expect("read while the stick is out", [&] { (void)first->Read("st", L"note.txt", 0, 10); }, "drive_not_found");
+      const auto asked = GetTickCount64();
+      Check(!stick.Asked(*first, 4000) && stick.status.offline && !stick.status.deleted, "a pulled stick is offline, not deleted");
+      const auto looks = stick.state->looks;
+      Check(looks.size() == 2 && looks[0] - asked < 1000 && looks[1] - looks[0] > 2700, "it is looked for at once, and then every 3 s");
+      Check(stick.state->asSomeone == std::vector<bool>(2), "with this program's own rights");
+      Check(stick.Plug(), "fixture plug in");
+      const auto back = stick.Asked(*first, 10000);
+      Check(back && back != first, "a stick that is plugged in again comes back by itself");
+      if (back) {
+        Files::Status status;
+        Expect("status of the returned folder", [&] { status = back->StatusOf("st"); }, "ok");
+        Check(!status.offline && !status.deleted && status.label == L"away", "the returned folder is there");
+        Check(shares.Replace("st", queued, back), "the returned folder takes the place of the lost one");
+        Check(!shares.Current("st", queued) && shares.Bind("st").lock() == back, "answers on their way belong to the lost opening");
+        Expect("a write sent before the loss", [&] { save(*queued.lock(), "late"); }, "drive_share_unknown");
+        Check(ReadFileText(stick.path + L"\\note.txt") == "before", "it does not land in the returned folder");
+        Expect("a new write", [&] { save(*shares.Bind("st").lock(), "after"); }, "ok");
+        Check(ReadFileText(stick.path + L"\\note.txt") == "after", "a new write lands");
+        Check(!first->Back("st"), "an opening that was replaced looks for nothing");
+        // The returned folder is watched like the first. Closed, or opened anew by 다시 시도, before the found one is put in place:
+        // it is not.
+        Check(stick.Blink(*back), "fixture out and in again");
+        const auto again = stick.Asked(*back, 10000);
+        Check(again && again != back, "it comes back a second time");
+        const auto lost = shares.Bind("st");
+        shares.Revoke("st");
+        Check(!shares.Replace("st", lost, again) && shares.Bind("st").expired(), "a share that was closed does not come back");
+        const auto anew = shares.BeginOpen("st", true);
+        Check(!shares.Replace("st", lost, again) && shares.Bind("st").lock() == anew.lock(), "nor over a new opening");
+      }
+      shares.RevokeAll();
+      while (shares.PendingRelease()) shares.TakeRelease().reset();
+    }
+    // Another folder in its place is never taken, and the right one still is once it is there.
+    {
+      Stick stick(base + L"\\again");
+      const auto lost = stick.Shared(false);
+      Check(stick.Pull() && CreateDirectoryW(stick.path.c_str(), nullptr) && WriteFileText(stick.path + L"\\note.txt", "new"), "fixture recreated folder");
+      Check(!stick.Asked(*lost, 500) && stick.Looks() == 1 && stick.status.offline, "a folder made again under the same name is not shared by itself");
+      Expect("read while another folder is there", [&] { (void)lost->Read("st", L"note.txt", 0, 10); }, "drive_not_found");
+      Expect("write while another folder is there", [&] { save(*lost, "x"); }, "drive_not_found");
+      Check(ReadFileText(stick.path + L"\\note.txt") == "new", "the other folder is not touched");
+      Check(DeleteFileW((stick.path + L"\\note.txt").c_str()) && RemoveDirectoryW(stick.path.c_str()) && stick.Plug(), "fixture the right folder");
+      Check(stick.Asked(*lost, 10000) != nullptr, "the right folder is taken once it is there");
+    }
+    // The same ID with another time of its making: on FAT a folder that was deleted and made again.
+    const auto narrowId = [](HANDLE, FILE_ID_INFO&) {
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return false;
+    };
+    for (const bool fat : {false, true}) {
+      Stick stick(base + (fat ? L"\\made-fat" : L"\\made"));
+      const auto lost = fat ? stick.Shared(true, narrowId) : stick.Shared(true);
+      FILETIME made{};
+      Check(SetCreated(stick.path, &made, nullptr) && stick.Blink(*lost), "fixture when the folder was made");
+      FILETIME other = made;
+      other.dwLowDateTime ^= 0x10000000;
+      Check(SetCreated(stick.path, nullptr, &other), "fixture another time");
+      Check(!stick.Asked(*lost, 500) && stick.Looks() == 1 && stick.status.offline, "a folder that was made at another time is another one");
+      Check(SetCreated(stick.path, nullptr, &made), "fixture its own time");
+      const auto back = stick.Asked(*lost, 10000);
+      Check(back != nullptr, "with its own time it is the shared one");
+      if (back) Expect("a folder shared read-only comes back read-only", [&] { save(*back, "x"); }, "drive_read_only");
+    }
+    {
+      // Another kind of ID says nothing, and where none is kept every folder has the same. A whole volume has its serial number.
+      const auto wide = std::make_shared<std::atomic<bool>>(true);
+      Stick stick(base + L"\\kinds");
+      const auto lost = stick.Shared(false, [wide](HANDLE handle, FILE_ID_INFO& id) {
+        return *wide && GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id));
+      });
+      *wide = false;
+      Check(stick.Blink(*lost) && !stick.Asked(*lost, 500) && stick.Looks() == 1, "another kind of ID is not compared");
+      const auto noId = [](HANDLE, FILE_ID_INFO& id) {
+        id = {};
+        id.VolumeSerialNumber = 7;
+        return true;
+      };
+      Stick none(base + L"\\none");
+      const auto without = none.Shared(false, noId);
+      Check(none.Blink(*without) && !none.Asked(*without, 500) && none.Looks() == 1, "a folder without an ID is not known again");
+      if (base.size() > 3 && base[1] == L':') {
+        Stick whole(base.substr(0, 3));
+        const auto volume = whole.Shared(true, noId);
+        whole.state->away = true;
+        Check(volume->StatusOf("st").offline, "fixture a whole volume is away");
+        whole.state->away = false;
+        Check(whole.Asked(*volume, 10000) != nullptr, "a whole volume is known by its serial number");
+      }
+    }
+    // A folder on a server is known by the ID the server gives it; the time it was made may be another one by then.
+    const std::wstring served = L"\\\\localhost\\" + base.substr(0, 1) + L"$" + base.substr(2);
+    const bool server = base[1] == L':' && GetFileAttributesW(served.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (!server) std::printf("NOT RUN: folders on a server (no administrative share for this account: %lu)\n", GetLastError());
+    if (server) {
+      Stick stick(served + L"\\nas");
+      const auto lost = stick.Shared(false);
+      FILETIME made{};
+      Check(SetCreated(stick.path, &made, nullptr) && stick.Blink(*lost), "fixture a folder on a server");
+      made.dwLowDateTime ^= 0x10000000;
+      Check(SetCreated(stick.path, nullptr, &made) && stick.Asked(*lost, 10000), "a folder on a server comes back with another time");
+      Check(lost->MarkOf("st").empty(), "its path says which one it is");
+    }
+    // Opened anew after its opening ended, as when the window connects again: the folder that was shared and no other.
+    for (const bool fat : {false, true}) {
+      Stick stick(base + (fat ? L"\\known-fat" : L"\\known"));
+      const std::function<bool(HANDLE, FILE_ID_INFO&)> ids = fat ? std::function<bool(HANDLE, FILE_ID_INFO&)>(narrowId) : nullptr;
+      const auto mark = stick.Shared(false, ids)->MarkOf("st");
+      const auto opened = [&](const std::string& only) {
+        Files anew({}, ids);
+        return Code([&] { anew.Open("st", stick.path, false, only); });
+      };
+      auto elsewhere = mark;
+      elsewhere[0] = elsewhere[0] == '0' ? '1' : '0';
+      Check(opened(mark) == "ok", "the folder that was shared is opened again");
+      Check(opened(elsewhere) == "drive_not_found", "one of another volume at that path is not");
+      Check(stick.Pull() && CreateDirectoryW(stick.path.c_str(), nullptr), "fixture another folder at that path");
+      Check(opened(mark) == (fat ? "ok" : "drive_not_found"), "nor one of the same volume, where its IDs tell");
+      Check(opened({}) == "ok", "without a mark whatever is there");
+      Check(RemoveDirectoryW(stick.path.c_str()) && stick.Plug() && opened(mark) == "ok", "the right one is opened once it is there");
+    }
+    // A share that does not answer holds up only the thread that looks for it, which may outlive the opening.
+    {
+      Stick hung(base + L"\\hung");
+      const auto gate = hung.state->gate = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      auto lost = hung.Shared(false);
+      Check(hung.Blink(*lost) && !hung.Asked(*lost, 200) && hung.Looks() == 1, "fixture a look that hangs");
+      const auto before = GetTickCount64();
+      for (int i = 0; i < 50; ++i) (void)lost->Back("st");
+      Check(GetTickCount64() - before < 500 && hung.Looks() == 1, "nothing waits for it, and there is only one at a time");
+      lost->Retire();
+      lost.reset();
+      Check(hung.state.use_count() == 2, "it is under way when the opening is gone");
+      SetEvent(gate);
+      for (int i = 0; i < 500 && hung.state.use_count() > 1; ++i) Sleep(10);
+      Check(hung.state.use_count() == 1, "it ends by itself");
+      HANDLE alone = INVALID_HANDLE_VALUE;
+      for (int i = 0; i < 100 && alone == INVALID_HANDLE_VALUE; ++i) {
+        if (i) Sleep(10);
+        alone = CreateFileW(hung.path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+      }
+      Check(alone != INVALID_HANDLE_VALUE, "and holds nothing of the folder it found");
+      if (alone != INVALID_HANDLE_VALUE) CloseHandle(alone);
+      CloseHandle(gate);
+    }
+    // The folder is opened with the rights of whoever asks (the desktop's user when the program runs with more).
+    {
+      Stick stick(base + L"\\rights");
+      const auto lost = stick.Shared(false);
+      Check(ImpersonateSelf(SecurityImpersonation) != FALSE, "fixture a thread that acts for somebody");
+      const bool found = stick.Blink(*lost) && stick.Asked(*lost, 10000);
+      Check(RevertToSelf() && found && stick.state->asSomeone == std::vector<bool>{true}, "the look acts for the same one");
+    }
+    // The old handle works again (a network share that only stuttered): nothing takes its place.
+    {
+      Stick stutter(base + L"\\stutter");
+      const auto opening = stutter.Shared(false);
+      stutter.state->away = true;
+      Check(!stutter.Asked(*opening, 0) && stutter.status.offline, "a share that stutters is offline");
+      stutter.state->away = false;
+      stutter.state->dead.clear();
+      Check(!stutter.Asked(*opening, 300) && !stutter.status.offline, "its own handle goes on");
+    }
+    // Which errors of the handle mean that the device is gone.
+    for (const auto& [error, offline] : std::vector<std::pair<DWORD, bool>>{
+             {ERROR_DEVICE_NOT_CONNECTED, true}, {ERROR_NOT_READY, true}, {ERROR_NETNAME_DELETED, true}, {ERROR_UNEXP_NET_ERR, true},
+             {ERROR_FILE_INVALID, true}, {ERROR_WRONG_DISK, true}, {ERROR_DEVICE_REMOVED, true}, {ERROR_ACCESS_DENIED, false}, {ERROR_SEM_TIMEOUT, false}}) {
+      Stick stick(base + L"\\errors");
+      stick.state->error = error;
+      const auto opening = stick.Shared(false);
+      stick.state->away = true;
+      const bool told = opening->StatusOf("st").offline;
+      if (told != offline) std::printf("  error %lu: offline %d\n", error, told);
+      Check(told == offline, "an error of the folder's handle");
+    }
   }
 
   RemoveTree(L"\\\\?\\" + base + L"\\wide");  // deeper than MAX_PATH: long form

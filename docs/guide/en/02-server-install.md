@@ -36,6 +36,7 @@ When the server runs, go on to **Basic server setup** below.
 3. If you changed the features, restart the CT.
 4. Sign in to Linux as root, or with an account that can use `sudo`.
 5. Check that the server can reach the internet. It downloads Docker and the server image.
+6. Give the server a fixed IP address: a DHCP reservation in the router, or a static IP in Linux. If the address changes, apps and Hosts cannot find the server.
 
 You do not need to install Docker first. The install command installs it if it is missing and uses it if it is there.
 
@@ -190,7 +191,7 @@ Hosts and clients can connect only after this setup.
 3. Enter `admin` as the **password**.
 4. Click **Sign in**.
 5. Enter the code from ③ on the install screen as the **setup code**.
-6. Enter a **new admin username**.
+6. Enter a **new administrator username**.
 7. Enter a **new password** of 10 characters or more.
 8. Enter the same password in **Confirm password**.
 9. Click **Change account and sign in again**.
@@ -286,7 +287,8 @@ A reverse proxy is a program that accepts HTTPS connections and passes them on t
 1. Point the domain's DNS at a server address reachable from outside.
 2. Set up the proxy's HTTPS certificate.
 3. Set the proxy's upstream address to `http://127.0.0.1:18480`.
-4. Pass on `Host`, `X-Forwarded-Proto: https` and the WebSocket `Upgrade` and `Connection` headers.
+4. Pass on `Host`, `X-Forwarded-Proto: https`, `X-Forwarded-For` and the WebSocket `Upgrade` and `Connection` headers.
+   Without `X-Forwarded-For` the connection history and the sign-in limits see everybody at the proxy's one address.
 5. Set the proxy's WebSocket read timeout long enough.
 6. Allow TCP 443 to the proxy in the server firewall and, if you use a router, forward outside TCP 443 to the proxy.
 
@@ -300,8 +302,9 @@ Continue in the **admin console on your PC**.
 4. Sign in from the browser on your PC at the real HTTPS address.
 
 Replace the domain in `https://vdi.example.com` with your real domain.
-Hosts and apps you already use must also test the connection at the new address and save it.
-If you use HTTPS only, delete the HTTP addresses and turn off public IP following.
+In apps you already use, press the server address at the top of the sign-in screen and change it to the new one.
+For a Host that is already registered, request a connection at the new address under **Server connection → Change server or re-register** in Host settings, and approve it in the admin console.
+If you use HTTPS only, delete the HTTP addresses and turn off public IP following after every Host has moved. A Host that has not moved cannot connect once its address is deleted. If a connected Host still uses an address you are deleting, the question before saving names its desktop.
 
 If the proxy is on another machine, do not use the `127.0.0.1` upstream address.
 Forward to the broker's real address, and enter the proxy's real address, as the broker sees it, under **Trusted proxy IPs**.
@@ -313,15 +316,17 @@ To use TLS directly without a proxy, see the [Docker deployment guide](../../doc
 
 ### Step 3. Screen streaming over UDP — forward one port on the router
 
-UDP is a faster path for screen and sound.
-Apps and Hosts send to UDP port 18481 of the server address they connected on. Nothing has to be set on the server.
+UDP is a path on which the screen stalls less when a few packets are lost.
+Apps and Hosts send to UDP port 18481 of the server address they connected on.
 
 1. Allow UDP 18481 in the server firewall.
 2. For access from outside, forward UDP 18481 on your router to the Linux server.
+3. Under **Screen streaming over UDP** in **Server access**, check that **Send picture and sound over UDP** is on. On a new install it is.
 
-Where UDP does not arrive, the screen uses the WebSocket path. It is a little slower, but it connects.
+Each session checks by itself whether it reaches the port. Where it does not, the screen goes over TCP (WebSocket), and connecting works all the same.
 UDP is not used in these cases.
 
+- **Send picture and sound over UDP** is off
 - Docker's UDP port is open only inside the server
 - the address is an IPv6 literal
 - the HTTPS address points at a proxy or tunnel on another machine that does not forward UDP
@@ -344,7 +349,7 @@ The install command raises Linux's UDP buffer limit (`net.core.rmem_max`, `net.c
 Under a small limit the server drops part of a fast-changing screen, and the picture freezes for a moment at a time.
 `multitap update`, `multitap start` and `multitap restart` make the same check. A larger value that is already set stays.
 
-Inside a CT this limit cannot be changed. When the command says so, run this in the **Proxmox node shell**, then `sudo multitap restart`.
+Inside a CT this limit cannot be changed. When the command says so, or the admin console says "The UDP buffer is small", run this in the **Proxmox node shell**, then `sudo multitap restart`.
 
 ```sh
 sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
@@ -352,6 +357,7 @@ printf 'net.core.rmem_max = 8388608\nnet.core.wmem_max = 8388608\n' > /etc/sysct
 ```
 
 If **Screen streaming over UDP** in **Server access** says "The UDP buffer is small", the server still runs under the small limit.
+A server on which nobody has saved whether to use UDP also says so under **To do now** on **Home**.
 
 ### What the server contacts on its own
 
@@ -376,9 +382,9 @@ If many people connect at once and it is not enough, put `MULTITAP_MEMORY_LIMIT=
 In the admin console, **Settings → Backup and restore** downloads the server data as one file.
 If you lose the server or move to a new one, this file brings back accounts, assignments, Host registrations and the Proxmox connection.
 
-**Make a backup file**
+**Create a backup file**
 
-1. Click **Make backup file** and enter a backup password twice. It is 12 characters or more.
+1. Click **Create backup file** and enter a backup password twice. It is 12 characters or more.
 2. Enter your account password. With two-step sign-in, also enter the code from your authenticator app.
 3. Keep the downloaded `.mtbk` file and the backup password in different places.
 

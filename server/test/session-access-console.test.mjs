@@ -54,6 +54,17 @@ test('scoped derived console key and pointer input forward and update only the r
   assert.equal(f.store.db.prepare('SELECT 1 FROM session_activity WHERE token_hash=?').get(f.child.hash), undefined);
 });
 
+test('a server clock set back does not end the Console at the next key', async t => {
+  const f = await fixture(t); f.advance(-300000);
+  rfbInput(() => f.server.relay.consoleInputAccepted(f.value), Buffer.from([4,1,0,0,0,0,0,97]));
+  assert.ok(f.store.authenticate(f.parentHash));
+});
+
+test('the hour without input of an open Console is counted on the clock of the sign-in, which never goes back', async t => {
+  const f = await fixture(t), { inputClock } = f.server.relay.console, before = f.now(), near = (at, what) => assert.ok(Math.abs(inputClock() - at) < 5000, what);
+  near(before, 'the sign-in\'s own clock'); f.advance(-300000); near(before, 'set back'); f.advance(3900000); near(before + 3600000, 'put right');
+});
+
 test('console activity rejects a foreign origin, desktop, account, removed assignment and deleted child', async t => {
   const f = await fixture(t), accept = value => f.server.relay.consoleInputAccepted(value);
   for (const changed of [{ origin: 'https://foreign.fixture.invalid' }, { desktopId: 'pve-175' }, { userId: 'foreign-user' }, { tokenHash: tokenHash(newToken()) }])

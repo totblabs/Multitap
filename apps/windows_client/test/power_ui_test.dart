@@ -16,6 +16,8 @@ void main() {
     bool busy = false,
     bool? canForceStop,
     String? powerAction,
+    Map<String, dynamic>? display,
+    bool consoleInUse = false,
     Future<void> Function(String, String)? powerHandler,
   }) async {
     tester.view.physicalSize = const Size(1400, 1000);
@@ -52,6 +54,11 @@ void main() {
               powerCanForceStop:
                   canForceStop ?? (state == 'running' && !stale && !busy),
               powerAction: powerAction,
+              hostOnline: display == null ? null : true,
+              consoleInUse: consoleInUse,
+              display: display == null
+                  ? const VirtualDisplayState()
+                  : VirtualDisplayState.fromJson(display),
             ),
           ],
         ),
@@ -266,6 +273,109 @@ void main() {
     expect(actions, isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
+  });
+
+  // The broker's word on the display of a desktop. [changing] is left out by
+  // one before 1.2.118: it says only that the display is busy, and says it of
+  // a Console that is open as well.
+  Map<String, dynamic> display({
+    bool busy = true,
+    Object? changing = 'left out',
+    Map<String, dynamic>? operation,
+  }) => {
+    'supported': false,
+    'activeCount': null,
+    'checkedAt': '2026-12-27T03:00:00.000Z',
+    'stale': true,
+    'busy': busy,
+    if (changing != 'left out') 'changing': changing,
+    'operation': operation,
+    'error': null,
+  };
+
+  testWidgets(
+    'a Console that is open keeps no power button back: its display is taken, not being changed',
+    (tester) async {
+      final actions = <String>[];
+      await show(
+        tester,
+        actions,
+        display: display(changing: null),
+        consoleInUse: true,
+      );
+      expect(find.text('Console에서 사용 중이에요'), findsOneWidget);
+      await openMenu(tester);
+      for (final action in ['reboot', 'shutdown', 'stop']) {
+        expect(item(tester, action).onPressed, isNotNull, reason: action);
+      }
+      await tester.tap(find.byKey(const Key('power-reboot-pve-149')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('confirm-power-reboot-pve-149')));
+      await pumpWork(tester);
+      expect(actions, ['pve-149:reboot']);
+    },
+  );
+
+  testWidgets('a power button that waits for the display says what is done with it', (
+    tester,
+  ) async {
+    const monitors = '모니터 수를 바꾸는 중이에요. 끝나면 전원을 쓸 수 있어요.',
+        console = 'Console을 열거나 닫는 중이에요.\n끝나면 전원을 쓸 수 있어요.',
+        screen = '화면을 구성하는 중이에요.\n끝나면 전원을 쓸 수 있어요.';
+    final own = {
+      'id': '12345678-1234-1234-1234-123456789012',
+      'status': 'pending',
+      'requestedCount': 2,
+      'submittedAt': '2026-12-27T03:00:00.000Z',
+      'checkedAt': '2026-12-27T03:00:00.000Z',
+      'error': null,
+    };
+    for (final (name, state, inConsole, reason) in [
+      ('another number', display(changing: 'monitors'), false, monitors),
+      ('a Console opens', display(changing: 'console'), true, console),
+      ('a Console closed', display(changing: 'console'), false, console),
+      ('the RDP screen', display(changing: 'session'), false, screen),
+      ('a later broker', display(changing: 'something_new'), false, screen),
+      // Before 1.2.118: what the rest of the answer proves, and no more.
+      ('older, own change', display(operation: own), false, monitors),
+      ('older, a Console', display(), true, 'Console에서 사용 중이에요'),
+      ('older, not told', display(), false, screen),
+    ]) {
+      await show(tester, [], display: state, consoleInUse: inConsole);
+      await openMenu(tester);
+      for (final action in ['reboot', 'shutdown', 'stop']) {
+        expect(item(tester, action).onPressed, isNull, reason: name);
+        expect(tooltipOf(tester, action), reason, reason: name);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    }
+  });
+
+  testWidgets('a power request the broker did not take says why', (
+    tester,
+  ) async {
+    for (final (reason, text) in [
+      ('monitors', '모니터 수를 바꾸는 중이라 다시 시작 요청을 받지 않았어요. 끝난 뒤 다시 시도하세요.'),
+      ('console', 'Console을 열거나 닫는 중이에요.\n끝난 뒤 다시 시도하세요.'),
+      ('session', '화면을 구성하는 중이에요.\n끝난 뒤 다시 시도하세요.'),
+      (null, '화면을 구성하는 중이에요.\n끝난 뒤 다시 시도하세요.'),
+    ]) {
+      await show(
+        tester,
+        [],
+        powerHandler: (_, _) async =>
+            throw BrokerException('display_in_progress', 409, reason),
+      );
+      await openMenu(tester);
+      await tester.tap(find.byKey(const Key('power-reboot-pve-149')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('confirm-power-reboot-pve-149')));
+      await pumpWork(tester);
+      expect(find.text(text), findsOneWidget, reason: reason);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    }
   });
 
   testWidgets(

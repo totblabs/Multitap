@@ -302,6 +302,13 @@ an administrator, the linked elevated token), so elevated windows such as Task
 Manager accept input; the secure desktop (UAC prompt, Ctrl+Alt+Del screen) is
 never a target of ordinary injected input.
 
+A picture without the capture (its window is not in front, or its input was
+given back) still sends the wheel turned over it, as Windows scrolls its own
+windows: one `wheel` with its position and output, with nothing before or after
+it and no claim to the keyboard. Nothing goes out while something covers the
+picture, while a size changes, before the first picture, or with the mouse lock
+on, where the desktop owns the pointer's place.
+
 ## Binary media
 
 A 12-byte little-endian header followed by the payload:
@@ -689,8 +696,9 @@ and whose client asked for it. Each leg (client and Host) receives over its
 own channel `{type:'udp.grant', protocol, relays, id, ticket, expiresAt,
 keys?}`; the ticket is that leg's secret and proves its bind at the UDP relay.
 The legs exchange X25519 public keys with `{type:'udp.key', protocol,
-publicKey}`, which the broker passes on unread, and only for desktops enabled
-by `MULTITAP_UDP_MEDIA` (`on`, or a list of desktop IDs). Media datagrams are
+publicKey}`, which the broker passes on unread, and only for desktops the
+server sends over UDP: all of them by the switch under Server access, or those
+`MULTITAP_UDP_MEDIA` names (`on`, or a list of desktop IDs). Media datagrams are
 then sealed with AES-256-GCM under the agreed keys. The broker relays the
 keys, so this protects each session but is not end-to-end against the
 broker. Framing, fragmentation, NACK and key-frame recovery are in
@@ -737,7 +745,7 @@ eight hours, each two messages and at most some 25 datagrams of 41 bytes a
 side. Nothing is granted while a side is away, and a resume starts the wait
 anew. A restart of the server carries over whether a key had passed. Where no
 key can come there is one grant only: at a fixed bitrate, and on a desktop
-without `MULTITAP_UDP_MEDIA`. The relay forgets the legs before: the Host
+the server does not send over UDP. The relay forgets the legs before: the Host
 starts a new leg with every grant, and the client with one for another leg
 `id`, whatever its own had sent. A client that ignores a second grant stays on
 WSS as it was. `udpProbe` in the stream statistics tells how it went: a

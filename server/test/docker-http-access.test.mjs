@@ -10,6 +10,7 @@ import { hashPassword, initialPasswordHash } from '../src/security.mjs';
 import { resolveRequestAccess } from '../src/request-origin.mjs';
 import { setupGuide } from '../src/initial-setup.mjs';
 import { startupSecurityWarnings } from '../src/startup-security.mjs';
+import { selfPolicyRevision } from '../src/self-access.mjs';
 import { serverAccessListeners, serverAccessHash, normalizeServerAccess } from '../update/server-access-policy.mjs';
 
 // http-origin-v1 and the Docker first setup by IP: a Compose
@@ -278,7 +279,9 @@ test('A Compose install without an updater reads its own policy from <data>/acce
   const seeded = load({});
   assert.deepEqual(seeded.reads, [['/var/lib/multitap/server-access.json', { production: true }], ['/var/lib/multitap/access/policy.json', { production: true, owner, maximum: 32768 }], ['/var/lib/multitap/access/identity', { production: true, owner, maximum: 128 }]]);
   assert.deepEqual(seeded.config.allowedOrigins, ['https://vdi.example.com', 'http://192.0.2.10:18480']); assert.deepEqual(seeded.config.trustedProxies, ['172.18.0.1']);
-  assert.equal(seeded.config.selfAccess.saved, false); assert.equal(seeded.config.selfAccess.envAddressesIgnored, false); assert.equal(seeded.config.selfAccess.revision, seeded.config.accessRevision);
+  assert.equal(seeded.config.selfAccess.saved, false); assert.equal(seeded.config.selfAccess.envAddressesIgnored, false);
+  // Nobody has said whether media may go over UDP, so it may; the revision the console compares says that too.
+  assert.equal(seeded.config.selfAccess.udpMedia, true); assert.equal(seeded.config.selfAccess.revision, selfPolicyRevision(seeded.config.accessConfig, undefined, true));
   assert.deepEqual(seeded.config.selfAccess.publicIp, { follow: false, origin: null });
   assert.deepEqual(seeded.config.selfAccess.fixed, { listenHost: '0.0.0.0', listenPort: 18480, httpsMode: 'proxy', certFile: null, keyFile: null, idlePorts: { https: 18443, http: 18481 }, published: { host: '0.0.0.0', port: 18480 }, serverAddress: '192.0.2.10' });
   assert.equal(place(seeded.config.accessFile), '/var/lib/multitap/access/policy.json');

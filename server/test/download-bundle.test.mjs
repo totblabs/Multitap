@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { createDownloadBundle, validateDownloadBundle, seedDownloadBundle, bundleEntries, installerReceipt, androidReceipt } from '../src/download-bundle.mjs';
+import { createDownloadBundle, validateDownloadBundle, seedDownloadBundle, removeLeaving, bundleEntries, installerReceipt, androidReceipt } from '../src/download-bundle.mjs';
 import { readReleases, publicDownloadCatalog } from '../src/downloads.mjs';
 import { latestFile } from '../src/landing.mjs';
 
@@ -148,37 +148,88 @@ test('immutable catalog content and release-note conflicts preserve the exact ol
     assert.deepEqual(await readFile(join(f.target,'releases.json')),manifest);assert.deepEqual(await readdir(f.target),['releases.json']);
   }
 });
-test('a full 1024-entry list makes room for a new release: the oldest of the longest series leaves, its notes stay',async t=>{
-  const f=await fixture(t);await prepare(f);
-  const hosts=Array.from({length:4},(_,i)=>entry('host',i+10)),clients=Array.from({length:1018},(_,i)=>({...entry('client',i+10),...(i===0?{changelog:'notes of the oldest'}:{})}));
-  await oldCatalog(f,[...hosts,...clients]);
-  for(const e of [hosts[0],clients[0],clients[2],clients[3]]) await writeFile(join(f.target,e.filename),bytes);
-  // Another file under a listed name is not the release the list named.
-  await writeFile(join(f.target,clients[1].filename),'another file');
-  const result=await seedDownloadBundle(f.bundle,f.target);
-  assert.equal(result.seeded,5);assert.equal(result.catalogEntries,1024);
-  assert.deepEqual(result.droppedReleases,clients.slice(0,3).map(e=>e.filename),'the log names what left');
-  const names=JSON.parse(await readFile(join(f.target,'releases.json'))).map(e=>e.filename);
-  assert.deepEqual(names,[...hosts,...clients.slice(3),...f.entries].map(e=>e.filename),'nothing else changes or moves');
-  const files=await readdir(f.target);
-  assert.equal(files.includes(clients[0].filename),false);assert.equal(files.includes(clients[2].filename),false);
-  assert.equal(files.includes(clients[1].filename),true);assert.equal(files.includes(clients[3].filename),true);assert.equal(files.includes(hosts[0].filename),true);
-  assert.equal(result.history.recorded,1+4+1018+1+1,'Host 0.9.1 and 0.9.10-13, the clients, client 0.9.1 and Android 0.9.1');
-  const again=await seedDownloadBundle(f.bundle,f.target);
-  assert.equal(again.catalogChanged,false);assert.equal(again.droppedReleases,undefined,'the next start drops nothing more');
-  await writeFile(join(f.target,'releases.json'),JSON.stringify(Array.from({length:1019},(_,i)=>entry('client',i+10))));
-  assert.equal((await seedDownloadBundle(f.bundle,f.target)).droppedReleases,undefined,'1024 entries fit');
+// A volume that has collected `count` versions of every product, each file in place, under an image that brings 0.9.100.
+async function collected(t,count){
+  const f=await fixture(t,[entry('client',100),entry('host',100),...android('0.9.100')]),old=[];await prepare(f);
+  for(let i=1;i<=count;i++) old.push({...entry('client',i),changelog:'notes of client '+i},entry('host',i),...android('0.9.'+i));
+  await oldCatalog(f,old);
+  for(const e of old) await writeFile(join(f.target,e.filename),isApk(e)?apkBytes:bytes);
+  return {...f,old};
+}
+const listed=async f=>JSON.parse(await readFile(join(f.target,'releases.json'))).map(e=>e.filename);
+// What the seed wrote down for the running server to remove; `removed` stands for that server (old-installers.test.mjs has the real one).
+const leaving=async f=>{try{return JSON.parse(await readFile(join(f.target,'.leaving-installers.json'))).files;}catch(e){if(e.code==='ENOENT')return [];throw e;}};
+const removed=async f=>{for(const row of await leaving(f)) await rm(join(f.target,row.filename));};
+const before=(e,version)=>Number(e.version.split('.')[2])<version;
+test('a start keeps the newest ten versions of each product in the list; it neither reads nor removes the others, but writes them down, and their notes stay',async t=>{
+  // 0.9.100 and 0.9.14 down to 0.9.6 are ten.
+  const f=await collected(t,14),old=f.old.filter(e=>before(e,6)),kept=f.old.filter(e=>!before(e,6));
+  const start=await opened(()=>seedDownloadBundle(f.bundle,f.target));
+  assert.deepEqual([start.result.seeded,start.result.catalogChanged,start.result.catalogEntries],[5,true,50]);
+  assert.deepEqual(await listed(f),[...kept,...f.entries].map(e=>e.filename),'the others keep their place');
+  assert.deepEqual(start.result.droppedReleases,old.map(e=>e.filename),'the log names what left');
+  assert.deepEqual(installers(start.names).filter(name=>old.some(e=>e.filename===name)),[],'reading them all would hold the start');
+  const files=await readdir(f.target);for(const e of f.old) assert.ok(files.includes(e.filename),e.filename);
+  assert.deepEqual(await leaving(f),old.map(({changelog,...e})=>e));
+  for(let i=1;i<=14;i++) assert.equal(JSON.parse(await readFile(join(f.target,'release-notes','client-0.9.'+i+'.json'))).changelog,'notes of client '+i);
+  const list=await readFile(join(f.target,'releases.json')),again=await seedDownloadBundle(f.bundle,f.target);
+  assert.deepEqual([again.seeded,again.catalogChanged,again.droppedReleases],[0,false,undefined],'the next start has nothing to do');
+  assert.deepEqual(await readFile(join(f.target,'releases.json')),list);assert.equal((await leaving(f)).length,old.length,'and forgets none of them');
+  // One that is gone leaves the note, and the note goes with the last of them.
+  await rm(join(f.target,old[0].filename));await seedDownloadBundle(f.bundle,f.target);assert.deepEqual((await leaving(f)).map(e=>e.filename),old.slice(1).map(e=>e.filename));
+  await removed(f);await seedDownloadBundle(f.bundle,f.target);assert.equal((await readdir(f.target)).includes('.leaving-installers.json'),false);
 });
-test('Docker bundle seed grows a 32-entry installation without changing existing history, payloads or vault bytes',async t=>{
+test('a server taken back to a release older than the ten newest keeps that release in the list beside them',async t=>{
+  const f=await collected(t,14),back=await fixture(t,[entry('client',2),entry('host',2),...android('0.9.2')]);await prepare(back);
+  await seedDownloadBundle(f.bundle,f.target);const names=await listed(f),own=e=>back.entries.some(value=>value.filename===e.filename);
+  // Its files were written down as leaving, and one of them is gone already: they are its own again.
+  assert.equal((await leaving(f)).filter(own).length,5);await rm(join(f.target,back.entries[1].filename));
+  const result=await seedDownloadBundle(back.bundle,f.target);
+  assert.deepEqual([result.seeded,result.droppedReleases],[1,undefined]);
+  assert.deepEqual(await listed(f),[...names,...back.entries.map(e=>e.filename)]);
+  assert.equal((await leaving(f)).filter(own).length,0);assert.equal((await leaving(f)).length,4*5);
+});
+test('a list put back from a copy names installers that have left since: they leave the list again, their notes stay',async t=>{
+  const f=await collected(t,14),copy=await readFile(join(f.target,'releases.json'));
+  await seedDownloadBundle(f.bundle,f.target);const names=await listed(f);await removed(f);
+  // `multitap restore` of a copy made before an update: its list and notes, and the installers that are here (put_volume).
+  await writeFile(join(f.target,'releases.json'),copy);await rm(join(f.target,'.leaving-installers.json'));
+  const eighth=name=>name.includes('-0.9.8-');for(const name of (await readdir(f.target)).filter(eighth)) await rm(join(f.target,name));
+  const result=await seedDownloadBundle(f.bundle,f.target);
+  assert.equal(result.catalogChanged,true);assert.deepEqual(await listed(f),names.filter(name=>!eighth(name)));
+  for(const name of await listed(f)) assert.ok((await lstat(join(f.target,name))).isFile(),name);
+  assert.equal(result.droppedReleases.length,6*5);assert.equal(JSON.parse(await readFile(join(f.target,'release-notes','client-0.9.8.json'))).changelog,'notes of client 8');
+  assert.equal((await seedDownloadBundle(f.bundle,f.target)).catalogChanged,false);
+});
+test('the installers of an update that never started are written down, and a release that does start takes them out again',async t=>{
+  const f=await fixture(t);await prepare(f);await seedDownloadBundle(f.bundle,f.target);
+  const next=await fixture(t,[entry('client',2),entry('host',2),...android('0.9.1')]);await prepare(next);
+  const names=next.entries.slice(0,2).map(e=>e.filename),noted=async()=>(await leaving(f)).map(e=>e.filename);
+  assert.equal((await seedDownloadBundle(next.bundle,f.target,{stage:true})).staged,2);assert.deepEqual(await noted(),names);
+  // It failed after that, and the server of before starts again: its list does not name them.
+  await seedDownloadBundle(f.bundle,f.target);assert.deepEqual(await noted(),names);
+  await removed(f);assert.equal((await seedDownloadBundle(next.bundle,f.target,{stage:true})).staged,2);assert.deepEqual(await noted(),names);
+  await seedDownloadBundle(next.bundle,f.target);assert.deepEqual(await noted(),[]);
+});
+test('an update that failed is asked for again while the server removes its files: what is staged stays for its start, and goes once the server of before starts again',async t=>{
+  const f=await fixture(t);await prepare(f);await seedDownloadBundle(f.bundle,f.target);
+  const next=await fixture(t,[entry('client',2),entry('host',2),...android('0.9.2')]);await prepare(next);
+  const stage=()=>seedDownloadBundle(next.bundle,f.target,{stage:true}),here=async()=>(await readdir(f.target)).filter(name=>name.includes('0.9.2')).length;
+  assert.equal((await stage()).staged,5);await seedDownloadBundle(f.bundle,f.target);
+  let again;const during=await removeLeaving(f.target,{rest:async()=>{again??=await stage();}});
+  assert.deepEqual([during,again,await here()],[{files:0,bytes:0,left:0},{staged:0,empty:false},5]);
+  await seedDownloadBundle(f.bundle,f.target);assert.equal((await removeLeaving(f.target,{rest:async()=>{}})).files,5);assert.equal(await here(),0);
+});
+test('Docker bundle seed adds its release to an installation without changing the entries, payloads or vault bytes that stay',async t=>{
   const f=await fixture(t);await prepare(f);
-  const existing=Array.from({length:32},(_,i)=>({...entry('client',i+10),retained:{index:i,note:'exact old metadata'}}));
+  const existing=Array.from({length:9},(_,i)=>({...entry('client',i+10),retained:{index:i,note:'exact old metadata'}}));
   await oldCatalog(f,existing);
   for(const e of existing) await writeFile(join(f.target,e.filename),bytes);
   await writeFile(join(f.data,'vault.key'),'exact unrelated vault fixture');
   const result=await seedDownloadBundle(f.bundle,f.target);
-  assert.equal(result.seeded,5);assert.equal(result.catalogEntries,37);
+  assert.equal(result.seeded,5);assert.equal(result.catalogEntries,14);
   const merged=JSON.parse(await readFile(join(f.target,'releases.json')));
-  assert.deepEqual(merged.slice(0,32),existing);
+  assert.deepEqual(merged.slice(0,9),existing);
   for(const e of existing) assert.deepEqual(await readFile(join(f.target,e.filename)),bytes);
   assert.equal(await readFile(join(f.data,'vault.key'),'utf8'),'exact unrelated vault fixture');
   const before=await readFile(join(f.target,'releases.json'));

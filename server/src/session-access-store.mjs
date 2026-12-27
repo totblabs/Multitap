@@ -1,7 +1,8 @@
 // Schema18 and the synchronous Store authority used by session-access-v1.
 // Token hashes are retained for bounded termination notices; tokens and
 // passwords are never stored here.
-import { sessionInputPersistenceDeferred } from './session-access.mjs';
+import { appUpdated, sessionInputPersistenceDeferred } from './session-access.mjs';
+import { noteLoginEnd } from './usage.mjs';
 export const sessionAccessSchema = `
 CREATE TABLE session_activity (
   token_hash TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE,
@@ -22,11 +23,18 @@ CREATE INDEX session_end_reasons_account ON session_end_reasons(user_id,ended_at
 
 const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const retainMs = 7 * 86400000;
+// A client sign-in goes by the clock of sign-ins, an administrator's by the wall clock (http.mjs).
+const purposeTime = "CASE purpose WHEN 'client' THEN ? ELSE ? END";
 const sessionRows = (store, userId, now) => store.db.prepare(`SELECT token_hash AS tokenHash,user_id AS userId,purpose,issuer,created_at AS createdAt
   FROM sessions WHERE user_id=? AND purpose='client' AND replaced_at IS NULL AND expires_at>? ORDER BY token_hash`).all(userId, now);
 
+// The latest time stored with a client sign-in: the clock of the next start goes on from there (forwardClock). A server that
+// is restarted while its clock is behind these times would take all of its sign-ins for damaged.
+export const latestSignInTime = store => store.db.prepare(`SELECT coalesce(max(max(s.created_at,coalesce(a.tracking_started_at,0),coalesce(a.last_input_at,0))),0) AS at
+  FROM sessions s LEFT JOIN session_activity a ON a.token_hash=s.token_hash WHERE s.purpose='client' AND s.replaced_at IS NULL`).get().at;
+
 export function createSessionAccessStore(store, { now = Date.now } = {}) {
-  const proofs = new WeakMap();
+  const proofs = new WeakMap(), wall = now.wall ?? (at => at);
   const atomic = action => store.db.isTransaction === true ? action() : store.transaction(action);
   const account = id => store.db.prepare('SELECT id,password_hash,disabled,must_change_credentials,authorization_revision FROM users WHERE id=?').get(id) ?? null;
   function initializeTracking(at) {
@@ -66,19 +74,21 @@ export function createSessionAccessStore(store, { now = Date.now } = {}) {
         const next = binding.newSession, at = next.createdAt;
         if (!validHash(next.tokenHash) || next.purpose !== 'client' || !['legacy','windows-pc-v1','browser-console'].includes(next.issuer)) throw Error('invalid_session_policy');
         binding.validateCurrent({ account: account(binding.accountId), currentSessions: sessionRows(store, binding.accountId, at),
-          totalSessionCount: store.db.prepare('SELECT count(*) AS n FROM sessions WHERE user_id=? AND replaced_at IS NULL AND expires_at>?').get(binding.accountId, at).n });
+          totalSessionCount: store.db.prepare(`SELECT count(*) AS n FROM sessions WHERE user_id=? AND replaced_at IS NULL AND expires_at>${purposeTime}`).get(binding.accountId, at, wall(at)).n });
         // No asynchronous work separates admission, revocation and insertion.
         for (const previous of binding.expectedSessions) {
           const removed = store.db.prepare("DELETE FROM sessions WHERE token_hash=? AND user_id=? AND purpose='client' AND replaced_at IS NULL").run(previous.tokenHash, binding.accountId).changes;
           if (removed !== 1) throw Error('session_access_commit_unverified');
-          endReason(previous.tokenHash, binding.accountId, binding.reason, at);
+          // Its own app goes on: as after a sign-out nobody is told anything, and only the history says what it was.
+          if (binding.reason === appUpdated) noteLoginEnd(store, previous.tokenHash, appUpdated);
+          else endReason(previous.tokenHash, binding.accountId, binding.reason, at);
         }
         // Expired historical PC rows still occupy its partial unique index.
-        store.db.prepare('DELETE FROM sessions WHERE user_id=? AND expires_at<=?').run(binding.accountId, at);
+        store.db.prepare(`DELETE FROM sessions WHERE user_id=? AND expires_at<=${purposeTime}`).run(binding.accountId, at, wall(at));
         store.db.prepare('INSERT INTO sessions(token_hash,user_id,created_at,expires_at,purpose,issuer) VALUES(?,?,?,?,?,?)').run(next.tokenHash, binding.accountId, at, next.expiresAt, 'client', next.issuer);
         store.db.prepare('INSERT INTO session_activity(token_hash,tracking_started_at,last_input_at) VALUES(?,?,NULL)').run(next.tokenHash, at);
-        if (binding.expectedSessions.length) store.audit('client_login_replaced', binding.accountId, String(binding.expectedSessions.length), at);
-        store.audit('login_succeeded', binding.accountId, '', at); prune(at);
+        if (binding.expectedSessions.length) store.audit(binding.reason === appUpdated ? 'client_login_continued' : 'client_login_replaced', binding.accountId, String(binding.expectedSessions.length), wall(at));
+        store.audit('login_succeeded', binding.accountId, '', wall(at)); prune(at);
         return true;
       });
     },
@@ -116,7 +126,7 @@ export function createSessionAccessStore(store, { now = Date.now } = {}) {
         if (!validateCurrent(current) || current?.userId !== userId || current.createdAt !== createdAt) return false;
         const removed = store.db.prepare("DELETE FROM sessions WHERE token_hash=? AND user_id=? AND created_at=? AND purpose='client'").run(tokenHash, userId, createdAt).changes;
         if (removed !== 1) throw Error('session_access_commit_unverified');
-        endReason(tokenHash, userId, reason, at); store.audit('client_idle_logout', userId, '', at); prune(at);
+        endReason(tokenHash, userId, reason, at); store.audit('client_idle_logout', userId, '', wall(at)); prune(at);
         return true;
       });
     },
@@ -129,6 +139,11 @@ export function createSessionAccessStore(store, { now = Date.now } = {}) {
   initializeTracking(now());
   return {
     authority,
+    // What is over by this clock is gone at once: by the wall clock, or after a restart, its row would still be a live sign-in.
+    endExpired() {
+      const rows = store.db.prepare("DELETE FROM sessions WHERE purpose='client' AND expires_at<=? RETURNING token_hash").all(now());
+      for (const row of rows) noteLoginEnd(store, row.token_hash, 'expired');
+    },
     mintInputProof(tokenHash, userId, kind) {
       if (!validHash(tokenHash) || !['ui','remote-input'].includes(kind) || currentClient(tokenHash, now())?.userId !== userId) throw Error('session_activity_not_admitted');
       const proof = Object.freeze(Object.create(null)); proofs.set(proof, { tokenHash, userId, kind }); return proof;

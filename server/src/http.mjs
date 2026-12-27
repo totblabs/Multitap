@@ -40,11 +40,11 @@ import { AccessRuntime } from './access-runtime.mjs';
 import { serverAccessHash, endpointOrigins } from '../update/server-access-policy.mjs';
 import { BrowserConsole, consoleHttpsPage, consoleHttpsPagePolicy, refusalPage } from './browser-console.mjs';
 import { RetentionSweeper } from './retention.mjs';
-import { UsageRecorder, noteLogin, noteClientReport } from './usage.mjs';
+import { UsageRecorder, noteLogin, noteClientReport, loginAsksForPerson } from './usage.mjs';
 import { clientPlatform, clientSessionPolicy, pcSessionPolicy } from './client-session-policy.mjs';
 import { requestedSessionContext, existingLoginView } from './session-context.mjs';
-import { SessionAccess, SessionAccessError, sessionAccessProtocol } from './session-access.mjs';
-import { createSessionAccessStore } from './session-access-store.mjs';
+import { SessionAccess, SessionAccessError, forwardClock, sessionAccessProtocol } from './session-access.mjs';
+import { createSessionAccessStore, latestSignInTime } from './session-access-store.mjs';
 import { MfaProvider } from './mfa.mjs';
 import { NoticeService } from './notices.mjs';
 import { AdminResources, ServerResources } from './admin-resources.mjs';
@@ -137,8 +137,6 @@ function accessFailure(error) {
   return new HttpError(503, 'session_access_unavailable');
 }
 
-// When a sign-in ends, and how long that is from now: the clock of a PC can be hours off this server's.
-const sessionEnd = at => ({ expiresAt: new Date(at).toISOString(), expiresInMs: Math.max(0, at - Date.now()) });
 export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, hostUpdateOptions = {}, hostAutoUpdateOptions = {}, serverAutoUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, proxmoxReadMs = undefined, certificateMonitor = null, logger = console }) {
   const strictAccess = accessConfig !== undefined || bootstrap;
   // A fresh installation has only its management listener, not a fabricated
@@ -166,7 +164,17 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   const addresses = new Limiter(addressLimit);
   // The address first: a refused address must not spend (or create) other
   // accounts' budgets.
-  const signInAttempt = (address, name, now) => addresses.take(address, now) && accounts.take(`${name} ${address}`, now) && accountsEverywhere.take(name, now);
+  const signInAttempt = (address, name, now) => {
+    if (addresses.take(address, now) && accounts.take(`${name} ${address}`, now) && accountsEverywhere.take(name, now)) return true;
+    if (refusedAccounts.take(name, now) && refusedAddresses.take(address, now)) store.audit('login_failed', name, 'too_many_attempts');
+    return false;
+  };
+  // Those refused leave one record for the account and its minute, and ten at most for one address and its minute: neither a
+  // looping client nor one that makes names up may grow the audit table without bound.
+  const refusedAccounts = new Limiter(1), refusedAddresses = new Limiter(10);
+  // The right password of a disabled account: its person hears why, and so does the administrator in the records. The code stays
+  // the one released apps have a sentence for and stop signing in by themselves at; an app that knows the reason says it.
+  const accountDisabled = name => { store.audit('login_failed', name, 'account_disabled'); return new HttpError(401, 'invalid_credentials', 'invalid_credentials', { reason: 'account_disabled' }); };
   const enrollmentAttempts = new Limiter(20);
   // Ten power actions a minute for one desktop, and enough for an administrator who turns on a whole office one after the other.
   const powerAttempts = new Limiter(10), powerActions = new Limiter(120);
@@ -197,20 +205,27 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   relay.usage = usage;
   // Old diagnostic and audit rows go in small batches, preferably while no remote session runs.
   const retention = new RetentionSweeper({ store, idle: () => relay.sessions.size === 0 }).start();
-  const browserConsole = new BrowserConsole({ store, vault, relay, sessionTtlMs, sessionMaxLifetimeMs, ...browserConsoleOptions });
+  // One clock for the times of a client's sign-in, where they are stored and where they are checked: with two of them, the first
+  // key after the server's clock was set back found its own sign-in in the future, and one made while the clock was ahead lived
+  // longer. Two-step codes and an administrator's sign-in follow the real time.
+  const serverClock = sessionAccessOptions.now ?? Date.now, sessionClock = forwardClock(serverClock, { monotonic: sessionAccessOptions.monotonic, from: latestSignInTime(store) });
+  // An open Console counts its time without input on it too (console-relay.mjs).
+  relay.console.inputClock = sessionClock;
+  // When a sign-in ends, and how long that is from now: the clock of a PC can be hours off this server's.
+  const sessionEnd = at => ({ expiresAt: new Date(sessionClock.wall(at)).toISOString(), expiresInMs: Math.max(0, at - sessionClock()) });
+  const browserConsole = new BrowserConsole({ store, vault, relay, sessionTtlMs, sessionMaxLifetimeMs, now: sessionClock, ...browserConsoleOptions });
   const hostRequests = new HostRequests({ store, vault, proxmox, changed: () => relay.revalidate(), ...hostRequestOptions });
   const power = new PowerControl({ store, vault, proxmox, relocation: vmRelocation, ...powerOptions, mutationGuard: id => relay.assertPowerAllowed(id) });
   let desktopEvents;
   // 공지 보내기 (notices.mjs): a send or a withdrawal reaches the clients that
   // asked for it over the channels they already hold.
   const notices = new NoticeService({ store, relay, changed: users => { desktopEvents?.noticesChanged(users); relay.noticesChanged(users); } });
-  const sessionClock = sessionAccessOptions.now ?? Date.now;
   const sessionAuthority = createSessionAccessStore(store, { now: sessionClock });
-  const sessionAccess = new SessionAccess({ ...sessionAccessOptions, authority: sessionAuthority.authority });
+  const sessionAccess = new SessionAccess({ ...sessionAccessOptions, now: sessionClock, authority: sessionAuthority.authority });
   const accessGuard = hash => sessionAccess.enforceCurrent(hash);
   store.sessionAccessGuard = accessGuard;
   const pendingLoginContexts = new Map();
-  const mfa = new MfaProvider({ store, vault, now: sessionClock, ...mfaOptions, changed: () => relay.revalidate() });
+  const mfa = new MfaProvider({ store, vault, now: serverClock, ...mfaOptions, changed: () => relay.revalidate() });
   const acceptHumanInput = (hash, userId, kind) => sessionAccess.recordAcceptedInput(sessionAuthority.mintInputProof(hash, userId, kind));
   relay.sessionInputAccepted = session => {
     try { acceptHumanInput(session.tokenHash, session.userId, 'remote-input'); return true; }
@@ -228,7 +243,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   };
   const idleSweep = setInterval(() => {
     try {
-      const result = sessionAccess.sweepIdle();
+      const result = sessionAccess.sweepIdle(); sessionAuthority.endExpired();
       if (result.ended.length) { relay.revalidate(); desktopEvents?.notify(); }
     } catch { /* Authentication remains guarded if the observer is unavailable. */ }
   }, 1000); idleSweep.unref();
@@ -236,6 +251,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   const pcPower = new PcPower(relay, { onChange: () => desktopEvents?.notify(), wakeBlocked: () => dockerWakeBlock(deploymentKind, serverAddress), ...pcPowerOptions });
   relay.pcPower = pcPower; power.pc = pcPower;
   relay.powerBusy = id => !!power.active(id) || pcPower.asking(id);
+  relay.powerAction = id => power.active(id)?.action ?? null; relay.powerReturning = id => power.returning(id);
   // A sound-card state change reaches clients as an ordinary list change.
   const vmAudio = new VmAudioControl({ store, vault, proxmox, relay, onChange: () => desktopEvents?.notify() });
   relay.vmConfigOperations = vmAudio.operations;
@@ -247,9 +263,10 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   relay.vmConfigBusy = id => vmAudio.operations.has(id);
   // The VM state machine: every signal (power tasks, Proxmox status, guest
   // agent, Host events) ends in a push through the live channel.
-  // resourceMs: how often the one /cluster/resources read (CPU, RAM, uptime of
-  // every VM) is taken while at least one client keeps the live channel open;
-  // syncMs otherwise. Changed values are pushed, not re-read by clients.
+  // resourceMs: how often the state of every registered VM (power, CPU, RAM,
+  // uptime; one request each) is read while at least one client keeps the live
+  // channel open; syncMs otherwise, and for what each VM is (power.mjs,
+  // configMs). Changed values are pushed, not re-read by clients.
   const { syncMs: desktopSyncMs = 45000, resourceMs = 5000, ...vmStateConfig } = vmStateOptions;
   const vmStates = new VmStates({ store, power, relay, onChange: () => desktopEvents?.notify(), ...vmStateConfig });
   power.hostReport = id => relay.hostResources(id);
@@ -262,7 +279,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // late-start-v1 (power.mjs): a VM that turned off after its restart had failed.
   const lateStarts = setInterval(() => void power.startLate(), power.lateEveryMs); lateStarts.unref();
   // 홈 자원 (admin-resources.mjs): the server, its process, container or service, its data directory and the running desktops, for administrators only.
-  const adminResources = new AdminResources({ store, power, relay, server: new ServerResources({ dataDir, deploymentKind, ...resourceOptions }) });
+  const adminResources = new AdminResources({ store, power, relay, server: new ServerResources({ dataDir, downloadDir, deploymentKind, ...resourceOptions }) });
   relay.onHostEvent = (id, kind, detail) => { pcPower.hostEvent(id, kind, detail); vmStates.hostEvent(id, kind, detail); };
   {
     const submit = power.submit.bind(power);
@@ -574,17 +591,20 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       const mfaContext = purpose => ({ origin: requestOrigin, purpose,
         secure: requestOrigin.startsWith('https://') && !context.bootstrapOnly &&
           (req.socket.encrypted === true || (strictAccess && context.proxied === true)) });
-      const finishLogin = (user, admin, sessionPolicy, loginContextRequested) => {
+      const finishLogin = (user, admin, sessionPolicy, loginContextRequested, updateCode) => {
         const token = newToken();
         const issuedAt = admin ? Date.now() : sessionClock();
         if (!admin) {
           try {
-            const automatic = sessionPolicy.loginIntent === 'recovery-v1' || (sessionPolicy.issuer === 'legacy' && sessionPolicy.loginIntent === undefined);
-            if (automatic && store.db.prepare('SELECT 1 FROM session_end_reasons WHERE user_id=? AND retain_until>? LIMIT 1').get(user.id, issuedAt)) {
-              throw new HttpError(409, 'session_reauthentication_required');
-            }
-            const admission = sessionAccess.begin(user);
-            if (admission.kind === 'confirmation-required') {
+            // An app from before the policy headers cannot say whether a person signs in: it is held back only as long as
+            // the reason is kept, or it could never sign in again.
+            const automatic = sessionPolicy.loginIntent === 'recovery-v1' || (sessionPolicy.issuer === 'legacy' && sessionPolicy.loginIntent === undefined &&
+              store.db.prepare('SELECT 1 FROM session_end_reasons WHERE user_id=? AND retain_until>? LIMIT 1').get(user.id, issuedAt) !== undefined);
+            if (automatic && loginAsksForPerson(store, user.id)) throw new HttpError(409, 'session_reauthentication_required');
+            const admission = sessionAccess.begin(user), next = { tokenHash: tokenHash(token), ttlMs: sessionTtlMs, issuer: sessionPolicy.issuer ?? 'legacy' };
+            // update-sign-in-v1: the app that comes back from its own update ends the sign-in it left open, and no other.
+            const continued = admission.kind === 'confirmation-required' && sessionPolicy.loginIntent === 'recovery-v1' && sessionAccess.continueUpdated(admission.challenge, updateCode, next) !== null;
+            if (admission.kind === 'confirmation-required' && !continued) {
               if (sessionPolicy.loginIntent === 'recovery-v1' || sessionPolicy.loginIntent === 'interactive-v1') {
                 sessionAccess.cancel(admission.challenge); throw new HttpError(409, 'pc_login_requires_interaction');
               }
@@ -599,8 +619,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
               pendingLoginContexts.set(tokenHash(admission.challenge), { origin: requestOrigin, issuer: sessionPolicy.issuer ?? 'legacy', userId: user.id, until: Date.parse(admission.expiresAt) });
               throw new HttpError(409, 'login_confirmation_required', 'login_confirmation_required', details);
             }
-            sessionAccess.commitDirect(admission.admission, { tokenHash: tokenHash(token), ttlMs: sessionTtlMs, issuer: sessionPolicy.issuer ?? 'legacy' });
-            noteLogin(store, tokenHash(token), { address, platform: clientPlatform(req) });
+            if (!continued) sessionAccess.commitDirect(admission.admission, next);
+            noteLogin(store, tokenHash(token), { address, platform: clientPlatform(req), at: serverClock() });
             return { token, user, issuedAt, ttl: sessionTtlMs, issuer: sessionPolicy.issuer, sessionAccess: sessionAccess.describe(tokenHash(token)) };
           } catch (error) { throw accessFailure(error); }
         }
@@ -618,7 +638,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         if (!created) throw new HttpError(401, 'invalid_credentials');
         return { token, user, issuedAt, ttl: sessionTtlMs };
       };
-      const login = async (input, admin = false, issuerOptions = {}, loginContextRequested = false) => {
+      const login = async (input, admin = false, issuerOptions = {}, loginContextRequested = false, updateCode = undefined) => {
         // Console historically authenticates with purpose=client. Keep that
         // purpose and distinguish its server-owned issuer from PC policy.
         const sessionPolicy = admin ? { issuer: 'admin' } : issuerOptions === 'console' ? { issuer: 'browser-console' } : issuerOptions;
@@ -632,7 +652,9 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         let valid;
         try { valid = await passwordJob(() => verifyPassword(input.password, user?.password_hash ?? dummyHash)); }
         finally { input.password = ''; }
-        if (!valid || !user || user.disabled || (admin && user.role !== 'admin')) { store.audit('login_failed', name, ''); throw new HttpError(401, 'invalid_credentials'); }
+        if (!valid || !user) { store.audit('login_failed', name, ''); throw new HttpError(401, 'invalid_credentials'); }
+        if (user.disabled) throw accountDisabled(name);
+        if (admin && user.role !== 'admin') { store.audit('login_failed', name, 'administrator_required'); throw new HttpError(401, 'invalid_credentials'); }
         // An administrator set this password: the account picks its own first
         // (POST /api/v1/auth/password/initial), in the app or the admin page.
         if (user.password_change_required) throw new HttpError(428, 'password_change_required');
@@ -643,7 +665,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
           if (req.headers['x-multitap-auth-protocol'] !== 'mfa-v1') throw new HttpError(428, 'mfa_client_update_required');
           return mfa.issue(fresh, mfaContext(admin ? 'admin' : issuerOptions === 'console' ? 'console' : 'client'), sessionPolicy, loginContextRequested);
         }
-        return finishLogin(fresh, admin, sessionPolicy, loginContextRequested);
+        return finishLogin(fresh, admin, sessionPolicy, loginContextRequested, updateCode);
       };
       const confirmLogin = (input, issuer = 'native') => {
         fields(input, ['challengeToken','confirm']);
@@ -659,7 +681,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         const token = newToken();
         try { sessionAccess.confirm(input.challengeToken, { tokenHash: tokenHash(token), ttlMs: sessionTtlMs, issuer: context.issuer }); }
         catch (error) { throw accessFailure(error); }
-        noteLogin(store, tokenHash(token), { address, platform: clientPlatform(req) });
+        noteLogin(store, tokenHash(token), { address, platform: clientPlatform(req), at: serverClock() });
         const user = store.db.prepare('SELECT * FROM users WHERE id=?').get(context.userId);
         const currentSession = store.authenticate(tokenHash(token));
         if (!user || !currentSession) throw new HttpError(503, 'session_access_unavailable');
@@ -720,7 +742,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
           const user = store.findUser(name);
           const replacement = await passwordJob(async () => {
             const valid = await verifyPassword(input.password, user?.password_hash ?? dummyHash);
-            if (!valid || !user || user.disabled) return null;
+            if (!valid || !user) return null;
+            if (user.disabled) throw accountDisabled(name);
             if (!user.password_change_required) throw new HttpError(409, 'password_change_not_required');
             if (await verifyPassword(input.newPassword, user.password_hash)) throw new HttpError(400, 'password_unchanged');
             return hashPassword(input.newPassword);
@@ -738,7 +761,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         const policy = clientSessionPolicy(req);
         const loginContextRequested = requestedSessionContext(req, 'x-multitap-login-context');
         if (loginContextRequested && policy.loginIntent !== 'confirmable-v1') throw new HttpError(400, 'invalid_context_protocol');
-        const session = await login(await body(req), false, policy, loginContextRequested);
+        const session = await login(await body(req), false, policy, loginContextRequested, req.headers['x-multitap-update-code']);
         if (policy.issuer === pcSessionPolicy) securityHeaders['X-Multitap-Session-Policy'] = pcSessionPolicy;
         if (session.mfa) { send(202, session); return; }
         send(200, { sessionToken: session.token, ...sessionEnd(session.issuedAt + session.ttl), user: publicUser(session.user), sessionAccess: session.sessionAccess }); return;
@@ -786,6 +809,16 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         catch (error) { throw accessFailure(error); }
         return;
       }
+      // update-sign-in-v1 (session-access.mjs): the Android app, just before it hands its own update to Android. Not input
+      // of a person, and nothing the lists or the live channels have to hear about.
+      if (req.method === 'POST' && path === '/api/v1/auth/update-code') {
+        fields(await body(req, 1024), []);
+        const current = store.authenticate(hash);
+        if (!current || current.id !== user.id) throw new HttpError(401, store.sessionRevocationReason(hash) ?? 'session_expired');
+        try { send(200, sessionAccess.issueUpdateCode(hash), false); }
+        catch (error) { throw accessFailure(error); }
+        return;
+      }
       if (path === '/api/v1/client/diagnostics') {
         if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
         if (!clientDiagnosticAttempts.take(user.id, Date.now())) throw new HttpError(429, 'too_many_diagnostics');
@@ -826,11 +859,11 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         } finally { input.currentPassword = ''; input.newPassword = ''; input.passwordConfirmation = ''; }
         send(200, { ok: true, requiresLogin: true }); return;
       }
-      if (req.method === 'GET' && path === '/api/v1/auth/me') { send(200, { user: publicUser(user), expiresAt: new Date(user.expires_at).toISOString() }); return; }
+      if (req.method === 'GET' && path === '/api/v1/auth/me') { send(200, { user: publicUser(user), expiresAt: sessionEnd(user.expires_at).expiresAt }); return; }
       if (path === '/api/v1/auth/renew') {
         if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
         if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) throw new HttpError(400, 'unexpected_body');
-        const expiresAt = store.renewSession(hash, Date.now(), sessionTtlMs, sessionMaxLifetimeMs);
+        const expiresAt = store.renewSession(hash, sessionClock(), sessionTtlMs, sessionMaxLifetimeMs);
         if (expiresAt === null) throw new HttpError(401, 'session_expired');
         send(200, { ...sessionEnd(expiresAt), maxLifetimeMs: sessionMaxLifetimeMs }); return;
       }

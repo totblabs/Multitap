@@ -3,8 +3,8 @@
 # one machine here, so every file can be looked at from both sides: $pc is the folder itself, $drive the drive.
 $pc = 'C:\probe shared'; $made = 'C:\probe-made'; $script:drive = $null
 . (Join-Path $here 'files.ps1')
-function Find-Drive { [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -like 'probe shared*' } | Select-Object -First 1 }
-function Wait-Drive([int]$seconds) { $at = Get-Date; $found = Wait-For 'the shared folder as a drive' $seconds { Find-Drive }; $script:drive = $found.RootDirectory.FullName.TrimEnd('\'); [int]((Get-Date) - $at).TotalMilliseconds }
+function Find-Drive([string]$name = 'probe shared') { [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -like "$name*" } | Select-Object -First 1 }
+function Wait-Drive([int]$seconds, [string]$name = 'probe shared') { $at = Get-Date; $found = Wait-For 'the shared folder as a drive' $seconds { Find-Drive $name }; $script:drive = $found.RootDirectory.FullName.TrimEnd('\'); [int]((Get-Date) - $at).TotalMilliseconds }
 function Must-Fail([string]$what, [scriptblock]$run) { try { $got = & $run } catch { return ($_.Exception.GetBaseException().GetType().Name) }; throw "$what worked: $got" }
 function Rate([long]$bytes, [DateTime]$since) { [Math]::Round($bytes / 1MB / ((Get-Date) - $since).TotalSeconds, 1) }
 
@@ -36,10 +36,10 @@ function Open-Toolbar {
     Add-Content (Join-Path $Out 'toolbar.txt') "$((Get-Date).ToString('HH:mm:ss.fff')) handle $([int]$r.X),$([int]$r.Y) $([int]$r.Width)x$([int]$r.Height), pointer $($at.X),$($at.Y), in front $([Probe.Over]::Front()), open $([bool](Find-Words $apps '^Shared folder$'))"; Start-Sleep 1
   }
 }
-function Share-Folder {
-  Open-Toolbar; $null = Click-Words $apps '^Shared folder$' 10; $null = Click-Words $apps '^Add folder' 10
-  $null = Wait-For 'the window to choose a folder' 15 { Find-Words $apps '^Select Folder$' }; Start-Sleep 1; [Probe.Keys]::Type($pc); Start-Sleep -Milliseconds 500; Save-Screen 'folder-chosen'; [Probe.Keys]::Press(13, 0); Start-Sleep 1
-  if (Find-Words $apps '^Select Folder$') { $null = Click-Words $apps '^Select Folder$' 5 }; $script:chosen = Get-Date; $ms = Wait-Drive 30; Save-Screen 'folder-shared'; $ms
+function Share-Folder([string]$folder = $pc) {
+  if (-not (Find-Words $apps '^Add folder')) { Open-Toolbar; $null = Click-Words $apps '^Shared folder$' 10 }; $null = Click-Words $apps '^Add folder' 10
+  $null = Wait-For 'the window to choose a folder' 15 { Find-Words $apps '^Select Folder$' }; Start-Sleep 1; [Probe.Keys]::Type($folder); Start-Sleep -Milliseconds 500; Save-Screen 'folder-chosen'; [Probe.Keys]::Press(13, 0); Start-Sleep 1
+  if (Find-Words $apps '^Select Folder$') { $null = Click-Words $apps '^Select Folder$' 5 }; $script:chosen = Get-Date; $ms = Wait-Drive 30 (Split-Path $folder -Leaf); Save-Screen 'folder-shared'; $ms
 }
 App-Step 'folderMake' { Make-Files } -Needed
 App-Step 'folderRemember' { Remember-Folder } -Needed
@@ -85,8 +85,43 @@ App-Step 'folderEdit' {
   [IO.File]::WriteAllText("$there\held.txt", 'held'); $file = [IO.File]::Open("$here\held.txt", 'Open', 'Read', 'Read')
   try { $said.openOnPc = try { [IO.File]::Delete("$there\held.txt"); 'deleted' } catch { '{0:x8}' -f $_.Exception.GetBaseException().HResult } } finally { $file.Dispose() }
   if ($said.openOnPc -ne '80070020') { throw "deleting a file that is open on the PC: $($said.openOnPc)" }; Both 'held.txt' 'held'
+  # It has the file open to write it: here it opens for reading only, and a program that wants to write hears so at once. Closed there, it opens for two at a time.
+  $file = [IO.File]::Open("$here\held.txt", 'Open', 'ReadWrite', 'Read')
+  try {
+    $said.writtenOnPc = try { [IO.File]::Open("$there\held.txt", 'Open', 'ReadWrite', 'ReadWrite').Dispose(); 'opened' } catch { '{0:x8}' -f $_.Exception.GetBaseException().HResult }
+    $reader = [IO.File]::Open("$there\held.txt", 'Open', 'Read', 'ReadWrite'); try { if ($reader.ReadByte() -ne 104) { throw 'another content' } } finally { $reader.Dispose() }
+  } finally { $file.Dispose() }
+  if ($said.writtenOnPc -ne '80070020') { throw "opening a file for writing that a program on the PC writes: $($said.writtenOnPc)" }
+  $one = [IO.File]::Open("$there\held.txt", 'Open', 'ReadWrite', 'ReadWrite'); try { $two = [IO.File]::Open("$there\held.txt", 'Open', 'ReadWrite', 'ReadWrite'); $two.WriteByte(72); $two.Dispose(); $one.Position = 4; $one.WriteByte(33) } finally { $one.Dispose() }; Both 'held.txt' 'Held!'
   [IO.File]::Delete("$there\held.txt"); if (Test-Path "$there\held.txt") { throw 'deleted, and still there' }; $null = Wait-For 'the end of a file on the PC' 5 { -not (Test-Path "$here\held.txt") }
   $said.absent = Must-Fail 'reading what is not there' { [IO.File]::ReadAllText("$there\nothing.txt") }; $said
+}
+# Marks and times are the file's own on both sides: what the PC hides the drive hides (Word's owner file, the recycle bin), a
+# read-only file goes once its mark is cleared, and a folder copied a second time has nothing left to copy.
+App-Step 'folderMarks' {
+  $there = "$script:drive\marks"; $here = "$pc\marks"; $null = New-Item -ItemType Directory $there; $said = [ordered]@{}
+  function Marks([string]$name) { $both = foreach ($side in $here, $there) { '{0:x}' -f ([int][IO.File]::GetAttributes("$side\$name") -band 0x37) }; $both -join '/' }
+  function Must-Be([string]$what, [string]$got, [string]$wanted) { if ($got -cne $wanted) { throw "$what is $got, not $wanted" }; $got }
+  foreach ($one in @('~$report.docx', 'Hidden, Archive'), @('locked.txt', 'ReadOnly, Archive'), @('plain.txt', 'Archive')) { [IO.File]::WriteAllText("$here\$($one[0])", 'x'); [IO.File]::SetAttributes("$here\$($one[0])", $one[1]) }
+  $null = New-Item -ItemType Directory "$here\`$RECYCLE.BIN"; [IO.File]::SetAttributes("$here\`$RECYCLE.BIN", 'Hidden, System'); Start-Sleep 2
+  $said.fromPc = Must-Be 'what the drive shows' (('~$report.docx', '$RECYCLE.BIN', 'locked.txt', 'plain.txt' | ForEach-Object { Marks $_ }) -join ' ') '22/22 16/16 21/21 20/20'
+  $said.listed = Must-Be 'a folder without its hidden files' ((Get-ChildItem $there).Name -join ', ') 'locked.txt, plain.txt'
+  # An online-only file as far as any program can make one (attrib +o): the drive shows it with both marks of one. What Explorer then leaves unread only a real OneDrive folder shows.
+  [IO.File]::WriteAllText("$here\online.txt", 'x'); $null = & attrib.exe +o "$here\online.txt"; Start-Sleep 2; $said.online = Must-Be 'an online-only file' ('{0:x}' -f [int][IO.File]::GetAttributes("$there\online.txt")) '401020'
+  # A copy of it on the desktop has its contents, and says so.
+  Copy-Item "$there\online.txt" "$made\online copy.txt"; $said.onlineCopy = Must-Be 'a copy of an online-only file' ('{0:x}' -f [int][IO.File]::GetAttributes("$made\online copy.txt")) '20'; [IO.File]::Delete("$here\online.txt")
+  # The drive itself takes the marks of a whole disk (robocopy D:\ to it gives them) and keeps its own.
+  $said.top = Must-Be 'marks for the drive itself' "$(try { [IO.File]::SetAttributes("$script:drive\", 'Hidden, System, Directory'); 'taken' } catch { $_.Exception.GetBaseException().Message }) $('{0:x}' -f ([int][IO.File]::GetAttributes("$script:drive\") -band 0x37))" 'taken 10'
+  # Set on the drive: marks, and both times to 100 ns.
+  [IO.File]::WriteAllText("$there\mine.txt", 'x'); $null = New-Item -ItemType Directory "$there\private"; $null = & attrib.exe +h +r "$there\mine.txt"; $null = & attrib.exe +h "$there\private"
+  $said.fromDesktop = Must-Be 'what the PC has' "$(Marks 'mine.txt') $(Marks 'private')" '23/23 12/12'
+  [IO.File]::SetCreationTimeUtc("$there\plain.txt", (New-Object DateTime 637000000012345678, ([DateTimeKind]::Utc))); [IO.File]::SetLastWriteTimeUtc("$there\plain.txt", (New-Object DateTime 637100000087654321, ([DateTimeKind]::Utc)))
+  foreach ($side in $here, $there) { $said.times = Must-Be "a time of $side" "$([IO.File]::GetCreationTimeUtc("$side\plain.txt").Ticks) $([IO.File]::GetLastWriteTimeUtc("$side\plain.txt").Ticks)" '637000000012345678 637100000087654321' }
+  $said.locked = Must-Fail 'deleting a read-only file' { [IO.File]::Delete("$there\locked.txt"); 'deleted' }; $null = & attrib.exe -r "$there\locked.txt"; [IO.File]::Delete("$there\locked.txt"); $null = Wait-For 'the end of a file on the PC' 5 { -not (Test-Path "$here\locked.txt") }
+  # Copied with a read-only and a hidden file among them; the second time nothing is left to do (robocopy says 0).
+  $null = robocopy "$made\many\0" "$made\marks" /NP /NFL /NDL; [IO.File]::SetAttributes("$made\marks\file 1.dat", 'ReadOnly, Archive'); [IO.File]::SetAttributes("$made\marks\file 2.dat", 'Hidden, Archive')
+  foreach ($round in 1, 2) { $at = Get-Date; $null = robocopy "$made\marks" "$there\twice" /E /COPY:DAT /R:0 /NP /NFL /NDL; $code = $LASTEXITCODE; $said["robocopy$round"] = "$code after $([int]((Get-Date) - $at).TotalMilliseconds) ms"; if ($code -ne 2 - $round) { throw "robocopy, time $($round): $code" } }
+  $said.copied = Must-Be 'what was copied' "$(Marks 'twice\file 1.dat') $(Marks 'twice\file 2.dat')" '21/21 22/22'; $said
 }
 # Only the capital letters of a name change: in Explorer, in a command window and in a program, and a folder's too.
 App-Step 'folderCase' {
@@ -181,4 +216,30 @@ App-Step 'folderCutHost' { Copy-Over 'cut-host' }
 App-Step 'folderRestart' { Copy-Over 'restart' }
 App-Step 'folderClose' { Close-Desktop; $at = Get-Date; $null = Wait-For 'the end of the drive' 20 { -not (Find-Drive) }; [int]((Get-Date) - $at).TotalMilliseconds }
 App-Step 'folderAgain' { $opened = Open-Desktop; Start-Sleep 3; if (Find-Drive) { throw 'the folder is shared before anybody chose it' }; $ms = Share-Folder; if ([ProbeFiles]::Hash("$script:drive\big.bin") -ne [ProbeFiles]::Hash("$pc\big.bin")) { throw 'the big file differs' }; [ordered]@{ readyMs = $opened.readyMs; driveMs = $ms } }
+# A stick: a small disk of its own that fills up, is pulled while its folder is shared, and is in again; nobody presses anything in the app.
+# Then another one has its letter and a folder of the same name: that one is not shared.
+function Disk-Part([string[]]$lines) { [IO.File]::WriteAllLines("$made-disk.txt", $lines); $said = & diskpart.exe /s "$made-disk.txt"; if ($LASTEXITCODE -ne 0) { throw "diskpart: $($said -join ' ')" } }
+function New-Stick([string]$file) {
+  # Without this service Explorer does not ask to format a disk that is about to be formatted, over the app's window.
+  Stop-Service ShellHWDetection -Force
+  try { Disk-Part @("create vdisk file=`"$file`" maximum=40 type=expandable", "select vdisk file=`"$file`"", 'attach vdisk', 'create partition primary', 'format fs=ntfs label=stick quick', 'assign letter=V') } finally { Start-Service ShellHWDetection }
+  $null = New-Item -ItemType Directory 'V:\probe stick'; [IO.File]::WriteAllText('V:\probe stick\which.txt', $file)
+}
+App-Step 'folderStick' {
+  $said = [ordered]@{}; $here = 'V:\probe stick'; $first = $script:drive; $one = "$made-stick.vhd"; $other = "$made-other.vhd"
+  function Which { try { [IO.File]::ReadAllText("$there\which.txt") } catch { '' } }
+  function Pull([string]$file) { Disk-Part @("select vdisk file=`"$file`"", 'detach vdisk') }
+  try {
+    New-Stick $one; $said.sharedMs = Share-Folder $here; $there = $script:drive; if ((Which) -ne $one) { throw "the drive holds another file: $(Which)" }
+    # More than the disk holds: the program hears that it is full, and the drive shows the file as long as it is on the disk.
+    $said.full = try { [IO.File]::WriteAllBytes("$there\big.bin", (New-Object byte[] 60MB)); 'written' } catch { '{0:x8}' -f $_.Exception.GetBaseException().HResult }; if ($said.full -ne '80070070') { throw "60 MB on a disk of 40: $($said.full)" }
+    Start-Sleep 2; $said.fullSize = (Get-Item "$there\big.bin").Length; if ($said.fullSize -ne (Get-Item "$here\big.bin").Length) { throw "the drive says $($said.fullSize), the disk $((Get-Item "$here\big.bin").Length)" }; [IO.File]::Delete("$there\big.bin")
+    $at = Get-Date; Pull $one; $null = Wait-For 'the end of the folder' 15 { -not (Which) }; $said.goneMs = [int]((Get-Date) - $at).TotalMilliseconds
+    $said.goneLine = (Wait-For 'what the app says about it' 10 { Find-Words $apps 'opened right now' }).Current.Name; Save-Screen 'stick-pulled'
+    $at = Get-Date; Disk-Part @("select vdisk file=`"$one`"", 'attach vdisk'); $null = Wait-For 'the folder again' 20 { (Which) -eq $one }; $said.backMs = [int]((Get-Date) - $at).TotalMilliseconds
+    $said.backLine = (Wait-For 'what the app says about it' 10 { Find-Words $apps 'connected again' }).Current.Name; Save-Screen 'stick-back'
+    [IO.File]::WriteAllText("$there\after.txt", 'works'); if ([IO.File]::ReadAllText("$here\after.txt") -ne 'works') { throw 'what was written is not on the disk' }
+    Pull $one; $null = Wait-For 'the end of the folder' 15 { -not (Which) }; New-Stick $other; Start-Sleep 12; if (Which) { throw "another disk is shared by itself: $(Which)" }; $said
+  } finally { foreach ($file in $one, $other) { if (Test-Path $file) { try { Pull $file } catch { }; Remove-Item $file -ErrorAction SilentlyContinue } }; $script:drive = $first }
+}
 App-Step 'folderEnd' { Close-Desktop; $rows = @(Host-Rows $began 247); ($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' ' }

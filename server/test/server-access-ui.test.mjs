@@ -444,6 +444,34 @@ test('the one confirmation says how many people are connected and that their con
   assert.equal(f.dialogs[0].options.description, '접속 중인 1명의 연결이 끊겨요. 서버가 몇 초 동안 다시 시작될 수 있어요.\n관리자 페이지 연결이 잠시 끊길 수 있어요.\nHost·앱 주소는 직접 바꿔 주세요. 계정·데스크톱 배정은 유지돼요.');
 });
 
+test('a save that takes an address away names the desktops whose Host uses it and says what to do first; it can still be made', async t => {
+  const lan = 'http://192.0.2.10:18480', other = 'http://192.0.2.11:18480', secure = 'https://broker.fixture';
+  const applied = { ...config(), http: { enabled: true, origin: lan, extraOrigins: [other], listenHost: '0.0.0.0', listenPort: 18480 } };
+  const ask = async (hosts, edit) => {
+    const f = fixture(t, { snapshot: response({ applied, hosts }) });
+    f.ctx.desktopById = id => ({ id, name: '업무 ' + id.slice(4) });
+    edit(f); f.find('[data-access-test]').click(); await flush(); f.find('[data-access-save]').click();
+    f.said = f.dialogs[0].fields.map(field => field.node).find(node => node?.hasAttribute?.('data-access-save-hosts'))?.textContent ?? null;
+    return f;
+  };
+  const at = (origin, ...ids) => ({ origin, desktopIds: ids.map(id => 'pve-' + id) }), move = '주소를 남겨 두고 Host 설정의 ‘서버 변경·다시 등록’에서 새 주소로 옮긴 뒤에 지우세요. 먼저 지우면 연결되지 않아요.';
+  const withoutHttp = f => f.change('http.enabled', false), connected = [at(secure, 103), at(lan, 110, 101), at(other, 102)];
+  const f = await ask({ connected, away: 0 }, withoutHttp);
+  assert.equal(f.said, '데스크톱 3대의 Host가 없어지는 주소를 써요: 업무 101, 업무 102, 업무 110\n' + move);
+  await f.dialogs[0].action();
+  assert.deepEqual(f.writes.map(write => write.path), ['/server-access/test', '/server-access/save']);
+  // Only what goes away counts: one address of a card, or the main address itself.
+  assert.equal((await ask({ connected, away: 0 }, g => g.find('[data-access-extra-remove="http.0"]').click())).said, '데스크톱 1대의 Host가 없어지는 주소를 써요: 업무 102\n' + move);
+  assert.equal((await ask({ connected, away: 0 }, g => g.change('https.origin', 'https://new.fixture'))).said, '데스크톱 1대의 Host가 없어지는 주소를 써요: 업무 103\n' + move);
+  // Of a Host that is off nobody knows the address: those are counted.
+  assert.equal((await ask({ connected: [at(lan, 1, 2, 3, 4, 5, 6, 7)], away: 2 }, withoutHttp)).said, '데스크톱 7대의 Host가 없어지는 주소를 써요: 업무 1, 업무 2, 업무 3, 업무 4, 업무 5 외 2대\n연결되지 않은 Host 2대는 어느 주소를 쓰는지 알 수 없어요.\n' + move);
+  assert.equal((await ask({ connected: [at(secure, 103)], away: 1 }, withoutHttp)).said, '연결되지 않은 Host 1대는 어느 주소를 쓰는지 알 수 없어요.\n' + move);
+  // Every Host at an address that stays, a save that takes none away, a server that does not say.
+  assert.equal((await ask({ connected: [at(secure, 103)], away: 0 }, withoutHttp)).said, null);
+  assert.equal((await ask({ connected, away: 2 }, g => g.change('trustedProxies', '127.0.0.1\n192.0.2.20'))).said, null);
+  assert.equal((await ask(undefined, withoutHttp)).said, null);
+});
+
 test('a save held by the server\'s own work shows the reason in plain words, a bounded wait and a cancel that withdraws it', async t => {
   const waitUntil = new Date(2026, 10, 10, 14, 32, 5).toISOString();
   const blockers = [{ code: 'server_access_host_updates_busy', count: 3 }];
@@ -879,23 +907,24 @@ test('a relay socket the kernel held to a small buffer is said so, with what it 
   // Seen on a real install (2026-11-24): 425,984 bytes granted of the 4 MB asked for, 17,862 datagrams dropped in 44 minutes.
   const shown = socket => fixture(t, { snapshot: docker({ udpMedia: udpRelay({ media: 'on', socket }), udpSwitch: udpSwitch({ saved: true }) }) }).find('[data-access-udp-buffer]');
   const small = shown({ recvBuffer: 425984, drops: 17862 });
-  assert.equal(small.textContent, 'UDP 버퍼가 작아요 (0.4 MB). 화면이 빠르게 바뀔 때 끊길 수 있어요.\n서버에서 sudo multitap restart 를 실행하면 한도를 올리고 다시 시작해요.\n서버가 시작한 뒤 버퍼가 넘쳐 버려진 조각: 17,862개');
+  assert.equal(small.textContent, 'UDP 버퍼가 작아요 (0.4 MB). 화면이 빠르게 바뀔 때 끊길 수 있어요.\n서버에서 sudo multitap restart 를 실행하면 한도를 올리고 다시 시작해요.\nProxmox CT는 노드 셸에서, Compose를 직접 운영하면 그 서버에서 이것을 실행하고 서버를 다시 시작하세요: sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608\n서버가 시작한 뒤 버퍼가 넘쳐 버려진 조각: 17,862개');
   assert.ok(small.classList.contains('server-access-warning'));
   // Nothing dropped yet, or a system that does not count: the size alone.
-  for (const drops of [0, null]) assert.equal(shown({ recvBuffer: 425984, drops }).textContent, 'UDP 버퍼가 작아요 (0.4 MB). 화면이 빠르게 바뀔 때 끊길 수 있어요.\n서버에서 sudo multitap restart 를 실행하면 한도를 올리고 다시 시작해요.');
+  for (const drops of [0, null]) assert.equal(shown({ recvBuffer: 425984, drops }).textContent, 'UDP 버퍼가 작아요 (0.4 MB). 화면이 빠르게 바뀔 때 끊길 수 있어요.\n서버에서 sudo multitap restart 를 실행하면 한도를 올리고 다시 시작해요.\nProxmox CT는 노드 셸에서, Compose를 직접 운영하면 그 서버에서 이것을 실행하고 서버를 다시 시작하세요: sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608');
   // The buffer asked for (Linux reports it doubled, Windows as it is), an unknown size, a relay that does not run: no line.
   for (const socket of [{ recvBuffer: 8388608, drops: 3 }, { recvBuffer: 4194304, drops: null }, { recvBuffer: null, drops: null }, null, undefined, { recvBuffer: '425984', drops: 1 }]) assert.equal(shown(socket), null, JSON.stringify(socket ?? null));
   assert.equal(fixture(t, { snapshot: docker({ udpMedia: udpRelay({ running: false, socket: { recvBuffer: 425984, drops: 9 } }), udpSwitch: udpSwitch() }) }).find('[data-access-udp-buffer]'), null);
 });
 
-test('UDP로 화면과 소리 보내기: off until an administrator turns it on, said honestly, and saved by a test and a save that end nobody\'s connection', async t => {
+test('UDP로 화면과 소리 보내기: what it is and what runs is said as it is, and either answer is saved by a test and a save that end nobody\'s connection', async t => {
   const answers = { test: null };
   const f = fixture(t, { snapshot: docker({ udpMedia: udpRelay(), udpSwitch: udpSwitch() }), handler: async path => path.endsWith('/test') ? answers.test : { accepted: true, operationId: 'switch-operation', state: 'waiting_idle' } });
   const box = () => f.find('[name="udpMedia"]');
   assert.equal(f.find('.server-access-udp .server-access-switch span').textContent, 'UDP로 화면과 소리 보내기');
-  assert.equal(box().getAttribute('role'), 'switch'); assert.ok(!box().checked, 'off on an install that never said'); assert.equal(box().disabled, false);
+  assert.equal(box().getAttribute('role'), 'switch'); assert.ok(!box().checked, 'turned off by an administrator'); assert.equal(box().disabled, false);
+  assert.equal(f.find('[data-access-udp-ask]'), null, 'answered: nothing is asked');
   assert.equal(f.find('[data-access-udp]').textContent, '꺼져 있어요. 화면과 소리는 TCP로 가요.\nUDP 포트에 닿는지는 켜기 전에 아래에서 볼 수 있어요.');
-  assert.equal(f.find('[data-access-udp-help]').textContent, '패킷이 조금 빠져도 화면이 멈추지 않게 하려는 전송 방식이에요.\n새 기능이고, 아직 실제로 오래 써 보지 않았어요. UDP가 닿지 않는 연결은 TCP로 가요.');
+  assert.equal(f.find('[data-access-udp-help]').textContent, '패킷이 조금 빠져도 화면이 덜 멈추게 하는 전송 방식이에요. 실제로 쓰는 서버가 2026년 11월부터 이렇게 보내고 있어요.\n세션마다 UDP 포트에 닿는지 스스로 확인해요. 포트가 닫혀 있으면 TCP로 보내고, 연결은 그대로 돼요.');
   assert.equal(f.find('[data-access-udp-effect]').textContent, '켜거나 꺼도 서버를 다시 시작하지 않고, 연결도 끊기지 않아요.\n켜면 새로 연결하는 세션부터 UDP로 보내고, 끄면 연결 중인 세션도 TCP로 돌아갈 수 있어요.');
   // What is needed for it stays in view while it is off: where a session would send, the port to forward, and who reaches it now.
   assert.equal(f.find('[data-access-udp-endpoints]').textContent, '보내는 곳 · 192.0.2.10:18481');
@@ -922,11 +951,54 @@ test('UDP로 화면과 소리 보내기: off until an administrator turns it on,
   assert.equal(f.find('[data-access-draft-status]').textContent, '새 설정이 적용된 것을 확인했어요.'); assert.equal(box().checked, true);
   assert.equal(f.find('[data-access-udp]').textContent, '쓰고 있어요.\n앱과 Host는 자기가 접속한 주소의 UDP 18481 포트로 보내요.');
   assert.equal(f.find('[data-access-udp-reach]').textContent, '지금 세션 2개 · UDP 포트에 닿은 쪽 3곳\n한 세션은 앱과 Host 두 쪽이 모두 닿아야 UDP로 보낼 수 있어요.');
-  // Off again goes without the key, as an install that never had it.
+  // Off again is an answer like the other one.
   f.change('udpMedia', false);
   answers.test = { ...answers.test, testId: '3'.repeat(64), baseRevision: nextRev };
   f.find('[data-access-test]').click(); await flush();
-  assert.equal(Object.hasOwn(f.writes[2].body.config, 'udpMedia'), false);
+  assert.equal(f.writes[2].body.config.udpMedia, false);
+});
+
+test('a saved policy that does not say whether media goes over UDP: off, asked about beside the switch, and kept off with one press that is saved like any answer', async t => {
+  const answers = { test: { testId: '1'.repeat(64), baseRevision: rev, configHash: '2'.repeat(64), scope: 'preflight', requiresRestart: true, addressesUnchanged: true, expiresAt: '1970-01-01T00:17:40.000Z',
+    checks: [{ name: 'configuration', status: 'passed' }, { name: 'managed_installation', status: 'passed' }] } };
+  const start = () => fixture(t, { snapshot: docker({ udpMedia: udpRelay(), udpSwitch: udpSwitch({ saved: null }) }), handler: async path => path.endsWith('/test') ? answers.test : { accepted: true, operationId: 'switch-operation', state: 'waiting_idle' } });
+  const f = start(), ask = () => f.find('[data-access-udp-ask]'), keep = () => f.find('[data-access-udp-keep-off]');
+  assert.ok(!f.find('[name="udpMedia"]').checked); assert.match(f.find('[data-access-udp]').textContent, /^꺼져 있어요\. 화면과 소리는 TCP로 가요\./);
+  assert.equal(ask().querySelector('p').textContent, '아직 정하지 않았어요. 켜거나, 이대로 쓰려면 ‘꺼 둔 채로 두기’를 누르세요.'); assert.equal(keep().textContent, '꺼 둔 채로 두기');
+  // Another edit of the page says nothing of the switch.
+  f.change('http.followPublicIp', true); f.find('[data-access-test]').click(); await flush();
+  assert.equal(Object.hasOwn(f.writes[0].body.config, 'udpMedia'), false); f.change('http.followPublicIp', false);
+  assert.equal(f.find('[data-access-draft-status]').textContent, '', 'nothing edited');
+  // Kept off: an edit, although the switch does not move.
+  keep().click();
+  assert.equal(f.find('[data-access-draft-status]').textContent, '편집 중 · 아직 적용하지 않았어요.'); assert.ok(!f.find('[name="udpMedia"]').checked); assert.equal(keep(), null);
+  assert.equal(ask().textContent, '꺼 둔 채로 둬요. 연결 테스트를 누른 뒤 변경 저장을 누르세요.');
+  f.find('[data-access-test]').click(); await flush(); f.find('[data-access-save]').click(); await f.dialogs[0].action(); await flush();
+  assert.equal(f.writes[1].body.config.udpMedia, false); assert.equal(f.writes[2].path, '/server-access/save'); assert.equal(f.writes[2].body.config.udpMedia, false);
+  f.setSnapshot(docker({ revision: nextRev, applied: { ...dockerPolicy(), udpMedia: false }, state: 'applied', operationId: 'switch-operation', udpMedia: udpRelay(), udpSwitch: udpSwitch() }));
+  assert.equal(f.find('[data-access-draft-status]').textContent, '새 설정이 적용된 것을 확인했어요.'); assert.equal(ask(), null);
+  // Turned on instead: the switch is the answer, nothing more is asked.
+  const g = start(); g.change('udpMedia', true);
+  assert.equal(g.find('[data-access-udp-ask]'), null); g.find('[data-access-test]').click(); await flush(); assert.equal(g.writes[0].body.config.udpMedia, true);
+  // Not asked while .env decides, and the button waits while the form is locked.
+  assert.equal(fixture(t, { snapshot: docker({ udpMedia: udpRelay(), udpSwitch: udpSwitch({ saved: null, env: 'off' }) }) }).find('[data-access-udp-ask]'), null);
+  assert.equal(fixture(t, { snapshot: docker({ udpMedia: udpRelay(), udpSwitch: udpSwitch({ saved: null }), applySupported: false }) }).find('[data-access-udp-keep-off]').disabled, true);
+});
+
+test('the first setup of a server nobody was asked on starts with media over UDP on, and sends that with its first addresses', async t => {
+  const f = fixture(t, { snapshot: docker({ applied: null, revision: 'bootstrap', legacy: true, udpMedia: udpRelay({ media: 'on' }), udpSwitch: udpSwitch({ saved: true }) }) });
+  assert.equal(f.find('[name="udpMedia"]').checked, true); assert.equal(f.find('[data-access-udp-ask]'), null);
+  f.find('[data-access-test]').click(); await flush();
+  assert.equal(f.writes[0].body.config.udpMedia, true);
+  // A policy that could not be read says nothing: neither does the page.
+  const g = fixture(t, { snapshot: docker({ applied: null, revision: 'bootstrap', policyUnreadable: 'server_access_state_invalid', udpMedia: udpRelay(), udpSwitch: udpSwitch({ saved: null }) }) });
+  g.find('[data-access-test]').click(); await flush();
+  assert.equal(Object.hasOwn(g.writes[0].body.config, 'udpMedia'), false);
+});
+
+test('forwarding the UDP port is recommended only while picture and sound go over it', t => {
+  const steps = media => fixture(t, { snapshot: docker({ udpMedia: udpRelay({ media }), udpSwitch: udpSwitch({ saved: media === 'on' }) }) }).find('[data-access-outside-steps]').textContent;
+  assert.match(steps('on'), /공유기에서 UDP 18481도 이 서버로 전달해요/); assert.match(steps('desktops'), /UDP 18481도/); assert.doesNotMatch(steps('off'), /UDP/);
 });
 
 test('UDP로 화면과 소리 보내기 fixed by .env: shown with its value and not to be changed here; no switch where the relay does not run or the install has an updater', t => {

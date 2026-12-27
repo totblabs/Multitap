@@ -494,13 +494,13 @@ test('Assigning desktops saves at once in one batch for one account, keeps no hi
   assert.deepEqual(restoredRange, [1, 2], 'the re-rendered search keeps the caret');
   assert.equal(content.querySelectorAll('.account-choice').length, 1);
 
-  // One request names this account, its identity and every desktop it keeps.
+  // One request names this account, its identity and the desktops that were picked, not the ones it has.
   await open('홍길동');
   click(content, '데스크톱 배정');
   change(boxes()[0], true); change(boxes()[2], true);
   assert.deepEqual(batches(), [], 'ticking a box is not a request');
   await submit(); await settle();
-  assert.deepEqual(batches(), [{ path: '/api/v1/admin/assignments/batch', data: { username: '홍길동', expectedAccountId: users[1].id, desktopIds: ['pve-101', 'pve-100', 'pve-1000'] } }]);
+  assert.deepEqual(batches(), [{ path: '/api/v1/admin/assignments/batch', data: { username: '홍길동', expectedAccountId: users[1].id, changes: ['pve-100', 'pve-1000'].map(desktopId => ({ desktopId, from: null, to: {} })) } }]);
   assert.equal(writes.some(write => write.path.endsWith('/assignments')), false);
   assert.equal(dialog.open, false);
   assert.equal(document.querySelector('#notice .notice-text').textContent, '홍길동 님에게 데스크톱 2대 배정을 저장했어요.');

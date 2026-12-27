@@ -38,11 +38,13 @@ const heldButtons = new Set();
 const heldKeys = new Map();
 const hangulKey = createHangulKeyAdapter({getRfb:()=>rfb,canSend:()=>!busy&&!document.hidden&&document.hasFocus()&&document.body.classList.contains('console-connected')});
 // [title, one action line, optional detail behind 자세히]. Only these fixed
-// codes select text; server-provided text is never shown.
+// codes select text; server-provided text is never shown, but for the name of
+// the account that has the Console.
 const display = t('console.console.1');
 const assignment = [t('console.console.2'),t('console.console.3')];
 const errors = {
   invalid_credentials:[t('console.console.4'),t('console.console.5')],
+  account_disabled:[t('console.console.accountDisabled'),t('console.console.accountDisabledText')],
   login_failed:[t('console.console.4'),t('console.console.5')],
   rate_limited:[t('console.console.6'),t('console.console.7')],
   too_many_attempts:[t('console.console.6'),t('console.console.7')],
@@ -63,6 +65,7 @@ const errors = {
   console_taken_over:[t('console.console.25'),t('console.console.26')],
   console_unavailable:[t('console.console.27'),t('console.console.28')],
   console_timeout:[t('console.console.29'),t('console.console.30')],
+  console_proxmox_silent:[t('console.console.proxmoxSilent'),t('console.console.proxmoxSilentText')],
   console_protocol_error:[t('console.console.31'),t('console.console.32')],
   console_display_inactive:[t('console.console.33'),t('console.console.34'),display],
   console_display_state_missing:[t('console.console.35'),t('console.console.36'),display],
@@ -79,6 +82,10 @@ const errors = {
   console_limit_reached:[t('console.console.51'),t('console.console.52')],
   console_permission_denied:[t('console.console.53'),t('console.console.54')],
   console_no_display:[t('console.console.99'),t('console.console.100')],
+  // Closed by the server after an hour without a key or a move of the pointer: an end, no fault.
+  console_idle:[t('console.console.idle'),t('console.console.idleText')],
+  // Turned off: from the app, or inside Windows while the Console was open.
+  console_vm_unavailable:[t('console.console.off'),t('console.console.offText')],
   additional_authentication:[t('console.console.55'),t('console.console.56')],
   cleanup_failed:[t('console.console.57'),t('console.console.58')],
   logout_failed:[t('console.console.59'),t('console.console.60')],
@@ -86,15 +93,16 @@ const errors = {
   // The connection to the server ended before the Console answered (a refused or dropped WebSocket): not a
   // plain end, and the code is this page's own.
   transport_refused:[t('console.console.27'),t('console.console.notOpenedF4')],
-  // End reasons the server sends on the socket (console-relay.mjs retire): the assignment or the login ended,
-  // or the server is stopping. A plain 'you can connect again' was wrong for both.
+  // End reasons the server sends on the socket (console-relay.mjs retire): the assignment ended, or the server
+  // is stopping. A plain 'you can connect again' was wrong for both. The end of the sign-in (session_expired)
+  // has no card here: it leads back to signing in, or to the app (showLogin).
   authorization_revoked:assignment,
   server_stopping:[t('console.console.serverStoppingF4'),t('console.console.21')],
   protocol_error:[t('console.console.63'),t('console.console.64')],
 };
-const waiting = new Set(['console_preparing','console_cleanup_pending','console_display_busy','console_limit_reached','rate_limited','too_many_attempts','login_busy','server_stopping']);
+const waiting = new Set(['console_preparing','console_cleanup_pending','console_display_busy','console_limit_reached','rate_limited','too_many_attempts','login_busy','server_stopping','console_proxmox_silent']);
 const locked = new Set(['desktop_forbidden','desktop_not_found','forbidden','authorization_revoked','console_permission_denied','credentials_change_required','csrf_required']);
-const toneOf = code => code==='transport_closed'?'ended':waiting.has(code)?'wait':locked.has(code)?'lock':'error';
+const toneOf = code => ['transport_closed','console_vm_unavailable','console_idle'].includes(code)?'ended':waiting.has(code)?'wait':locked.has(code)?'lock':'error';
 const icons = {progress:'monitor',wait:'clock',error:'alert',ended:'unplug',lock:'lock'};
 const connected = () => document.body.classList.contains('console-connected');
 function syncTools(){
@@ -105,10 +113,11 @@ function syncTools(){
   $('identity').dataset.tip=connected()?`${$('desktop-name').textContent} · ${$('connection-state').textContent}`:'';
 }
 function status(text){$('connection-state').textContent=text;syncTools();}
+const label=(id,text)=>{$(id).lastChild.nodeValue=text;};
 function notice(title,text,{tone='progress',retry=false,detail='',code=''}={}){
   $('notice-title').textContent=title;$('notice-text').textContent=text;
   $('notice').dataset.tone=tone;$('notice-icon').setAttribute('href','#i-'+icons[tone]);
-  $('retry').hidden=!retry;
+  $('retry').hidden=!retry;label('retry',retry==='again'?t('console.console.tryAgain'):t('console.html.7'));
   $('notice-detail').textContent=detail;$('notice-detail').hidden=!detail;
   $('notice-code').textContent=code?t('console.console.65', { code }):'';$('notice-code').hidden=!code;
   $('notice-more').open=false;$('notice-more').hidden=!detail&&!code;
@@ -119,12 +128,24 @@ function showError(code){
   const known=Object.hasOwn(errors,code);
   const [title,text,detail='']=known?errors[code]:[t('console.console.66'),t('console.console.67')];
   const tone=known?toneOf(code):'error';
-  const vm=known&&(code.startsWith('console_')||code==='protocol_error'||code==='cleanup_failed');
+  // The detail says that the desktop goes on: nobody knows that while Proxmox says nothing.
+  const vm=known&&tone!=='ended'&&code!=='console_proxmox_silent'&&(code.startsWith('console_')||code==='protocol_error'||code==='cleanup_failed');
   status(title);
   // A plain end needs no detail; failures keep their code for the administrator. A code this page has no
   // words for is shown too (a fixed code of the server or of this page, never a sentence).
   notice(title,text,{tone,retry:!!desktopId,detail:[detail,vm?t('console.console.68'):''].filter(Boolean).join('\n'),code:tone!=='ended'&&typeof code==='string'&&/^[a-z_]{1,48}$/.test(code)?code:''});
-  $('takeover').hidden=code!=='console_busy'||!desktopId;
+  offerTakeover(code==='console_busy'&&desktopId?true:null);
+}
+// The one button that ends the connection in the way and connects: true a stream, 'console' a Console, null none.
+let takeoverOf=null;
+function offerTakeover(of){
+  takeoverOf=of;label('takeover',of==='console'?t('console.console.endConsole'):t('console.html.33'));$('takeover').hidden=!of;
+}
+// Another account has a Console on the desktop, or this one does somewhere else: who, and that button. Nothing ends before it is pressed.
+function showInUse(details){
+  document.body.classList.remove('console-connected');setToolbar(false);
+  const title=details.mine===true?t('console.console.usedByMe'):typeof details.account==='string'?t('console.console.usedBy',{account:details.account}):t('console.console.usedByOther');
+  status(title);notice(title,t('console.console.endConsoleText'),{tone:'wait'});offerTakeover('console');
 }
 function setBusy(value){busy=value;$('login-submit').disabled=value;$('retry').disabled=value;$('reconnect').disabled=value;$('logout').disabled=value;$('mfa-submit').disabled=value;$('mfa-code').disabled=value;$('mfa-recovery').disabled=value;}
 function isLatin1(text){return [...text].every(ch=>ch.codePointAt(0)<=255);}
@@ -278,28 +299,56 @@ function observeFrame(instance,generation,isolated,hint=false){
   };
   preparationTimer=setTimeout(poll,10000);
 }
-// takeover: '스트리밍 끊고 연결' ends this account's own stream first; while
-// its cleanup runs the page asks again once a second, at most 20 times.
+// takeover: '스트리밍 끊고 연결' (true) or '콘솔 끊고 연결' ('console') ends the
+// connection in the way first. While a connection before this one is cleaned up
+// the page asks again once a second, at most 20 times.
 // `waiting` is such a repeat: the one card '이전 연결을 정리하고 있어요' stays
 // until an answer other than 'still cleaning up' comes (otherwise the card
 // changes to '연결 중' and back every second).
 let cleanupRetry=null;
-async function connect({takeover=false,retries=0,waiting=false}={}){
+// What ends by itself, named by the server in its refusal (console_busy, details.reason): the card says what is going
+// on, the page asks again every three seconds and connects when it is over. After five minutes the next try is the person's.
+const powerWork={
+  reboot:[t('console.console.restarting'),t('console.console.restartingWait')],
+  start:[t('console.console.starting'),t('console.console.startingWait')],
+  shutdown:[t('console.console.stopping'),t('console.console.stoppingWait')],
+  stop:[t('console.console.stopping'),t('console.console.stoppingWait')],
+};
+const otherWork={
+  display:[t('console.console.45'),t('console.console.cleanupWaitF4')],
+  host_update:[t('console.console.hostUpdate'),t('console.console.cleanupWaitF4')],
+  vm_config:[t('console.console.vmConfig'),t('console.console.cleanupWaitF4')],
+};
+function passing(details){
+  if(details?.reason==='power')return Object.hasOwn(powerWork,details.action)?powerWork[details.action]:[t('console.console.powerWork'),t('console.console.cleanupWaitF4')];
+  return Object.hasOwn(otherWork,details?.reason)?otherWork[details.reason]:null;
+}
+const passMs=3000,passTries=100,risingMs=10000;
+// Proxmox calls a VM running while its QEMU still starts (a graphics card, much memory) and does not show its screen, and
+// one that starts many VMs is late with its answers. Neither ends the wait for a desktop that is being turned on, while that
+// lasts. Such a try is work for Proxmox, and the server takes six a minute.
+const rising=(card,code,left)=>(card===powerWork.reboot||card===powerWork.start)&&left>0&&['transport_refused','console_unavailable','console_timeout'].includes(code);
+function waitFor(card,generation,left,ms=passMs){
+  document.body.classList.remove('console-connected');setToolbar(false);status(card[0]);
+  if(left<=0){notice(card[0],t('console.console.stillGoing'),{tone:'wait',retry:'again',code:'console_busy'});return;}
+  notice(card[0],card[1]);
+  cleanupRetry=setTimeout(()=>{if(generation===epoch)void connect({waiting:card,left:left-ms/passMs});},ms);
+}
+async function connect({takeover=null,retries=20,waiting=false,left:tries=passTries}={}){
   if(busy||!csrf||!desktopId)return;
   clearTimeout(cleanupRetry);cleanupRetry=null;
   setBusy(true);const generation=++epoch;$('retry').hidden=true;$('takeover').hidden=true;
   if(!waiting){status(t('console.console.76'));notice(t('console.console.77'),t('console.console.78'));}
   try{
     await releaseLease();
-    const result=await api(`/desktops/${encodeURIComponent(desktopId)}/connect`,'POST',takeover?{takeover:true}:{});
+    const result=await api(`/desktops/${encodeURIComponent(desktopId)}/connect`,'POST',takeover?{takeover}:{});
     if(generation!==epoch)return;
     if(result.status===202){
       const code=result.data?.code==='console_preparing'?'console_preparing':'console_cleanup_pending';
-      const left=takeover?20:retries;
-      if(code==='console_cleanup_pending'&&left>0){
+      if(code==='console_cleanup_pending'&&retries>0){
         document.body.classList.remove('console-connected');setToolbar(false);
         status(t('console.console.22'));notice(t('console.console.22'),t('console.console.cleanupWaitF4'));
-        cleanupRetry=setTimeout(()=>{if(generation===epoch)void connect({retries:left-1,waiting:true});},1000);
+        cleanupRetry=setTimeout(()=>{if(generation===epoch)void connect({retries:retries-1,waiting:true});},1000);
       }else showError(code);
       return;
     }
@@ -313,13 +362,14 @@ async function connect({takeover=false,retries=0,waiting=false}={}){
     socket=new WebSocket(url);socket.binaryType='arraybuffer';
     // Closed before the Console ever answered: the connection did not open, it did not end.
     let closedCode='transport_refused';
-    socket.addEventListener('close',event=>{if(Object.hasOwn(errors,event.reason))closedCode=event.reason;});
+    socket.addEventListener('close',event=>{if(['session_expired','console_vm_restarting'].includes(event.reason)||Object.hasOwn(errors,event.reason))closedCode=event.reason;});
     const instance=new RFB($('remote'),socket,{shared:true});rfb=instance;
     instance.scaleViewport=true;instance.resizeSession=false;instance.clipViewport=false;instance.showDotCursor=false;instance.background='#000';
     instance.addEventListener('connect',()=>{
       if(rfb!==instance||epoch!==generation)return;
       clearTimeout(transportTimer);transportTimer=null;
       if(closedCode==='transport_refused')closedCode='transport_closed';
+      waiting=false;
       document.querySelectorAll('dialog[open]:not(#close-dialog)').forEach(dialog=>dialog.close());
       document.body.classList.add('console-connected');document.body.dataset.tone='connected';
       $('notice').hidden=true;$('send-cad').disabled=false;
@@ -332,7 +382,16 @@ async function connect({takeover=false,retries=0,waiting=false}={}){
       status(t('console.console.80'));
       observeFrame(instance,generation,isolated,data.consoleHint==='signin_other_display');
     });
-    instance.addEventListener('disconnect',()=>{if(rfb!==instance||epoch!==generation)return;clearTransport();showError(closedCode);});
+    instance.addEventListener('disconnect',()=>{
+      if(rfb!==instance||epoch!==generation)return;clearTransport();
+      if(closedCode==='session_expired')showLogin(t('console.console.75'));
+      // Proxmox restarts a desktop by turning it off and on, which ends this connection (the server's side of it is over too).
+      else if(closedCode==='console_vm_restarting'){lease=null;waitFor(powerWork.reboot,generation,passTries);}
+      // Refused while it was being opened: the server says what is in the way when it is asked again.
+      else if(closedCode==='console_busy'){lease=null;void connect();}
+      else if(rising(waiting,closedCode,tries)){lease=null;waitFor(waiting,generation,tries,risingMs);}
+      else showError(closedCode);
+    });
     for(const event of ['credentialsrequired','serververification','securityfailure'])instance.addEventListener(event,()=>{
       if(rfb!==instance||epoch!==generation)return;clearTransport();showError('protocol_error');
     });
@@ -344,7 +403,16 @@ async function connect({takeover=false,retries=0,waiting=false}={}){
       $('clipboard-status').textContent=t('console.console.81');
     });
     transportTimer=setTimeout(()=>{if(rfb===instance&&epoch===generation){clearTransport();showError('console_unavailable');}},15000);
-  }catch(error){if(generation!==epoch)return;if(error.code==='unauthorized'){clearTransport();lease=null;showLogin(t('console.console.75'));}else showError(error.code);}
+  }catch(error){
+    if(generation!==epoch)return;
+    // A question that did not reach the server is no answer: what it was asked for goes on.
+    const card=error.code==='console_busy'?passing(error.details):error.code==='network_error'&&Array.isArray(waiting)?waiting:null;
+    if(card)waitFor(card,generation,tries);
+    else if(rising(waiting,error.code,tries))waitFor(waiting,generation,tries,risingMs);
+    else if(error.code==='console_busy'&&error.details?.reason==='console')showInUse(error.details);
+    else if(error.code==='unauthorized'){clearTransport();lease=null;showLogin(t('console.console.75'));}
+    else showError(error.code);
+  }
   finally{if(generation===epoch)setBusy(false);}
 }
 function syncAccountSecurity(){ $('account-security').hidden=!csrf||!authenticatedSession||embeddedConsole||!!authenticatedSession.consoleWebView; }
@@ -378,7 +446,7 @@ $('account-security').addEventListener('click',async()=>{
   accountSecurityController=controller;controller.open();
 });
 for(const id of ['retry','reconnect'])$(id).addEventListener('click',()=>csrf?connect():boot());
-$('takeover').addEventListener('click',()=>csrf?connect({takeover:true}):boot());
+$('takeover').addEventListener('click',()=>csrf?connect({takeover:takeoverOf}):boot());
 $('logout').addEventListener('click',async()=>{
   if(busy)return;setBusy(true);++epoch;++authGeneration;authenticatedSession=null;accountSecurityController?.destroy();accountSecurityController=null;syncAccountSecurity();releaseInput();
   try{
@@ -499,11 +567,14 @@ const touchNeed=ch=>hangulKeys(ch)!==null?true:/^[a-zA-Z]$/.test(ch)?false:undef
 const touchRunMs=1000,touchConfirmMs=1000,touchConfirmStepMs=100;
 // The Host's answer of this run and when: korean true/false, null (it cannot
 // tell) or undefined (not asked yet). Each character typed in the run renews `at`.
-let touchIme={korean:undefined,at:0},touchQueue=[],touchPumping=false,touchGeneration=0,touchNoteTimer=null;
+let touchIme={korean:undefined,at:0},touchQueue=[],touchPumping=false,touchGeneration=0,touchNoteTimer=null,touchForgotten=0;
+// A key of the PC's own keyboard, pressed in the picture, may switch the mode: what the Host said before it no longer counts.
+function touchForget(){touchForgotten++;touchIme={korean:undefined,at:0};}
 async function touchImeRead(){
-  const owner=lease;if(!owner||!desktopId)return null;
+  const owner=lease,asked=touchForgotten;if(!owner||!desktopId)return null;
   try{
     const result=await api(`/desktops/${encodeURIComponent(desktopId)}/sessions/${owner.id}/ime`);
+    if(asked!==touchForgotten)return await touchImeRead();
     return lease===owner&&typeof result.data?.imeKorean==='boolean'?result.data.imeKorean:null;
   }catch{return null;}
 }
@@ -603,8 +674,8 @@ $('clipboard-copy').addEventListener('click',async()=>{
   try{await navigator.clipboard.writeText($('clipboard-text').value);$('clipboard-status').textContent=t('console.console.93');}
   catch{$('clipboard-status').textContent=t('console.console.94');}
 });
-$('remote').addEventListener('keydown',event=>{if(hangulKey.handle(event))return;if(event.target.tagName==='CANVAS'&&event.code)heldKeys.set(event.code,{key:event.key,code:event.code,location:event.location});},true);
-$('remote').addEventListener('keyup',event=>{if(hangulKey.handle(event))return;heldKeys.delete(event.code);},true);
+$('remote').addEventListener('keydown',event=>{touchForget();if(hangulKey.handle(event))return;if(event.target.tagName==='CANVAS'&&event.code)heldKeys.set(event.code,{key:event.key,code:event.code,location:event.location});},true);
+$('remote').addEventListener('keyup',event=>{if(hangulKey.handle(event)){touchForget();return;}heldKeys.delete(event.code);},true);
 // A tap into the picture folds the open tools on a touch screen too (noVNC takes the touch events).
 $('remote').addEventListener('pointerdown',()=>foldToolbar(false),true);
 $('remote').addEventListener('mousedown',event=>{foldToolbar(false);if(event.target.tagName==='CANVAS'){heldButtons.add(event.button);pointer={x:event.clientX,y:event.clientY,buttons:event.buttons};}},true);

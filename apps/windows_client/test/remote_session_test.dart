@@ -92,6 +92,16 @@ class SessionMedia implements RemoteMedia {
   }
 }
 
+/// Plays what the desktop's sound device gives, once there is one.
+class LateSoundMedia extends SessionMedia {
+  int played = 0, readings = 0;
+  @override
+  Future<Map<String, dynamic>> stats() async {
+    readings++;
+    return {...await super.stats(), 'audioError': 0, 'audioPlayedFrames': played};
+  }
+}
+
 const info = {
   'type': 'stream.info',
   'codec': 'h264',
@@ -362,6 +372,39 @@ void main() {
       }
     },
   );
+
+  test('Sound that plays after all takes a missing sound device back', () async {
+    final socket = SessionSocket(), media = LateSoundMedia();
+    final session = make(socket, media);
+    unawaited(session.start());
+    await flush();
+    socket.incoming.add(
+      jsonEncode({
+        ...info,
+        'audio': {
+          'sampleRate': 48000,
+          'channels': 2,
+          'format': 's16le',
+          'available': false,
+        },
+      }),
+    );
+    await flush();
+    socket.incoming.add(packet());
+    await until(() => media.readings > 1);
+    expect(session.remoteAudioMissing, isTrue, reason: 'nothing played yet');
+    expect(session.audioStatus, RemoteSession.remoteAudioMissingStatus);
+    media.played = 480;
+    await until(() => !session.remoteAudioMissing);
+    expect(session.remoteAudioMissing, isFalse);
+    expect(session.audioStatus, '재생 중');
+    // A quiet desktop still has its device.
+    final readings = media.readings;
+    await until(() => media.readings > readings + 1);
+    expect(session.remoteAudioMissing, isFalse);
+    await session.close();
+    await media.events.close();
+  });
 
   test('Relay media configures native texture and focused input resets before disconnect', () async {
     final socket = SessionSocket(), media = SessionMedia();

@@ -409,7 +409,7 @@ export class PcPower {
       // Windows is ending, also one that needed longer than endMs (it installs its updates first). The installer of a
       // Host update stops the service too.
       const taken = this.operations.get(desktopId);
-      if ((followed(taken) || taken.exitStatus === stillOn) && detail?.detail === 'host_service_stopping' && this.relay.hostUpdate?.ending(desktopId) !== true) this.finish(taken, 'stopped', 'OK');
+      if ((followed(taken) || taken.exitStatus === stillOn) && detail?.detail === 'host_service_stopping' && this.relay.hostUpdate?.ending(desktopId, detail.detail) !== true) this.finish(taken, 'stopped', 'OK');
     }
   }
   finish(operation, status, exitStatus) {

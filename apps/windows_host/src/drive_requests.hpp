@@ -22,11 +22,12 @@ inline std::string requestJson(uint32_t id, const Call& call) {
   static const char* names[] = {"stat", "list", "read", "write", "create", "rename", "delete", "touch", "setsize", "flush", "deletable"};
   std::string out = "{\"type\":\"drive.request\",\"id\":" + std::to_string(id) + ",\"op\":\"" + names[int(call.op)] + "\",\"share\":" + jsonQuote(call.share) + ",\"path\":" + jsonQuote(call.path);
   switch (call.op) {
+    case Op::stat: if (call.write) out += ",\"write\":true"; break;
     case Op::list: out += ",\"cursor\":" + std::to_string(call.cursor); break;
     case Op::read: out += ",\"offset\":" + std::to_string(call.offset) + ",\"length\":" + std::to_string(call.length); break;
-    case Op::create: out += std::string(",\"dir\":") + (call.dir ? "true" : "false") + ",\"truncate\":" + (call.truncate ? "true" : "false"); break;
+    case Op::create: out += std::string(",\"dir\":") + (call.dir ? "true" : "false") + ",\"truncate\":" + (call.truncate ? "true" : "false") + detailsJson(call); break;
     case Op::rename: out += ",\"to\":" + jsonQuote(call.to) + ",\"replace\":" + (call.replace ? "true" : "false"); break;
-    case Op::touch: out += ",\"modified\":" + std::to_string(call.modified); break;
+    case Op::touch: out += detailsJson(call); break;
     case Op::setsize: out += ",\"size\":" + std::to_string(call.size); break;
     default: break;
   }
@@ -43,10 +44,10 @@ inline std::vector<uint8_t> writeFrame(uint32_t id, const Call& call) {
   return out;
 }
 inline bool integerIn(const Json& value, double min, double max) { const auto* number = std::get_if<double>(&value.value); return number && std::isfinite(*number) && std::floor(*number) == *number && *number >= min && *number <= max; }
-// An entry the client reported; false for anything outside the contract.
-inline bool parseEntry(const Json& value, bool root, Entry& out) {
+// An entry the client reported; false for anything outside the contract. `second`: revision 2 holds on its channel.
+inline bool parseEntry(const Json& value, bool root, bool second, Entry& out) {
   const auto* fields = std::get_if<Json::Object>(&value.value); if (!fields) return false;
-  for (const auto& [key, item] : *fields) { (void)item; if (key != "name" && key != "dir" && key != "size" && key != "modified" && key != "created" && key != "readOnly" && !(root && key == "space")) return false; }
+  for (const auto& [key, item] : *fields) { (void)item; if (key != "name" && key != "dir" && key != "size" && key != "modified" && key != "created" && key != "readOnly" && !(root && key == "space") && !(second && (key == "attributes" || key == "modifiedTicks" || key == "createdTicks"))) return false; }
   const auto* name = std::get_if<std::string>(&value.get("name").value); const auto* dir = std::get_if<bool>(&value.get("dir").value); const auto* readOnly = std::get_if<bool>(&value.get("readOnly").value);
   if (!name || !dir || !readOnly || !integerIn(value.get("size"), 0, 9007199254740991.0) || !integerIn(value.get("modified"), 0, 253402300799999.0) || !integerIn(value.get("created"), 0, 253402300799999.0)) return false;
   if (root ? !name->empty() : !safeName(*name)) return false;
@@ -57,6 +58,13 @@ inline bool parseEntry(const Json& value, bool root, Entry& out) {
     if (!parts || parts->size() != 2 || !integerIn(space.get("free"), 0, 9007199254740991.0) || !integerIn(space.get("total"), 0, 9007199254740991.0) || space.get("free").number() > space.get("total").number()) return false;
     out.hasSpace = true; out.free = uint64_t(space.get("free").number()); out.total = uint64_t(space.get("total").number());
   }
+  if (fields->count("attributes")) {
+    const int64_t marks = out.dir ? folderMarks : fileShown;
+    if (!integerIn(value.get("attributes"), 0, double(marks))) return false;
+    out.attributes = int64_t(value.get("attributes").number()); if (out.attributes & ~marks) return false;
+  }
+  for (const auto& [key, ticks] : {std::pair{"modifiedTicks", &out.modifiedTicks}, std::pair{"createdTicks", &out.createdTicks}})
+    if (fields->count(key)) { if (!integerIn(value.get(key), 0, 9999)) return false; *ticks = int(value.get(key).number()); }
   return true;
 }
 
@@ -92,11 +100,12 @@ class Requests final : public Backend {
     if (!*ok) { result.error = value.get("error").string(); if (!errorCode(result.error)) return false; }
     else {
       if (op == Op::read) return false;
-      if (op == Op::stat && !parseEntry(value.get("entry"), call.path.empty(), result.entry)) return false;
+      // Of revision 2 a `touch` is answered like a `stat`: what the file has now, which need not be all that was asked for.
+      if ((op == Op::stat || (op == Op::touch && revision_ >= 2)) && !parseEntry(value.get("entry"), call.path.empty(), revision_ >= 2, result.entry)) return false;
       if (op == Op::list) {
         const auto* entries = std::get_if<Json::Array>(&value.get("entries").value);
         if (!entries || entries->size() > 256) return false;
-        for (const auto& item : *entries) { Entry entry; if (!parseEntry(item, false, entry)) return false; result.entries.push_back(std::move(entry)); }
+        for (const auto& item : *entries) { Entry entry; if (!parseEntry(item, false, revision_ >= 2, entry)) return false; result.entries.push_back(std::move(entry)); }
         if (std::holds_alternative<double>(value.get("next").value)) { if (!integerIn(value.get("next"), double(call.cursor) + 1, 4294967295.0)) return false; result.next = uint32_t(value.get("next").number()); }
       }
     }
@@ -115,9 +124,9 @@ class Requests final : public Backend {
   }
   // For good: every call, waiting or later, is answered drive_unavailable.
   void close() { std::lock_guard lock(mutex_); closed_ = true; failAll(); }
-  // Whether the app on this channel answers `deletable` (drive.ready). Asking one that does not would end the channel, so the
-  // question is answered here instead: drive_unsupported.
-  void deletable(bool value) { std::lock_guard lock(mutex_); deletable_ = value; }
+  // The revision of the file operations that holds on this channel (drive.ready), and whether it takes `deletable` without revision 2.
+  // A word of a later one would end the channel, so such a call is answered here instead, drive_unsupported, and nothing of it is sent.
+  void revision(int value, bool deletable = false) { std::lock_guard lock(mutex_); revision_ = value; deletable_ = deletable; }
   // drive-hold-v1. Whether a call that cannot be sent waits for the next channel.
   void keep(bool value, std::chrono::milliseconds limit = resendLimit) { std::lock_guard lock(mutex_); keeps_ = value; limit_ = limit; }
   // The channel is lost: calls wait from here on.
@@ -146,10 +155,10 @@ class Requests final : public Backend {
   enum class Question { none, target, source };
   struct Pending { Call call; std::promise<Result> promise; std::chrono::steady_clock::time_point since; bool sent = false, again = false; Question question = Question::none; std::string error; };
   SendText text_; SendBinary binary_; std::chrono::milliseconds slotWait_, limit_ = resendLimit;
-  std::mutex mutex_; std::condition_variable slots_; bool closed_ = false, keeps_ = false, parked_ = false, refusing_ = false, deletable_ = false; uint32_t lastId_ = 0; std::map<uint32_t, Pending> pending_;
+  std::mutex mutex_; std::condition_variable slots_; bool closed_ = false, keeps_ = false, parked_ = false, refusing_ = false, deletable_ = false; int revision_ = 1; uint32_t lastId_ = 0; std::map<uint32_t, Pending> pending_;
   // Ids must reach the relay in order: assigned and queued under one lock (the caller's).
   void dispatch(Pending pending) {
-    if (pending.call.op == Op::deletable && !deletable_) { Result result; result.error = "drive_unsupported"; pending.promise.set_value(std::move(result)); slots_.notify_all(); return; }
+    if (pending.call.second() && revision_ < 2 && !(deletable_ && pending.call.op == Op::deletable)) { Result result; result.error = "drive_unsupported"; pending.promise.set_value(std::move(result)); slots_.notify_all(); return; }
     const uint32_t id = ++lastId_; const auto& call = pending.call; bool sent;
     if (pending.question != Question::none) { Call stat; stat.op = Op::stat; stat.share = call.share; stat.path = pending.question == Question::target && call.op == Op::rename ? call.to : call.path; sent = text_(requestJson(id, stat)); }
     else sent = call.op == Op::write ? binary_(writeFrame(id, call)) : text_(requestJson(id, call));

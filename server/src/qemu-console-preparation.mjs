@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpError } from './errors.mjs';
 import { newToken } from './security.mjs';
+import { endCode } from './console-relay.mjs';
 
 export const qemuConsoleProtocol = 'qemu-console-v2';
 export const legacyQemuConsoleProtocol = 'qemu-console-v1';
@@ -30,6 +31,8 @@ export class QemuConsolePreparation {
     return !!operation && operation.grant === grant && this.operations.get(operation.id) === operation &&
       this.r.displayBusy.get(grant.desktopId) === operation;
   }
+  // Whether the Host is at work on the display, as far as its own time goes: it gets it ready, or puts it back. A held display is neither.
+  changing(operation) { return ['pending', 'releasing'].includes(operation.status) && this.now() < operation.deadline; }
   preparation(grant) {
     const operation = grant.qemuOperation, now = this.now();
     const isolated = this.owns(grant, operation) && operation.status === 'held' &&
@@ -77,17 +80,22 @@ export class QemuConsolePreparation {
   // Host that just started is busy for a while) or gets no answer leaves the
   // open console as it is and is asked again with a later report: no sooner
   // than five seconds after the last one, six times at most for one Host
-  // connection.
+  // connection. A hold that ran out under an open console (lapsed, cancel) is
+  // asked for again in the same way, and so is a console that was opened while
+  // no Host could answer: a restart by Proxmox ends QEMU, and the page opens
+  // the console again before Windows is up. Nothing is asked while a power
+  // action runs: a Windows on its way out would leave the request unanswered,
+  // and that keeps the stop of a restart that hangs waiting (assertPowerAllowed).
   resume(host) {
     if (!this.supported(host) || host.capabilities.interactiveSession !== true) return;
     const r = this.r, desktopId = host.identity.desktop_id;
-    if (r.displayBusy.has(desktopId)) return;
+    if (r.displayBusy.has(desktopId) || r.powerBusy(desktopId)) return;
     for (const grant of r.console.grants.values()) {
       const last = grant.qemuOperation;
-      if (grant.closed || grant.desktopId !== desktopId || grant.state === 'preparing' || !last || this.operations.has(last.id)) continue;
-      // Only what a lost Host left behind, or an earlier repeat on this connection.
-      const repeats = last.host === host ? last.repeat ?? 0 : 0;
-      if (last.host === host && (!last.repeat || repeats >= repeatLimit || this.now() - last.submittedAt < repeatSpacingMs)) continue;
+      if (grant.closed || grant.desktopId !== desktopId || grant.state === 'preparing' || (last && this.operations.has(last.id))) continue;
+      // Only what no Host was asked, a lost Host or a lapsed hold left behind, or an earlier repeat on this connection.
+      const repeats = last?.host === host ? last.repeat ?? 0 : 0;
+      if (last?.host === host && (!(last.repeat || last.lapsed) || repeats >= repeatLimit || this.now() - last.submittedAt < repeatSpacingMs)) continue;
       try { r.console.current(grant); } catch { continue; }
       this.prepare(grant).catch(() => { /* The console stays open without the proof. */ });
       if (grant.qemuOperation !== last) grant.qemuOperation.repeat = repeats + 1;
@@ -117,17 +125,20 @@ export class QemuConsolePreparation {
   }
   cancel(operation, reason = 'console_cancelled') {
     if (!this.owns(operation.grant, operation) || !['pending', 'held'].includes(operation.status)) return;
-    // A repeat for an open console (resume) that was never held ends alone: the console was open without it.
-    const unansweredRepeat = !!operation.repeat && operation.status === 'pending';
+    // Two of them end alone and leave the console open. A repeat (resume) that was never held: the console was open
+    // without it. A hold that ran out because its renewals stayed without an answer: silence says nothing against the
+    // console whose picture still flows, it only takes the proof away, as the loss of the Host does (hostLost).
+    operation.lapsed = operation.status === 'held' && reason === 'console_timeout';
+    const alone = operation.lapsed || (!!operation.repeat && operation.status === 'pending');
     operation.neverHeld = operation.status === 'pending';
     operation.status = 'releasing'; operation.error = reason === 'display_timeout' ? 'console_timeout' : reason;
-    operation.checkedAt = this.now(); operation.nextPoll = this.now();
+    operation.checkedAt = this.now(); operation.nextPoll = this.now(); operation.deadline = this.now() + this.timeoutMs;
     this.invalidate(operation); this.settle(operation, operation.error);
     if (operation.grant.qemuConsolePreparation) operation.grant.qemuConsolePreparation.status = 'unknown';
     this.send(operation, 'host.qemu-console.cancel');
     // A failed lease cannot leave a console advertised as isolated. retire is
     // idempotent; its exact cancelGrant cannot send a second release.
-    if (!operation.grant.closed && !unansweredRepeat) this.r.console.retire(operation.grant, operation.error);
+    if (!operation.grant.closed && !alone) this.r.console.retire(operation.grant, operation.error);
   }
   cancelGrant(grant) { if (this.owns(grant)) this.cancel(grant.qemuOperation); }
   result(host, value) {
@@ -140,7 +151,7 @@ export class QemuConsolePreparation {
     if (!valid) { this.cancel(operation, 'console_protocol_error'); r.dropHost(host, 'invalid_qemu_console_result'); return; }
     if (operation.status !== 'releasing') {
       try { r.console.current(operation.grant); }
-      catch { this.cancel(operation, 'console_cancelled'); }
+      catch (error) { this.cancel(operation, endCode(error)); }
       if (operation.status === 'pending' && this.now() >= operation.deadline) this.cancel(operation, 'console_timeout');
       if (operation.status === 'held' && this.now() >= operation.leaseDeadline) this.cancel(operation, 'console_timeout');
     }
@@ -156,7 +167,9 @@ export class QemuConsolePreparation {
     }
     if (operation.status === 'held') {
       if (value.ok) return; // Status/duplicate prepare cannot extend a lease.
-      this.cancel(operation, 'console_display_' + value.reason.slice('qemu_console_'.length));
+      // Its own hold ran out: no renewal had reached the Host for that long. The other reasons are answers. During a power action they
+      // only say that Windows is on its way out: its session is gone, and the Host gives the display back.
+      this.cancel(operation, value.reason === 'qemu_console_timeout' || r.powerBusy(operation.desktopId) ? 'console_timeout' : 'console_display_' + value.reason.slice('qemu_console_'.length));
       if (value.workerQuiescent && released.has(value.reason)) this.finish(operation);
       return;
     }
@@ -190,9 +203,10 @@ export class QemuConsolePreparation {
     // Neither reversed/duplicate ACKs nor an unsolicited future sequence can
     // acknowledge our one outstanding renewal or advance the broker deadline.
     if (value.sequence !== operation.sequence || value.sequence <= operation.ackSequence) return;
-    if (this.now() >= operation.ackDeadline || this.now() >= operation.leaseDeadline) { this.cancel(operation, 'console_timeout'); return; }
+    // An answer after its time (ackDeadline) is still one: the Host held when it gave it. After the lease it is not.
+    if (this.now() >= operation.leaseDeadline) { this.cancel(operation, 'console_timeout'); return; }
     try { this.r.console.current(operation.grant); }
-    catch { this.cancel(operation, 'console_cancelled'); return; }
+    catch (error) { this.cancel(operation, endCode(error)); return; }
     operation.ackSequence = value.sequence;
     // Use dispatch time, not receipt time: delayed ACKs cannot buy extra time.
     operation.leaseDeadline = operation.renewSentAt + leaseMs; operation.nextRenew = operation.renewSentAt + renewMs;
@@ -205,16 +219,21 @@ export class QemuConsolePreparation {
       this.settle(operation, 'console_unavailable');
     }
   }
+  // Proxmox says that the VM is off: its Host and what that held are gone with it. The Host's connection shows
+  // it only when its heartbeat stays away, and 켜기 would be refused until then.
+  vmOff(desktopId) { const host = this.r.hosts.get(desktopId); if (host) this.hostLost(host); }
   revalidate() {
     const now = this.now();
     for (const operation of this.operations.values()) {
       if (operation.status !== 'releasing') {
         try { this.r.console.current(operation.grant); }
-        catch { this.cancel(operation, 'console_cancelled'); }
+        catch (error) { this.cancel(operation, endCode(error)); }
       }
       if (operation.status === 'pending' && now >= operation.deadline) this.cancel(operation, 'console_timeout');
       if (operation.status === 'held') {
-        if (now >= operation.leaseDeadline || (operation.sequence > operation.ackSequence && now >= operation.ackDeadline)) this.cancel(operation, 'console_timeout');
+        // A renewal that is not answered in time costs the proof (preparation) and nothing else. The next one waits for
+        // the answer, or for the end of the lease or of the Host's connection.
+        if (now >= operation.leaseDeadline) this.cancel(operation, 'console_timeout');
         else if (now >= operation.nextRenew && operation.sequence === operation.ackSequence) {
           if (operation.sequence >= maxSequence) this.cancel(operation, 'console_timeout');
           else {

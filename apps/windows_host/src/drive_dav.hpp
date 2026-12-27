@@ -19,13 +19,37 @@
 #pragma comment(lib, "ole32.lib")
 
 namespace host::drive {
-struct Entry { std::string name; bool dir = false; uint64_t size = 0; int64_t modified = 0, created = 0; bool readOnly = false, hasSpace = false; uint64_t free = 0, total = 0; };
+// Revision 2 of the file operations (drive.ready) brings the op `deletable`, a `stat` that asks whether the file could be written now,
+// the marks of a file and its times to 100 ns. Marks are Windows' own bits: READONLY 0x1, HIDDEN 0x2, SYSTEM 0x4 and ARCHIVE 0x20 of a
+// file; a folder shows HIDDEN and SYSTEM and is given only HIDDEN. A file whose contents are not on the PC (an online-only one of
+// OneDrive) shows OFFLINE 0x1000 and RECALL_ON_DATA_ACCESS 0x400000 besides, which nobody gives: Explorer then does not read it for a
+// picture. Ticks are the 100 ns steps inside the millisecond they stand beside.
+inline constexpr int64_t fileMarks = 0x27, fileShown = fileMarks | 0x401000, folderMarks = 0x06, folderGiven = 0x02;
+struct Entry {
+  std::string name; bool dir = false; uint64_t size = 0; int64_t modified = 0, created = 0; bool readOnly = false, hasSpace = false; uint64_t free = 0, total = 0;
+  int64_t attributes = -1; int modifiedTicks = 0, createdTicks = 0;  // -1: no marks are said (an ordinary file has ARCHIVE, a folder none)
+};
 // setsize and flush exist only on a session that negotiated driveFs (WinFsp backend); WebDAV never uses them. So does deletable (would
-// the PC delete this now? nothing is changed), and only with an app that answers it (drive.ready).
+// the PC delete this now? nothing is changed), of revision 2 or under its own word in drive.ready, from an app or a server that knows
+// no revision.
 enum class Op { stat, list, read, write, create, rename, remove, touch, setsize, flush, deletable };
-struct Call { Op op = Op::stat; std::string share, path, to; uint64_t offset = 0, size = 0; uint32_t length = 0, cursor = 0; bool dir = false, truncate = false, replace = false; int64_t modified = 0; std::vector<uint8_t> data; };
+struct Call {
+  Op op = Op::stat; std::string share, path, to; uint64_t offset = 0, size = 0; uint32_t length = 0, cursor = 0; bool dir = false, truncate = false, replace = false; std::vector<uint8_t> data;
+  // What `touch` gives a file, and the marks `create` makes one with; -1 is not said. All but `modified` alone is revision 2.
+  int64_t modified = -1, created = -1, attributes = -1; int modifiedTicks = 0, createdTicks = 0;
+  bool write = false;  // of a `stat`: fails as a write would (revision 2)
+  bool second() const { return op == Op::deletable || write || attributes >= 0 || created >= 0 || modifiedTicks || (op == Op::touch && modified < 0); }
+};
 struct Result { std::string error; Entry entry; std::vector<Entry> entries; std::optional<uint32_t> next; std::vector<uint8_t> data; bool ok() const { return error.empty(); } };
 inline std::future<Result> readyResult(std::string error) { std::promise<Result> promise; Result result; result.error = std::move(error); promise.set_value(std::move(result)); return promise.get_future(); }
+// The times and marks a call names, for the relay's JSON and for the helper's pipe.
+inline std::string detailsJson(const Call& call) {
+  std::string out;
+  const auto when = [&](const std::string& name, int64_t ms, int ticks) { if (ms >= 0) out += ",\"" + name + "\":" + std::to_string(ms); if (ms >= 0 && ticks) out += ",\"" + name + "Ticks\":" + std::to_string(ticks); };
+  when("modified", call.modified, call.modifiedTicks); when("created", call.created, call.createdTicks);
+  if (call.attributes >= 0) out += ",\"attributes\":" + std::to_string(call.attributes);
+  return out;
+}
 class Backend {
  public:
   virtual ~Backend() = default;

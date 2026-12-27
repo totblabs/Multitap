@@ -57,10 +57,21 @@ class VirtualDisplayState {
     this.checkedAt,
     this.stale = true,
     this.busy = false,
+    this.changing,
     this.operation,
     this.error,
   });
-  final bool supported, stale, busy;
+  final bool supported, stale;
+
+  /// The display is being changed: nothing else is asked of it, and the power
+  /// waits. That a Console which is open has it is said by
+  /// [DesktopMachine.consoleInUse] alone: the power does not wait for one.
+  final bool busy;
+
+  /// What is done with it meanwhile: 'monitors' (another number of them),
+  /// 'console' (a Console opens or closes) or 'session' (the Windows session
+  /// is brought over). Null where the broker does not say.
+  final String? changing;
   final int? activeCount;
   final DateTime? checkedAt;
   final VirtualDisplayOperation? operation;
@@ -81,12 +92,24 @@ class VirtualDisplayState {
     if (operationId != null && operation?.id != operationId) {
       throw const FormatException('Mismatched display operation');
     }
+    // Up to 1.2.117 the broker says only 'busy', and says it of an open
+    // Console as well; 'changing' came beside it.
+    final changing = data['changing'],
+        busy = data.containsKey('changing')
+            ? changing != null
+            : data['busy'] == true;
     return VirtualDisplayState(
       supported: data['supported'] == true,
       activeCount: count as int?,
       checkedAt: _date(data['checkedAt']),
       stale: data['stale'] != false,
-      busy: data['busy'] == true,
+      busy: busy,
+      changing: changing is String
+          ? changing
+          // This account's own change: it is in the answer.
+          : busy && operation?.status == 'pending'
+          ? 'monitors'
+          : null,
       operation: operation,
       error: data['error'] == 'host_offline' ? 'host_offline' : null,
     );
@@ -108,6 +131,7 @@ class VirtualDisplayState {
     checkedAt: checkedAt,
     stale: true,
     busy: true,
+    changing: 'monitors',
     operation: operation,
     error: error,
   );

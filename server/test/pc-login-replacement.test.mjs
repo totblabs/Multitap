@@ -105,7 +105,7 @@ test('Automatic recovery cannot replace an owner but may acquire an empty Window
   assert.equal((await f.me(automatic.body.sessionToken)).status, 200);
   const explicit = await f.confirmedLogin(); assert.equal(explicit.status, 200);
   const refused = await f.login(recovery);
-  assert.equal(refused.status, 409); assert.equal(refused.body.error.code, 'session_reauthentication_required');
+  assert.equal(refused.status, 409); assert.equal(refused.body.error.code, 'pc_login_requires_interaction');
   assert.equal((await f.me(explicit.body.sessionToken)).status, 200);
   assert.equal((await f.call('/auth/renew', { method: 'POST', token: automatic.body.sessionToken })).body.error.code, 'pc_login_replaced');
   assert.equal(f.errors.length, 0);

@@ -159,6 +159,22 @@ inline bool ProcessElevated() {
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value)) return false;
   return GetTokenInformation(token.value, TokenElevation, &elevation, sizeof(elevation), &size) && elevation.TokenIsElevated;
 }
+// Whether [groups] names the Administrators. An administrator's token has the
+// group before the approval too (only to deny); a standard account's does not.
+inline bool NamesAdministrators(const TOKEN_GROUPS& groups) {
+  for (DWORD index = 0; index < groups.GroupCount; ++index)
+    if (IsWellKnownSid(groups.Groups[index].Sid, WinBuiltinAdministratorsSid)) return true;
+  return false;
+}
+// Whether this account may approve an elevation itself; empty when Windows did not say.
+inline std::optional<bool> AccountIsAdministrator() {
+  Handle token; DWORD size = 0;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value)) return std::nullopt;
+  GetTokenInformation(token.value, TokenGroups, nullptr, 0, &size);
+  std::vector<uint8_t> groups(size);
+  if (size < sizeof(TOKEN_GROUPS) || !GetTokenInformation(token.value, TokenGroups, groups.data(), size, &size)) return std::nullopt;
+  return NamesAdministrators(*reinterpret_cast<const TOKEN_GROUPS*>(groups.data()));
+}
 // The same hash over an open handle from the start (verification through the
 // very handle that is then held while the installer starts).
 inline bool HandleHashes(HANDLE file, uint64_t size, const std::string& digest, const std::function<bool()>& cancelled) {
@@ -239,9 +255,14 @@ inline HandoffDecision DecideHandoff(bool ended, DWORD exitCode, const std::stri
   // Ready, or still running after the bounded wait: the installer owns it.
   return {{}, true};
 }
-// The fixed update code for a failed "runas" start: the user declining the
-// administrator approval is its own, harmless outcome.
-inline const char* ElevationFailureCode(DWORD error) { return error == ERROR_CANCELLED ? "elevation_cancelled" : "installer_start_failed"; }
+// The fixed update code for a failed "runas" start: declining the administrator
+// approval is its own, harmless outcome. A standard account ([administrator]
+// false) cannot give it: Windows asked for an administrator's password, or a
+// policy refused without asking, and the person is told who has to approve.
+inline const char* ElevationFailureCode(DWORD error, std::optional<bool> administrator) {
+  if (administrator == false && (error == ERROR_CANCELLED || error == ERROR_ACCESS_DISABLED_BY_POLICY)) return "elevation_administrator_required";
+  return error == ERROR_CANCELLED ? "elevation_cancelled" : "installer_start_failed";
+}
 namespace update_detail {
 // Every directory from [top] down to [path]'s parent, and [path], owned by an
 // administrator-class principal with write access for nobody else, no links.
@@ -357,7 +378,8 @@ inline std::optional<StagedUpdateRequest> ParseStagedUpdateArguments(int argc, w
 // elevated starts from this folder: the "runas" target is the installed,
 // administrator-protected client EXE (see above), which verifies everything
 // again against the very bytes it copies. Declining the prompt reports
-// "elevation_cancelled" and leaves everything as it was (nothing was staged).
+// "elevation_cancelled" ("elevation_administrator_required" for a standard
+// account) and leaves everything as it was (nothing was staged).
 // [process_out] receives the elevated instance's handle: with a handoff token
 // it stays alive until the installer accepted the update (the caller waits for
 // it and reads its exit code); without one it has finished and exited 0.
@@ -393,7 +415,8 @@ inline bool LaunchVerifiedProductUpdateUnelevated(const ProductUpdateSpec& spec,
     info.lpParameters = arguments.c_str(); info.lpDirectory = directory.c_str(); info.nShow = SW_HIDE;
     if (!ShellExecuteExW(&info) || !info.hProcess) {
       // The user declined the administrator approval: nothing was started or written.
-      return fail(ElevationFailureCode(GetLastError()));
+      const DWORD error = GetLastError();
+      return fail(ElevationFailureCode(error, AccountIsAdministrator()));
     }
     if (token.empty()) {
       // Nobody else waits for this launch: it ends when the elevated instance has

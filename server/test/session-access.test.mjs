@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { SessionAccess, SessionAccessError, sessionAccessProtocol, sessionAccessDefaults, sessionIdleTimeout, pcLoginReplaced, terminalSessionReason } from '../src/session-access.mjs';
+import { SessionAccess, SessionAccessError, forwardClock, sessionAccessProtocol, sessionAccessDefaults, sessionIdleTimeout, pcLoginReplaced, terminalSessionReason } from '../src/session-access.mjs';
 
 // These are real module algorithms over an explicitly transactional MEMORY
 // adapter. They do not claim Store/schema18/HTTP or installed-client acceptance.
@@ -67,6 +67,22 @@ function fixture(policy = {}) {
   return { api, make, user, rows, reasons, counts, hooks, authority, add, next, input, now: () => now, advance: ms => { now += ms; } };
 }
 
+test('the clock of sign-ins never goes back, and goes on by the time that passes while the wall clock is behind it', () => {
+  let wall = 1700000000000, passed = 12.5;
+  const pass = ms => { wall += ms; passed += ms; }, hours = 9 * 3600000, clock = forwardClock(() => wall, { monotonic: () => passed });
+  assert.equal(clock(), wall); pass(10); assert.equal(clock(), wall); assert.equal(clock.wall(wall - 7), wall - 7);
+  // Set back by hours, and asked four thousand times within a second: none of the second is lost.
+  const latest = clock(); wall -= hours;
+  for (let i = 1; i <= 4000; i++) { passed += 0.25; if (i % 4 === 0) ++wall; clock(); }
+  assert.equal(clock(), latest + 1000); assert.equal(clock.wall(latest + 1000), wall);
+  // Set back once more, then ahead of all of it (a virtual machine that had been paused).
+  wall -= hours; pass(5000); assert.equal(clock(), latest + 6000); assert.equal(clock.wall(latest + 6000), wall);
+  wall += 3 * hours; assert.equal(clock(), wall); assert.equal(clock.wall(wall), wall);
+  // A start whose wall clock is behind what is already stored.
+  const next = forwardClock(() => wall, { monotonic: () => passed, from: wall + 500 });
+  assert.equal(next(), wall + 500); pass(200); assert.equal(next(), wall + 500); assert.equal(next.wall(wall + 500), wall);
+});
+
 test('direct admission is non-forgeable/single-use and verifies fresh account/set in the mandatory transaction guard', () => {
   const f = fixture(), value = f.next(), begin = f.api.begin(clone(f.user));
   assert.equal(begin.kind, 'ready'); assert.equal(begin.protocol, sessionAccessProtocol);
@@ -121,6 +137,21 @@ test('atomic adapter failure leaves old auth/reasons untouched, and the challeng
   assert.throws(() => f.api.confirm(offer.challenge, f.next()), /synthetic_transaction_rollback/);
   assert.ok(f.rows.has(old)); assert.equal(f.rows.size, 1); assert.equal(f.reasons.size, 0);
   assert.throws(() => f.api.confirm(offer.challenge, f.next()), fails('login_confirmation_invalid'));
+});
+
+test('the code of an app\'s own update answers the question for its one open sign-in, and never ends one that comes in during the commit', () => {
+  const f = fixture(), old = f.add('windows-pc-v1'), issue = () => f.api.issueUpdateCode(old).code, ask = () => f.api.begin(clone(f.user)).challenge;
+  let code = issue(); f.hooks.beforeCommit = () => { f.hooks.beforeCommit = null; f.add('browser-console'); };
+  assert.throws(() => f.api.continueUpdated(ask(), code, f.next()), fails('login_confirmation_stale'));
+  assert.equal(f.rows.size, 2); assert.equal(f.reasons.size, 0); f.rows.delete([...f.rows.keys()].find(hash => hash !== old));
+  const offer = ask(); assert.equal(f.api.continueUpdated(offer, code, f.next()), null, 'spent');
+  code = issue(); assert.equal(f.api.continueUpdated('x', code, f.next()), null, 'no question of this server');
+  const value = f.next(), result = f.api.continueUpdated(offer, code, value);
+  assert.deepEqual([result.replaced, result.reason, f.reasons.get(old).reason], [1, 'app_updated', 'app_updated']); assert.deepEqual([...f.rows.keys()], [value.tokenHash]);
+  assert.throws(() => f.api.confirm(offer, f.next()), fails('login_confirmation_invalid')); assert.equal(f.counts.commits, 2);
+  // Neither an ended sign-in nor one that nobody used for its half hour is given a code.
+  assert.throws(() => f.api.issueUpdateCode(old), fails('session_expired'));
+  f.advance(1800000); assert.ok(f.rows.has(value.tokenHash)); assert.throws(() => f.api.issueUpdateCode(value.tokenHash), fails('session_expired'));
 });
 
 test('missing transaction validation and capacity made only of admin sessions never produce a client admission', () => {

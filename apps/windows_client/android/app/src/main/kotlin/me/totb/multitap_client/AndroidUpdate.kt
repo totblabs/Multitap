@@ -17,6 +17,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.UUID
 
@@ -35,7 +36,8 @@ class AndroidUpdate(private val activity: MainActivity, engine: FlutterEngine) {
     private val worker = Executors.newSingleThreadExecutor()
     private val action = "${activity.packageName}.UPDATE_STATUS"
     private val permission = "${activity.packageName}.UPDATE_STATUS_PERMISSION"
-    // A late old view can never download/discard a newer Activity's APK.
+    // A late old view can never download/discard a newer Activity's APK. In the cache: Android
+    // may clear it when it needs the space, and the download then starts again.
     private val directory = File(activity.cacheDir, "updates/${UUID.randomUUID()}")
     private val ownership = AndroidUpdateOwnership.shared()
     @Volatile private var disposed = false
@@ -105,6 +107,9 @@ class AndroidUpdate(private val activity: MainActivity, engine: FlutterEngine) {
         // Do not sweep sessions of another Activity/process. Retired in-process ownership
         // is cleaned by exact recorded session ID when a new mutable request arrives.
         channel.setMethodCallHandler(::call)
+        folders += directory.name
+        // What an app that was ended in the middle of a download could not remove.
+        worker.execute { AndroidUpdatePolicy.sweep(checkNotNull(directory.parentFile)) { it in folders } }
     }
 
     private fun finish(id: Int, code: String) {
@@ -151,9 +156,14 @@ class AndroidUpdate(private val activity: MainActivity, engine: FlutterEngine) {
                     if (ownership.busy()) throw UpdateError("update_busy")
                     val dir = directory
                     if (!dir.isDirectory && !dir.mkdirs()) throw UpdateError("storage_failed")
-                    // A previous, unfinished download never lingers.
-                    dir.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
+                    // A previous, unfinished download never lingers, but for the one that goes on.
+                    AndroidUpdatePolicy.empty(dir, call.argument<String>("keep"))
                     result.success(dir.canonicalPath)
+                }
+                "keepScreenOn" -> {
+                    // A flag of the view: the window's own is the stream's (AndroidMedia).
+                    activity.window.decorView.keepScreenOn = call.argument<Boolean>("on") == true
+                    result.success(null)
                 }
                 "canInstall" -> result.success(activity.packageManager.canRequestPackageInstalls())
                 "openInstallSettings" -> {
@@ -278,6 +288,17 @@ class AndroidUpdate(private val activity: MainActivity, engine: FlutterEngine) {
         } catch (_: Exception) { /* Exact pending OS state stays busy until independently abandoned. */ }
         ownership.dispose()
         try { activity.unregisterReceiver(receiver) } catch (_: Exception) {}
+        activity.window.decorView.keepScreenOn = false
+        // After an install that still reads its file.
+        worker.execute {
+            directory.deleteRecursively()
+            folders -= directory.name
+        }
         worker.shutdown()
+    }
+
+    private companion object {
+        /** The download folders of this process, one of each owner: no other owner sweeps them. */
+        val folders: MutableSet<String> = Collections.synchronizedSet(HashSet())
     }
 }

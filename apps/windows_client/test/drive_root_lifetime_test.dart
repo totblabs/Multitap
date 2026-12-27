@@ -44,13 +44,14 @@ class _Files extends FakeFiles {
   }
 
   @override
-  Future<String> open(
+  Future<String?> open(
     String share,
     String path, {
     required bool readOnly,
+    String? only,
   }) async {
     if (opening != null) await opening!.future;
-    return super.open(share, path, readOnly: readOnly);
+    return super.open(share, path, readOnly: readOnly, only: only);
   }
 }
 
@@ -89,20 +90,9 @@ class _Fixture {
     await tester.pump();
   }
 
-  /// [busy]: the folder's own calls hold both of its turns, so the folder
-  /// query waits for a later round (drive_rules.dart); what it would report
-  /// (the device is gone) is set here instead.
-  Future<void> reopen({bool busy = false}) async {
+  Future<void> reopen() async {
     files.offline.add(first);
     await drive.checkFolders();
-    if (busy) {
-      expect(
-        drive.shares.first.offline,
-        isFalse,
-        reason: 'not asked while its calls hold both turns',
-      );
-      drive.shares.first.offline = true;
-    }
     expect(drive.shares.first.offline, isTrue);
     files.offline.remove(first);
     expect(await drive.retry(first), isNull);
@@ -201,7 +191,7 @@ void main() {
         if (remove) {
           await f.drive.remove(f.first);
         } else {
-          await f.reopen(busy: true);
+          await f.reopen();
         }
         healthy.complete();
         old.complete();
@@ -306,7 +296,7 @@ void main() {
       expect(f.files.calls, hasLength(2));
       expect(f.drive.active, 4);
       if (retry) {
-        await f.reopen(busy: true);
+        await f.reopen();
       } else {
         await f.drive.setReadOnly(f.first, true);
         await f.drive.setReadOnly(f.first, false);
@@ -350,7 +340,7 @@ void main() {
     f.request(1, 'stat');
     f.request(2, 'read');
     await f.drain();
-    await f.reopen(busy: true);
+    await f.reopen();
     await f.tester.pump(_deadline + const Duration(milliseconds: 1));
     expect(f.drive.shares.first.offline, isFalse);
     expect(f.drive.shares.first.stalls, 0);

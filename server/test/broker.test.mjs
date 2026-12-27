@@ -233,3 +233,16 @@ test('Server-only CLI changes persist and authenticate over HTTP', async t => {
   const raw = await readFile(join(f.directory, 'broker.sqlite-wal'));
   assert.equal(raw.includes(Buffer.from(password)), false);
 });
+
+test('The CLI turns a local PC off and on; for a VM, where nothing would change, it says so and answers no ok', async t => {
+  const f = await fixture(t), admin = fileURLToPath(new URL('../src/admin.mjs', import.meta.url));
+  const run = (...args) => spawnSync(process.execPath, [admin, ...args], { env: { ...process.env, MULTITAP_DATA_DIR: f.directory }, encoding: 'utf8' });
+  const enabled = id => f.store.db.prepare('SELECT enabled FROM desktops WHERE id=?').get(id).enabled, switched = id => f.store.auditLog().filter(row => row.subject === id && /^desktop_(?:dis|en)abled$/.test(row.event)).length;
+  f.store.addDesktop({ id: 'home-pc', name: 'Home PC', kind: 'pc' });
+  for (const [command, value] of [['desktop-disable', 0], ['desktop-enable', 1]]) {
+    const pc = run(command, 'home-pc'); assert.equal(pc.status, 0, pc.stderr); assert.deepEqual(JSON.parse(pc.stdout), { ok: true, command }); assert.equal(enabled('home-pc'), value);
+    const vm = run(command, 'office'); assert.equal(vm.status, 1); assert.equal(vm.stdout, ''); assert.match(JSON.parse(vm.stderr).error, /^A VM cannot be turned off or on here: .* revoke; .* remove its Host in the admin console\.$/);
+  }
+  assert.deepEqual([enabled('office'), switched('office'), switched('home-pc')], [1, 0, 2]);
+  assert.equal(JSON.parse(run('desktop-disable', 'nowhere').stderr).error, 'desktop_not_found');
+});

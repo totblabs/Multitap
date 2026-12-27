@@ -77,10 +77,12 @@ bool readFrame(Read&& read, Frame& out) {
   return decode(body.data(), body.size(), out);
 }
 
-// ---- entries: [name,dir,size,modified,created,readOnly,hasSpace,free,total] ----
+// ---- entries: [name,dir,size,modified,created,readOnly,hasSpace,free,total,attributes,modifiedTicks,createdTicks], as far as they say something ----
 inline std::string entryJson(const Entry& e) {
   std::string out = "[" + jsonQuote(e.name) + (e.dir ? ",true," : ",false,") + std::to_string(e.size) + "," + std::to_string(e.modified) + "," + std::to_string(e.created) + (e.readOnly ? ",true" : ",false");
-  if (e.hasSpace) out += ",true," + std::to_string(e.free) + "," + std::to_string(e.total);
+  const bool details = e.attributes >= 0 || e.modifiedTicks || e.createdTicks;
+  if (e.hasSpace || details) out += (e.hasSpace ? ",true," : ",false,") + std::to_string(e.free) + "," + std::to_string(e.total);
+  if (details) out += "," + std::to_string(e.attributes) + "," + std::to_string(e.modifiedTicks) + "," + std::to_string(e.createdTicks);
   return out + "]";
 }
 inline bool numberIn(const Json& value, double max, double& out) {
@@ -90,15 +92,20 @@ inline bool numberIn(const Json& value, double max, double& out) {
 }
 inline bool entryParse(const Json& value, Entry& e) {
   const auto* items = std::get_if<Json::Array>(&value.value);
-  if (!items || (items->size() != 6 && items->size() != 9)) return false;
+  if (!items || (items->size() != 6 && items->size() != 9 && items->size() != 12)) return false;
   const auto* name = std::get_if<std::string>(&(*items)[0].value); const auto* dir = std::get_if<bool>(&(*items)[1].value); const auto* readOnly = std::get_if<bool>(&(*items)[5].value);
   double size = 0, modified = 0, created = 0;
   if (!name || !dir || !readOnly || !numberIn((*items)[2], 9007199254740991.0, size) || !numberIn((*items)[3], 253402300799999.0, modified) || !numberIn((*items)[4], 253402300799999.0, created)) return false;
   e = Entry{}; e.name = *name; e.dir = *dir; e.readOnly = *readOnly; e.size = uint64_t(size); e.modified = int64_t(modified); e.created = int64_t(created);
-  if (items->size() == 9) {
+  if (items->size() >= 9) {
     double free = 0, total = 0; const auto* has = std::get_if<bool>(&(*items)[6].value);
     if (!has || !numberIn((*items)[7], 9007199254740991.0, free) || !numberIn((*items)[8], 9007199254740991.0, total)) return false;
     e.hasSpace = *has; e.free = uint64_t(free); e.total = uint64_t(total);
+  }
+  if (items->size() == 12) {
+    double marks = 0, modifiedTicks = 0, createdTicks = 0; const bool none = (*items)[9].number() == -1; const int64_t known = e.dir ? folderMarks : fileShown;
+    if ((!none && (!numberIn((*items)[9], double(known), marks) || (int64_t(marks) & ~known))) || !numberIn((*items)[10], 9999, modifiedTicks) || !numberIn((*items)[11], 9999, createdTicks)) return false;
+    e.attributes = none ? -1 : int64_t(marks); e.modifiedTicks = int(modifiedTicks); e.createdTicks = int(createdTicks);
   }
   return true;
 }
@@ -108,17 +115,28 @@ inline Frame callFrame(uint32_t id, const Call& call) {
   Frame frame; frame.kind = Kind::call; frame.id = id;
   std::string h = std::string("{\"op\":\"") + opName(call.op) + "\",\"share\":" + jsonQuote(call.share) + ",\"path\":" + jsonQuote(call.path);
   switch (call.op) {
+    case Op::stat: if (call.write) h += ",\"write\":true"; break;
     case Op::list: h += ",\"cursor\":" + std::to_string(call.cursor); break;
     case Op::read: h += ",\"offset\":" + std::to_string(call.offset) + ",\"length\":" + std::to_string(call.length); break;
     case Op::write: h += ",\"offset\":" + std::to_string(call.offset) + std::string(",\"truncate\":") + (call.truncate ? "true" : "false"); break;
-    case Op::create: h += std::string(",\"dir\":") + (call.dir ? "true" : "false") + ",\"truncate\":" + (call.truncate ? "true" : "false"); break;
+    case Op::create: h += std::string(",\"dir\":") + (call.dir ? "true" : "false") + ",\"truncate\":" + (call.truncate ? "true" : "false") + detailsJson(call); break;
     case Op::rename: h += ",\"to\":" + jsonQuote(call.to) + ",\"replace\":" + (call.replace ? "true" : "false"); break;
-    case Op::touch: h += ",\"modified\":" + std::to_string(call.modified); break;
+    case Op::touch: h += detailsJson(call); break;
     case Op::setsize: h += ",\"size\":" + std::to_string(call.size); break;
     default: break;
   }
   frame.header = h + "}"; if (call.op == Op::write) frame.data = call.data;
   return frame;
+}
+// The times and marks of `touch` and `create`: only the marks in `marks`, ticks only beside their own time.
+inline bool detailsParse(const Json& json, int64_t marks, Call& call) {
+  const auto* fields = std::get_if<Json::Object>(&json.value); double n = 0; if (!fields) return false;
+  for (const auto& [name, ms, ticks] : {std::tuple{std::string("modified"), &call.modified, &call.modifiedTicks}, std::tuple{std::string("created"), &call.created, &call.createdTicks}}) {
+    if (fields->count(name)) { if (!numberIn(json.get(name), 253402300799999.0, n)) return false; *ms = int64_t(n); }
+    if (fields->count(name + "Ticks")) { if (*ms < 0 || !numberIn(json.get(name + "Ticks"), 9999, n)) return false; *ticks = int(n); }
+  }
+  if (fields->count("attributes")) { if (!numberIn(json.get("attributes"), double(marks), n) || (int64_t(n) & ~marks)) return false; call.attributes = int64_t(n); }
+  return true;
 }
 // Strict: the service never trusts the helper's call beyond the drive-v1 rules.
 inline bool callParse(const Frame& frame, Call& call) {
@@ -130,7 +148,7 @@ inline bool callParse(const Frame& frame, Call& call) {
   if (!shareId(call.share) || !safePath(call.path)) return false;
   double n = 0;
   switch (*op) {
-    case Op::stat: break;
+    case Op::stat: if (std::get<Json::Object>(json.value).count("write")) { if (call.path.empty() || !json.get("write").boolean()) return false; call.write = true; } break;
     case Op::list: if (!numberIn(json.get("cursor"), 4294967295.0, n)) return false; call.cursor = uint32_t(n); break;
     case Op::read: if (!numberIn(json.get("offset"), 9007199254740991.0, n)) return false; call.offset = uint64_t(n); if (!numberIn(json.get("length"), double(chunkBytes), n) || n < 1) return false; call.length = uint32_t(n); break;
     case Op::write: {
@@ -138,12 +156,12 @@ inline bool callParse(const Frame& frame, Call& call) {
       const auto* truncate = std::get_if<bool>(&json.get("truncate").value); if (!truncate || (*truncate && call.offset != 0) || frame.data.size() > maxFileSize - call.offset) return false; call.truncate = *truncate; call.data = frame.data; break; }
     case Op::create: {
       const auto* dir = std::get_if<bool>(&json.get("dir").value); const auto* truncate = std::get_if<bool>(&json.get("truncate").value);
-      if (call.path.empty() || !dir || !truncate || (*dir && *truncate)) return false; call.dir = *dir; call.truncate = *truncate; break; }
+      if (call.path.empty() || !dir || !truncate || (*dir && *truncate) || !detailsParse(json, *dir ? folderGiven : fileMarks, call) || call.modified >= 0 || call.created >= 0) return false; call.dir = *dir; call.truncate = *truncate; break; }
     case Op::rename: {
       const auto* replace = std::get_if<bool>(&json.get("replace").value); call.to = json.get("to").string();
       if (call.path.empty() || call.to.empty() || call.to == call.path || !replace || !safePath(call.to)) return false; call.replace = *replace; break; }
     case Op::remove: case Op::deletable: if (call.path.empty()) return false; break;
-    case Op::touch: if (call.path.empty() || !numberIn(json.get("modified"), 253402300799999.0, n)) return false; call.modified = int64_t(n); break;
+    case Op::touch: if (call.path.empty() || !detailsParse(json, fileMarks, call) || (call.modified < 0 && call.created < 0 && call.attributes < 0)) return false; break;
     case Op::setsize: if (call.path.empty() || !numberIn(json.get("size"), 9007199254740991.0, n)) return false; call.size = uint64_t(n); break;
     case Op::flush: break;
   }

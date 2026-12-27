@@ -243,6 +243,7 @@ async function hears(event, count, act) {
   catch (error) { throw Error(`${error.message}; heard ${((await state()).inputs[event] ?? 0) - before}; Android gave out: ${given()}`); }
   return (await state()).taps.filter(t => t.event === event).slice(-count);
 }
+const onlyMoved = /; heard 0; Android gave out: MOUSE HOVER_MOVE 0x0+(, MOUSE HOVER_MOVE 0x0+)*$/;
 const near = (a, b) => Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01;
 // One click of this button, down and up again where the pointer is.
 async function click(button, act) {
@@ -324,7 +325,17 @@ const steps = {
         if (Math.sign(turned) !== Math.sign(y) || after.inputs.button !== before.inputs.button) throw Error(`two fingers ${way}: ${JSON.stringify({ turned, buttons: after.inputs.button - before.inputs.button })}`);
       }
       const [held] = await hears('button', 1, () => pad.send(down(1, [0, 5]), 150, [1, 272, 1], ...tremble(1, [0, 5], 200))), [left] = await hears('button', 1, () => pad.send(...slide(1, [0, 5], [0, -5], 300), 100, [1, 272, 0], 200, up(1), 300));
-      if (held.button !== 'left' || !held.down || left.button !== 'left' || left.down || near(held, left)) throw Error('not a drag: ' + JSON.stringify([held, left])); seen.drag = [held, left].map(b => [b.x, b.y]);
+      const dragged = (first, last) => { if (first.button !== 'left' || !first.down || last.button !== 'left' || last.down || near(first, last)) throw Error('not a drag: ' + JSON.stringify([first, last])); return [first, last].map(b => [b.x, b.y]); };
+      seen.drag = dragged(held, left);
+      // A tap whose finger comes back at once and moves on drags too. Android 14 has no such thing, and later ones once it is turned on.
+      if (since('1.1.70') && Number(device.api) !== 34) {
+        if (Number(device.api) > 34) { sh('settings', 'put', 'system', 'touchpad_tap_dragging', '1'); await sleep(1000); }
+        // Android takes only a short touch for a tap, and a machine that is held up makes it longer. Then Android itself gives out a pointer
+        // that moves and no button, which says nothing about the app: done again, twice at most, and the result says how often.
+        for (seen.tapNotTaken = 0; !seen.tapDrag;) try {
+          seen.tapDrag = dragged(...await hears('button', 2, () => pad.send(down(1, [0, 5]), 60, up(1), 60, down(1, [0, 5]), 60, ...slide(1, [0, 5], [0, -5], 300), 100, up(1), 500)));
+        } catch (error) { if (!onlyMoved.test(error.message) || ++seen.tapNotTaken > 2) throw error; }
+      }
       seen.finger = await click('left', () => tap(Math.round(p.x + p.width * 3 / 4), Math.round(p.y + p.height / 4)));
     } finally { await pad.unplug(); }
     return seen;

@@ -22,6 +22,11 @@ import 'user_data_path.dart';
 /// (and the second factor) were verified before the server names anything, and
 /// the server replaces the same sign-in either way.
 ///
+/// It also says whether that sign-in was still open when the app closed
+/// ([open]): the first start after the app's own update signs in by itself
+/// only then, with the remembered password and as far as the server allows an
+/// automatic sign-in.
+///
 /// Kept as `hash:milliseconds` entries, newest first. The hash covers the
 /// server and the account, so neither is written down here. [maximumEntries]
 /// fit the 128 characters of an Android preference.
@@ -133,16 +138,44 @@ class OwnSignIn {
       _ordered(() async {
         final key = _key(origin, username);
         final mine = at != null && (await _claim?.call() ?? true);
-        final kept = [
-          if (mine) (key, at.millisecondsSinceEpoch),
-          for (final entry in await _load())
-            if (entry.$1 != key) entry,
-        ].take(maximumEntries).toList();
-        _entries = kept;
-        try {
-          await _write(kept.map((entry) => '${entry.$1}:${entry.$2}').join(','));
-        } catch (_) {}
+        await _keep(
+          [
+            if (mine) (key, at.millisecondsSinceEpoch),
+            for (final entry in await _load())
+              if (entry.$1 != key) entry,
+          ].take(maximumEntries).toList(),
+        );
       });
+
+  Future<void> _keep(List<(String, int)> entries) async {
+    _entries = entries;
+    try {
+      await _write(entries.map((entry) => '${entry.$1}:${entry.$2}').join(','));
+    } catch (_) {}
+  }
+
+  /// The server has ended the sign-in that was [remember]ed for [at], and the
+  /// app goes on. A later one of the same account stays.
+  Future<void> forget(Uri origin, String username, DateTime at) =>
+      _ordered(() async {
+        final ended = (_key(origin, username), at.millisecondsSinceEpoch);
+        final known = await _load();
+        if (!known.contains(ended)) return;
+        await _keep([
+          for (final entry in known)
+            if (entry != ended) entry,
+        ]);
+      });
+
+  /// Whether this device's last sign-in as [username] was still open when the
+  /// run that made it closed: [remember]ed, not [forget]ed, and no other run
+  /// has it.
+  Future<bool> open(Uri origin, String username) => _ordered(() async {
+    // What is kept is the server's spelling of the ID.
+    final key = _key(origin, username.trim().toLowerCase());
+    return (await _load()).any((entry) => entry.$1 == key) &&
+        (await _claim?.call() ?? true);
+  });
 
   /// Whether [existing], which the server would replace, is this device's
   /// own last sign-in and no other.

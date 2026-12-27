@@ -27,13 +27,15 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('서버 설정 필요'), findsOneWidget);
     expect(find.textContaining('https://'), findsNothing);
-    // Only reads: preferences/version, versioned consent settings and legacy
-    // origin fallback. No credentials or server are created on a fresh install.
+    // Only reads: preferences/version, versioned consent settings, legacy
+    // origin fallback and the note of an update, which is none here. No
+    // credentials or server are created on a fresh install.
     expect(methods.toSet(), {
       'preferences',
       'appVersion',
       'transportSettings',
       'origin',
+      'takeUpdateNote',
     });
     expect(
       tester.widget<TextField>(find.byKey(const Key('sign-in-id'))).enabled,

@@ -56,10 +56,10 @@ The button and the command work in the same order.
 2. The server stops and the data volume is copied to `/opt/multitap/backups` (`…-before-update.tar.gz`). The app and Host setup files stay on the server, so this copy leaves them out.
 3. The server starts with the new version. It is usually away for about a second, and longer with a lot of data or a slow disk.
 4. The new version has to answer. If it does not, or stops again soon after, the server goes back to the previous version.
-5. The 3 most recent pre-update copies are kept, and the server images of the current and the previous version.
+5. The 3 most recent pre-update copies are kept, and the server images of the current and the previous version. Of the app and Host setup files, the 10 newest versions of each product stay (about 2 GB in all). Release notes all stay.
 
-Copies you made yourself with `sudo multitap backup` and the safety backups of a restore are never removed automatically. Delete them from `/opt/multitap/backups` when you no longer need them.
-`sudo multitap status` shows the free disk space and says when it is low.
+Copies you made yourself with `sudo multitap backup` and the safety backups of a restore hold all setup files too, about 2 GB each, and are never removed automatically. Delete them from `/opt/multitap/backups` when you no longer need them.
+An update needs a little over 1 GB of free disk space. When there is less, **To do now** on the admin console's **Home** says so, and `sudo multitap status` shows how much the setup files and the backups take.
 
 Accounts, desktop assignments, the server's secret key and downloads stay in the data volume.
 **Do not run `docker compose down -v` or delete the data volume.**
@@ -122,7 +122,7 @@ To make one yourself, run this on the **Linux server**.
 sudo multitap backup
 ```
 
-It stops the server for a moment, copies the whole data volume to `/opt/multitap/backups/multitap-data-(version)-(date).tar.gz` and starts it again.
+It stops the server, copies the whole data volume to `/opt/multitap/backups/multitap-data-(version)-(date).tar.gz` and starts it again. The setup files are compressed too, so the server is away longer than in an update.
 Tell users first and let them save their open work.
 
 **Check:** **✔ Data backed up:** is followed by the file path.
@@ -237,7 +237,7 @@ It can copy files from a stopped container too ([Docker documentation](https://d
 You can update the Host of a desktop assigned to you.
 Regular users can also install the newest Host on desktops assigned to them.
 
-1. Open **⋯ → Update Host** on the desktop card.
+1. Open **⋯ → Host update** on the desktop card.
 2. Check the current version, the new version and **What's new in this version**.
 3. If no one is connected, click **Update**.
 
@@ -250,6 +250,9 @@ If someone is connected, you get two choices.
 
 Regular users can end only their own connection.
 If another user is connected, choose **Update when done** or ask an administrator.
+
+If another program is being installed on that desktop, the Host waits up to 2 minutes for that to finish and then updates. The picture stays while it waits.
+If it still isn't done, the Host is not updated and you are told so. Update again when that installation is done.
 
 ## Host — from the Windows client and Android, several at once
 
@@ -278,9 +281,9 @@ Updates already accepted continue.
 
 | Where | Choice | When the desktop is in use |
 | --- | --- | --- |
-| Android desktop card **⋯ → Update Host** | **Update** after reading the changes | Starts after the connection ends. |
-| Admin console **Desktops → the desktop**, **Update Host** | **Update**, or **Update when connections end** | The **Update now (disconnects)** button is also available. |
-| Admin console **Updates**, **Update all N** (or the **Update** mark under **Desktops**) | **Disconnect and update N** after checking who is connected | Choosing **Only the N not in use** disconnects no one. |
+| Android desktop card **⋯ → Host update** | **Update** after reading the changes | Starts after the connection ends. |
+| Admin console **Desktops → the desktop**, **Host update** | **Update**, or **Update after disconnect** | The **Update now (disconnects)** button is also available. |
+| Admin console **Updates**, **Update all N** (or the **Update** mark under **Desktops**) | **Disconnect and update N** after checking who is connected | Choosing **Only N idle** disconnects no one. |
 
 The Android update window also lists each desktop with its own **Update**, for one at a time.
 For desktops not assigned to you, use the admin console.
@@ -294,7 +297,7 @@ It is off at first.
 - One desktop is updated first. Once its Host has stayed connected on the new version for 2 minutes without a break, the rest follow three at a time. If that does not happen within 10 minutes, it stops.
 - If the first desktop fails, it stops. After that, one failure slows it to one desktop at a time and a second one stops it. A stop names the failed desktop beside the switch.
 - Check it, then turn the switch off and on to go on with the rest. A failed desktop is not tried again: update it yourself.
-- One desktop is asked at most twice. A desktop that was in use both times or whose Host did not answer, and an old Host that cannot be updated remotely, are counted beside the switch: update them yourself.
+- One desktop is asked at most twice. A desktop that was in use both times, was installing another program or whose Host did not answer, and an old Host that cannot be updated remotely, are counted beside the switch: update them yourself.
 - There is no need to turn on a VM just to update it. It is updated the next time it is on and nobody has been connected to it for 10 minutes. The app's **Host bulk update** window says so beside such a desktop.
 - The Host of a PC that is not a VM is never updated automatically.
 
@@ -313,27 +316,33 @@ If the time ran out, or you clicked **Stop waiting**, click **Reconnect** after 
 
 1. Continue in the update window that opened at sign-in, or click the **New version** mark above the list or the check for updates button.
 2. Read the changes.
-3. Click **Get update**.
+3. Click **Download update**.
 4. When the file check is done, click **Restart to update**.
-5. Confirm the Windows administrator prompt.
+5. Choose **Yes** in the Windows administrator prompt. With a standard account, an administrator of your PC has to approve it.
 
 If a connection is open, you are asked to confirm **Disconnect and update**.
-All connections end, but the desktops and the work running on them stay.
+Once the prompt is approved, all connections end, but the desktops and the work running on them stay.
+If it is not approved, the connections and the app stay as they are.
 When the app opens again after the update, check the new version.
+
+If **Remember password** is on, the app also signs you in again.
+With two-step verification, or if you were signed out before the update or signed in somewhere else meanwhile, the sign-in screen appears with the password filled in. Click **Sign in**.
 
 ## Android client
 
 1. Continue in the update window that opened at sign-in, or tap **Check for updates** above the list.
-2. Read the changes and tap **Update**.
-3. Tap **Download and install**.
-4. If you see a notice about allowing installs, tap **Open settings**.
-5. In Android settings, allow **Install unknown apps** for Multitap.
-6. Return to the app and tap **Download and install**.
-7. On the Android install screen, tap **Update**.
-8. When the install finishes, open the app again.
+2. Read the changes and tap **Update**. The download starts at once.
+3. If you see a notice about allowing installs, tap **Open settings**.
+4. In Android settings, allow **Install unknown apps** for Multitap and return to the app. The download then starts.
+5. On the Android install screen, tap **Update**.
+6. When the install finishes, open the app again.
 
+The screen stays on while the file downloads. If the network drops, the download goes on from where it stopped; after a longer break, **Try again** does that.
 App data and sign-in settings stay.
 If the downloaded file fails its check, or the app signature does not match, the install stops.
 If the error keeps coming back, tell your administrator before you delete the app.
+
+If **Remember password** is on, the app signs you in again when you open it.
+With two-step verification, or if you were signed out before the update, signed in somewhere else meanwhile, or open the app more than 15 minutes after the install started, the sign-in screen appears with the password filled in. Tap **Sign in**.
 
 [Next: Troubleshooting](09-troubleshooting.md)

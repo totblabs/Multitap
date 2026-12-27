@@ -16,6 +16,7 @@ import '../data/print_session.dart';
 import 'print_dialog.dart';
 import 'print_progress_notice.dart';
 import '../data/drive_session.dart';
+import '../data/folder_carry.dart';
 import '../data/usb_redirection.dart';
 import '../models/desktop_machine.dart';
 import 'remote_viewport.dart';
@@ -51,6 +52,7 @@ import '../data/local_display_layout.dart';
 import '../data/track_stream.dart';
 import '../data/initial_viewport.dart';
 import '../data/initial_viewport_entry.dart';
+import '../data/network_return.dart';
 import '../data/product_log.dart';
 import '../data/launcher_memory.dart';
 import '../data/session_bar_memory.dart';
@@ -1457,6 +1459,13 @@ class _RemoteViewState extends State<RemoteView>
     unawaited(_presentation.leaving(true));
     _release();
     _session?.removeListener(_changed);
+    // The print that runs in the dialog ends before its next page, and its
+    // document is free then. A printer that holds up this one page does not
+    // hold up the window: that document goes with the next sweep.
+    await _stopPrint?.call().timeout(
+      const Duration(seconds: 2),
+      onTimeout: () {},
+    );
     await _dropPrintOffer();
     await _session?.close();
     if (mounted) {
@@ -1490,6 +1499,7 @@ class _RemoteViewState extends State<RemoteView>
       _viewportDebounce?.cancel();
       _groupLayoutDebounce?.cancel();
       _serverRestartRetry?.cancel();
+      _networkReturn.renew();
       _hostUpdateTimer?.cancel();
       _initialViewportDeadline?.cancel();
       if (widget.windowActions != null) unawaited(_presentation.leaving(true));
@@ -1768,6 +1778,9 @@ class _RemoteViewState extends State<RemoteView>
   /// a channel that ends meanwhile then takes nothing the person has not seen.
   (PrintSession, PrintDocument)? _printOffer;
 
+  /// Stops the print that runs in its dialog; null while none does.
+  Future<void> Function()? _stopPrint;
+
   /// The "문서를 받는 중" bar of a document that is still arriving; like the
   /// clipboard notice it appears only after ~1.2 s, so small documents never
   /// flash one.
@@ -2004,6 +2017,8 @@ class _RemoteViewState extends State<RemoteView>
         machine: _machine.name,
         memory: memory,
         waiting: printer.pending.length > 1 ? printer.pending.length - 1 : 0,
+        onRunning: (stop) => _stopPrint = stop,
+        onFailedLater: _printFailedLater,
       ).whenComplete(_unholdPointer);
       await printer.finish(document, outcome);
       if (!_currentPrinter(printer)) return;
@@ -2015,7 +2030,7 @@ class _RemoteViewState extends State<RemoteView>
           resultOf: printer,
         );
       } else if (outcome == PrintOutcome.saved) {
-        // (the printed case above is the brief "✓ 인쇄했어요".)
+        // (the printed case above is the brief "✓ 프린터로 보냈어요".)
         _printNotice(l10n.savedAsPdf, seconds: 3, resultOf: printer);
       } else if (outcome == PrintOutcome.cancelled) {
         // The document is gone (the VM's print already finished): say so, so
@@ -2032,6 +2047,17 @@ class _RemoteViewState extends State<RemoteView>
       // The next document may already be waiting on a replacement channel.
       if (mounted) _printChanged();
     }
+  }
+
+  /// The printer did not finish a document whose dialog had closed: its local
+  /// copy is gone, so it is printed again from the desktop.
+  void _printFailedLater(String code) {
+    if (!mounted || _closingWindow) return;
+    _printNotice(
+      code == 'print_cancelled'
+          ? l10n.printingCanceledPrintAgainFrom
+          : l10n.printerCouldntPrintDocument,
+    );
   }
 
   SessionDisplayMode get _shownMode =>
@@ -2798,24 +2824,26 @@ class _RemoteViewState extends State<RemoteView>
     );
   }
 
-  /// Sharing that ended while the stream goes on is said once.
-  DriveSession? _watchedDrive;
-  bool _driveEndNoticed = false;
-  int _driveGoneNoticed = 0;
-  /// Folders were shared in a session this window replaced (reconnect, new
-  /// quality, new screen mode). A new session never shares a folder by
-  /// itself, so their sharing ended there: said once when the picture is
-  /// back, like the USB devices' line.
-  bool _driveEndedByReconnect = false;
+  /// Sharing that ended while the stream goes on is said once
+  /// ([_driveEndSaid]: of this channel it was).
+  DriveSession? _watchedDrive, _driveEndSaid;
+  bool _driveLostNoticed = false;
+  int _driveGoneNoticed = 0, _driveAwayNoticed = 0, _driveBackNoticed = 0;
+
+  /// What was shared in a session this window replaced (reconnect, new
+  /// quality, new screen mode) goes on in the next one. Where it cannot, that
+  /// is said once when the picture is back, like the USB devices' line.
+  final _folders = FolderCarry();
   void _watchDrive() {
     final drive = _session?.drive;
     if (!identical(drive, _watchedDrive)) {
       _watchedDrive = drive;
-      _driveEndNoticed = false;
+      _driveLostNoticed = false;
       _driveGoneNoticed = drive?.goneCount ?? 0;
+      _driveAwayNoticed = drive?.awayCount ?? 0;
+      _driveBackNoticed = drive?.backCount ?? 0;
     }
-    if (_driveEndedByReconnect && _session?.frameReady == true) {
-      _driveEndedByReconnect = false;
+    if (_folders.settle(_session)) {
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => _showToast(
           l10n.sharedFoldersEndedByReconnect,
@@ -2827,6 +2855,17 @@ class _RemoteViewState extends State<RemoteView>
     }
     // Only while the stream goes on; an ended session says why itself.
     if (drive == null || _session?.closed != false) return;
+    if (drive.lostOnReturn > 0 && !_driveLostNoticed) {
+      _driveLostNoticed = true;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _showToast(
+          l10n.sharedFolderNotReopened,
+          icon: Icons.folder_off_rounded,
+          duration: const Duration(seconds: 6),
+          share: true,
+        ),
+      );
+    }
     if (drive.goneCount > _driveGoneNoticed && drive.lastGone != null) {
       _driveGoneNoticed = drive.goneCount;
       final gone = driveGoneMessage(drive.lastGone!);
@@ -2839,10 +2878,34 @@ class _RemoteViewState extends State<RemoteView>
         ),
       );
     }
-    if (_driveEndNoticed) return;
+    if (drive.awayCount > _driveAwayNoticed) {
+      _driveAwayNoticed = drive.awayCount;
+      final away = driveAwayMessage(drive.lastAway);
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _showToast(
+          away,
+          icon: Icons.folder_off_rounded,
+          duration: const Duration(seconds: 6),
+          share: true,
+        ),
+      );
+    }
+    if (drive.backCount > _driveBackNoticed) {
+      _driveBackNoticed = drive.backCount;
+      final back = driveBackMessage(drive.lastBack);
+      // Not beside the line that says the folder cannot be opened: over it.
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _showToast(
+          back,
+          icon: Icons.folder_rounded,
+          duration: const Duration(seconds: 6),
+        ),
+      );
+    }
+    if (identical(_driveEndSaid, drive)) return;
     final message = driveEndedMessage(drive);
     if (message == null) return;
-    _driveEndNoticed = true;
+    _driveEndSaid = drive;
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _showToast(
         message,
@@ -3663,7 +3726,9 @@ class _RemoteViewState extends State<RemoteView>
         ? _initialPreparationSource
         : null;
     _serverRestartRetry?.cancel();
+    _networkReturn.stop();
     if (newIntent) {
+      _networkReturn.renew();
       _serverRestart.reset();
       ++_connectionIntent;
       _intentHasStreamed = _initialPreparationRetryUsed = false;
@@ -3749,11 +3814,13 @@ class _RemoteViewState extends State<RemoteView>
       // them again (_watchUsb).
       final usbBefore = previous?.usb?.sharedAtEnd ?? const <String>[];
       if (usbBefore.isNotEmpty) _usbResume = usbBefore;
-      // Its shared folders ended with it and are not shared again by
-      // themselves (_watchDrive says so).
-      if (previous?.drive?.sharesAtEnd.isNotEmpty ?? false) {
-        _driveEndedByReconnect = true;
-      }
+      // Its shared folders ended with it and go on in the next session
+      // (_watchDrive says where they cannot).
+      _folders.leave(
+        previous,
+        said:
+            _driveEndSaid != null && identical(previous?.drive, _driveEndSaid),
+      );
       if (!current()) return;
       // EOF can leave its exact old reservation alive until the relay
       // notices the lost network. Never terminate a different session.
@@ -4145,6 +4212,7 @@ class _RemoteViewState extends State<RemoteView>
           lifecycle == AppLifecycleState.paused) {
         session.setBackground(true);
       }
+      _folders.enter(session);
       unawaited(session.start());
       _startGamepads(session);
     } catch (error) {
@@ -4242,6 +4310,7 @@ class _RemoteViewState extends State<RemoteView>
           _takeoverOffer = error is BrokerException
               ? error.takeoverOffer
               : null;
+          _awaitNetwork(error);
         });
       }
     } finally {
@@ -4271,6 +4340,47 @@ class _RemoteViewState extends State<RemoteView>
   /// yet (see [_load]).
   BrokerConnection? _unreleased;
 
+  /// The network stayed away longer than a lost stream is recovered for: the
+  /// card says so and this window connects again once it is back.
+  final _networkReturn = NetworkReturn();
+
+  /// Only for a window that has shown this desktop: whoever opens one without
+  /// a network sees the failure and decides.
+  bool _hasShown = false;
+
+  void _awaitNetwork(Object error) {
+    // The takeover check leaves no record of its own; a list read does, and
+    // so many would push out why the stream ended.
+    final ask = widget.onCheckTakeover ?? widget.onRefreshDesktop;
+    if (!_hasShown ||
+        ask == null ||
+        widget.onReconnect == null ||
+        !NetworkReturn.away(error)) {
+      return;
+    }
+    final attempt = _connectionAttempt, intent = _connectionIntent;
+    _networkReturn.start(
+      ask: ask,
+      back: () {
+        if (!mounted ||
+            _closingWindow ||
+            attempt != _connectionAttempt ||
+            intent != _connectionIntent) {
+          return;
+        }
+        // As after a loss: what is asked next may still meet a network that
+        // only just came back.
+        _hostLossRecoveryUntil = DateTime.now().add(
+          const Duration(seconds: 30),
+        );
+        unawaited(_load(reconnect: true));
+      },
+      over: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
+
   /// Within 30 s of losing the Host's connection a (re)connection waits
   /// quietly while the Host returns and restores its display.
   bool get _hostLossRecovery =>
@@ -4282,7 +4392,10 @@ class _RemoteViewState extends State<RemoteView>
   /// actually ready in this user intent keeps the ordinary end policy.
   void _watchInitialPreparation() {
     final session = _session;
-    if (session?.hasStreamed == true) _intentHasStreamed = true;
+    if (session?.hasStreamed == true) {
+      _intentHasStreamed = _hasShown = true;
+      if (!session!.closed) _networkReturn.renew();
+    }
     if (session == null ||
         !session.awaitingInitialHostPreparation ||
         _intentHasStreamed ||
@@ -5073,6 +5186,19 @@ class _RemoteViewState extends State<RemoteView>
     _pointerMoves.move(point.x, point.y, immediate: immediate);
   }
 
+  /// The picture does not hold the input - its window is not in front, or the
+  /// input was given back - and a wheel over it still scrolls what lies there,
+  /// as it does in Windows' own windows. Nothing else goes out and the
+  /// keyboard stays where it is. With 마우스 잠금 on the place of the pointer
+  /// is the desktop's own, and a wheel would move it.
+  bool _wheelsOver(RemoteSession session) =>
+      !session.captured &&
+      identical(session, _session) &&
+      _captureAllowed &&
+      _pendingPress == null &&
+      !_gameMouse &&
+      !_followingSize(session);
+
   void _wheel(
     RemoteSession session,
     PointerEvent event,
@@ -5081,9 +5207,11 @@ class _RemoteViewState extends State<RemoteView>
     String? track,
   ) {
     _syncPointerScope();
-    if (!_captureAllowed ||
-        !identical(session, _pointerSession) ||
-        _pendingPress != null) {
+    final over = _wheelsOver(session);
+    if (!over &&
+        (!_captureAllowed ||
+            !identical(session, _pointerSession) ||
+            _pendingPress != null)) {
       _trackpad.reset();
       return;
     }
@@ -5106,14 +5234,12 @@ class _RemoteViewState extends State<RemoteView>
       return;
     }
     if (step.horizontal && !session.connection.horizontalWheel) return;
-    final point = _pointerPoint(event, width, height, track);
-    if (point == null || !identical(session, _pointerSession)) return;
-    // A positioned wheel already places the pointer. Flush a different
-    // pending position once instead of sending a duplicate move every tick.
-    if (event is PointerScrollEvent || _lastPointerPoint != point) {
-      _movePointer(point, immediate: true);
-    }
-    session.input({
+    // Two fingers go on where they began, also once a card lies there.
+    final point = over
+        ? _picturePoint(event.position * View.of(context).devicePixelRatio)
+        : _pointerPoint(event, width, height, track);
+    if (point == null) return;
+    final wheel = {
       'type': 'input',
       'event': 'wheel',
       'delta': step.delta,
@@ -5121,7 +5247,18 @@ class _RemoteViewState extends State<RemoteView>
       'x': point.x,
       'y': point.y,
       'track': ?point.track,
-    });
+    };
+    if (over) {
+      session.wheelOver(wheel);
+      return;
+    }
+    if (!identical(session, _pointerSession)) return;
+    // A positioned wheel already places the pointer. Flush a different
+    // pending position once instead of sending a duplicate move every tick.
+    if (event is PointerScrollEvent || _lastPointerPoint != point) {
+      _movePointer(point, immediate: true);
+    }
+    session.input(wheel);
   }
 
   void _point(
@@ -5229,6 +5366,7 @@ class _RemoteViewState extends State<RemoteView>
     _viewportDebounce?.cancel();
     _groupLayoutDebounce?.cancel();
     _serverRestartRetry?.cancel();
+    _networkReturn.renew();
     _hostUpdateTimer?.cancel();
     _toastTimer?.cancel();
     _injectedNoticeTimer?.cancel();
@@ -5357,11 +5495,12 @@ class _RemoteViewState extends State<RemoteView>
             },
             onPointerPanZoomStart: (event) {
               _syncPointerScope();
-              if (_captureAllowed &&
-                  identical(session, _pointerSession) &&
-                  !_relativeCapturing &&
-                  _pendingPress == null &&
-                  _buttons == 0) {
+              if (_wheelsOver(session) ||
+                  (_captureAllowed &&
+                      identical(session, _pointerSession) &&
+                      !_relativeCapturing &&
+                      _pendingPress == null &&
+                      _buttons == 0)) {
                 _trackpad.start(event);
               }
             },
@@ -5703,6 +5842,8 @@ class _RemoteViewState extends State<RemoteView>
                             ? streamTakeoverUnavailableMessage
                             : _consoleHeld
                             ? l10n.youCanDisconnectConsoleConnect
+                            : _networkReturn.waiting
+                            ? l10n.networkAwayReconnects
                             : failure ?? session!.status,
                         onSettings: _recovery == ConnectionRecovery.none
                             ? null

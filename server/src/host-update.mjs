@@ -20,6 +20,11 @@ export const hostUpdateBatchLimit = 256;
 // unsigned field set and never see it. The ack names it so such a Host knows
 // this broker understands the signature_invalid code.
 export const hostUpdateReleaseSignature = 'multitap-windows-release-signature-v1';
+// Windows installs one package at a time. A Host's installer that meets another installation waits for it before
+// it stops the Host's service: installing with the code installer_waiting. If that one outlasts the wait, the
+// update failed with installer_busy and the Host is as it was. The ack names this so that such a Host knows
+// that this broker understands the two codes.
+export const hostUpdateWaitProtocol = 'host-update-wait-v1';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const versionPattern = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
 const hostStates = new Set(['accepted', 'downloading', 'verifying', 'installing', 'completed', 'failed', 'deferred', 'rejected']);
@@ -27,16 +32,18 @@ const hostStates = new Set(['accepted', 'downloading', 'verifying', 'installing'
 export const hostUpdateCodes = new Set(['', 'invalid_request', 'busy', 'not_newer', 'same_version', 'session_active', 'download_failed',
   'download_size_mismatch', 'hash_mismatch', 'not_executable', 'stage_failed', 'launch_failed', 'install_failed', 'install_result_missing',
   'certificate_trust_required', 'driver_install_required', 'existing_install_required', 'display_attention', 'restart_required',
-  'result_unreported', 'host_no_response', 'host_no_progress', 'host_not_returned', 'host_disconnected', 'wait_expired', 'signature_invalid']);
+  'result_unreported', 'host_no_response', 'host_no_progress', 'host_not_returned', 'host_disconnected', 'wait_expired', 'signature_invalid',
+  'installer_waiting', 'installer_busy']);
 const active = new Set(['waiting', 'dispatched', 'accepted', 'downloading', 'verifying', 'installing']);
 const inFlight = new Set(['dispatched', 'accepted', 'downloading', 'verifying', 'installing']);
 const reportable = new Set([...active, 'unknown']);
 const auditEvents = { completed: 'host_update_completed', failed: 'host_update_failed', rejected: 'host_update_rejected', unknown: 'host_update_unknown', expired: 'host_update_expired' };
 const integer = (value, max) => Number.isSafeInteger(value) && value >= 0 && value <= max;
 // hostMissingAfterUpdate: the attempts whose installer ran or may have run —
-// completed, failed, or unanswered once sent. A refusal, an expired wait and
-// host_disconnected (the request never reached the Host) leave the Host as it was.
-const missingAttempt = (status, code) => status === 'completed' || status === 'failed' || (status === 'unknown' && code !== 'host_disconnected');
+// completed, failed, or unanswered once sent. A refusal, an expired wait,
+// host_disconnected (the request never reached the Host) and installer_busy (its
+// installer never came to its turn) leave the Host as it was.
+const missingAttempt = (status, code) => status === 'completed' || (status === 'failed' && code !== 'installer_busy') || (status === 'unknown' && code !== 'host_disconnected');
 const auditStatus = Object.fromEntries(Object.entries(auditEvents).map(([status, event]) => [event, status]));
 const auditResult = /^([A-Za-z0-9_-]{1,128}):(\d{1,6}\.\d{1,6}\.\d{1,6})>(\d{1,6}\.\d{1,6}\.\d{1,6}):([a-z_]{1,48}|-)(?::restart_required)?$/;
 
@@ -98,8 +105,18 @@ export class HostUpdates {
     return session.mode === 'stream' && !session.signinPolicy && !session.initialFrameDeadline && !session.profilePreparing &&
       (session.trackState ? session.trackState.shown === true : session.streamReady === true || (!!session.resize && !session.resize.initial));
   }
-  // The Host goes away for its installer now: that is how its connections end.
-  ending(desktopId) { return this.operations.get(desktopId)?.status === 'installing'; }
+  // Its installer has been started and has not said yet how it ended.
+  installing(desktopId) { return this.operations.get(desktopId)?.status === 'installing'; }
+  // The Host goes away for its installer now: that is how its connections end. While the installer still waits for
+  // another installation it has stopped nothing: a line lost then is a lost line, unless the Host's last word
+  // on it (detail) was that its service stops.
+  ending(desktopId, detail) { return this.installing(desktopId) && (this.operations.get(desktopId).code !== 'installer_waiting' || detail === 'host_service_stopping'); }
+  // It has gone for it (relay.dropHost): whatever its installer waited for is over, and it installs from now on.
+  left(desktopId) {
+    const operation = this.operations.get(desktopId);
+    if (operation?.status !== 'installing' || operation.code !== 'installer_waiting') return;
+    operation.code = ''; operation.checkedAt = this.now(); this.changed();
+  }
   busy(desktopId, watched = false) { const r = this.relay; return r.accessPending?.() === true || (!watched && this.sessionActive(desktopId)) || r.vmConfigBusy?.(desktopId) === true || r.displayBusy.has(desktopId) || !!r.powerBusy(desktopId) || r.pcPower?.busy(desktopId) === true || r.sessionStop.blocked(desktopId); }
   // Sessions, display/console changes and power actions wait for a dispatched
   // update; a disconnecting request also holds them while it waits for its
@@ -262,7 +279,7 @@ export class HostUpdates {
     }
     const result = value.result && typeof value.result === 'object' && !Array.isArray(value.result) && uuid.test(value.result.requestId ?? '') ? value.result : null;
     if (result) this.report(host, result);
-    this.relay.send(host.ws, { type: 'host.update.hello.ack', protocol: hostUpdateProtocol, releaseSignature: hostUpdateReleaseSignature, ...(result ? { result: result.requestId } : {}) });
+    this.relay.send(host.ws, { type: 'host.update.hello.ack', protocol: hostUpdateProtocol, releaseSignature: hostUpdateReleaseSignature, installerWait: hostUpdateWaitProtocol, ...(result ? { result: result.requestId } : {}) });
     // A Host that returned without a result: only the observed target
     // version is evidence of completion; anything else stays unconfirmed.
     const operation = this.operations.get(host.identity.desktop_id);

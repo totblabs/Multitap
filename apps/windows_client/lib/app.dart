@@ -196,6 +196,11 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   );
   BrokerSession? _session;
 
+  /// The app's own update has just reopened it: it may sign in once by itself
+  /// ([_signInAfterUpdate]), unless a person does so first or changes the
+  /// server.
+  bool _updated = false;
+
   /// The sign-in whose password change is out: it keeps no live channel and
   /// reads no list until the answer (see [_changePassword]).
   BrokerSession? _changingPassword;
@@ -653,6 +658,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _updated = UpdateNotices.instance.current?.updated ?? false;
     final tray = _tray;
     if (tray is TrayDesktops) {
       (tray as TrayDesktops).attachDesktops(
@@ -948,6 +954,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
       _origin = origin;
       _api = next;
       _error = null;
+      _updated = false;
     });
     previous?.close();
   }
@@ -997,6 +1004,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     setState(() {
       _busy = true;
       _error = null;
+      _updated = false;
     });
     try {
       final origin = _origin;
@@ -1039,14 +1047,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         await api.logout(session.token);
         return SignInResult.failed;
       }
-      _invalidateListReads(resetSession: true);
-      _session = session;
-      _bindThumbnails(session);
-      _keepAlive(session);
-      await _refresh();
-      if (_session == session) _startDesktopUpdates();
-      // After the list read: that request started this token's diagnostics.
-      if (_session == session) _reportInputMethods(api, session.token);
+      await _enter(api, session);
       return _session == session ? SignInResult.success : SignInResult.failed;
     } on BrokerException catch (error) {
       if (mounted && revision == _authenticationRevision) {
@@ -1058,7 +1059,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
       }
       return error.code == 'password_change_required'
           ? SignInResult.passwordChangeRequired
-          : error.code == 'invalid_credentials'
+          : error.code == 'invalid_credentials' && !error.accountDisabled
           ? SignInResult.rejected
           : error.code == 'network_error' || error.serverRestarting
           ? SignInResult.unreachable
@@ -1073,6 +1074,112 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         setState(() => _busy = false);
       }
     }
+  }
+
+  /// Signed in: the desktop list, and what keeps the sign-in alive.
+  Future<void> _enter(BrokerApi api, BrokerSession session) async {
+    _invalidateListReads(resetSession: true);
+    _session = session;
+    _bindThumbnails(session);
+    _keepAlive(session);
+    await _refresh();
+    if (_session == session) _startDesktopUpdates();
+    // After the list read: that request started this token's diagnostics.
+    if (_session == session) _reportInputMethods(api, session.token);
+  }
+
+  /// The first start after the app's own update, which closed it under a
+  /// person who was signed in: signs in once with the remembered password, as
+  /// [_silentLogin] does while the app runs. It says that it is automatic, so
+  /// the server refuses it after a sign-out for want of input or from
+  /// elsewhere, and beside another sign-in. Nobody asked for it: anything but
+  /// a session leaves the sign-in screen as it is, without a word, and so does
+  /// a person who has begun to use that screen ([untouched]).
+  Future<bool> _signInAfterUpdate(
+    RememberedLogin remembered,
+    bool Function() untouched,
+  ) async {
+    final api = _api, origin = _origin, own = widget.ownSignIn;
+    final password = remembered.password;
+    if (!_updated) return false;
+    _updated = false;
+    if (api == null || origin == null || own == null || password == null) {
+      return false;
+    }
+    final memory = widget.loginMemory, revision = _authenticationRevision;
+    bool current() =>
+        mounted &&
+        _session == null &&
+        _api == api &&
+        _origin == origin &&
+        _authenticationRevision == revision;
+    // Signed out before the update, by hand or not: it stays that way.
+    if (!await own.open(origin, remembered.username)) return false;
+    if (!current() || !untouched()) return false;
+    final BrokerSession session;
+    try {
+      session = await api.login(remembered.username, password);
+    } on MfaRequiredException catch (required) {
+      required.challenge.forget();
+      return false;
+    } on BrokerException catch (error) {
+      if (_passwordRefused(error) && !error.accountDisabled) {
+        await _forgetRefused(memory, origin, remembered, current);
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+    if (!current() || !untouched()) {
+      try {
+        await api.logout(session.token);
+        _signInEnded(origin, session);
+      } catch (_) {}
+      return false;
+    }
+    await _enter(api, session);
+    if (_session != session) return false;
+    _recordRenewal(2, true, token: session.token);
+    return true;
+  }
+
+  static bool _passwordRefused(BrokerException error) =>
+      error.code == 'invalid_credentials' ||
+      error.code == 'credentials_change_required';
+
+  /// Erases only the exact credential the server refused, and only for its
+  /// still-current owner. A newer login or queued save can replace it while
+  /// the POST waits.
+  Future<void> _forgetRefused(
+    LoginMemory memory,
+    Uri origin,
+    RememberedLogin refused,
+    bool Function() current,
+  ) async {
+    try {
+      if (memory is ConditionalLoginMemory) {
+        await (memory as ConditionalLoginMemory).forgetPasswordIfMatches(
+          origin,
+          refused,
+          current: current,
+        );
+      } else {
+        final latest = await memory.load(origin);
+        if (current() &&
+            latest.username == refused.username &&
+            latest.password == refused.password) {
+          await memory.forgetPassword(origin);
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// The server has ended [session] while the app goes on: the start after a
+  /// later update must not sign in again by itself.
+  void _signInEnded(Uri? origin, BrokerSession session) {
+    final own = widget.ownSignIn, at = session.sessionAccess?.serverTime;
+    if (own == null || origin == null || at == null) return;
+    unawaited(own.forget(origin, session.username, at));
   }
 
   /// IME observations of the sign-in screen's ID field that no sign-in has
@@ -1420,9 +1527,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         _retireAuthentication(session, error.code);
         return _Silent.noPassword;
       }
-      final rejected =
-          error.code == 'invalid_credentials' ||
-          error.code == 'credentials_change_required';
+      final rejected = _passwordRefused(error);
       _recordRenewal(
         2,
         false,
@@ -1430,24 +1535,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         token: session.token,
       );
       if (rejected) {
-        // Erase only the exact credential used by this still-current owner.
-        // A newer login or queued save can replace it while the POST waits.
-        try {
-          if (memory is ConditionalLoginMemory) {
-            await (memory as ConditionalLoginMemory).forgetPasswordIfMatches(
-              origin,
-              remembered,
-              current: () => owns(session),
-            );
-          } else {
-            final latest = await memory.load(origin);
-            if (owns(session) &&
-                latest.username == remembered.username &&
-                latest.password == password) {
-              await memory.forgetPassword(origin);
-            }
-          }
-        } catch (_) {}
+        await _forgetRefused(memory, origin, remembered, () => owns(session));
         return _Silent.rejected;
       }
       return _Silent.unreachable;
@@ -1521,7 +1609,14 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         api
             .logout(owner.token)
             .timeout(const Duration(seconds: 5))
-            .catchError((Object _) {}),
+            .then(
+              (_) => _signInEnded(origin, owner),
+              onError: (Object error) {
+                if (error is BrokerException && error.status == 401) {
+                  _signInEnded(origin, owner);
+                }
+              },
+            ),
       );
     }
     // A retry only re-observes this retired owner. It never signs in, repeats
@@ -1862,6 +1957,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
       );
       await _api!.logout(session.token);
       if (!mounted || _session != session) return;
+      _signInEnded(_origin, session);
       _sessionAccess.stop();
       final owner = _authenticationOwner;
       if (_detachedWindows && owner != null) {
@@ -1887,6 +1983,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
       if (!mounted || _session != session) return;
       if (error.status == 401) {
         // Signed out already on the server; the user still asked to leave.
+        _signInEnded(_origin, session);
         final store = widget.thumbnails, key = _thumbnailKey;
         _showExpired(acknowledge: false);
         if (store != null && key != null) {
@@ -2298,7 +2395,15 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
           refused,
         );
       }
-      throw BrokerException(refused);
+      throw BrokerException(
+        refused,
+        0,
+        refused != 'display_busy'
+            ? null
+            : _displayRequests.contains(desktopId)
+            ? 'monitors'
+            : target.display.changing,
+      );
     }
     final operation = ++_powerSequence;
     _invalidateListReads();
@@ -3053,6 +3158,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             builder: (loginContext) => SignInScreen(
               onLogin: (name, password) => _login(loginContext, name, password),
               onInitialPassword: _setInitialPassword,
+              onRestored: _updated ? _signInAfterUpdate : null,
               onInputMethodState: _observedInputMethod,
               serverOrigin: _origin,
               onServerChanged: _changeServer,

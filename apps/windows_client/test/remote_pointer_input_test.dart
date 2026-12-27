@@ -124,6 +124,7 @@ class PointerFixture {
     bool claim = true,
     bool childWindow = false,
     bool batchedFirstFrame = false,
+    bool firstFrame = true,
     double ratio = 1,
     FileDropSource? fileDrop,
   }) async {
@@ -158,6 +159,7 @@ class PointerFixture {
       await tester.pump();
       await tester.pump();
     }
+    if (!firstFrame) return;
     socket.incoming.add(packet());
     await tester.pump();
     await tester.pump();
@@ -612,6 +614,180 @@ void main() {
       await tester.pump();
       expect(fixture.session.captured, isTrue);
       expect(fixture.media.again, 2);
+    } finally {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await fixture.close(tester);
+    }
+  });
+
+  // A wheel goes to what is under the pointer, as in Windows' own windows, whoever has the keyboard.
+  Future<void> leaveFront(WidgetTester tester, PointerFixture fixture) async {
+    fixture.media.leave();
+    await tester.pump(Duration.zero);
+    viewFocus(tester, ViewFocusState.unfocused);
+    await tester.pump(Duration.zero);
+    lifecycle(tester, [AppLifecycleState.inactive]);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(fixture.session.captured, isFalse);
+  }
+  Future<void> turn(WidgetTester tester, Offset at, [Offset by = const Offset(0, 100)]) =>
+      tester.sendEventToBinding(PointerScrollEvent(position: at, scrollDelta: by, kind: PointerDeviceKind.mouse));
+  for (final left in ['for another program', 'with its input given back']) {
+    testWidgets('The wheel over the picture of a window left $left scrolls the desktop there, and nothing else goes out', (tester) async {
+      final fixture = PointerFixture(horizontalWheel: left == 'for another program');
+      try {
+        await fixture.mount(tester, claim: false, childWindow: true);
+        await tester.pump();
+        expect(fixture.session.captured, isTrue);
+        if (left == 'for another program') {
+          await leaveFront(tester, fixture);
+        } else {
+          fixture.media.events.add({'type': 'capture.released'});
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+          expect(fixture.session.captured, isFalse);
+        }
+        final asked = List.of(fixture.media.captures), focus = FocusManager.instance.primaryFocus;
+        fixture.socket.sent.clear();
+        final at = fixture.point(tester, .7, .4);
+        await turn(tester, at);
+        await turn(tester, at, const Offset(100, 0));
+        final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+        await pad.panZoomStart(at);
+        await pad.panZoomUpdate(at, pan: const Offset(0, 48));
+        await pad.panZoomEnd();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        final sent = fixture.socket.sent.where((event) => '${event['type']}'.startsWith('input')).toList();
+        expect(sent.map((event) => (event['event'], event['delta'], event['horizontal'])), [
+          ('wheel', -120, null),
+          if (fixture.horizontalWheel) ('wheel', 120, true),
+          ('wheel', 120, null),
+        ]);
+        for (final event in sent) {
+          expect([event['x'], event['y']], [closeTo(.7, 1e-6), closeTo(.4, 1e-6)]);
+        }
+        expect(fixture.media.captures, asked, reason: 'nothing is claimed, and nothing let go');
+        expect(fixture.session.captured, isFalse);
+        expect(FocusManager.instance.primaryFocus, same(focus));
+        // Who has the keyboard once the window is in front does not change either.
+        final before = claims(fixture);
+        if (left == 'for another program') {
+          viewFocus(tester, ViewFocusState.focused);
+        } else {
+          lifecycle(tester, [AppLifecycleState.inactive]);
+          await tester.pump();
+        }
+        lifecycle(tester, [AppLifecycleState.resumed]);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect([fixture.session.captured, claims(fixture) - before, fixture.media.again], left == 'for another program' ? [true, 1, 1] : [false, 0, 0]);
+      } finally {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await fixture.close(tester);
+      }
+    });
+  }
+
+  testWidgets('The wheel of a window that is not in front stays with what covers its picture, and waits for a size and a copy', (tester) async {
+    final fixture = PointerFixture();
+    try {
+      await fixture.mount(tester, claim: false, childWindow: true);
+      await tester.pump();
+      await leaveFront(tester, fixture);
+      fixture.socket.sent.clear();
+      final at = fixture.point(tester, .7, .4);
+      List<Object?> scrolled() {
+        final events = fixture.inputs;
+        expect(events.every((event) => event['event'] == 'wheel'), isTrue);
+        fixture.socket.sent.clear();
+        return [for (final event in events) event['delta']];
+      }
+
+      await turn(tester, tester.getCenter(find.byKey(const Key('expand-session-toolbar'))));
+      expect(scrolled(), isEmpty, reason: 'the bar lies there');
+      // A question comes up while two fingers rest on the touchpad.
+      final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+      await pad.panZoomStart(at);
+      final context = tester.element(find.byType(RemoteView));
+      unawaited(showDialog<void>(context: context, builder: (_) => const AlertDialog(title: Text('Local settings'))));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await pad.panZoomUpdate(at, pan: const Offset(0, 48));
+      await turn(tester, at);
+      Navigator.of(context).pop();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await pad.panZoomUpdate(at, pan: const Offset(0, 96));
+      await pad.panZoomEnd();
+      expect(scrolled(), isEmpty);
+      await turn(tester, at);
+      expect(scrolled(), [-120]);
+      // Not a question but a card over a part of the picture.
+      await pad.panZoomStart(at);
+      await pad.panZoomUpdate(at, pan: const Offset(0, 48));
+      expect(scrolled(), [120]);
+      final card = OverlayEntry(builder: (_) => Positioned(left: at.dx - 50, top: at.dy - 50, width: 100, height: 100, child: const ColoredBox(color: Colors.black)));
+      Overlay.of(context).insert(card);
+      await tester.pump();
+      await pad.panZoomUpdate(at, pan: const Offset(0, 96));
+      await pad.panZoomEnd();
+      await turn(tester, at);
+      expect(scrolled(), isEmpty);
+      await turn(tester, at + const Offset(80, 0));
+      expect(scrolled(), [-120], reason: 'beside the card');
+      card.remove();
+      await tester.pump();
+      fixture.session.setClipboardTransferBlocked(true);
+      await turn(tester, at);
+      expect(scrolled(), isEmpty);
+      fixture.session.setClipboardTransferBlocked(false);
+      // The window has another size, and the desktop takes it a moment later.
+      tester.view.physicalSize = const Size(1300, 720);
+      await tester.pump();
+      await turn(tester, at);
+      expect(scrolled(), isEmpty);
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      final request = fixture.socket.sent.singleWhere((event) => event['type'] == 'stream.resize');
+      final ack = {...request, 'type': 'stream.resizing', 'resizeId': 'wheel-over', 'epoch': 1, 'timeoutMs': 90000};
+      fixture.socket.incoming.add(jsonEncode(ack));
+      await tester.pump();
+      expect(fixture.session.resizing, isTrue);
+      await turn(tester, at);
+      expect(scrolled(), isEmpty);
+      fixture.socket.incoming.add(jsonEncode({...startInfo, ...ack, 'type': 'stream.info', 'codec': 'h264', 'sessionId': fixture.session.connection.sessionId, 'sourceWidth': 1300, 'sourceHeight': 720, 'fpsTarget': 60}));
+      await tester.pump();
+      await tester.pump();
+      fixture.socket.incoming.add(packet()..[2] = 1);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(fixture.session.resizing, isFalse);
+      await turn(tester, at);
+      expect(scrolled(), [-120]);
+      expect(fixture.session.captured, isFalse);
+    } finally {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await fixture.close(tester);
+    }
+  });
+
+  testWidgets('Before the first picture the wheel of a window that is not in front goes nowhere', (tester) async {
+    final fixture = PointerFixture();
+    try {
+      lifecycle(tester, [AppLifecycleState.inactive]);
+      await fixture.mount(tester, claim: false, childWindow: true, firstFrame: false);
+      const at = Offset(800, 300);
+      await turn(tester, at);
+      expect(fixture.inputs, isEmpty);
+      fixture.socket.incoming.add(packet());
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await turn(tester, at);
+      expect(fixture.inputs.map((event) => event['event']), ['wheel']);
+      expect(claims(fixture), 0);
     } finally {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await fixture.close(tester);

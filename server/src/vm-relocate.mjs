@@ -121,8 +121,9 @@ export class VmRelocation {
 // place. Returns the registered targets the result belongs to (they changed
 // when a desktop moved), the observations in that order, and the relocations.
 // signal: the caller's deadline; what it leaves unread is reported unreachable.
-export async function readRegisteredInventory({ proxmox, relocation, store, config, revision, targets, enrich, waitMs = Infinity, force = false, signal }) {
-  const read = list => list.length ? proxmox.inventory(config, { ...(enrich === undefined ? {} : { enrich }), ...(signal ? { signal } : {}), targets: list.map(({ node, vmid, expectedUuid }) => ({ node, vmid, expectedUuid })) }) : Promise.resolve([]);
+// known: as proxmox.inventory takes it.
+export async function readRegisteredInventory({ proxmox, relocation, store, config, revision, targets, enrich, waitMs = Infinity, force = false, signal, known = false }) {
+  const read = list => list.length ? proxmox.inventory(config, { ...(enrich === undefined ? {} : { enrich }), ...(signal ? { signal } : {}), ...(known ? { known } : {}), targets: list.map(({ node, vmid, expectedUuid }) => ({ node, vmid, expectedUuid })) }) : Promise.resolve([]);
   const vms = await read(targets);
   if (!relocation || !Array.isArray(vms) || vms.length !== targets.length) return { targets, vms, relocations: [] };
   const told = (list, rows) => list.map((target, index) => relocation.told(target, rows[index]));

@@ -6,8 +6,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'session_windows.dart';
-
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -676,28 +674,17 @@ class ProductUpdates {
     RandomAccessFile? output;
     try {
       output = await file.open(mode: FileMode.write);
-      final clock = Stopwatch()..start();
-      var count = 0;
-      for (var attempt = 1; ; attempt++) {
-        try {
-          await _receive(release, output, count, progress, clock);
-          break;
-        } catch (error) {
-          final code = _closed ? 'cancelled' : _downloadFailure(error);
-          if (attempt >= downloadAttempts ||
-              !_retriedDownloadFailures.contains(code) ||
-              clock.elapsed > downloadDeadline) {
-            throw UpdateFailure(code);
-          }
-        }
-        // The bytes already written stay; the next request continues there.
-        count = await output.position();
-        if (retryDelay > Duration.zero) {
-          await Future<void>.delayed(retryDelay * attempt);
-        }
-        _check();
-        retrying?.call(attempt + 1);
-      }
+      await receiveRelease(
+        _transport,
+        output,
+        url: release.url,
+        size: release.size,
+        sha256: release.sha256,
+        check: _check,
+        progress: progress,
+        retrying: retrying,
+        retryDelay: retryDelay,
+      );
       final received = await output.position();
       await output.close();
       output = null;
@@ -721,33 +708,42 @@ class ProductUpdates {
       throw UpdateFailure(_closed ? 'cancelled' : _downloadFailure(error));
     }
   }
+}
 
-  /// One request for the rest of the file from [from] (all of it when the
-  /// server does not continue), written to [output] from where it starts.
-  Future<void> _receive(
-    ProductRelease release,
-    RandomAccessFile output,
-    int from,
-    void Function(int, int) progress,
-    Stopwatch clock,
-  ) async {
-    _check();
-    final transport = _transport;
+/// Receives one release file into [output], by the same rules in both apps.
+/// What [output] holds already is the beginning of that file (an earlier call
+/// that was interrupted). An interrupted transfer goes on from its last byte
+/// while the server still has the file with this [sha256], in at most
+/// [ProductUpdates.downloadAttempts] requests; [retrying] runs before each
+/// that follows the first. The caller then verifies the file. Throws
+/// [UpdateFailure] with a [downloadFailureCodes] code, or what [check] throws.
+Future<void> receiveRelease(
+  UpdateTransport transport,
+  RandomAccessFile output, {
+  required Uri url,
+  required int size,
+  required String sha256,
+  required void Function() check,
+  required void Function(int received, int total) progress,
+  required Duration retryDelay,
+  void Function(int attempt)? retrying,
+}) async {
+  final clock = Stopwatch()..start();
+
+  // One request for the rest of the file from [from] (all of it when the
+  // server does not continue), written to [output] from where it starts.
+  Future<void> receive(int from) async {
+    check();
     final ranged = from > 0 && transport is RangeUpdateTransport;
     final response = ranged
-        ? await transport.getFrom(
-            release.url,
-            from,
-            '"sha256-${release.sha256}"',
-          )
-        : await transport.get(release.url);
-    _check();
+        ? await transport.getFrom(url, from, '"sha256-$sha256"')
+        : await transport.get(url);
+    check();
     var count = 0;
     if (ranged && response.status == 206) {
-      if (response.contentRange !=
-              'bytes $from-${release.size - 1}/${release.size}' ||
+      if (response.contentRange != 'bytes $from-${size - 1}/$size' ||
           (response.contentLength >= 0 &&
-              response.contentLength != release.size - from)) {
+              response.contentLength != size - from)) {
         throw const UpdateFailure('download_size_mismatch');
       }
       count = from;
@@ -757,8 +753,7 @@ class ProductUpdates {
         408 || 429 || >= 500 => 'download_server_error',
         _ => 'download_http_status',
       });
-    } else if (response.contentLength >= 0 &&
-        response.contentLength != release.size) {
+    } else if (response.contentLength >= 0 && response.contentLength != size) {
       throw const UpdateFailure('download_size_mismatch');
     }
     await output.setPosition(count);
@@ -766,21 +761,45 @@ class ProductUpdates {
     await for (final chunk in response.body.timeout(
       const Duration(seconds: 15),
     )) {
-      _check();
-      if (count + chunk.length > release.size) {
+      check();
+      if (count + chunk.length > size) {
         throw const UpdateFailure('download_size_mismatch');
       }
-      if (clock.elapsed > downloadDeadline) {
+      if (clock.elapsed > ProductUpdates.downloadDeadline) {
         throw const UpdateFailure('download_timeout');
       }
       // Each chunk is on disk before the next: memory stays bounded.
       await output.writeFrom(chunk);
       count += chunk.length;
-      progress(count, release.size);
+      progress(count, size);
     }
-    _check();
+    check();
     // A body that ended early without an error is an interrupted transfer.
-    if (count < release.size) throw const UpdateFailure('download_network');
+    if (count < size) throw const UpdateFailure('download_network');
+  }
+
+  var received = await output.length();
+  if (received > 0) progress(received, size);
+  for (var attempt = 1; received < size; attempt++) {
+    try {
+      await receive(received);
+      return;
+    } catch (error) {
+      check();
+      final code = _downloadFailure(error);
+      if (attempt >= ProductUpdates.downloadAttempts ||
+          !interruptedDownloadFailures.contains(code) ||
+          clock.elapsed > ProductUpdates.downloadDeadline) {
+        throw UpdateFailure(code);
+      }
+    }
+    // The bytes already written stay; the next request continues there.
+    received = await output.position();
+    if (retryDelay > Duration.zero) {
+      await Future<void>.delayed(retryDelay * attempt);
+    }
+    check();
+    retrying?.call(attempt + 1);
   }
 }
 
@@ -806,7 +825,9 @@ const downloadFailureCodes = {
   'download_failed',
 };
 
-const _retriedDownloadFailures = {
+/// The transfer was interrupted, not refused: what arrived is good, and the
+/// rest can be asked for again.
+const interruptedDownloadFailures = {
   'download_network',
   'download_timeout',
   'download_server_error',
@@ -841,11 +862,12 @@ const updateFailureCodes = {
   'installer_start_failed',
   // The Windows administrator approval for the installer was declined.
   'elevation_cancelled',
+  // The same with an account that cannot give it: an administrator has to.
+  'elevation_administrator_required',
   // The release is older than the running app (never installed as an update).
   'update_not_newer',
   'installer_exited',
   'handoff_unavailable',
-  'session_windows_open',
   'version_unknown',
   'update_busy',
   'install_failed',
@@ -879,13 +901,13 @@ abstract class UpdatePlatform {
   /// release version. Throws [UpdateFailure].
   Future<void> verifyInstaller(DownloadedUpdate update);
 
-  /// Remote session windows of this client are open.
+  /// Remote session windows of this client are open, or closing.
   Future<bool> hasRemoteSessions();
-  Future<void> closeRemoteSessions();
 
   /// [UpdateInstallMode.apply] resolves once the installer accepted the
-  /// update; this app then closes by itself. Throws [UpdateFailure] with the
-  /// installer's fixed code while this app stays open.
+  /// update; this app then closes by itself, its remote windows first. Throws
+  /// [UpdateFailure] with the installer's fixed code while this app and its
+  /// remote windows stay open.
   Future<void> install(
     DownloadedUpdate update,
     UpdateInstallMode mode, {
@@ -943,9 +965,6 @@ class NativeUpdatePlatform extends UpdatePlatform {
       return false;
     }
   }
-
-  @override
-  Future<void> closeRemoteSessions() => SessionWindows.closeAll('update');
 
   @override
   Future<void> install(

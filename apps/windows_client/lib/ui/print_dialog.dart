@@ -17,6 +17,10 @@ import '../l10n/l10n.dart';
 /// printer of this PC (the last one used is preselected), save it as a PDF,
 /// or cancel. Nothing prints until the user presses 인쇄. Resolves with what
 /// happened (sent to the Host as a fixed outcome only).
+///
+/// [onRunning] is told how to stop the print that runs, for a window that is
+/// closed under it, and null once none does. [onFailedLater] hears the fixed
+/// code of a print that went wrong at the printer after this had closed.
 Future<PrintOutcome> showPrintDialog(
   BuildContext context, {
   required PrintDocument document,
@@ -24,6 +28,8 @@ Future<PrintOutcome> showPrintDialog(
   LocalPrintBridge bridge = const NativeLocalPrint(),
   PrintMemory? memory,
   int waiting = 0,
+  ValueChanged<Future<void> Function()?>? onRunning,
+  ValueChanged<String>? onFailedLater,
 }) async {
   final outcome = await showDialog<PrintOutcome>(
     context: context,
@@ -34,6 +40,8 @@ Future<PrintOutcome> showPrintDialog(
       bridge: bridge,
       memory: memory,
       waiting: waiting,
+      onRunning: onRunning,
+      onFailedLater: onFailedLater,
     ),
   );
   return outcome ?? PrintOutcome.cancelled;
@@ -47,6 +55,8 @@ class PrintDialog extends StatefulWidget {
     required this.bridge,
     this.memory,
     this.waiting = 0,
+    this.onRunning,
+    this.onFailedLater,
   });
   final PrintDocument document;
   final String machine;
@@ -56,6 +66,10 @@ class PrintDialog extends StatefulWidget {
   /// Documents already received and waiting behind this one (each gets its
   /// own dialog in turn).
   final int waiting;
+
+  /// See [showPrintDialog].
+  final ValueChanged<Future<void> Function()?>? onRunning;
+  final ValueChanged<String>? onFailedLater;
   @override
   State<PrintDialog> createState() => _PrintDialogState();
 }
@@ -79,14 +93,20 @@ class _PrintDialogState extends State<PrintDialog> {
   LocalPrintProgress? _progress;
   bool _showProgress = false, _printing = false;
 
+  /// The person has stopped the print that runs ([_stopping]), or the last one
+  /// ([_stopped]): it ended before a page, and its document is still here.
+  bool _stopping = false, _stopped = false;
+
   /// The dialog comes up by itself, so nobody has clicked in it yet: the bar
   /// holds the keyboard while the printers are listed (Esc is heard only with
-  /// the focus inside), then [_action], the button Enter presses. That is
+  /// the focus inside), and what a print says while it runs does too (an Enter
+  /// there must stop nothing), then [_action], the button Enter presses. That is
   /// 인쇄, or PDF로 저장 without a printer. After one that failed or was closed
   /// it is the same one again: Enter must not print what was to be a file.
   /// Whoever goes on typing on the desktop as it comes up presses nothing here
   /// ([KeyboardStart.unasked]).
   final _listing = FocusNode(skipTraversal: true);
+  final _running = FocusNode(skipTraversal: true);
   final _printFocus = FocusNode(), _saveFocus = FocusNode();
   late FocusNode _action = _printFocus;
 
@@ -94,7 +114,7 @@ class _PrintDialogState extends State<PrintDialog> {
   void dispose() {
     _poll?.cancel();
     _slow?.cancel();
-    for (final node in [_listing, _printFocus, _saveFocus]) {
+    for (final node in [_listing, _running, _printFocus, _saveFocus]) {
       node.dispose();
     }
     super.dispose();
@@ -140,15 +160,21 @@ class _PrintDialogState extends State<PrintDialog> {
         padding: const EdgeInsets.only(top: 10),
         child: AppDialog.message(
           context,
-          _printing ? l10n.sendingPrinter : l10n.saving,
+          _stopping
+              ? l10n.stoppingPrint
+              : _printing
+              ? l10n.sendingPrinter
+              : l10n.saving,
         ),
       );
     }
     final p = AppPalette.of(context);
     // All pages are with the print control: the spooler takes the job over.
     final sending = progress != null && progress.done >= progress.total;
-    final known = progress != null && progress.known && !sending;
-    final label = sending
+    final known = progress != null && progress.known && !sending && !_stopping;
+    final label = _stopping
+        ? l10n.stoppingPrint
+        : sending
         ? l10n.sendingPrinter
         : known
         ? l10n.printingPage(progress.done, progress.total)
@@ -212,15 +238,35 @@ class _PrintDialogState extends State<PrintDialog> {
     }
   }
 
+  /// 취소 and Esc: closes the dialog, or stops the print that runs. Null where
+  /// there is nothing to stop: the printer has every page (one that asks where
+  /// to save has its own dialog up), or a file is being saved.
+  VoidCallback? get _cancel {
+    if (!_busy) return () => Navigator.pop(context, PrintOutcome.cancelled);
+    final progress = _progress;
+    final sent =
+        progress != null && progress.known && progress.done >= progress.total;
+    return _printing && !_stopping && !sent ? () => unawaited(_stop()) : null;
+  }
+
+  Future<void> _stop() async {
+    setState(() => _stopping = true);
+    await widget.bridge.cancel();
+    // Too late to stop it: what it still does is said again.
+    if (mounted && _busy) setState(() => _stopping = false);
+  }
+
   Future<void> _print() async {
     final printer = _printer;
     if (_busy || printer == null) return;
     setState(() {
       _busy = true;
       _error = null;
+      _stopped = false;
       _action = _printFocus;
     });
     _startProgress();
+    widget.onRunning?.call(widget.bridge.cancel);
     final result = await widget.bridge.print(
       widget.document.file.path,
       printer: printer,
@@ -229,18 +275,28 @@ class _PrintDialogState extends State<PrintDialog> {
           ? 'Multitap ${widget.machine}'
           : widget.document.title,
     );
+    widget.onRunning?.call(null);
     _stopProgress();
     if (!mounted) return;
     if (result.ok) {
       unawaited(widget.memory?.save(printer));
+      final failed = widget.onFailedLater;
+      unawaited(
+        result.report?.then((code) {
+          if (code.isNotEmpty) failed?.call(code);
+        }),
+      );
       Navigator.pop(context, PrintOutcome.printed);
       return;
     }
     setState(() {
       _busy = false;
       // Closing the printer's own dialog (Print to PDF asks where to save)
-      // keeps this one open for another choice, like the save dialog.
+      // keeps this one open for another choice, like the save dialog. So does
+      // a print that was stopped: the document is only here.
       _error = result.cancelled ? null : printCodeMessage(result.code);
+      _stopped = result.cancelled && _stopping;
+      _stopping = false;
     });
     unawaited(_checkStatus());
   }
@@ -250,6 +306,7 @@ class _PrintDialogState extends State<PrintDialog> {
     setState(() {
       _busy = true;
       _error = null;
+      _stopped = false;
       _action = _saveFocus;
     });
     final result = await widget.bridge.save(
@@ -276,7 +333,7 @@ class _PrintDialogState extends State<PrintDialog> {
   Widget build(BuildContext context) => KeyboardStart(
     unasked: true,
     node: _busy
-        ? null
+        ? (_printing ? _running : null)
         : _printers == null
         ? _listing
         : _action,
@@ -297,9 +354,8 @@ class _PrintDialogState extends State<PrintDialog> {
       canPop: !_busy,
       child: CallbackShortcuts(
         bindings: {
-          const SingleActivator(LogicalKeyboardKey.escape): () {
-            if (!_busy) Navigator.pop(context, PrintOutcome.cancelled);
-          },
+          const SingleActivator(LogicalKeyboardKey.escape): () =>
+              _cancel?.call(),
         },
         child: AppDialog(
           key: const Key('print-dialog'),
@@ -423,7 +479,17 @@ class _PrintDialogState extends State<PrintDialog> {
                 ],
               ),
             ],
-            if (_busy) _busyPanel(context),
+            if (_busy)
+              Focus(focusNode: _running, child: _busyPanel(context)),
+            if (_stopped)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: AppStatusLine(
+                  l10n.printingStoppedPagesAlreadySent,
+                  textKey: const Key('print-stopped'),
+                  tone: AppTone.warn,
+                ),
+              ),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(top: 10),
@@ -437,9 +503,7 @@ class _PrintDialogState extends State<PrintDialog> {
           actions: [
             TextButton(
               key: const Key('print-cancel'),
-              onPressed: _busy
-                  ? null
-                  : () => Navigator.pop(context, PrintOutcome.cancelled),
+              onPressed: _cancel,
               style: AppButtons.quiet(p),
               child: KeepAllText(l10n.cancel),
             ),

@@ -114,8 +114,11 @@ class _ProductUpdateDialogState extends State<ProductUpdateDialog> {
   // The running install goes to the graphical installer (manual panel, or
   // the fallback after a failed restart).
   bool _manualRun = false;
-  // The open remote windows are being closed before the installer takes
-  // over: the step is still "ready", so the dialog says what it waits for.
+  // The person agreed that the open connections end with this update. Asked
+  // once, however often Windows is then answered No.
+  bool _sessionsAgreed = false;
+  // The installer accepted the update and the open remote windows are being
+  // closed: the dialog says what this app still waits for.
   bool _closingSessions = false;
   final _notesScroll = ScrollController();
 
@@ -311,8 +314,10 @@ class _ProductUpdateDialogState extends State<ProductUpdateDialog> {
         identical(_downloaded, downloaded);
     _set(() => _acting = true);
     try {
-      // The one confirmation, and only when remote windows would close.
-      if (!_host) {
+      // The one confirmation, and only when remote windows would close. They
+      // stay open until the installer accepted the update: Windows asks after
+      // this, and a No there (or an account that may not approve) ends nothing.
+      if (!_host && !_sessionsAgreed) {
         final hasSessions = await _platform.hasRemoteSessions();
         // A false result is asynchronous too. Closing retires this operation
         // immediately, before the route's exit animation disposes its state.
@@ -330,14 +335,7 @@ class _ProductUpdateDialogState extends State<ProductUpdateDialog> {
             confirmKey: const Key('confirm-update-sessions'),
           );
           if (!confirmed || !ownsInstall()) return;
-          _set(() => _closingSessions = true);
-          try {
-            await _platform.closeRemoteSessions();
-          } finally {
-            // Before the next step or the failure is shown: never both.
-            _set(() => _closingSessions = false);
-          }
-          if (!ownsInstall()) return;
+          _sessionsAgreed = true;
         }
       }
       if (!ownsInstall()) return;
@@ -356,9 +354,16 @@ class _ProductUpdateDialogState extends State<ProductUpdateDialog> {
         manual ? UpdateInstallMode.manual : UpdateInstallMode.apply,
         currentVersion: widget.currentVersion,
       );
-      // apply: the installer accepted it and this app is closing now.
-      if (manual && ownsInstall()) {
-        _set(() => _phase = UpdatePhase.installerOpened);
+      if (manual) {
+        if (ownsInstall()) _set(() => _phase = UpdatePhase.installerOpened);
+        return;
+      }
+      // apply: the installer accepted it and this app is closing now, after
+      // the remote windows that are still open.
+      if (_sessionsAgreed &&
+          await _platform.hasRemoteSessions() &&
+          ownsInstall()) {
+        _set(() => _closingSessions = true);
       }
     } catch (error) {
       if (!ownsInstall()) return;
@@ -1034,11 +1039,6 @@ class _ProductUpdateDialogState extends State<ProductUpdateDialog> {
         _ => l10n.close,
       }),
     );
-    final closing = SizedBox.square(
-      key: const Key('update-closing-sessions-mark'),
-      dimension: 16,
-      child: CircularProgressIndicator(strokeWidth: 2, color: p.amber),
-    );
     // While bytes arrive only "취소" remains; while the installer takes over
     // nothing can be pressed twice, so no button is shown at all.
     final Widget? primary = switch (_phase) {
@@ -1050,8 +1050,8 @@ class _ProductUpdateDialogState extends State<ProductUpdateDialog> {
         icon: const Icon(Icons.download_rounded, size: 18),
         label: KeepAllText(l10n.downloadUpdate),
       ),
-      // Pressed once: it stays where it is, greyed, while the remote
-      // windows are looked for and closed (the mark turns while they close).
+      // Pressed once: it stays where it is, greyed, while the remote windows
+      // are looked for.
       UpdatePhase.ready => FilledButton.icon(
         key: const Key('apply-product-update'),
         autofocus: true,
@@ -1059,14 +1059,12 @@ class _ProductUpdateDialogState extends State<ProductUpdateDialog> {
             ? null
             : () => unawaited(_install(manual: widget.manual)),
         style: AppButtons.filled(p),
-        icon: _closingSessions
-            ? closing
-            : Icon(
-                widget.manual
-                    ? Icons.open_in_new_rounded
-                    : Icons.restart_alt_rounded,
-                size: 18,
-              ),
+        icon: Icon(
+          widget.manual
+              ? Icons.open_in_new_rounded
+              : Icons.restart_alt_rounded,
+          size: 18,
+        ),
         label: KeepAllText(widget.manual ? l10n.openInstaller : l10n.restartUpdate),
       ),
       UpdatePhase.failed when needsInstaller && _downloaded != null =>
@@ -1075,9 +1073,7 @@ class _ProductUpdateDialogState extends State<ProductUpdateDialog> {
           autofocus: true,
           onPressed: _acting ? null : () => unawaited(_install(manual: true)),
           style: AppButtons.filled(p, tone: AppTone.warn),
-          icon: _closingSessions
-              ? closing
-              : const Icon(Icons.open_in_new_rounded, size: 18),
+          icon: const Icon(Icons.open_in_new_rounded, size: 18),
           label: KeepAllText(l10n.continueInstaller),
         ),
       UpdatePhase.failed => FilledButton.icon(
@@ -1109,7 +1105,7 @@ class _ProductUpdateDialogState extends State<ProductUpdateDialog> {
         key: const Key('product-update-dialog'),
         icon: icon,
         tone: tone,
-        busy: busy || _closingSessions,
+        busy: busy,
         title: title,
         titleKey: const Key('update-title'),
         // Right above the buttons, in view whatever the body scrolled to.

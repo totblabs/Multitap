@@ -69,7 +69,7 @@ Use a strong password and do not share administrator accounts.
 4. Assign users only the desktops they need.
 5. Turn on only the copy and device sharing that is needed.
 
-Sharing applies per **user × desktop**, and a new assignment starts at **Default**, which shares nothing.
+Sharing applies per **user × desktop**, and a new assignment starts at **Basic**, which shares nothing.
 Permission to update a Host and permission to control power are separate.
 Having a desktop assigned does not allow every power action and device sharing.
 

@@ -47,6 +47,7 @@ class SignInScreen extends StatefulWidget {
     this.onEdited,
     this.restorePassword = true,
     this.onInitialPassword,
+    this.onRestored,
     this.onInputMethodState,
   });
   final Future<SignInResult> Function(String, String) onLogin;
@@ -67,6 +68,12 @@ class SignInScreen extends StatefulWidget {
   /// about the attempt before the edit.
   final VoidCallback? onEdited;
   final bool restorePassword;
+
+  /// The saved ID and password are in the fields. The owner may sign in with
+  /// them by itself (after the app's own update); true: it did. The screen
+  /// stays usable meanwhile, and the function it is given says whether the
+  /// person has left it alone.
+  final Future<bool> Function(RememberedLogin, bool Function())? onRestored;
 
   /// The Windows IME state each time the ID field got the focus, as the bits
   /// of [InputMethodState], for the diagnostics. Never called where the
@@ -99,6 +106,9 @@ class _SignInScreenState extends State<SignInScreen> {
 
   /// The saved ID was read, or could not be: it says where typing starts.
   bool _restored = false;
+
+  /// The owner's own sign-in with what was restored ([SignInScreen.onRestored]).
+  Future<bool>? _ownSignIn;
   String? _memoryError;
   Future<void> _memoryWrites = Future<void>.value();
 
@@ -186,6 +196,12 @@ class _SignInScreenState extends State<SignInScreen> {
             : '';
         _rememberPassword = remembered.password != null && allowed;
       });
+      if (_password.text.isNotEmpty) {
+        _ownSignIn = widget.onRestored?.call(
+          remembered,
+          () => mounted && revision == _editRevision && !_serverOpen,
+        );
+      }
     } catch (_) {
       if (mounted && sequence == _loadSequence && revision == _editRevision) {
         setState(() => _memoryError = l10n.couldntLoadSavedSignInfo);
@@ -265,6 +281,10 @@ class _SignInScreenState extends State<SignInScreen> {
       _memoryError = null;
     });
     try {
+      // The owner may be signing in by itself: this press waits for that one
+      // instead of ending it with a second.
+      final own = _ownSignIn;
+      if (own != null && await own) return;
       // Remembering credentials is optional and must never gate authentication.
       var result = await widget.onLogin(username, password);
       final setInitial = widget.onInitialPassword;

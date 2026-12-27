@@ -70,6 +70,8 @@ class RenderPrintBridge implements LocalPrintBridge, LocalPrintPreviewBridge {
   @override
   Future<String> status(String printer) async => '';
   @override
+  Future<void> cancel() async {}
+  @override
   Future<LocalPrintProgress?> progress() async => null;
   @override
   Future<LocalPrintResult> print(

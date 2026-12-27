@@ -58,6 +58,16 @@ internal object AndroidUpdatePolicy {
             file.canonicalFile.path == expected.path && file.absoluteFile.parentFile?.canonicalFile == directory.canonicalFile
     } catch (_: Exception) { false }
 
+    /** Empties a download folder but for the unfinished file named [keep], which the next download goes on with. */
+    fun empty(directory: File, keep: String?) {
+        directory.listFiles()?.filter { it.isFile && it.name != keep }?.forEach { it.delete() }
+    }
+
+    /** Removes the download folders in [root] that are not [inUse]: an app that was ended left them. */
+    fun sweep(root: File, inUse: (String) -> Boolean) {
+        root.listFiles()?.filterNot { inUse(it.name) }?.forEach { it.deleteRecursively() }
+    }
+
     /**
      * Copies exactly [size] bytes and returns the SHA-256 (hex) of the bytes
      * written, or null when the source is shorter or longer. The installer

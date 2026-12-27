@@ -12,6 +12,8 @@ import '../data/connection_feedback.dart';
 import '../data/display_scale.dart'
     show DisplayScaleApplied, nearestDisplayScale;
 import '../data/drive_session.dart';
+import '../data/folder_carry.dart';
+import '../data/network_return.dart';
 import '../data/relative_mouse.dart';
 import '../data/remote_session.dart';
 import '../data/session_failure.dart';
@@ -28,7 +30,8 @@ import '../models/stream_options.dart';
 import '../ui/app_dialog.dart';
 import '../ui/clipboard_notices.dart';
 import '../ui/connection_wait_status.dart';
-import '../ui/drive_panel.dart' show driveEndedMessage;
+import '../ui/drive_panel.dart'
+    show driveAwayMessage, driveBackMessage, driveEndedMessage;
 import '../ui/session_access_boundary.dart';
 import '../ui/app_theme.dart';
 import '../ui/korean_text.dart';
@@ -205,6 +208,7 @@ class AndroidRemoteView extends StatefulWidget {
     this.awaitBrokerRestart,
     this.awaitHostUpdate,
     this.awaitHostReturn,
+    this.askServer,
     this.onAuthenticationEnded,
     this.onBrokerNotices,
     this.handle,
@@ -305,6 +309,11 @@ class AndroidRemoteView extends StatefulWidget {
   )?
   awaitHostReturn;
   static const hostAwayWait = Duration(minutes: 3);
+
+  /// One small read-only question to the server (network-return-v1): asked
+  /// every few seconds once the reconnect gave up for want of a network.
+  /// Null: the card waits for a press.
+  final Future<void> Function()? askServer;
 
   /// Touch mode, display scale and whether the gesture overview was shown;
   /// changes are reported to [onSettings] (this device remembers them).
@@ -670,6 +679,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       case AppLifecycleState.hidden || AppLifecycleState.paused:
         _release();
         _suspendViewport();
+        _networkReturn.pause();
         if (_reconnecting && _reconnectTimer != null) {
           if (_preparingAgain || _hostUpdate) {
             // A preparation or Host update wait: connect again on return.
@@ -740,6 +750,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _resumeViewportTimer = null;
       if (!mounted || !_inFront || _closing || _allowPop) return;
       _viewportSettling = false;
+      // Back from the network settings, for one.
+      _networkReturn.now();
       if (_resumeConnect && _hostUpdate) {
         // Back while a Host update's wait still runs: it goes on.
         _resumeConnect = _reconnectPaused = false;
@@ -902,6 +914,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       return;
     }
     if (!auto) _stopReconnecting();
+    _networkReturn.stop();
+    if (!auto) _networkReturn.renew();
     _serverRestartRetry?.cancel();
     if (!auto && !again) _serverRestart.reset();
     // A new connection has measured nothing yet: no advice carried over.
@@ -949,10 +963,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     });
     _syncRelativeMouse();
     await previous?.close();
-    // Its shared folders ended with it (said when the picture is back).
-    if (previous?.drive?.sharesAtEnd.isNotEmpty ?? false) {
-      _driveEndedByReconnect = true;
-    }
+    // Its shared folders ended with it and go on in the next session
+    // (_watchDrive says where they cannot).
+    _folders.leave(
+      previous,
+      said: _driveEndSaid != null && identical(previous?.drive, _driveEndSaid),
+    );
     _retireMedia(previousMedia, previous);
     if (stale != null) {
       // The dropped connection may still hold this VM at the broker (its
@@ -1142,7 +1158,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             statsSink: statsSink,
             // drive-v1 where granted: folders picked on this device.
             driveFactory: (connection, token) =>
-                androidDriveSession(connection, token, files: _driveFiles),
+                androidDriveSession(
+                  connection,
+                  token,
+                  files: _driveFiles,
+                  server: widget.server,
+                  desktopId: widget.desktopId,
+                ),
             // usb-v1 where granted: 마우스 잠금's virtual USB mouse only.
             usbFactory: androidUsbSession,
           );
@@ -1190,6 +1212,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           lifecycle == AppLifecycleState.paused) {
         session.setBackground(true);
       }
+      _folders.enter(session);
       unawaited(session.start());
       // gamepad-v1: this phone's game controllers for a granted session.
       final gamepads = _gamepads = SessionGamepads(
@@ -1255,6 +1278,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             _reconnectAttempts = 0;
           }
           _offlineWait = androidReconnectOffline(error);
+          _unreached = NetworkReturn.away(error);
           // A broker restarting (502-504, a refused or reset port).
           final restart = error is BrokerException && error.serverRestarting;
           if (restart) _serverRestart.begin();
@@ -1383,6 +1407,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         }
       } else if (_reconnecting && session.frameReady) {
         // Back: the new picture replaces the kept one.
+        _networkReturn.renew();
         _stopReconnecting();
         setState(() {});
       }
@@ -1435,6 +1460,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       if (session != null && !session.closed && session.frameReady) {
         unawaited(session.networkLost());
       }
+    } else if (event == 'available' && _networkReturn.waiting && _inFront) {
+      _networkReturn.now();
     } else if (event == 'available' &&
         _reconnecting &&
         _reconnectTimer != null &&
@@ -1499,6 +1526,43 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   /// What the last try was told; null when it did not reach the server.
   SessionFailure? _lastReconnectFailure;
+
+  /// The network stayed away longer than a dropped connection is retried: the
+  /// card says so and the tries go on once it is back.
+  final _networkReturn = NetworkReturn();
+
+  /// The last try's request did not get out of here at all. (A stream that
+  /// opened and ended again says nothing of the kind.)
+  bool _unreached = false;
+
+  void _awaitNetwork() {
+    final ask = widget.askServer;
+    if (ask == null) return;
+    _networkReturn.start(
+      ask: ask,
+      back: () {
+        if (!mounted || _allowPop || _loading || _reconnecting) return;
+        if (!_inFront) {
+          // Nothing connects while away: at once when the person is back.
+          setState(() => _error = null);
+          _pauseReconnect();
+          return;
+        }
+        // As a drop in front, with its own budget from now.
+        _reconnectSince = DateTime.now();
+        _reconnectAttempts = 1;
+        _earlyRetry = _offlineWait = true;
+        setState(() {
+          _reconnecting = true;
+          _error = null;
+        });
+        unawaited(_connect(auto: true));
+      },
+      over: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
 
   /// The wait is for the network (the broker was not reached), and a newly
   /// available network may still cut it short once (see [_networkChanged]).
@@ -1601,6 +1665,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     if (serverRestart) _serverRestart.begin();
     // A transport end may be the network; a Host that went away is not.
     _offlineWait = !session.endedByHostLoss && !restarting && !updating;
+    _unreached = false;
     _hostLossWait =
         session.endedByHostLoss && !restarting && !updating && !serverRestart;
     _lastReconnectFailure = session.endedByHostLoss
@@ -1701,6 +1766,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   void _giveUpReconnect({bool restart = false, bool hostUpdate = false}) {
     final failure = _lastReconnectFailure;
     final preparation = _preparingAgain;
+    final unreached = _unreached && !preparation && !hostUpdate && !restart;
     _endPlannedRestart();
     _endHostUpdate();
     _stopReconnecting();
@@ -1719,6 +1785,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           failure?.takeover == true &&
           widget.takeover != null &&
           _takeoverAvailable(_takeoverOffer);
+      if (unreached) _awaitNetwork();
     });
   }
 
@@ -1734,7 +1801,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _reconnectSince = null;
     _reconnectAttempts = 0;
     _lastReconnectFailure = null;
-    _offlineWait = _earlyRetry = _restartWaitFailed = false;
+    _offlineWait = _earlyRetry = _restartWaitFailed = _unreached = false;
   }
 
   /// display-scale-v1: the Windows scale of the current plan, once the
@@ -4330,28 +4397,25 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// Sharing that ended while the stream goes on is said once, and so is a
   /// folder whose share ended because it is gone or its access was taken
   /// back (the session passes its drive channel's changes on).
-  DriveSession? _watchedDrive;
-  bool _driveEndNoticed = false;
-  int _driveGoneNoticed = 0;
+  /// [_driveEndSaid]: of this channel the end was said.
+  DriveSession? _watchedDrive, _driveEndSaid;
+  bool _driveLostNoticed = false;
+  int _driveGoneNoticed = 0, _driveAwayNoticed = 0, _driveBackNoticed = 0;
 
-  /// Folders were shared in a session this view replaced (a reconnect, a
-  /// new quality). A new session never shares a folder by itself (a resumed
-  /// stream keeps them), so their sharing ended there: said once when the
-  /// picture is back, as on Windows.
-  bool _driveEndedByReconnect = false;
+  /// What was shared in a session this view replaced (a reconnect, a new
+  /// quality) goes on in the next one. Where it cannot, that is said once
+  /// when the picture is back, as on Windows.
+  final _folders = FolderCarry();
   void _watchDrive(RemoteSession? session) {
     final drive = session?.drive;
     if (!identical(drive, _watchedDrive)) {
       _watchedDrive = drive;
-      _driveEndNoticed = false;
+      _driveLostNoticed = false;
       _driveGoneNoticed = drive?.goneCount ?? 0;
+      _driveAwayNoticed = drive?.awayCount ?? 0;
+      _driveBackNoticed = drive?.backCount ?? 0;
     }
-    if (_driveEndedByReconnect &&
-        mounted &&
-        session != null &&
-        !session.closed &&
-        session.frameReady) {
-      _driveEndedByReconnect = false;
+    if (mounted && _folders.settle(session)) {
       _notice(
         l10n.folderSharingEndedAddAgain,
         duration: const Duration(seconds: 6),
@@ -4359,6 +4423,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
     // Only while the stream goes on; an ended session says why itself.
     if (!mounted || drive == null || session == null || session.closed) return;
+    if (drive.lostOnReturn > 0 && !_driveLostNoticed) {
+      _driveLostNoticed = true;
+      _notice(
+        l10n.folderNotReopened,
+        duration: const Duration(seconds: 6),
+      );
+    }
     if (drive.goneCount > _driveGoneNoticed && drive.lastGone != null) {
       _driveGoneNoticed = drive.goneCount;
       _notice(
@@ -4366,10 +4437,24 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         duration: const Duration(seconds: 6),
       );
     }
-    if (_driveEndNoticed) return;
+    if (drive.awayCount > _driveAwayNoticed) {
+      _driveAwayNoticed = drive.awayCount;
+      _notice(
+        driveAwayMessage(drive.lastAway),
+        duration: const Duration(seconds: 6),
+      );
+    }
+    if (drive.backCount > _driveBackNoticed) {
+      _driveBackNoticed = drive.backCount;
+      _notice(
+        driveBackMessage(drive.lastBack),
+        duration: const Duration(seconds: 6),
+      );
+    }
+    if (identical(_driveEndSaid, drive)) return;
     final message = driveEndedMessage(drive);
     if (message == null) return;
-    _driveEndNoticed = true;
+    _driveEndSaid = drive;
     _notice(message, duration: const Duration(seconds: 6));
   }
 
@@ -5333,6 +5418,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _resizeTimer?.cancel();
     _resumeViewportTimer?.cancel();
     _serverRestartRetry?.cancel();
+    _networkReturn.renew();
     _stopReconnecting();
     _endPlannedRestart();
     _endHostUpdate();
@@ -5490,7 +5576,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       final offer = _canTakeover ? _takeoverOffer : null;
       return AndroidSessionPanel(
         title: widget.name,
-        message: failed,
+        message: _networkReturn.waiting ? l10n.networkAwayReconnects : failed,
         detail: offer == null
             ? null
             : streamTakeoverSessionLines(offer).join('\n'),

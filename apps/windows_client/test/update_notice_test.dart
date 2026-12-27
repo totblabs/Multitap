@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/update_handoff.dart';
+import 'package:multitap_client/l10n/l10n.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/ui/update_messages.dart';
 import 'package:multitap_client/ui/update_notice.dart';
@@ -313,8 +316,9 @@ void main() {
       'hash_mismatch',
       'package_version_mismatch',
       'signature_invalid',
+      'elevation_cancelled',
+      'elevation_administrator_required',
       'installer_exited',
-      'session_windows_open',
       'version_unknown',
       'installer_missing',
       'progress_channel_failed',
@@ -352,5 +356,42 @@ void main() {
     );
     expect(updateFailureTitle('driver_install_required'), '직접 확인이 필요해요');
     expect(updateFailureTitle('install_failed'), '업데이트하지 못했어요');
+  });
+
+  // Last: from here on the texts of this file are in the app's own font.
+  test('an update Windows did not let through says why on one line', () async {
+    final font = FontLoader('Pretendard');
+    for (final weight in ['Regular', 'Medium', 'SemiBold', 'Bold']) {
+      font.addFont(
+        Future.value(
+          ByteData.sublistView(
+            File('assets/fonts/Pretendard-$weight.otf').readAsBytesSync(),
+          ),
+        ),
+      );
+    }
+    await font.load();
+    addTearDown(AppLanguageController.instance.debugReset);
+    for (final language in ['ko', 'en']) {
+      AppLanguageController.debugSystemLanguage = language;
+      AppLanguageController.instance.debugReset();
+      for (final code in [
+        'elevation_cancelled',
+        'elevation_administrator_required',
+      ]) {
+        final text = updateFailureMessage(code, product: 'client');
+        final line = TextPainter(
+          text: TextSpan(
+            text: text,
+            style: const TextStyle(fontFamily: 'Pretendard', fontSize: 13.5),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        // The dialog's 520 less its sides, and the box around the failure.
+        expect(line.computeLineMetrics(), hasLength(1), reason: text);
+        expect(line.width, lessThan(520 - 2 * 22 - 2 * 15), reason: text);
+        line.dispose();
+      }
+    }
   });
 }

@@ -9,6 +9,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
 import 'package:multitap_client/data/drive_files.dart';
+import 'package:multitap_client/data/drive_rules.dart';
 import 'package:multitap_client/data/drive_session.dart';
 import 'package:multitap_client/data/print_session.dart';
 import 'package:multitap_client/data/product_log.dart';
@@ -26,17 +27,18 @@ class _DelayedRoots extends FakeFiles {
   final openAttempts = <String>[];
 
   @override
-  Future<String> open(
+  Future<String?> open(
     String share,
     String path, {
     required bool readOnly,
+    String? only,
   }) async {
     openAttempts.add(share);
     if (holdOpen != null && !started.isCompleted) {
       started.complete();
       await holdOpen!.future;
     }
-    return super.open(share, path, readOnly: readOnly);
+    return super.open(share, path, readOnly: readOnly, only: only);
   }
 
   @override
@@ -122,7 +124,7 @@ void main() {
       await share(session, r'C:\Other', 'Other');
       final id = session.shares.first.id;
       final blocked = fs.gates[id] = Completer<void>();
-      for (var request = 1; request <= 2; request++) {
+      for (var request = 1; request <= drivePerFolderRunning; request++) {
         socket.emit({
           'type': 'drive.request',
           'id': request,
@@ -133,7 +135,7 @@ void main() {
       }
       socket.incoming.add(
         writeFrame(
-          3,
+          9,
           {
             'op': 'write',
             'share': id,
@@ -145,8 +147,8 @@ void main() {
         ),
       );
       await flush();
-      expect(fs.calls, hasLength(2));
-      expect(session.active, 3);
+      expect(fs.calls, hasLength(drivePerFolderRunning));
+      expect(session.active, drivePerFolderRunning + 1);
       Future<void>? removing;
       if (action == 'remove') {
         fs.holdClose = Completer<void>();
@@ -159,10 +161,10 @@ void main() {
       fs.holdClose?.complete();
       await removing;
       expect(fs.writes, hasLength(action == 'keep' ? 1 : 0));
-      expect(socket.sent.where((m) => m['id'] == 3), hasLength(1));
-      expect(socket.response(3)['ok'], action == 'keep');
+      expect(socket.sent.where((m) => m['id'] == 9), hasLength(1));
+      expect(socket.response(9)['ok'], action == 'keep');
       expect(
-        socket.response(3)['error'],
+        socket.response(9)['error'],
         const {
           'remove': 'drive_share_unknown',
           'read only': 'drive_read_only',
@@ -172,10 +174,10 @@ void main() {
     });
   }
 
-  // The folder check is one of the folder's two turns: a folder whose calls
-  // hold both is asked on a later round, and a call queued behind them then
+  // The folder check is one of the folder's turns: a folder whose calls hold
+  // them all is asked on a later round, and a call queued behind them then
   // meets the native root check (RootOf), which answers "not found" for a
-  // device that is gone. Here the check holds the second turn when the write
+  // device that is gone. Here the check holds the last turn when the write
   // queues and finds the folder offline: the write never reaches the files.
   test('recheck a queued write when the folder check finds it offline', () async {
     final fs = _DelayedRoots();
@@ -191,13 +193,15 @@ void main() {
     final id = session.shares.first.id;
     final blocked = fs.gates[id] = Completer<void>();
     final asked = fs.statusGates[id] = Completer<void>();
-    socket.emit({
-      'type': 'drive.request',
-      'id': 1,
-      'op': 'stat',
-      'share': id,
-      'path': 'busy',
-    });
+    for (var request = 1; request < drivePerFolderRunning; request++) {
+      socket.emit({
+        'type': 'drive.request',
+        'id': request,
+        'op': 'stat',
+        'share': id,
+        'path': 'busy',
+      });
+    }
     await flush();
     final queried = fs.statusCalls.length;
     final checking = session.checkFolders();
@@ -205,7 +209,7 @@ void main() {
     expect(fs.statusCalls.skip(queried), [id]);
     socket.incoming.add(
       writeFrame(
-        3,
+        9,
         {
           'op': 'write',
           'share': id,
@@ -217,17 +221,17 @@ void main() {
       ),
     );
     await flush();
-    expect(fs.calls, hasLength(1));
-    expect(session.active, 2);
+    expect(fs.calls, hasLength(drivePerFolderRunning - 1));
+    expect(session.active, drivePerFolderRunning);
     fs.offline.add(id);
     asked.complete();
     await checking;
     await flush();
     expect(session.shares.first.offline, isTrue);
     expect(fs.writes, isEmpty);
-    expect(socket.sent.where((m) => m['id'] == 3), hasLength(1));
-    expect(socket.response(3)['ok'], isFalse);
-    expect(socket.response(3)['error'], 'drive_not_found');
+    expect(socket.sent.where((m) => m['id'] == 9), hasLength(1));
+    expect(socket.response(9)['ok'], isFalse);
+    expect(socket.response(9)['error'], 'drive_not_found');
     blocked.complete();
     await flush();
     expect(session.active, 0);

@@ -198,6 +198,21 @@ class AppLocalizationsKo extends AppLocalizations {
       '모니터 수를 바꾸는 중이에요. 끝나면 전원을 쓸 수 있어요.';
 
   @override
+  String get consoleOpeningClosingPowerAvailable =>
+      'Console을 열거나 닫는 중이에요.\n끝나면 전원을 쓸 수 있어요.';
+
+  @override
+  String get screenBeingSetUpPowerAvailable =>
+      '화면을 구성하는 중이에요.\n끝나면 전원을 쓸 수 있어요.';
+
+  @override
+  String get consoleOpeningClosingTryAgain =>
+      'Console을 열거나 닫는 중이에요.\n끝난 뒤 다시 시도하세요.';
+
+  @override
+  String get screenBeingSetUpTryAgain => '화면을 구성하는 중이에요.\n끝난 뒤 다시 시도하세요.';
+
+  @override
   String get refresh => '새로고침';
 
   @override
@@ -2001,6 +2016,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get checkUsernamePassword => '아이디 또는 비밀번호를 확인해 주세요.';
 
   @override
+  String get accountDisabledAskAdministrator => '사용 중지된 계정이에요. 관리자에게 문의하세요.';
+
+  @override
   String get tooManyAttemptsTryAgain => '시도가 너무 많아요. 1분 후 다시 시도하세요.';
 
   @override
@@ -2784,6 +2802,13 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get contentCantMovedOnlyText =>
       '이 내용은 옮길 수 없어요. 텍스트, 이미지, 파일, 폴더만 옮길 수 있어요.';
+
+  @override
+  String get contentCantMovedShareInstead =>
+      '이 내용은 옮길 수 없어요.\n사진과 파일은 공유하기로 보내세요.';
+
+  @override
+  String get contentCantMovedPasteText => '이 내용은 옮길 수 없어요.\n텍스트만 붙여넣을 수 있어요.';
 
   @override
   String onlyTextFilesCanMoved(Object sharedFolders) {
@@ -4714,6 +4739,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get updatingHostInstalling => 'Host 업데이트 중 · 설치';
 
   @override
+  String get hostUpdateWaitsForInstallation => 'Host 업데이트 대기 · 다른 프로그램 설치 중';
+
+  @override
   String hostUpdatedWindowsRestartNeeded(Object targetVersion) {
     return 'Host $targetVersion 설치됨 · Windows 다시 시작 필요';
   }
@@ -4807,6 +4835,12 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get couldntFinishInstalling => '설치를 완료하지 못했어요';
+
+  @override
+  String get waitingForAnotherInstallation => '다른 프로그램의 설치가 끝나기를 기다려요';
+
+  @override
+  String get anotherInstallationStillRunning => '다른 프로그램의 설치가 끝나지 않았어요';
 
   @override
   String get noResponseFromHost => 'Host 응답이 없어요';
@@ -6230,6 +6264,32 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String wasDeletedSoSharingEnded(Object name) {
     return '‘$name’ 폴더가 삭제돼서 공유를 끝냈어요';
+  }
+
+  @override
+  String get sharedFolderNotReopened => '폴더를 다시 열지 못했어요. 폴더·USB에서 다시 시도하세요.';
+
+  @override
+  String get folderNotReopened => '폴더를 다시 열지 못했어요.\n공유 폴더에서 다시 시도하세요.';
+
+  @override
+  String sharedFolderAway(Object name) {
+    return '‘$name’ 폴더를 지금 열 수 없어요.\n다시 연결되면 이어서 공유해요.';
+  }
+
+  @override
+  String sharedFoldersAway(Object count) {
+    return '공유 폴더 $count개를 지금 열 수 없어요.\n다시 연결되면 이어서 공유해요.';
+  }
+
+  @override
+  String sharedFolderBack(Object name) {
+    return '‘$name’ 폴더가 다시 연결됐어요';
+  }
+
+  @override
+  String sharedFoldersBack(Object count) {
+    return '공유 폴더 $count개가 다시 연결됐어요';
   }
 
   @override
@@ -8814,6 +8874,13 @@ class AppLocalizationsKo extends AppLocalizations {
   String get preparingPrint => '인쇄 준비 중…';
 
   @override
+  String get stoppingPrint => '인쇄를 멈추는 중…';
+
+  @override
+  String get printingStoppedPagesAlreadySent =>
+      '인쇄를 멈췄어요. 이미 보낸 페이지는 나올 수 있어요.';
+
+  @override
   String text27(num pages) {
     return '$pages페이지';
   }
@@ -9277,7 +9344,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get allOpenConnectionsClosedDesktops =>
-      '열린 연결이 모두 끊겨요.\n데스크톱과 실행 중인 작업은 그대로 유지돼요.';
+      '업데이트가 시작되면 열린 연결이 모두 끊겨요.\n데스크톱과 실행 중인 작업은 그대로 유지돼요.';
 
   @override
   String get disconnectUpdate2 => '연결 끊고 업데이트';
@@ -9537,7 +9604,11 @@ class AppLocalizationsKo extends AppLocalizations {
       '프린터 연결이 끊겼어요. 데스크톱에 다시 연결하면 인쇄할 수 있어요.';
 
   @override
-  String get printed => '인쇄했어요';
+  String get printed => '프린터로 보냈어요';
+
+  @override
+  String get printerCouldntPrintDocument =>
+      '프린터가 문서를 인쇄하지 못했어요. 데스크톱에서 다시 인쇄하세요.';
 
   @override
   String get savedAsPdf => 'PDF로 저장했어요.';
@@ -9647,6 +9718,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get connectionLostReconnecting => '연결이 끊겨 다시 연결하고 있어요';
+
+  @override
+  String get networkAwayReconnects => '네트워크를 확인해 주세요.\n돌아오면 자동으로 다시 연결해요.';
 
   @override
   String get couldNotChangeScreenSize => '화면 크기를 바꾸지 못해 다시 연결하고 있어요';
@@ -10545,9 +10619,10 @@ class AppLocalizationsKo extends AppLocalizations {
   }
 
   @override
-  String administratorApprovalWasCancelledSo(Object kept) {
-    return '관리자 승인을 취소해 업데이트하지 않았어요.\n$kept\n다시 시도할 때 승인 창에서 ‘예’를 선택하세요.';
-  }
+  String get administratorApprovalWasCancelledSo => '관리자 승인을 취소해서 업데이트하지 않았어요.';
+
+  @override
+  String get updateNeedsPcAdministrator => '업데이트하려면 PC 관리자가 승인해야 해요.';
 
   @override
   String fileServerIsntNewerThan(Object kept) {
@@ -10558,10 +10633,6 @@ class AppLocalizationsKo extends AppLocalizations {
   String installerClosedBeforeUpdateStarted(Object kept) {
     return '설치 프로그램이 업데이트를 시작하기 전에 종료됐어요. $kept';
   }
-
-  @override
-  String get couldntCloseOpenConnectionsDisconnect =>
-      '열린 연결을 끊지 못했어요. 연결을 끊은 뒤 다시 시도하세요.';
 
   @override
   String get couldntCheckRunningVersionRestart =>

@@ -3,10 +3,10 @@
 // is wrong and its record in 기본 정보, the people who use it and their sharing
 // in 사용자, its problems and records in 최근 기록, what its Host reports in
 // 자세히, and power in the bar at the bottom.
-import { el, icon, button, stateDot, panel, facts, emptyState, loadingState, errorState, date, relative, timeTag, sinceText, disable, tally, listHead, queryBox, queryField, queryText, board, select, detailWindow } from './dom.js';
+import { el, icon, button, stateDot, panel, facts, emptyState, loadingState, errorState, date, relative, timeTag, sinceText, disable, tally, listHead, queryBox, queryField, queryText, board, select, detailWindow, changedFields } from './dom.js';
 import { osNames, powerNames, vmTags, vmPool, tagsHint, vmSearchText, messages, hostUpdateLabels } from './labels.js';
 import { hostCell, hostUpdateButton, hostUpdateView, hostUpdateFailed, hostUpdateDetail, hostUpdateEligible, hostUpdateAll, hostUpdateAllLabel, hostBatchPanel, enrollmentGuide, requestCards, displayPanel, devicePanel, enrolledHost, hostConnected, hostVersion, consoleState, localPc, registeredHostIds, validHostId, desktopStatus, statusOrder, renamePc } from './hosts.js';
-import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, sharingName, sharingControl, saveDesktopSharing, removeAssignment, presetChoices, presetValue, assignable, awaitsCheck } from './permissions.js';
+import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, sharingName, sharingControl, saveDesktopSharing, saveAssignments, removeAssignment, presetChoices, presetValue } from './permissions.js';
 import { collect, logBoard, desktopHostList } from './timeline.js';
 import { sessionHeadline, metricRow, sessionDetail } from './perf.js';
 import { openLog } from './monitor.js';
@@ -117,8 +117,9 @@ function powerButton(ctx, desktop, action, cls = 'secondary') {
     powerBlocked(desktop, action) ?? (busy === 'start' ? t('desktops.23') : busy ? t('desktops.powerBusyF3') : null));
 }
 export function desktopForm(ctx, desktop) {
+  const shown = { name: desktop.name, os: desktop.os, description: desktop.description };
   ctx.modal(t('desktops.24'), [{ name: 'name', label: t('desktops.25'), value: desktop.name, max: 80 }, { name: 'os', label: t('desktops.26'), value: desktop.os, max: 80 }, { name: 'description', label: t('desktops.27'), value: desktop.description, max: 200 }],
-    input => ctx.change('/desktops/' + desktop.id, 'PUT', input), { description: t('desktops.28') });
+    async input => { const changed = changedFields(input, shown); if (Object.keys(changed).length) await ctx.change('/desktops/' + desktop.id, 'PUT', changed); }, { description: t('desktops.28') });
 }
 
 // One more account for this desktop. Saved at once; the new assignment starts
@@ -141,16 +142,11 @@ export function assignDesktopUser(ctx, desktop) {
     if (!selectedOwner) throw new Error(messages.account_identity_changed);
     const user = requireAccountOwner(ctx, selectedOwner), target = ctx.desktopById(desktop.id);
     if (!target || !registeredHostIds(ctx)?.has(target.id) || target.kind === 'pc' && !localPc(target)) throw new Error(messages.host_not_registered);
-    if (awaitsCheck(ctx, user.username)) throw new Error(t('common.149'));
-    const saved = new Set(ctx.state.data.assignments.filter(row => row.username === user.username).map(row => row.desktop_id));
-    const available = new Set(assignable(ctx).map(d => d.id));
-    const desktopIds = [...new Set([...saved].filter(id => available.has(id)).concat(desktop.id))];
     const action = ctx.pageAction('assignment-save');
     ctx.state.assignmentSaving = true;
     try {
-      const result = await ctx.api('/assignments/batch', 'PUT', { username: user.username, expectedAccountId: user.id, desktopIds });
-      action.check();
-      await ctx.refresh({ sync: false }); action.check(); ctx.notice(result.added === 0 ? t('desktops.32') : t('desktops.33', { username: user.username, name: desktop.name }));
+      const result = await saveAssignments(ctx, action, () => ctx.api('/assignments/batch', 'PUT', { username: user.username, expectedAccountId: user.id, changes: [{ desktopId: desktop.id, from: null, to: {} }] }));
+      if (result) ctx.notice(result.added === 0 ? t('desktops.32') : t('desktops.33', { username: user.username, name: desktop.name }));
     } finally { if (action.current()) { ctx.state.assignmentSaving = false; ctx.render(); } }
   }, { save: t('common.35'), reload: false, description: t('common.48') });
 }
@@ -176,7 +172,7 @@ function peoplePanel(ctx, desktop) {
           el('small', {}, t('desktops.35', { sharingName: sharingName(value) }), sharingName(value) === t('common.50') ? ` · ${sharingSentence(value)}` : null)),
         el('div', { class: 'row-actions' },
           disable(button(open ? t('common.31') : t('desktops.36'), toggle, 'quiet small', null, { 'aria-expanded': String(open), 'data-focus': 'share-toggle:' + key }), busy ?? (row.editable ? null : row.user?.disabled ? t('common.51') : messages.account_identity_changed)),
-          disable(button(t('common.52'), () => removeAssignment(ctx, row.owner, desktop), 'quiet small', null, { 'aria-label': t('common.53', { name: row.name }) }), busy ?? (row.user?.disabled ? t('common.51') : awaitsCheck(ctx, row.name) ? t('common.149') : row.owner && accountCurrent(ctx, row.owner) ? null : messages.account_identity_changed)))),
+          disable(button(t('common.52'), () => removeAssignment(ctx, row.owner, desktop), 'quiet small', null, { 'aria-label': t('common.53', { name: row.name }) }), busy ?? (row.owner && accountCurrent(ctx, row.owner) ? null : messages.account_identity_changed)))),
       open ? sharingControl(ctx, { owner: row.owner, desktop, value, locked: busy, save: next => saveDesktopSharing(ctx, desktop, [{ owner: row.owner, value: next }]) }) : null);
   });
   // The same choice for everyone here, in one atomic request.

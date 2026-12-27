@@ -33,10 +33,10 @@ async function fixture(t) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { for (const ws of sockets) ws.terminate(); await new Promise(resolve => server.close(resolve)); store.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
-  const call = async (path, { method = 'GET', data, token, cookie, csrf, intent } = {}) => {
+  const call = async (path, { method = 'GET', data, token, cookie, csrf, intent, code } = {}) => {
     const response = await fetch(base + '/api/v1' + path, { method, headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(cookie ? { Cookie: cookie } : {}),
       ...(method !== 'GET' ? { 'Content-Type': 'application/json', Origin: origin, ...(csrf ? { 'X-CSRF-Token': csrf } : {}) } : {}),
-      ...(intent ? { 'X-Multitap-Session-Policy': 'windows-pc-v1', 'X-Multitap-Login-Intent': intent } : {}) }, body: data === undefined ? undefined : JSON.stringify(data) });
+      ...(intent ? { 'X-Multitap-Session-Policy': 'windows-pc-v1', 'X-Multitap-Login-Intent': intent } : {}), ...(code ? { 'X-Multitap-Update-Code': code } : {}) }, body: data === undefined ? undefined : JSON.stringify(data) });
     return { status: response.status, body: await response.json(), headers: response.headers };
   };
   const open = (path, authorization) => new Promise((resolve, reject) => {
@@ -56,9 +56,9 @@ async function fixture(t) {
   const admin = { cookie: adminLogin.headers.get('set-cookie').split(';')[0], csrf: adminLogin.body.csrfToken };
   const code = (await call('/admin/desktops/pve-170/enrollment', { ...admin, method: 'POST', data: {} })).body.code;
   const hostToken = (await call('/hosts/enroll', { method: 'POST', data: { code, hostname: 'Fixture VM', machineUuid, version: '0.2.160' } })).body.hostToken;
-  const signIn = intent => call('/auth/login', { method: 'POST', data: { username: 'alice', password }, intent });
+  const signIn = (intent, code) => call('/auth/login', { method: 'POST', data: { username: 'alice', password }, intent, code });
   const login = await signIn('confirmable-v1'); assert.equal(login.status, 200, JSON.stringify(login.body));
-  return { store, server, call, open, signIn, hostToken, admin, token: login.body.sessionToken, idle: () => { ahead += idleMs + 1; } };
+  return { store, server, call, open, signIn, hostToken, admin, token: login.body.sessionToken, idle: () => { ahead += idleMs + 1; }, setBack: ms => { ahead -= ms; } };
 }
 const named = type => value => !Buffer.isBuffer(value) && value.type === type;
 async function stream(f, { tracks = false } = {}) {
@@ -93,6 +93,13 @@ test('an idle sign-out noticed by input ends the stream as an idle sign-out', as
   await endsWith(f, s, 'session_idle_timeout');
 });
 
+test('a server clock set back after the sign-in does not end the stream at the next key', async t => {
+  const f = await fixture(t), s = await stream(f, { tracks: true });
+  f.setBack(300000); s.client.json(keyboard());
+  assert.equal((await s.tunnel.take(named('input'))).event, 'key');
+  assert.equal(f.server.relay.sessions.has(s.id), true);
+});
+
 test('an idle sign-out noticed by a media packet of independent outputs ends them as an idle sign-out', async t => {
   const f = await fixture(t), s = await stream(f, { tracks: true });
   f.idle(); s.tunnel.send(packet({ track: '0', pts: 2 }));
@@ -106,6 +113,12 @@ test('a sign-in replaced elsewhere ends the stream with that reason, whoever not
   const confirmed = f.call('/auth/login/confirm', { method: 'POST', data: { challengeToken: challenge, confirm: true }, intent: 'confirmable-v1' });
   await endsWith(f, s, 'pc_login_replaced');
   assert.equal((await confirmed).status, 200);
+});
+
+test('an app that goes on after its own update ends the stream it left behind as its sign-out would', async t => {
+  const f = await fixture(t), s = await stream(f), { code } = (await f.call('/auth/update-code', { method: 'POST', token: f.token, data: {} })).body;
+  const back = f.signIn('recovery-v1', code); await endsWith(f, s, 'authorization_revoked');
+  assert.equal((await back).status, 200); assert.equal((await f.call('/auth/me', { token: f.token })).body.error.code, 'session_expired');
 });
 
 test('a withdrawn assignment and a sign-out still end the stream as a changed permission', async t => {

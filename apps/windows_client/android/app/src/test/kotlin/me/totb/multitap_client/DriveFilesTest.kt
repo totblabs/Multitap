@@ -48,6 +48,8 @@ class DriveFilesTest {
         var broken = false
         var full = false
         var failClose = false
+        /** The store of all-files access: a document's modified time can be set. */
+        var setsTimes = false
         var free: Pair<Long, Long>? = 5000L to 9000L
         /** The n-th rename from now fails (1 = the next one). */
         var failRename = 0
@@ -171,6 +173,8 @@ class DriveFilesTest {
             node.parent!!.children.remove(node)
             node.parent = null
         }
+
+        @Synchronized override fun setModified(id: String, at: Long): DriveDoc = doc(node(id).also { if (setsTimes) it.modified = at })
 
         @Synchronized override fun open(id: String, mode: DriveOpenMode): DriveChannel {
             val node = node(id)
@@ -612,8 +616,11 @@ class DriveFilesTest {
         assertEquals("drive_read_only", code { files.rename("a.txt", "b.txt", replace = true) })
         assertEquals("drive_read_only", code { files.delete("a.txt") })
         assertEquals("drive_read_only", code { files.deletable("a.txt") })
+        assertEquals("drive_read_only", code { files.stat("a.txt", write = true) })
+        assertEquals(1L, files.stat("a.txt").size)
         assertEquals("drive_read_only", code { files.setSize("a.txt", 0) })
-        assertEquals("drive_read_only", code { files.touch("a.txt") })
+        assertEquals("drive_read_only", code { files.touch("a.txt", 5) })
+        assertEquals("drive_read_only", code { files.touch("a.txt", null) })
         files.flush("a.txt")
         assertArrayEquals(bytes("a"), files.read("a.txt", 0, 5))
         assertEquals(listOf("a.txt", "d"), tree.names())
@@ -831,16 +838,49 @@ class DriveFilesTest {
         assertEquals(listOf("full", "kept.txt"), tree.names())
     }
 
-    @Test fun touchIsAcceptedAndChangesNothing() {
+    @Test fun statThatAsksToWriteSaysWhatAWriteWouldAndOpensNothing() {
         val tree = FakeTree()
-        tree.put("a.txt", bytes("a")).modified = 777
-        tree.put("d/x", bytes("x"))
+        tree.put("d/a.txt", bytes("a"))
+        tree.put("locked.txt", bytes("l")).writable = false
         val files = share(tree)
-        files.touch("a.txt")
-        assertEquals(777L, files.stat("a.txt").modified)
-        assertEquals("drive_is_directory", code { files.touch("d") })
-        assertEquals("drive_is_directory", code { files.touch("") })
-        assertEquals("drive_not_found", code { files.touch("nope") })
+        val told = files.stat("d/a.txt", write = true)
+        assertEquals("a.txt", told.name)
+        assertEquals(1L, told.size)
+        assertFalse(told.readOnly)
+        assertTrue(files.stat("d", write = true).dir)
+        assertEquals("drive_denied", code { files.stat("locked.txt", write = true) })
+        assertEquals("drive_denied", code { files.write("locked.txt", 0, bytes("x"), truncate = false) })
+        assertTrue(files.stat("locked.txt").readOnly)
+        assertEquals("drive_not_found", code { files.stat("d/gone.txt", write = true) })
+        assertEquals(0, tree.opens)
+    }
+
+    @Test fun touchAnswersWhatTheDocumentHasThenNotWhatWasAsked() {
+        for (sets in listOf(false, true)) {
+            val tree = FakeTree()
+            tree.setsTimes = sets
+            val node = tree.put("a.txt", bytes("abc"))
+            node.modified = 777
+            tree.put("d/x", bytes("x"))
+            val files = share(tree)
+            // A provider keeps its documents' own times; a real file takes the one it is given, to the ms.
+            val now = if (sets) 1700000000123L else 777L
+            val told = files.touch("a.txt", 1700000000123L)
+            assertEquals(now, told.modified)
+            assertEquals("a.txt", told.name)
+            assertEquals(3L, told.size)
+            assertEquals(now, files.stat("a.txt").modified)
+            assertEquals(now, files.list("").first { it.name == "a.txt" }.modified)
+            // Only marks or a creation time were asked for, which nothing here has.
+            assertEquals(now, files.touch("a.txt", null).modified)
+            assertTrue(files.touch("d", null).dir)
+            // Changed on the device since: the answer is the document's own.
+            node.data = bytes("longer now")
+            assertEquals(10L, files.touch("a.txt", null).size)
+            assertEquals("drive_is_directory", code { files.touch("d", 5) })
+            assertEquals("drive_is_directory", code { files.touch("", 5) })
+            assertEquals("drive_not_found", code { files.touch("nope", 5) })
+        }
     }
 
     // ---- rename and move ----------------------------------------------------------------------

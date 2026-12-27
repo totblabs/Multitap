@@ -145,7 +145,8 @@ function received(from, d, binary) {
   if (from !== desk && m.type !== 'session.start') { if (m.type === 'session.stop') state.stops++; say('HOST', desks.indexOf(from), 'GOT', m.type, 'after its stream'); return; }
   if (m.type === 'input') {
     const e = m.event ?? 'none'; state.inputs[e] = (state.inputs[e] ?? 0) + 1; state.lastInputAt = Date.now();
-    if (e === 'button' || e === 'move') state.taps = [...state.taps.slice(-19), { ...m, type: undefined, at: Date.now() }];
+    // The last 20 of each kind: a drag's moves must not push its press out.
+    if (e === 'button' || e === 'move') { const same = state.taps.filter(t => t.event === e); state.taps = [...state.taps.filter(t => same.length < 20 || t !== same[0]), { ...m, type: undefined, at: Date.now() }]; }
     if (e === 'wheel') state.wheel[m.horizontal ? 'x' : 'y'] += m.delta;
     if (e === 'text' || e === 'key') state.text = [...state.text.slice(-19), { ...m, type: undefined }];
     return;

@@ -16,8 +16,8 @@ async function fixture(t, { shortIdle = false } = {}) {
   const adminId = store.addUser({ name: 'fixture-admin', passwordHash, role: 'admin' });
   store.saveSetting('proxmox', vault.seal({ endpoint: 'https://fixture.invalid', tokenId: 'fixture@pve!test', secret: 'synthetic' }), adminId);
   store.saveSetting('proxmox_initialized', '1', adminId);
-  let clock = Date.now();
-  const server = await buildServer({ store, vault, publicOrigin: origin, sessionAccessOptions: { now: () => clock, ...(shortIdle ? { policy: { idleTimeoutMs: 60000, warningMs: 10000 } } : {}) },
+  let clock = Date.now(), passed = 0;
+  const server = await buildServer({ store, vault, publicOrigin: origin, sessionAccessOptions: { now: () => clock, monotonic: () => passed, ...(shortIdle ? { policy: { idleTimeoutMs: 60000, warningMs: 10000 } } : {}) },
     desktopEventOptions: { tickMs: 10, authorizationMs: 10 }, relayOptions: { authorizationMs: 10 }, logger: { error: error => assert.fail(error) } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { for (const ws of sockets) ws.terminate(); await new Promise(resolve => server.close(resolve)); store.close(); });
@@ -34,7 +34,7 @@ async function fixture(t, { shortIdle = false } = {}) {
     const ws = new WebSocket(base.replace('http:', 'ws:') + '/api/v1/events', { headers: { Origin: origin, Authorization: 'Bearer ' + token } });
     sockets.push(ws); await once(ws, 'open'); return ws;
   }
-  return { store, vault, userId, adminId, server, call, login, confirm, watch, advance: ms => { clock += ms; }, now: () => clock };
+  return { store, vault, userId, adminId, server, call, login, confirm, watch, advance: ms => { clock += ms; passed += ms; }, setClock: ms => { clock += ms; }, now: () => clock };
 }
 const challengeOf = response => { assert.equal(response.status, 409); assert.equal(response.body.error.code, 'login_confirmation_required'); return response.body.error.details.challengeToken; };
 
@@ -94,15 +94,17 @@ test('accepted authenticated UI input moves the real persisted deadline; activit
 test('a server clock set back a few seconds keeps working sign-ins and never moves an idle deadline back', async t => {
   const f = await fixture(t, { shortIdle: true }), first = await f.login(), token = first.body.sessionToken;
   // Time synchronisation steps the clock back right after the sign-in, and again after an input.
-  f.advance(-1000); assert.equal((await f.call('/auth/me', { token })).status, 200, 'a sign-in made a moment ago');
+  f.setClock(-1000); assert.equal((await f.call('/auth/me', { token })).status, 200, 'a sign-in made a moment ago');
+  assert.equal((await f.call('/auth/activity', { data: {}, token })).status, 200, 'and its first input, before the clock has caught up');
   f.advance(6000);
   const activity = await f.call('/auth/activity', { data: {}, token }); assert.equal(activity.status, 200);
-  f.advance(-2000);
+  f.setClock(-2000);
   assert.equal((await f.call('/auth/me', { token })).status, 200, 'a person who is typing stays signed in');
   const again = await f.call('/auth/activity', { data: {}, token }); assert.equal(again.status, 200);
   assert.ok(Date.parse(again.body.idleDeadline) >= Date.parse(activity.body.idleDeadline), 'the deadline does not move back');
-  // The idle sign-out still comes, a little later by the step back.
-  f.advance(62001); assert.equal((await f.call('/auth/activity', { data: {}, token })).body.error?.code, 'session_idle_timeout');
+  // The idle sign-out still comes when it is due, not later by the step back.
+  f.advance(59999); assert.equal((await f.call('/auth/me', { token })).status, 200);
+  f.advance(1); assert.equal((await f.call('/auth/activity', { data: {}, token })).body.error?.code, 'session_idle_timeout');
 });
 
 test('a saved-password recovery attempt cannot silently undo an idle logout', async t => {

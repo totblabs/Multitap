@@ -1499,6 +1499,33 @@ void main() {
       await rig.close(tester);
     });
 
+    testWidgets('While on, the wheel over a picture that gave its input back moves no game pointer', (
+      tester,
+    ) async {
+      final rig = _ViewRig();
+      await rig.mount(tester);
+      Future<List<Object?>> turned() async {
+        rig.media.events.add({'type': 'capture.released'});
+        await rig.settle(tester);
+        expect(rig.session.captured, isFalse);
+        rig.socket.sent.clear();
+        await tester.sendEventToBinding(
+          const PointerScrollEvent(
+            position: Offset(320, 200),
+            scrollDelta: Offset(0, 40),
+            kind: PointerDeviceKind.mouse,
+          ),
+        );
+        await rig.settle(tester);
+        return [for (final event in rig.inputs) event['event']];
+      }
+
+      expect(await turned(), isEmpty);
+      await rig.toggleGameMouse(tester);
+      expect(await turned(), ['wheel']);
+      await rig.close(tester);
+    });
+
     testWidgets('Every hand-over says so, briefly', (tester) async {
       final rig = _ViewRig();
       await rig.mount(tester);

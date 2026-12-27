@@ -22,17 +22,42 @@ class DriveEntry {
     this.size = 0,
     this.modified = 0,
     this.created = 0,
+    this.modifiedTicks = 0,
+    this.createdTicks = 0,
     this.readOnly = false,
+    this.attributes,
     this.free,
     this.total,
   });
   final String name;
   final bool dir;
   final int size, modified, created;
+
+  /// The 100 ns steps inside the ms of [modified] and [created].
+  final int modifiedTicks, createdTicks;
   final bool readOnly;
+
+  /// Its marks ([driveFileMarks] and [driveOnlineMarks], [driveFolderMarks]);
+  /// null: not known.
+  final int? attributes;
 
   /// Volume space, reported for a share root only.
   final int? free, total;
+}
+
+/// What a program of the desktop gives a file beside its contents: any of its
+/// times (the 100 ns steps inside the ms beside them) and its marks. What is
+/// null stays as it is.
+class DriveTouch {
+  const DriveTouch({
+    this.modified,
+    this.modifiedTicks = 0,
+    this.created,
+    this.createdTicks = 0,
+    this.attributes,
+  });
+  final int? modified, created, attributes;
+  final int modifiedTicks, createdTicks;
 }
 
 /// A folder the user picked: its path and a suggested label.
@@ -53,7 +78,7 @@ class DriveRootStatus {
 
   /// The folder's device is gone (a pulled USB stick, a dropped network
   /// share): not deleted, but nothing can be read or written until it is
-  /// opened again.
+  /// back.
   final bool offline;
   final String path, name;
 }
@@ -69,16 +94,30 @@ abstract interface class DriveFileSystem {
   /// The folder picker; null when cancelled.
   Future<DrivePick?> pickFolder();
 
-  /// Registers (or replaces) [share] for [path]; returns a default label.
-  Future<String> open(String share, String path, {required bool readOnly});
+  /// Registers (or replaces) [share] for [path]. Returns what tells later
+  /// whether that path still leads to the same folder: on a PC another USB
+  /// stick can have the letter by then. Null where the path itself says it (a
+  /// folder on a server, a phone's storage). With [only], such an answer of
+  /// before, no other folder is opened (`drive_not_found`).
+  Future<String?> open(
+    String share,
+    String path, {
+    required bool readOnly,
+    String? only,
+  });
   Future<void> close(String share);
 
   /// Where the shared folder is now. A share follows the folder itself: a
   /// rename or move on the PC changes [DriveRootStatus.path]; a deleted
   /// folder is [DriveRootStatus.deleted] (and a recreated one of the same
-  /// name is never picked up).
+  /// name is never picked up). Asked again and again, this is also what finds
+  /// an [DriveRootStatus.offline] folder once its device is back.
   Future<DriveRootStatus> status(String share);
-  Future<DriveEntry> stat(String share, String path);
+
+  /// [write]: only where the file could be written now, with nothing changed;
+  /// otherwise it fails as a write would (a program on the PC keeps the file
+  /// for itself: `drive_busy`). fs only.
+  Future<DriveEntry> stat(String share, String path, {bool write = false});
 
   /// The whole directory at once (at most 20,000 entries); links and unsafe
   /// names are already left out.
@@ -98,11 +137,14 @@ abstract interface class DriveFileSystem {
   /// Makes earlier writes durable; a directory, the root or a read-only share
   /// is a no-op. fs only.
   Future<void> flush(String share, String path);
+
+  /// [attributes]: the marks it is made with; null for an ordinary one.
   Future<void> create(
     String share,
     String path, {
     required bool dir,
     required bool truncate,
+    int? attributes,
   });
   Future<void> rename(
     String share,
@@ -115,7 +157,11 @@ abstract interface class DriveFileSystem {
   /// Whether [delete] would work now, with nothing deleted: fails as it would
   /// (a program on the PC has the file open: `drive_busy`). fs only.
   Future<void> deletable(String share, String path);
-  Future<void> touch(String share, String path, int modified);
+
+  /// Gives a file [change] and says what it is like now. Not every store can
+  /// keep all of it (a phone has no marks, a USB stick rounds the times), so
+  /// what was asked for is not the answer.
+  Future<DriveEntry> touch(String share, String path, DriveTouch change);
 }
 
 /// The Windows runner's worker over "multitap/drive".
@@ -159,7 +205,12 @@ class NativeDriveFileSystem implements DriveFileSystem {
       size: _int(value['size']).clamp(0, driveMaxSize),
       modified: _int(value['modified']).clamp(0, driveMaxTime),
       created: _int(value['created']).clamp(0, driveMaxTime),
+      modifiedTicks: _int(value['modifiedTicks']).clamp(0, 9999),
+      createdTicks: _int(value['createdTicks']).clamp(0, 9999),
       readOnly: value['readOnly'] == true,
+      attributes: value['attributes'] is int
+          ? value['attributes'] as int
+          : null,
       free: value['free'] is int ? value['free'] as int : null,
       total: value['total'] is int ? value['total'] as int : null,
     );
@@ -175,18 +226,20 @@ class NativeDriveFileSystem implements DriveFileSystem {
   }
 
   @override
-  Future<String> open(
+  Future<String?> open(
     String share,
     String path, {
     required bool readOnly,
+    String? only,
   }) async {
     final value = await _call<Map<Object?, Object?>>('open', {
       'share': share,
       'path': path,
       'readOnly': readOnly,
+      if (only != null) 'only': only,
     });
-    final name = value?['name'];
-    return name is String ? name : '';
+    final mark = value?['mark'];
+    return mark is String && mark.isNotEmpty ? mark : null;
   }
 
   @override
@@ -211,8 +264,17 @@ class NativeDriveFileSystem implements DriveFileSystem {
   }
 
   @override
-  Future<DriveEntry> stat(String share, String path) async =>
-      _entry(await _call<Object?>('stat', {'share': share, 'path': path}));
+  Future<DriveEntry> stat(
+    String share,
+    String path, {
+    bool write = false,
+  }) async => _entry(
+    await _call<Object?>('stat', {
+      'share': share,
+      'path': path,
+      if (write) 'write': true,
+    }),
+  );
 
   @override
   Future<List<DriveEntry>> list(String share, String path) async {
@@ -273,11 +335,13 @@ class NativeDriveFileSystem implements DriveFileSystem {
     String path, {
     required bool dir,
     required bool truncate,
+    int? attributes,
   }) => _call<void>('create', {
     'share': share,
     'path': path,
     'dir': dir,
     'truncate': truncate,
+    'attributes': ?attributes,
   });
 
   @override
@@ -302,8 +366,23 @@ class NativeDriveFileSystem implements DriveFileSystem {
       _call<void>('deletable', {'share': share, 'path': path});
 
   @override
-  Future<void> touch(String share, String path, int modified) => _call<void>(
-    'touch',
-    {'share': share, 'path': path, 'modified': modified},
+  Future<DriveEntry> touch(
+    String share,
+    String path,
+    DriveTouch change,
+  ) async => _entry(
+    await _call<Object?>('touch', {
+      'share': share,
+      'path': path,
+      if (change.modified != null) ...{
+        'modified': change.modified,
+        'modifiedTicks': change.modifiedTicks,
+      },
+      if (change.created != null) ...{
+        'created': change.created,
+        'createdTicks': change.createdTicks,
+      },
+      'attributes': ?change.attributes,
+    }),
   );
 }

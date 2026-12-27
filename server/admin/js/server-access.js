@@ -104,14 +104,14 @@ function fixedOf(snapshot) {
 const loopbackOnly = fixed => ['127.0.0.1', '::1'].includes(fixed?.publishedHost);
 // Where the public IP can be followed: HTTP for the network on a known published port.
 const followOffered = (snapshot, fixed) => !!fixed && snapshot?.publicIp?.offered === true && Number.isInteger(fixed.publishedPort);
-const draftFor = snapshot => draftOf(snapshot.applied, { listener: snapshot.bootstrapListener, fixed: fixedOf(snapshot), managementOrigin: snapshot.managementOrigin, publicIp: snapshot.publicIp });
-function draftOf(config, { listener = null, fixed = null, managementOrigin = null, publicIp = null } = {}) {
+const draftFor = snapshot => draftOf(snapshot.applied, { listener: snapshot.bootstrapListener, fixed: fixedOf(snapshot), managementOrigin: snapshot.managementOrigin, publicIp: snapshot.publicIp, udpMedia: snapshot.udpSwitch?.saved ?? null });
+function draftOf(config, { listener = null, fixed = null, managementOrigin = null, publicIp = null, udpMedia = null } = {}) {
   if (!config && fixed) {
     // The first setup's own address is the HTTP suggestion.
     const here = fixed.httpsMode === 'proxy' && !loopbackOnly(fixed) ? origin(managementOrigin ?? '', 'http')?.origin ?? '' : '';
     const listenHost = fixed.listenHost, listenPort = String(fixed.listenPort);
     return { primaryOrigin: here, fixed, https: { enabled: !here, origin: '', extraOrigins: [], mode: fixed.httpsMode, listenHost, listenPort, certFile: '', keyFile: '' },
-      http: { enabled: !!here, origin: here, extraOrigins: [], listenHost, listenPort, follow: false, followed: '' }, trustedProxies: '', udpMedia: false };
+      http: { enabled: !!here, origin: here, extraOrigins: [], listenHost, listenPort, follow: false, followed: '' }, trustedProxies: '', udpMedia };
   }
   if (!config) {
     // What the server reports of the listener this request came in on (src/http.mjs serverInfo.listener):
@@ -131,8 +131,8 @@ function draftOf(config, { listener = null, fixed = null, managementOrigin = nul
     certFile: config.https.certFile ?? '', keyFile: config.https.keyFile ?? '',
   }, http: { enabled: config.http.enabled, origin: config.http.origin ?? '', extraOrigins: extras,
     listenHost: config.http.listenHost, listenPort: String(config.http.listenPort), follow, followed },
-  // Media over UDP, a switch a Docker Compose install saves with its addresses (src/self-access.mjs).
-  trustedProxies: config.trustedProxies.join('\n'), ...(fixed ? { udpMedia: config.udpMedia === true } : {}) };
+  // Media over UDP, a switch a Docker Compose install saves with its addresses (src/self-access.mjs); null while that was not said.
+  trustedProxies: config.trustedProxies.join('\n'), ...(fixed ? { udpMedia: config.udpMedia ?? null } : {}) };
 }
 // Only these canonical fields cross the API. NAT help inputs stay local.
 export function draftConfig(draft) {
@@ -155,7 +155,7 @@ export function draftConfig(draft) {
     certFile: fixed ? (direct ? fixed.certFile ?? null : null) : draft.https.enabled && direct ? draft.https.certFile.trim() || null : null,
     keyFile: fixed ? (direct ? fixed.keyFile ?? null : null) : draft.https.enabled && direct ? draft.https.keyFile.trim() || null : null },
   http: { ...endpoint('http'), ...(following ? { followPublicIp: true } : {}) }, trustedProxies: draft.trustedProxies.split(/\r?\n/).map(ip => ip.trim()).filter(Boolean),
-  ...(fixed && draft.udpMedia === true ? { udpMedia: true } : {}) };
+  ...(fixed && typeof draft.udpMedia === 'boolean' ? { udpMedia: draft.udpMedia } : {}) };
 }
 function validation(config) {
   const errors = [];
@@ -247,6 +247,24 @@ export function saveDescription(config, snapshot) {
     : Number.isInteger(people) ? t('server-access.33') : t('server-access.34')) +
     '\n' + (config.http.enabled ? t('server-access.35') : t('server-access.36')) +
     t('server-access.37');
+}
+
+// The desktops a save leaves without their Host: those whose Host is connected at an address that goes away with it, by
+// name, and how many Hosts are not connected (which address one of those uses is not known). A Host keeps the address
+// it was registered at until somebody moves it in its Host settings, and an address is answered only once it is saved:
+// so the old one stays until the Hosts have moved. The save can be made all the same.
+function hostsLeft(ctx, config, snapshot) {
+  const hosts = snapshot.hosts, open = value => ['https', 'http'].filter(kind => value[kind].enabled).flatMap(kind => listOf(value[kind]));
+  if (!snapshot.applied || !Array.isArray(hosts?.connected)) return [];
+  const stays = open(config), gone = open(snapshot.applied).filter(address => !stays.includes(address));
+  if (!gone.length) return [];
+  const names = hosts.connected.filter(row => gone.includes(row.origin)).flatMap(row => row.desktopIds).map(id => ctx.desktopById(id)?.name ?? id)
+    .sort((a, b) => a.localeCompare(b, 'ko', { numeric: true }));
+  if (!names.length && !hosts.away) return [];
+  const first = names.slice(0, 5).join(', ');
+  return [{ node: el('p', { class: 'server-access-warning', 'data-access-save-hosts': '' }, [
+    names.length ? t('server-access.hostsLeft', { count: names.length, names: names.length > 5 ? t('desktops.deleteNamesMore', { names: first, more: names.length - 5 }) : first }) : null,
+    hosts.away ? t('server-access.hostsAway', { count: hosts.away }) : null, t('server-access.hostsMoveFirst')].filter(Boolean).join('\n')) }];
 }
 
 function stateFor(ctx, snapshot) {
@@ -378,7 +396,7 @@ function saveDraft(ctx, model, snapshot, { outside = false } = {}) {
   // The test could not try the address itself: said before the connections are ended.
   const unverified = model.lastTest?.checks.some(check => check.status === 'pending')
     ? [{ node: el('p', { class: 'server-access-warning', 'data-access-save-unverified': '' }, t('server-access.saveUnverified')) }] : [];
-  ctx.modal(outside ? t('server-access.outsideTitle') : t('server-access.39'), [...unverified, ...(announce ? [{ node: announce.node }] : [])], (announce ? announce.wrap : run => run)(async () => {
+  ctx.modal(outside ? t('server-access.outsideTitle') : t('server-access.39'), [...unverified, ...hostsLeft(ctx, config, snapshot), ...(announce ? [{ node: announce.node }] : [])], (announce ? announce.wrap : run => run)(async () => {
     const latest = normalized(ctx.value('serverAccess'));
     if (!current(ctx, model) || !unsaved(model) || model.edits !== edits || !validResponse(latest) || !testCurrent(ctx, model, latest) || locked(model, latest) || model.receipt !== receipt) throw Error(t('server-access.40'));
     model.saving = true; model.error = ''; model.receipt = null; clearTimeout(model.expiryTimer); ctx.render();
@@ -530,10 +548,10 @@ const forwardedUdpPort = snapshot => portNumber(snapshot.udpMedia?.derivedPort) 
 const gatewayOf = snapshot => fixedOf(snapshot) && typeof snapshot.gateway === 'string' && exactIp(snapshot.gateway) ? snapshot.gateway : null;
 // UDP media of a Docker Compose install, as the server runs it (src/udp-relay.mjs describe()). Read-only:
 // with no relay list in .env each app and Host is given the address it connects to, on the published UDP port.
-// The switch for media over UDP as the server reports it: what is saved, and the value .env fixes instead (null: none).
+// The switch for media over UDP as the server reports it (null: its saved policy does not say), and the value .env fixes instead (null: none).
 function udpSwitchOf(snapshot) {
   const value = snapshot.udpSwitch;
-  return value && typeof value.saved === 'boolean' && value.relay === true && [null, 'on', 'off', 'desktops'].includes(value.env ?? null) ? { saved: value.saved, env: value.env ?? null } : null;
+  return value && [true, false, null].includes(value.saved) && value.relay === true && [null, 'on', 'off', 'desktops'].includes(value.env ?? null) ? { saved: value.saved, env: value.env ?? null } : null;
 }
 function udpPanel(ctx, model, snapshot, disabled, repaint) {
   const udp = snapshot.udpMedia, running = udp?.running === true, derivedPort = running ? portNumber(udp.derivedPort) : null;
@@ -559,10 +577,15 @@ function udpPanel(ctx, model, snapshot, disabled, repaint) {
   const endpoints = derivedPort ? (names.length ? t('server-access.udpEndpoints', { list: names.map(name => name + ':' + derivedPort).join(', ') }) : null)
     : configured ? t('server-access.udpEndpointsBoth', { host: host.join(', '), client: client.join(', ') }) : null;
   // The switch: saved with the addresses by 연결 테스트 and 변경 저장. Fixed, with its value, where .env decides.
-  const fixedBy = choice?.env ?? null, on = fixedBy ? fixedBy !== 'off' : model.draft.udpMedia === true;
+  const fixedBy = choice?.env ?? null, answer = model.draft.udpMedia, on = fixedBy ? fixedBy !== 'off' : answer === true;
+  const choose = value => { if (disabled || fixedBy || !current(ctx, model)) return; model.draft.udpMedia = value; invalidate(model); repaint(); };
+  // Never answered: turning it on is one answer; keeping it off is the other, and the switch alone cannot give that one.
+  const asked = !fixedBy && choice?.saved === null && answer !== true;
   const control = !choice ? null : el('div', { class: 'server-access-udp-switch' },
     el('label', { class: 'server-access-switch' }, el('input', { type: 'checkbox', role: 'switch', name: 'udpMedia', checked: on, disabled: disabled || !!fixedBy, 'aria-label': t('server-access.udpSwitch'), 'data-focus': 'access-udp-media',
-      onchange: event => { if (disabled || fixedBy || !current(ctx, model)) return; model.draft.udpMedia = event.target.checked === true; invalidate(model); repaint(); } }), el('span', {}, t('server-access.udpSwitch'))),
+      onchange: event => choose(event.target.checked === true) }), el('span', {}, t('server-access.udpSwitch'))),
+    asked ? el('div', { class: 'server-access-udp-ask', 'data-access-udp-ask': '' }, el('p', {}, answer === false ? t('server-access.udpKeepOffChosen') : t('server-access.udpAsk')),
+      answer === false ? null : disable(button(t('server-access.udpKeepOff'), () => choose(false), 'secondary', null, { 'data-access-udp-keep-off': '' }), disabled ? t('server-access.96') : null)) : null,
     fixedBy ? el('p', { class: 'field-hint', 'data-access-udp-fixed': fixedBy }, t('server-access.udpSwitchEnv', { value: fixedBy === 'desktops' ? t('server-access.udpSwitchEnvList') : fixedBy })) : null,
     el('p', { class: 'field-hint', 'data-access-udp-help': '' }, t('server-access.udpSwitchHelp')),
     fixedBy ? null : el('p', { class: 'field-hint', 'data-access-udp-effect': '' }, t('server-access.udpSwitchEffect')));
@@ -707,6 +730,8 @@ export function render(ctx) {
     button(t('server-access.144'), () => ctx.load('serverAccess', { force: true }), 'secondary', 'refresh'))];
   ctx.state.ui ??= {};
   const model = stateFor(ctx, snapshot), disabled = locked(model, snapshot);
+  // Opened from a line of 홈 that is about one part of this page (js/overview.js): that part is brought into view, once.
+  if (ctx.state.ui.accessReveal) { model.reveal = ctx.state.ui.accessReveal; ctx.state.ui.accessReveal = null; }
   const portMetadata = () => ({ dockerPorts: snapshot.dockerPorts,
     plannedDockerPorts: snapshot.plannedDockerPorts?.length ? snapshot.plannedDockerPorts : model.lastTest?.plannedDockerPorts });
   const upstreamText = () => {
@@ -736,7 +761,8 @@ export function render(ctx) {
   };
   const helpPorts = () => {
     const url = model.draft.http.enabled ? origin(withScheme(model.draft.http.origin, 'http'), 'http') : null;
-    return { httpPort: url ? url.port || '80' : null, udpPort: forwardedUdpPort(snapshot), compose: !!model.draft.fixed };
+    // The UDP port is worth forwarding only while picture and sound go over it.
+    return { httpPort: url ? url.port || '80' : null, udpPort: snapshot.udpMedia?.media === 'off' ? null : forwardedUdpPort(snapshot), compose: !!model.draft.fixed };
   };
   const changedView = () => {
     // Address typing keeps its focus/caret, while the separate origin picker

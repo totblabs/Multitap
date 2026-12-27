@@ -10,7 +10,7 @@ You set assignments and sharing in **Users** in the admin console.
 
 **Goal:** Create one user and assign one desktop to that user.
 
-At first you can stop after **Create user → Assign desktops**.
+At first you can stop after **Create user → Assign desktop**.
 Turn on sharing features such as copy and USB later, only the ones you need.
 
 ![Admin console screen where you assign desktops to a user and choose sharing](../images/en/admin-users.webp)
@@ -35,9 +35,9 @@ On phones and narrow windows, press the **Menu** button (three lines) at the top
 | Settings › **Account security** | Manage two-step sign-in and recovery codes for your admin account. |
 | Settings › **Backup and restore** | Download server data as a backup file, and restore from that file. |
 | Settings › **Server info** | See the server address, version, deployment type and the protections that always apply. |
-| Settings › **Open-source licenses** | The open-source components in the server and their full license texts. |
+| Settings › **Open source licenses** | The open-source components in the server and their full license texts. |
 
-Admin accounts are grouped in **Admins** at the top of the **Users** list.
+Admin accounts are grouped under **Administrator** at the top of the **Users** list.
 
 ### Desktops screen
 
@@ -47,7 +47,7 @@ In **Desktops** you manage desktops and their Hosts together.
 
 - Connection requests from new Hosts appear in **Waiting for approval** at the top.
 - Desktops with problems come first in the list.
-- Press a row to open a detail window with the cause and fix buttons, power, **Used by** and Host info.
+- Press a row to open a detail window with the cause and fix buttons, power, **Who uses it** and Host info.
 
 ## Step 1. Create a user account
 
@@ -55,7 +55,7 @@ In **Desktops** you manage desktops and their Hosts together.
 2. Press **Create user**.
 3. Enter a **Username**.
 4. Under **Role**, select **Standard user**.
-5. If needed, enter a note in **Note (optional)**.
+5. If needed, enter a note in **Notes (optional)**.
 6. Enter a **Password** of 10 or more characters.
 7. In **Confirm password**, enter the same password.
 8. Press **Create user**.
@@ -67,13 +67,13 @@ A username has 2 to 64 characters with no spaces, and Korean letters are allowed
 **Check:** The new username appears in the user list.
 This is the account for signing in to the Multitap app. Keep it apart from the Windows account in Host.
 
-> An **Admin** can also manage the server and other users.
+> An **Administrator** can also manage the server and other users.
 > For accounts that only connect, select **Standard user**.
 
 ## Step 2. Assign desktops
 
 1. Press the user to assign to, to open the detail window.
-2. Under **Desktops they can use**, press **Assign desktops**.
+2. Under **Desktops they can use**, press **Assign desktop**.
 3. Check the desktops to use.
 4. Press **Assign**.
 
@@ -82,11 +82,11 @@ If there are many, you can search by name or VM number.
 
 > It saves as soon as you press. There is nothing else to apply.
 
-A disabled account must be turned back on before you can change its assignments.
+To assign desktops to a disabled account or change its sharing, turn the account back on first.
 
 **Check:** The assigned desktops appear in **Desktops they can use**.
 
-To remove an assignment, press **Remove** on its row.
+To remove an assignment, press **Remove** on its row. This works for a disabled account too.
 The sharing settings of that assignment are deleted too, and if the user is connected, the connection ends.
 
 ## Step 3. Set sharing
@@ -159,8 +159,8 @@ Files already delivered to the other side are not deleted when you turn sharing 
 
 If a user needs the same sharing on all their desktops, choose it in **All at once** below the list.
 
-You can also change sharing for the several users of one desktop in **Desktops → that desktop → Used by**.
-There you find **Everyone at once**.
+You can also change sharing for the several users of one desktop in **Desktops → that desktop → Who uses it**.
+There you find **All at once** too.
 
 ## What to give users
 
@@ -186,7 +186,7 @@ The Windows account saved in Host is managed in the [Host install chapter](04-ho
 
 If the list is empty, check that user's **Desktops they can use** again in **Users** in the admin console.
 If the card appears but does not connect, look up the error shown on the card in [Troubleshooting](09-troubleshooting.md).
-**Logs → Find problems** in the admin console shows the cause and fix for each failed connection.
+**Logs → Troubleshoot** in the admin console shows the cause and fix for each failed connection.
 
 ## See who used how much (monitoring)
 
@@ -199,7 +199,7 @@ You see this in **Monitoring** in the admin console.
 | **Now** | Who is connected and who is signed in now, client type and version, the address they came from, and when they started |
 | **By user** | Compares each person's connection time as bars over a period (today, 7 days, 30 days, custom). Press a name to see time per day and the list of connections. |
 | **By desktop** | Shows how long each desktop was used and by whom. |
-| **History** | Shows a day's sign-ins and connections per person; search by name, address or desktop. |
+| **Sign-in and connection history** | Shows a day's sign-ins and connections per person; search by name, address or desktop. |
 
 **Chart** and **Table** show the same numbers.
 
@@ -213,13 +213,15 @@ A connection marked **Estimated** has an end time the server estimated (when the
 
 ## Disabling accounts and resetting passwords
 
-**Reset password** is at the top of the user screen; **Disable account** and **Delete** are under **More**.
+**Reset password**, **Disable account** and **Delete** are at the bottom of the detail window that opens when you press the user.
 
 **Disable account** ends existing sign-ins but keeps assignments and sharing.
+Signing in with a disabled account says that it is disabled.
+Deleting an account deletes its sign-in and connection history too. To keep the history, disable the account instead of deleting it.
 If a user forgot the password, set a temporary one with **Reset password** and tell them. They set a new password at their next sign-in.
 
 Resetting the password, changing the role or deleting ends that account's existing sign-ins.
-The first **Main admin** cannot be demoted, disabled or deleted.
+The first **Main administrator** cannot be demoted, disabled or deleted.
 
 ## When you move or restore a VM
 

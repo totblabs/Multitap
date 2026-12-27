@@ -120,7 +120,7 @@ export function createConsoleAuthentication({document,request,begin,current,setB
       }
       if(response.status===202){if(own(generation))receiveChallenge(response.data,generation);return;}
       await admit(response,generation);
-    }catch(failure){if(own(generation)){passwordView();error(failure.code);}}
+    }catch(failure){if(own(generation)){passwordView();error(failure.details?.reason==='account_disabled'?'account_disabled':failure.code);}}
     finally{password='';if(own(generation)){$('password').value='';setBusy(false);}}
   }
   async function mfaSubmit(event){

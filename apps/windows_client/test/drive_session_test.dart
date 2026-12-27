@@ -88,10 +88,19 @@ class FakeFiles implements DriveFileSystem {
   final opened = <String, ({String path, bool readOnly})>{};
   final closed = <String>[];
   final calls = <String>[];
+
+  /// Codes for opening a path, or for opening it as this share.
   final failOpen = <String, String>{};
+
+  /// What the folder at a path is known by, where a test tells it.
+  final marks = <String, String>{};
+  Completer<void>? openGate;
   DrivePick? pick;
   List<DriveEntry> listing = const [];
   DriveFileException? failure;
+
+  /// What [stat] and [touch] say of a file, where a test wants its own.
+  DriveEntry? entry;
   Uint8List content = Uint8List.fromList(utf8.encode('hello world'));
   final writes = <({String path, int offset, List<int> data, bool truncate})>[];
   Completer<void>? gate;
@@ -113,15 +122,21 @@ class FakeFiles implements DriveFileSystem {
   }
 
   @override
-  Future<String> open(
+  Future<String?> open(
     String share,
     String path, {
     required bool readOnly,
+    String? only,
   }) async {
-    final code = failOpen[path];
+    if (openGate != null) await openGate!.future;
+    final code = failOpen[path] ?? failOpen[share];
     if (code != null) throw DriveFileException(code, win32: win32[path] ?? 0);
+    final mark = marks[path];
+    if (only != null && only != mark) {
+      throw const DriveFileException('drive_not_found');
+    }
     opened[share] = (path: path, readOnly: readOnly);
-    return 'label';
+    return mark;
   }
 
   @override
@@ -155,19 +170,54 @@ class FakeFiles implements DriveFileSystem {
   /// Share ids whose device is gone (a pulled USB stick).
   final offline = <String>{};
 
-  /// A hold for one share's calls only (a folder that stops answering).
+  /// A hold for one share's calls only (a folder that stops answering), and
+  /// one for the contents of a file (an online-only one that is being fetched).
   final gates = <String, Completer<void>>{};
+  final slow = <String, Completer<void>>{};
+
+  /// The PC's workers that are free (null: as many as are asked for). A call
+  /// keeps one until it ends, and the next ones wait in their order.
+  int? workers;
+  final _queue = <Completer<void>>[];
   Future<void> _check(String call) async {
     calls.add(call);
+    final free = workers;
+    if (free == null) return _held(call);
+    if (free > 0) {
+      workers = free - 1;
+    } else {
+      final turn = Completer<void>();
+      _queue.add(turn);
+      await turn.future;
+    }
+    try {
+      await _held(call);
+    } finally {
+      if (_queue.isEmpty) {
+        workers = workers! + 1;
+      } else {
+        _queue.removeAt(0).complete();
+      }
+    }
+  }
+
+  Future<void> _held(String call) async {
     await gate?.future;
     final parts = call.split(' ');
     if (parts.length > 1) await gates[parts[1]]?.future;
+    if (parts.length > 2 && !driveLookups.contains(parts[0])) {
+      await slow[parts[2]]?.future;
+    }
     if (failure != null) throw failure!;
   }
 
   @override
-  Future<DriveEntry> stat(String share, String path) async {
-    await _check('stat $share $path');
+  Future<DriveEntry> stat(
+    String share,
+    String path, {
+    bool write = false,
+  }) async {
+    await _check('stat $share $path${write ? ' write' : ''}');
     return path.isEmpty
         ? const DriveEntry(
             name: '',
@@ -177,13 +227,14 @@ class FakeFiles implements DriveFileSystem {
             free: 10,
             total: 20,
           )
-        : DriveEntry(
-            name: path.split('/').last,
-            dir: false,
-            size: 11,
-            modified: 1700000000000,
-            created: 1600000000000,
-          );
+        : entry ??
+              DriveEntry(
+                name: path.split('/').last,
+                dir: false,
+                size: 11,
+                modified: 1700000000000,
+                created: 1600000000000,
+              );
   }
 
   @override
@@ -234,7 +285,10 @@ class FakeFiles implements DriveFileSystem {
     String path, {
     required bool dir,
     required bool truncate,
-  }) => _check('create $share $path $dir $truncate');
+    int? attributes,
+  }) => _check(
+    'create $share $path $dir $truncate${attributes == null ? '' : ' marks $attributes'}',
+  );
   @override
   Future<void> rename(
     String share,
@@ -249,8 +303,23 @@ class FakeFiles implements DriveFileSystem {
   Future<void> deletable(String share, String path) =>
       _check('deletable $share $path');
   @override
-  Future<void> touch(String share, String path, int modified) =>
-      _check('touch $share $path $modified');
+  Future<DriveEntry> touch(
+    String share,
+    String path,
+    DriveTouch change,
+  ) async {
+    await _check(
+      [
+        'touch $share $path',
+        if (change.modified != null) '${change.modified}',
+        if (change.modifiedTicks > 0) '+${change.modifiedTicks}',
+        if (change.created != null) 'made ${change.created}',
+        if (change.createdTicks > 0) '+${change.createdTicks}',
+        if (change.attributes != null) 'marks ${change.attributes}',
+      ].join(' '),
+    );
+    return entry ?? DriveEntry(name: path.split('/').last, dir: false);
+  }
 }
 
 Future<void> flush() async {
@@ -280,6 +349,8 @@ void main() {
 
   var requestDeadline = const Duration(seconds: 40);
   var fs = false;
+  // The broker and the Host know revision 2 of the fs operations as well.
+  var second = false;
   DriveSession session({Uri? url, Duration? readyTimeout}) => DriveSession(
     requestDeadline: requestDeadline,
     fs: fs,
@@ -305,7 +376,7 @@ void main() {
     await memory.save('https://fixture.invalid', 'pve-149', legacyFolders);
     final drive = session();
     await drive.start();
-    socket.emit(ready);
+    socket.emit({...ready, if (second) 'fsRevision': 2});
     await flush();
     // Current-session fixtures use the same explicit picker as the UI.
     for (final folder in remembered) {
@@ -350,7 +421,7 @@ void main() {
     log = ProductLog();
     dials = 0;
     requestDeadline = const Duration(seconds: 40);
-    fs = false;
+    fs = second = false;
   });
 
   test('fs revision: setsize and flush are served with exact fields', () async {
@@ -424,7 +495,7 @@ void main() {
   });
 
   test('deletable says what a deletion would, and deletes nothing', () async {
-    fs = true;
+    fs = second = true;
     final drive = await sharing();
     final share = idOf(drive);
     request(1, 'deletable', share, 'docs/open.docx');
@@ -458,17 +529,320 @@ void main() {
     expect(files.calls, hasLength(2));
   });
 
-  test('without the fs revision deletable is an unknown op', () async {
+  test('a stat that asks to write says what a write would, and writes nothing', () async {
+    fs = second = true;
     final drive = await sharing();
-    request(1, 'deletable', idOf(drive), 'a');
+    final share = idOf(drive);
+    request(1, 'stat', share, 'docs/plan.xlsx', {'write': true});
     await flush();
-    expect(drive.closed, isTrue);
+    expect(socket.response(1)['entry'], {
+      'name': 'plan.xlsx',
+      'dir': false,
+      'size': 11,
+      'modified': 1700000000000,
+      'created': 1600000000000,
+      'readOnly': false,
+    });
+    for (final (index, code) in ['drive_busy', 'drive_denied'].indexed) {
+      files.failure = DriveFileException(code);
+      request(2 + index, 'stat', share, 'docs/plan.xlsx', {'write': true});
+      await flush();
+      expect(socket.response(2 + index)['error'], code);
+    }
+    files.failure = null;
+    expect(files.calls, List.filled(3, 'stat $share docs/plan.xlsx write'));
+    // The share's root, and anything but a plain yes, never reach the files.
+    files.calls.clear();
+    final bad = <(String, String, Map<String, Object>)>[
+      ('stat', '', {'write': true}),
+      ('stat', 'a', {'write': false}),
+      ('stat', 'a', {'write': 1}),
+      ('list', 'a', {'cursor': 0, 'write': true}),
+      ('deletable', 'a', {'write': true}),
+    ];
+    for (final (index, (op, path, extra)) in bad.indexed) {
+      request(4 + index, op, share, path, extra);
+      await flush();
+      expect(
+        socket.response(4 + index)['error'],
+        'drive_invalid_path',
+        reason: '$op $path $extra',
+      );
+    }
     expect(files.calls, isEmpty);
+    expect(drive.closed, isFalse);
+    // Shared for reading only: the question is refused, a lookup is not.
+    await drive.setReadOnly(share, true);
+    request(10, 'stat', share, 'a', {'write': true});
+    request(11, 'stat', share, 'a');
+    await flush();
+    expect(socket.response(10)['error'], 'drive_read_only');
+    expect(socket.response(11)['ok'], isTrue);
+    expect(files.calls, ['stat $share a']);
   });
 
-  // The relay offers the Host what this app says of itself in its upgrade, and
-  // nothing else: without this header no deletion is ever asked about.
-  test('a real dial says that this app answers deletable', () async {
+  // A broker or a Host from before revision 2 says nothing of it in
+  // drive.ready; either would end the pair on a word it does not know.
+  test(
+    'with an older broker or Host nothing of revision 2 is on the wire',
+    () async {
+      const known = DriveEntry(
+        name: 'a.txt',
+        dir: false,
+        size: 3,
+        modified: 1700000000123,
+        modifiedTicks: 4567,
+        created: 1600000000001,
+        createdTicks: 1,
+        attributes: 0x26,
+      );
+      const today =
+          '{"name":"a.txt","dir":false,"size":3,"modified":1700000000123,'
+          '"created":1600000000001,"readOnly":false}';
+      for (final driveFs in [false, true]) {
+        socket = DriveSocket();
+        files = FakeFiles()
+          ..entry = known
+          ..listing = const [
+            known,
+            DriveEntry(name: r'$RECYCLE.BIN', dir: true, attributes: 0x06),
+          ];
+        fs = driveFs;
+        final drive = await sharing();
+        final share = idOf(drive);
+        request(1, 'stat', share, 'a.txt');
+        request(2, 'list', share, '', {'cursor': 0});
+        request(3, 'touch', share, 'a.txt', {'modified': 1700000000123});
+        request(4, 'create', share, 'b', {'dir': false, 'truncate': false});
+        await flush();
+        expect(
+          [for (final id in [1, 2, 3, 4]) jsonEncode(socket.response(id))],
+          [
+            '{"type":"drive.response","id":1,"ok":true,"entry":$today}',
+            '{"type":"drive.response","id":2,"ok":true,"entries":[$today,'
+                r'{"name":"$RECYCLE.BIN","dir":true,"size":0,"modified":0,'
+                '"created":0,"readOnly":false}]}',
+            '{"type":"drive.response","id":3,"ok":true}',
+            '{"type":"drive.response","id":4,"ok":true}',
+          ],
+          reason: 'driveFs $driveFs',
+        );
+        // The Host would never ask for more; what does not belong there is a
+        // malformed request, as ever.
+        files.calls.clear();
+        request(5, 'touch', share, 'a.txt', {'attributes': 2});
+        request(6, 'touch', share, 'a.txt', {'modified': 5, 'modifiedTicks': 1});
+        request(7, 'create', share, 'b', {
+          'dir': false,
+          'truncate': false,
+          'attributes': 0x22,
+        });
+        request(9, 'stat', share, 'a.txt', {'write': true});
+        await flush();
+        for (final id in [5, 6, 7, 9]) {
+          expect(socket.response(id)['error'], 'drive_invalid_path');
+        }
+        expect(files.calls, isEmpty);
+        expect(drive.closed, isFalse);
+        // One op of it is older than the revision, and this app names it by
+        // itself (X-Multitap-Drive-Deletable): a broker or a Host of that time
+        // asks it wherever the session has these operations.
+        request(8, 'deletable', share, 'a.txt');
+        await flush();
+        if (driveFs) {
+          expect(socket.response(8), {
+            'type': 'drive.response',
+            'id': 8,
+            'ok': true,
+          });
+          expect(files.calls, ['deletable $share a.txt']);
+          expect(drive.closed, isFalse);
+        } else {
+          expect(drive.error, 'drive_invalid_message');
+          expect(files.calls, isEmpty);
+        }
+        drive.dispose();
+      }
+    },
+  );
+
+  test('revision 2: marks and exact times go both ways', () async {
+    fs = second = true;
+    final drive = await sharing();
+    final share = idOf(drive);
+    // What the PC says of a file and a folder. What an ordinary one has
+    // anyway is left out.
+    const time = 1700000000000;
+    files.listing = const [
+      DriveEntry(name: 'plain', dir: false, modified: time, attributes: 0x20),
+      DriveEntry(
+        name: 'read',
+        dir: false,
+        readOnly: true,
+        attributes: 0x21,
+        modified: time,
+        modifiedTicks: 1,
+      ),
+      DriveEntry(name: 'hidden', dir: false, attributes: 0x27, readOnly: true),
+      DriveEntry(name: 'none', dir: false, attributes: 0),
+      DriveEntry(name: 'phone', dir: false, attributes: 0, readOnly: true),
+      DriveEntry(name: 'old', dir: false, created: 9, createdTicks: 9999),
+      DriveEntry(name: 'folder', dir: true, attributes: 0x10 | 0x20 | 0x01),
+      DriveEntry(name: r'$RECYCLE.BIN', dir: true, attributes: 0x10 | 0x06),
+      DriveEntry(name: 'other bits', dir: false, attributes: 0x20 | 0x80a00),
+      // Online-only files, as OneDrive leaves them (sparse, a reparse point).
+      DriveEntry(name: 'online', dir: false, attributes: 0x20 | 0x501600),
+      DriveEntry(
+        name: 'online read',
+        dir: false,
+        readOnly: true,
+        attributes: 0x21 | 0x401000,
+      ),
+      DriveEntry(name: 'online folder', dir: true, attributes: 0x401000),
+    ];
+    request(1, 'list', share, '', {'cursor': 0});
+    await flush();
+    const plain = {'dir': false, 'size': 0, 'modified': 0, 'created': 0};
+    expect(socket.response(1)['entries'], [
+      {...plain, 'name': 'plain', 'modified': time, 'readOnly': false},
+      {
+        ...plain,
+        'name': 'read',
+        'modified': time,
+        'readOnly': true,
+        'modifiedTicks': 1,
+      },
+      {...plain, 'name': 'hidden', 'readOnly': true, 'attributes': 0x27},
+      {...plain, 'name': 'none', 'readOnly': false, 'attributes': 0},
+      {...plain, 'name': 'phone', 'readOnly': true, 'attributes': 1},
+      {
+        ...plain,
+        'name': 'old',
+        'created': 9,
+        'readOnly': false,
+        'createdTicks': 9999,
+      },
+      {...plain, 'name': 'folder', 'dir': true, 'readOnly': false},
+      {
+        ...plain,
+        'name': r'$RECYCLE.BIN',
+        'dir': true,
+        'readOnly': false,
+        'attributes': 0x06,
+      },
+      {...plain, 'name': 'other bits', 'readOnly': false},
+      {...plain, 'name': 'online', 'readOnly': false, 'attributes': 0x401020},
+      {
+        ...plain,
+        'name': 'online read',
+        'readOnly': true,
+        'attributes': 0x401021,
+      },
+      {...plain, 'name': 'online folder', 'dir': true, 'readOnly': false},
+    ]);
+    // What the desktop gives a file, all of it or one thing alone; the answer
+    // is what the file has afterwards, not what was asked for.
+    files.calls.clear();
+    files.entry = const DriveEntry(
+      name: 'a.txt',
+      dir: false,
+      size: 11,
+      modified: 1700000000000,
+      created: 5,
+      attributes: 0x22,
+    );
+    request(2, 'touch', share, 'docs/a.txt', {
+      'modified': 1700000000123,
+      'modifiedTicks': 4567,
+      'created': 1600000000001,
+      'createdTicks': 1,
+      'attributes': 0x27,
+    });
+    request(3, 'touch', share, 'docs/a.txt', {'attributes': 0});
+    request(4, 'touch', share, 'docs/a.txt', {'created': 0});
+    request(5, 'touch', share, 'docs/a.txt', {'modified': 7});
+    request(6, 'create', share, r'~$a.docx', {
+      'dir': false,
+      'truncate': false,
+      'attributes': 0x22,
+    });
+    request(7, 'create', share, 'hidden', {
+      'dir': true,
+      'truncate': false,
+      'attributes': 0x02,
+    });
+    request(8, 'create', share, 'plain', {'dir': false, 'truncate': false});
+    await flush();
+    expect(files.calls, [
+      'touch $share docs/a.txt 1700000000123 +4567 made 1600000000001 +1 marks 39',
+      'touch $share docs/a.txt marks 0',
+      'touch $share docs/a.txt made 0',
+      'touch $share docs/a.txt 7',
+      'create $share ~\$a.docx false false marks 34',
+      'create $share hidden true false marks 2',
+      'create $share plain false false',
+    ]);
+    for (final id in [2, 3, 4, 5]) {
+      expect(socket.response(id), {
+        'type': 'drive.response',
+        'id': id,
+        'ok': true,
+        'entry': {
+          'name': 'a.txt',
+          'dir': false,
+          'size': 11,
+          'modified': 1700000000000,
+          'created': 5,
+          'readOnly': false,
+          'attributes': 0x22,
+        },
+      });
+    }
+    for (final id in [6, 7, 8]) {
+      expect(socket.response(id), {
+        'type': 'drive.response',
+        'id': id,
+        'ok': true,
+      });
+    }
+    // The top of the shared folder is the drive itself, whatever the folder
+    // is marked with on the PC.
+    files.calls.clear();
+    request(9, 'stat', share, '');
+    await flush();
+    expect((socket.response(9)['entry'] as Map).keys, isNot(contains('attributes')));
+    files.calls.clear();
+    final bad = <(String, Map<String, Object>)>[
+      ('touch', {}),
+      ('touch', {'modifiedTicks': 1}),
+      ('touch', {'attributes': 2, 'createdTicks': 1}),
+      ('touch', {'modified': 5, 'modifiedTicks': 10000}),
+      ('touch', {'created': -1}),
+      ('touch', {'attributes': 0x80}),
+      ('touch', {'attributes': 0x401020}),
+      ('touch', {'attributes': -1}),
+      ('touch', {'attributes': 2, 'accessed': 5}),
+      ('create', {'dir': true, 'truncate': false, 'attributes': 0x04}),
+      ('create', {'dir': false, 'truncate': false, 'attributes': 0x10}),
+      ('create', {'dir': false, 'truncate': false, 'attributes': 0x1000}),
+      ('stat', {'attributes': 0}),
+    ];
+    for (final (index, (op, extra)) in bad.indexed) {
+      request(20 + index, op, share, 'x', extra);
+      await flush();
+      expect(
+        socket.response(20 + index)['error'],
+        'drive_invalid_path',
+        reason: '$op $extra',
+      );
+    }
+    expect(files.calls, isEmpty);
+    expect(drive.closed, isFalse);
+  });
+
+  // The broker offers the Host what this app says of itself in its upgrade,
+  // and nothing else: without this header nothing of revision 2 is ever used.
+  test('a real dial says which revision this app knows', () async {
     BrokerTransport.clear();
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final origin = Uri.parse('http://127.0.0.1:${server.port}');
@@ -488,7 +862,7 @@ void main() {
         return;
       }
       seen.complete({
-        for (final name in ['notices', 'open', 'deletable'])
+        for (final name in ['notices', 'open', 'fs', 'deletable'])
           name: request.headers.value('x-multitap-drive-$name'),
       });
       (await WebSocketTransformer.upgrade(request)).listen((_) {});
@@ -514,6 +888,7 @@ void main() {
     expect(await seen.future.timeout(const Duration(seconds: 5)), {
       'notices': '1',
       'open': 'drive.open-v1',
+      'fs': '2',
       'deletable': '1',
     });
   });
@@ -625,7 +1000,141 @@ void main() {
     }
   });
 
-  test('a hung folder runs two calls at a time while another folder is shared; the other folder keeps answering', () async {
+  // OneDrive fetches an online-only file when it is read, which can take
+  // minutes. The program that reads it gives up; the folder goes on.
+  test('eight reads of one slow file at once do not make its folder offline', () async {
+    requestDeadline = const Duration(milliseconds: 60);
+    files.workers = driveWorkers;
+    final drive = await sharing();
+    final share = idOf(drive);
+    final fetching = files.slow['online.bin'] = Completer<void>();
+    void read(int id, String path) => request(id, 'read', share, path, {
+      'offset': (id - 1) * 262144,
+      'length': 262144,
+    });
+    for (var id = 1; id <= 8; id++) {
+      read(id, 'online.bin');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 160));
+    await flush();
+    for (var id = 1; id <= 8; id++) {
+      expect(socket.response(id)['error'], 'drive_io_failed');
+    }
+    expect(drive.shares.single.offline, isFalse);
+    expect(drive.shares.single.stalls, 1);
+    // Those that had not begun gave their places back. The others still wait
+    // for the file, and leave a worker to everything else in the folder.
+    expect(drive.active, driveWorkers - 1);
+    request(9, 'stat', share, 'online.bin');
+    await flush();
+    request(10, 'list', share, '', {'cursor': 0});
+    await flush();
+    request(11, 'delete', share, 'other.txt');
+    await flush();
+    for (final id in [9, 10, 11]) {
+      expect(socket.response(id)['ok'], isTrue, reason: 'call $id');
+    }
+    // Asked for again and again it is still one file.
+    for (var id = 12; id <= 14; id++) {
+      read(id, 'online.bin');
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+      await flush();
+      expect(socket.response(id)['error'], 'drive_io_failed');
+      expect(drive.shares.single.offline, isFalse);
+    }
+    expect(
+      files.calls.where((call) => call.startsWith('read ')),
+      hasLength(driveWorkers - 1),
+      reason: 'a read that was answered as failed never runs',
+    );
+    fetching.complete();
+    await flush();
+    expect(drive.active, 0);
+    request(15, 'read', share, 'online.bin', {'offset': 0, 'length': 5});
+    await flush();
+    expect(socket.binary, hasLength(1));
+  });
+
+  for (final several in [false, true]) {
+    test('while one file is slow the rest of its folder answers'
+        '${several ? ', with another folder shared' : ''}', () async {
+      files.workers = driveWorkers;
+      final drive = await started(
+        remembered: [
+          const DriveFolder(path: r'C:\Data', label: 'Data'),
+          if (several) const DriveFolder(path: r'C:\More', label: 'More'),
+        ],
+      );
+      final share = drive.shares.first.id;
+      final fetching = files.slow['online.bin'] = Completer<void>();
+      for (var id = 1; id <= 6; id++) {
+        request(id, 'read', share, 'online.bin', {'offset': 0, 'length': 5});
+      }
+      await flush();
+      request(7, 'stat', share, 'a.txt');
+      await flush();
+      request(8, 'list', share, '', {'cursor': 0});
+      await flush();
+      expect(socket.response(7)['ok'], isTrue);
+      expect(socket.response(8)['ok'], isTrue);
+      socket.incoming.add(
+        writeFrame(9, {
+          'op': 'write',
+          'share': share,
+          'path': 'b.txt',
+          'offset': 0,
+          'truncate': true,
+        }, [1]),
+      );
+      await flush();
+      expect(socket.response(9)['ok'], isTrue);
+      if (several) {
+        request(10, 'stat', drive.shares.last.id, 'c.txt');
+        await flush();
+        expect(socket.response(10)['ok'], isTrue);
+      }
+      expect(socket.binary, isEmpty);
+      fetching.complete();
+      await flush();
+      expect(socket.binary, hasLength(6));
+      expect(drive.active, 0);
+      expect(files.workers, driveWorkers);
+    });
+  }
+
+  // The first requests that run out of time may all be for one file.
+  for (final (op, path) in [
+    ('stat', 'a.bin'),
+    ('list', ''),
+    ('read', 'b.bin'),
+  ]) {
+    test('a folder that hangs is offline once a $op of "$path" runs out of time as well', () async {
+      requestDeadline = const Duration(milliseconds: 60);
+      files.workers = driveWorkers;
+      final drive = await sharing();
+      final share = idOf(drive);
+      final gate = files.gate = Completer<void>();
+      for (var id = 1; id <= 5; id++) {
+        request(id, 'read', share, 'a.bin', {'offset': 0, 'length': 5});
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 160));
+      await flush();
+      expect(drive.shares.single.offline, isFalse);
+      request(6, op, share, path, {
+        if (op == 'list') 'cursor': 0,
+        if (op == 'read') ...{'offset': 0, 'length': 5},
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 160));
+      await flush();
+      expect(socket.response(6)['error'], 'drive_io_failed');
+      expect(drive.shares.single.offline, isTrue);
+      gate.complete();
+      await flush();
+      expect(drive.active, 0);
+    });
+  }
+
+  test('a hung folder leaves one of the PC\'s workers to another shared folder, which keeps answering', () async {
     requestDeadline = const Duration(milliseconds: 200);
     final drive = await started(
       remembered: const [
@@ -635,6 +1144,7 @@ void main() {
     );
     final hung = drive.shares[0].id, healthy = drive.shares[1].id;
     final gate = files.gates[hung] = Completer<void>();
+    files.workers = driveWorkers;
     for (var id = 1; id <= 4; id++) {
       request(id, 'stat', hung, 'f$id');
     }
@@ -642,7 +1152,8 @@ void main() {
     await flush();
     List<String> begun(String share) =>
         files.calls.where((call) => call.startsWith('stat $share ')).toList();
-    expect(begun(hung), ['stat $hung f1', 'stat $hung f2']);
+    final three = [for (var id = 1; id <= 3; id++) 'stat $hung f$id'];
+    expect(begun(hung), three);
     expect(socket.response(5)['ok'], isTrue, reason: 'the other folder is not behind the hung one');
     await Future<void>.delayed(const Duration(milliseconds: 400));
     await flush();
@@ -653,21 +1164,21 @@ void main() {
     request(6, 'stat', healthy, 'still');
     await flush();
     expect(socket.response(6)['ok'], isTrue);
-    // The folder answers again: the two waiting calls were already answered
-    // as failed and never run.
+    // The folder answers again: the waiting call was already answered as
+    // failed and never runs.
     gate.complete();
     await flush();
-    expect(begun(hung), ['stat $hung f1', 'stat $hung f2']);
+    expect(begun(hung), three);
     expect(drive.active, 0);
     for (var id = 1; id <= 6; id++) {
       expect(socket.sent.where((value) => value['id'] == id), hasLength(1), reason: 'call $id');
     }
   });
 
-  // The PC serves every folder from three native workers. The folder query
-  // is one of them, and on a hung network share it hangs too: it counts as
-  // one of the folder's turns, so the other folders keep the third worker.
-  test('the folder check does not take a hung folder\'s third worker', () async {
+  // The folder query takes one of the PC's workers as well, and on a hung
+  // network share it hangs too: it counts as one of the folder's turns, so
+  // the other folders keep the last worker.
+  test('the folder check does not take the last worker for a hung folder', () async {
     final drive = await started(
       remembered: const [
         DriveFolder(path: r'\\nas\share', label: 'NAS'),
@@ -681,8 +1192,9 @@ void main() {
       if (!gate.isCompleted) gate.complete();
       if (!held.isCompleted) held.complete();
     });
-    request(1, 'stat', hung, 'f1');
-    request(2, 'stat', hung, 'f2');
+    for (var id = 1; id <= drivePerFolderRunning; id++) {
+      request(id, 'stat', hung, 'f$id');
+    }
     await flush();
     files.statusCalls.clear();
     unawaited(drive.checkFolders());
@@ -690,7 +1202,7 @@ void main() {
     expect(
       files.statusCalls,
       isNot(contains(hung)),
-      reason: 'its two calls hold both of its turns',
+      reason: 'its calls hold all of its turns',
     );
     expect(files.statusCalls, contains(healthy), reason: 'not behind the hung folder');
     // The folder answers again: the next check asks it.
@@ -702,7 +1214,7 @@ void main() {
     expect(files.statusCalls, [hung, healthy]);
   });
 
-  test('a folder query in progress is one of the folder\'s two turns', () async {
+  test('a folder query in progress is one of the folder\'s turns', () async {
     final drive = await started(
       remembered: const [
         DriveFolder(path: r'\\nas\share', label: 'NAS'),
@@ -717,21 +1229,22 @@ void main() {
       if (!held.isCompleted) held.complete();
     });
     request(1, 'stat', hung, 'f1');
+    request(2, 'stat', hung, 'f2');
     await flush();
     final check = drive.checkFolders();
     await flush();
     expect(files.statusCalls, [hung]);
-    request(2, 'stat', hung, 'f2');
-    request(3, 'stat', healthy, 'ok');
+    request(3, 'stat', hung, 'f3');
+    request(4, 'stat', healthy, 'ok');
     await flush();
     List<String> begun(String share) =>
         files.calls.where((call) => call.startsWith('stat $share ')).toList();
-    expect(begun(hung), ['stat $hung f1'], reason: 'the query holds the second turn');
-    expect(socket.response(3)['ok'], isTrue);
+    expect(begun(hung), ['stat $hung f1', 'stat $hung f2'], reason: 'the query holds the third turn');
+    expect(socket.response(4)['ok'], isTrue);
     held.complete();
     await check;
     await flush();
-    expect(begun(hung), ['stat $hung f1', 'stat $hung f2']);
+    expect(begun(hung), ['stat $hung f1', 'stat $hung f2', 'stat $hung f3']);
     gate.complete();
     await flush();
     expect(drive.active, 0);
@@ -760,14 +1273,17 @@ void main() {
     );
     final hung = drive.shares[0].id;
     final gate = files.gates[hung] = Completer<void>();
-    for (var id = 1; id <= 3; id++) {
+    for (var id = 1; id <= 5; id++) {
       request(id, 'stat', hung, 'f$id');
     }
     await flush();
     await drive.close();
     gate.complete();
     await flush();
-    expect(files.calls.where((call) => call.contains(' $hung ')), hasLength(2));
+    expect(
+      files.calls.where((call) => call.contains(' $hung ')),
+      hasLength(drivePerFolderRunning),
+    );
   });
 
   test(
@@ -874,6 +1390,213 @@ void main() {
       expect(drive.shares.single.offline, isFalse);
     },
   );
+
+  // A drive the desktop has mapped, so that a letter could be lost.
+  Future<void> mapped(DriveSession drive) async {
+    socket.emit({
+      'type': 'drive.mounted',
+      'shares': [
+        for (final (index, share) in drive.shares.indexed)
+          {'id': share.id, 'state': 'mapped', 'letter': 'ZYXW'[index]},
+      ],
+    });
+    await flush();
+  }
+
+  test(
+    '다시 시도 before the disk is back lets go of nothing: the folder is back by itself',
+    () async {
+      final drive = await sharing();
+      final share = idOf(drive);
+      await mapped(drive);
+      files.offline.add(share);
+      await drive.checkFolders();
+      files.failOpen[r'C:\Data'] = 'drive_not_found';
+      expect(await drive.retry(share), 'drive_not_found');
+      expect(files.closed, isNot(contains(share)));
+      expect(files.opened.keys, [share], reason: 'the trial left nothing open');
+      expect(drive.shares.single.offline, isTrue);
+      expect(drive.shares.single.offered, isTrue);
+      expect(drive.shares.single.letter, 'Z');
+      // The stick is in again and nobody presses anything.
+      files.offline.remove(share);
+      await drive.checkFolders();
+      expect(drive.shares.single.offline, isFalse);
+      expect(drive.shares.single.letter, 'Z');
+      request(1, 'stat', share, 'a.txt');
+      await flush();
+      expect(socket.response(1)['ok'], isTrue);
+    },
+  );
+
+  test('a folder that is back by itself while 다시 시도 tries stays as it is', () async {
+    final drive = await sharing();
+    final share = idOf(drive);
+    files.offline.add(share);
+    await drive.checkFolders();
+    final gate = files.openGate = Completer<void>();
+    final retry = drive.retry(share);
+    await flush();
+    files.offline.remove(share);
+    await drive.checkFolders();
+    expect(drive.shares.single.offline, isFalse);
+    gate.complete();
+    expect(await retry, isNull);
+    expect(files.closed, isNot(contains(share)));
+    expect(files.opened.keys, [share]);
+    // Gone once more between the trial and the opening itself: the desktop
+    // keeps the drive, and its letter is still said.
+    await mapped(drive);
+    files.offline.add(share);
+    await drive.checkFolders();
+    files.failOpen[share] = 'drive_not_found';
+    expect(await drive.retry(share), 'drive_not_found');
+    expect(drive.shares.single.offline, isTrue);
+    expect(drive.shares.single.state, DriveShareState.mapped);
+    expect(drive.shares.single.letter, 'Z');
+  });
+
+  // Three folders, two of them on one disk.
+  Future<(DriveSession, String, String, String)> disks() async {
+    final drive = await started(
+      remembered: const [
+        DriveFolder(path: r'E:\Photos', label: 'Photos'),
+        DriveFolder(path: r'e:\Work\2026', label: '2026'),
+        DriveFolder(path: r'\\files.example\team\plan', label: 'plan'),
+      ],
+    );
+    final [photos, work, plan] = [for (final share in drive.shares) share.id];
+    return (drive, photos, work, plan);
+  }
+
+  test('a disk that goes away is said once with its folders, and once when it is back', () async {
+    final (drive, photos, work, _) = await disks();
+    files.offline.addAll([photos, work]);
+    await drive.checkFolders();
+    // The panel has it at once. A line is for a folder that stays away.
+    expect([for (final share in drive.shares) share.offline], [
+      true,
+      true,
+      false,
+    ]);
+    expect(drive.awayCount, 0);
+    await drive.checkFolders();
+    expect(drive.awayCount, 1);
+    expect(drive.lastAway, ['Photos', '2026']);
+    await drive.checkFolders();
+    expect(drive.awayCount, 1);
+    expect(drive.backCount, 0);
+    files.offline.clear();
+    await drive.checkFolders();
+    expect(drive.backCount, 1);
+    expect(drive.lastBack, ['Photos', '2026']);
+    expect(drive.shares.any((share) => share.offline), isFalse);
+    // The next time it is pulled is said again.
+    files.offline.addAll([photos, work]);
+    await drive.checkFolders();
+    await drive.checkFolders();
+    expect((drive.awayCount, drive.backCount), (2, 1));
+  });
+
+  test('folders of one disk that are missed one after the other are one line', () async {
+    final (drive, photos, work, _) = await disks();
+    files.offline.add(photos);
+    await drive.checkFolders();
+    files.offline.add(work);
+    await drive.checkFolders();
+    expect(drive.awayCount, 1);
+    expect(drive.lastAway, ['Photos', '2026']);
+    await drive.checkFolders();
+    expect(drive.awayCount, 1);
+    files.offline.remove(work);
+    await drive.checkFolders();
+    expect(drive.backCount, 1);
+    expect(drive.lastBack, ['2026']);
+    files.offline.remove(photos);
+    await drive.checkFolders();
+    expect(drive.backCount, 1);
+    expect(drive.shares.any((share) => share.offline), isFalse);
+  });
+
+  test('a folder that is not on its disk any more does not hide the disk going away again', () async {
+    final (drive, photos, work, _) = await disks();
+    files.offline.addAll([photos, work]);
+    await drive.checkFolders();
+    await drive.checkFolders();
+    files.offline.remove(work);
+    await drive.checkFolders();
+    expect((drive.awayCount, drive.backCount), (1, 1));
+    await drive.checkFolders();
+    expect(drive.awayCount, 1);
+    files.offline.add(work);
+    await drive.checkFolders();
+    await drive.checkFolders();
+    expect(drive.awayCount, 2);
+    expect(drive.lastAway, ['Photos', '2026']);
+  });
+
+  test('two disks in one look are one line, and each is said when it is back', () async {
+    final (drive, photos, work, plan) = await disks();
+    files.offline.addAll([photos, work, plan]);
+    await drive.checkFolders();
+    await drive.checkFolders();
+    expect(drive.awayCount, 1);
+    expect(drive.lastAway, ['Photos', '2026', 'plan']);
+    files.offline.remove(plan);
+    await drive.checkFolders();
+    expect(drive.lastBack, ['plan']);
+    files.offline.clear();
+    await drive.checkFolders();
+    expect(drive.backCount, 2);
+    expect(drive.lastBack, ['Photos', '2026']);
+  });
+
+  test('a stutter, a deleted folder and the person\'s own 다시 시도 are not said', () async {
+    final (drive, photos, work, plan) = await disks();
+    files.offline.add(plan);
+    await drive.checkFolders();
+    files.offline.remove(plan);
+    await drive.checkFolders();
+    expect((drive.awayCount, drive.backCount), (0, 0));
+    // A phone finds a deleted folder away at one look and gone at the next.
+    files.offline.add(plan);
+    await drive.checkFolders();
+    files.offline.remove(plan);
+    files.deleted.add(plan);
+    await drive.checkFolders();
+    expect((drive.awayCount, drive.goneCount), (0, 1));
+    // Pressed by the person, who sees the row change.
+    files.offline.addAll([photos, work]);
+    await drive.checkFolders();
+    await drive.checkFolders();
+    expect(drive.awayCount, 1);
+    files.offline.clear();
+    expect(await drive.retry(photos), isNull);
+    expect(await drive.retry(work), isNull);
+    await drive.checkFolders();
+    expect((drive.awayCount, drive.backCount), (1, 0));
+    files.offline.add(photos);
+    await drive.checkFolders();
+    await drive.checkFolders();
+    expect(drive.awayCount, 2);
+    expect(drive.lastAway, ['Photos']);
+  });
+
+  test('what a folder is on: a drive, a server, a memory card, an app', () {
+    for (final (path, disk) in [
+      (r'E:\Photos', 'e:'),
+      ('e:/Work/2026', 'e:'),
+      (r'E:\', 'e:'),
+      (r'\\Files.example\team\plan', r'\\files.example'),
+      (r'\\files.example\other', r'\\files.example'),
+      ('/storage/0A1B-2C3D/DCIM', '/storage/0a1b-2c3d'),
+      ('/storage/emulated/0/Documents', '/storage/emulated'),
+      ('content://com.example.docs/tree/a%3Ab', 'content://com.example.docs'),
+      ('Photos', 'Photos'),
+    ]) {
+      expect(driveDisk(path), disk, reason: path);
+    }
+  });
 
   test('risky folders are named before they are shared', () {
     const env = {
@@ -1022,8 +1745,11 @@ void main() {
       },
     ),
     ('an extra field', {...ready, 'extra': true}),
+    ('a revision this app did not name', {...ready, 'fsRevision': 3}),
+    ('a revision of 1', {...ready, 'fsRevision': 1}),
   ]) {
     test('a ready with $name ends sharing', () async {
+      fs = true;
       final drive = session();
       await drive.start();
       socket.emit(value);

@@ -30,8 +30,8 @@ After changing the address settings, run **Test connection → Save** in the app
 
 | Message you see | What to do first |
 | --- | --- |
-| **Can't find the server address.** | Check the spelling of the address and your internet connection. |
-| **Can't connect securely over HTTPS.** | Check the server address. If it is right, tell the administrator (it may be a certificate problem). |
+| **Couldn't find the server address.** | Check the spelling of the address and your internet connection. |
+| **Couldn't connect securely over HTTPS.** | Check the server address. If it is right, tell the administrator (it may be a certificate problem). |
 | **The server didn't respond in time.** | Check the address and port, then try again. |
 | **This address isn't a Multitap server.** | Check that it is the server address the administrator gave you. |
 | **This address isn't registered on the server.** (`origin_not_allowed`) | Check HTTP or HTTPS and the port in the address you were given. If they are right, tell the administrator. |
@@ -85,9 +85,9 @@ To run over HTTP on the same internal network, read [Security](10-security.md) f
 
 | Status | User | Administrator or whoever manages that Windows |
 | --- | --- | --- |
-| **Host offline** | Check the power state. | In Host settings, check the server connection and the service status. |
-| **Waiting for administrator approval** | Ask the administrator to check the approval. | Compare the confirmation codes on both screens, then approve the Host connection request. |
-| Host settings shows **This Windows looks like a copy of another registered desktop.** | Tell the administrator. | It is a copied VM. In Host settings, click **Request connection** in **Server connection**, and approve it like a new Host ([chapter 4](04-host-install.md#copied-vms)). |
+| **Host disconnected** | Check the power state. | In Host settings, check the server connection and the service status. |
+| **Awaiting administrator approval** | Ask the administrator to check the approval. | Compare the confirmation codes on both screens, then approve the Host connection request. |
+| Host settings shows **This Windows looks like a copy of another registered desktop.** | Tell the administrator. | It is a copied VM. In Host settings, click **Connection request** in **Server connection**, and approve it like a new Host ([chapter 4](04-host-install.md#copied-vms)). |
 | **Display not ready** | Ask the administrator to check the Host. | Check the status and the needed action in **Virtual display** in Host settings. |
 | **Host setting up screen** | Connect again when setup is done. | If it stays stuck, check **Diagnostics** in Host settings. |
 | **Check Windows account** | Ask the administrator to check the Windows account. | Check the saved account in **Windows sign-in** in Host settings. |
@@ -138,10 +138,11 @@ If the screen shows no cause, check diagnostics instead of removing drivers on y
 **Where: the admin console and the Linux server**
 
 1. In the admin console, open **Screen streaming over UDP** in **Server access**.
-2. If it says "The UDP buffer is small", run `sudo multitap restart` on the Linux server. Connections end for a moment.
-3. If the command says it cannot raise the limit, raise it on the Proxmox node as in [the UDP buffer limit](02-server-install.md#the-udp-buffer-limit).
+2. If **Send picture and sound over UDP** is off, turn it on, click **Connection test**, then **Save changes**. Sessions that connect after that use UDP.
+3. If it says "The UDP buffer is small", run `sudo multitap restart` on the Linux server. Connections end for a moment.
+4. If the command says it cannot raise the limit, or the page still says "The UDP buffer is small" afterwards, raise it on the Proxmox node as in [the UDP buffer limit](02-server-install.md#the-udp-buffer-limit).
 
-If it freezes without that warning, check the path and the delay under **Connection quality** in the streaming window.
+If it still freezes, check the path and the delay under **Connection quality** in the streaming window. If the path is TCP, check that UDP 18481 is open in the server firewall and on your router.
 
 ## Console does not open or is black
 
@@ -153,15 +154,20 @@ Local PCs have no Console.
 | --- | --- |
 | **There is no picture for the Console** | The VM's Proxmox display is none or a serial terminal, or a passed-through GPU is the primary VGA. The administrator sets **Hardware → Display** of the VM to **Standard VGA** in Proxmox and restarts the VM. |
 | **The sign-in screen may be on a display the Console can't show.** | The VM has a PCI device (such as a GPU) and is signed out or locked. **Restart** the desktop. It signs in automatically. |
-| **Another remote connection is in use** | Disconnect the streaming connection you are using, then open Console again. |
-| **Cleaning up the previous connection** | Connect again in a moment. |
-| **The VM's original display is off** | Ask the administrator to check the screen recovery result. |
-| **No recovery info for the original display** | Ask the administrator to check the VM display status. |
-| **The VM display setup has changed** | Ask the administrator to check the VM display settings. |
-| **The VM console is off** | Ask the administrator to check the QEMU console settings. |
-| **You don't have permission to connect to the console** | Ask the administrator to check your desktop assignment and **Emergency Console permission** in **Proxmox connection**. |
-| **Console sign-in has ended** | Close the window and open Console again from the card in the app. |
-| **Nothing on screen yet. If it stays black, connect again.** | Connect Console again. |
+| **Another remote connection is in use** | Someone is connected by streaming. **End streaming and connect** ends that connection and connects right away. |
+| **(account) is using it in the Console**, **The Console is open somewhere else** | **End Console and connect** ends that connection and connects right away. |
+| **Cleaning up the previous connection** | It connects by itself when that is done. If **Reconnect** appears, select it. |
+| **The desktop is restarting**, **A task is changing the desktop's screen**, **The desktop's Host is being updated** | It connects by itself when that is done. If **Try again** appears, select it. |
+| **The desktop is off** | Start the desktop in the app, then select **Reconnect**. |
+| **The Proxmox server isn't responding** | Select **Reconnect** in a moment. If it keeps happening, ask the administrator to check the Proxmox server and the network. |
+| **Closed after an hour without input** | To go on, select **Reconnect**. The desktop and your work are as they were. |
+| **The desktop's own screen is off** | Ask the administrator to check the screen recovery result. |
+| **There is no recovery record for the original screen** | Ask the administrator to check the VM display status. |
+| **The desktop's screen layout changed** | Ask the administrator to check the VM display settings. |
+| **The desktop's Console is off** | Ask the administrator to check the QEMU console settings. |
+| **You don't have permission to connect to the Console** | Ask the administrator to check your desktop assignment and **Emergency Console permission** in **Proxmox connection**. |
+| **The Console sign-in ended** | Close the window and open Console again from the card in the app. |
+| **The screen isn't showing yet. If it stays black, reconnect.** | Connect Console again. |
 
 **Console connected** does not guarantee a Windows sign-in or a normal screen.
 If the screen is still black after you connect again, ask the administrator to check the QEMU screen and the GPU setup.
@@ -204,7 +210,7 @@ For the sound device of a local PC, check Windows on that PC.
 | The mouse is locked to the desktop screen | Press **Ctrl+Shift+Alt+Z** in the Windows client. |
 | The lock is off in a new connection | New connections always start with it off. Turn it on with the same shortcut or in **Settings** on the toolbar when you need it. |
 | The mouse does not move in a game | Ask the administrator to check USB sharing permission for that user and desktop. |
-| Host USB status: **Another program is using the USB connection feature.** | See **Devices → Switch to Multitap** in Host settings. |
+| Host USB status: **In use by another program** | See **Devices → Switch to Multitap** in Host settings. |
 | The cursor position is off | Update the server, Host and client to the latest version. |
 
 Switching the controller can affect other programs' USB connections.
@@ -217,11 +223,12 @@ Turning on **Mouse lock** alone does not guarantee that every game works.
 
 1. Click the desktop screen to choose where keyboard input goes.
 2. In the Windows client, press the **Han/Eng (한/영)** key on your real keyboard.
-3. On Android, tap **Han/Eng (한/영)** in the key row above the keyboard.
+3. On Android, tap **Han/Eng** in the key row above the keyboard.
 4. If you still get only English letters, check the Windows Korean input method on the desktop.
 
 ### Korean input in Console
 
+In Console on a PC, click the screen and press the **Han/Eng (한/영)** key on your keyboard. The **Hanja (한자)** key works too.
 In Console on a phone or tablet, Korean and English letters typed with the **Keyboard** button follow the VM's real Korean/English (한/영) mode.
 
 | Message | What to do |

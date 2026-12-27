@@ -28,7 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 //    one has its name.
 //  * no random access (a pipe): data is taken in order only; anything else is drive_denied.
 //  * deleting a folder is recursive in a provider: a folder with anything in it is refused first.
-//  * no modified-time setter: `touch` is accepted and changes nothing (the time is the write's).
+//  * no modified-time setter, no creation time and no marks (hidden, read-only): `touch` answers what the document has now, so
+//    the desktop is not told that it kept what it could not. A real file (all-files access) keeps the modified time.
 
 internal open class DriveFailure(val code: String) : Exception(code)
 
@@ -86,6 +87,8 @@ internal interface DriveStore {
     fun rename(id: String, name: String): DriveDoc
     fun move(id: String, from: String, to: String): DriveDoc
     fun delete(id: String)
+    /** [id] after its modified time was set to [at] (ms), or as it is where that cannot be done. */
+    fun setModified(id: String, at: Long): DriveDoc
     /** [driveUnsupported] when the provider has no such way of opening it. */
     fun open(id: String, mode: DriveOpenMode): DriveChannel
     /** Free and total bytes of the volume, where it can be told. */
@@ -266,7 +269,9 @@ internal class DriveShare(
 
     // ---- reading ------------------------------------------------------------------------------
 
-    fun stat(path: String): DriveEntry = edge {
+    /** [write]: of a file only where it may be written, as far as that can be told without opening it; else what [write] would answer. */
+    fun stat(path: String, write: Boolean = false): DriveEntry = edge {
+        if (write && readOnly) throw DriveFailure("drive_read_only")
         val segments = driveSegments(path)
         if (segments.isEmpty()) {
             val doc = store.root().also { rootDoc = it }
@@ -274,15 +279,10 @@ internal class DriveShare(
             val known = space != null && space.first >= 0 && space.first <= space.second && space.second <= driveMaxSize
             return@edge DriveEntry("", true, 0, doc.modified, false, if (known) space?.first else null, if (known) space?.second else null)
         }
-        at(segments) { found ->
-            val listed = found.doc ?: throw DriveMissing()
-            // The listing may be old: the size and time are the document's own, asked now.
-            val doc = store.stat(listed.id)
-            if (driveFold(doc.name) != driveFold(listed.name) || doc.dir != listed.dir) throw DriveFailure("drive_not_found")
-            relist(found.parent.id) { it.remove(listed); it.add(doc) }
-            dropReplaced(doc)
-            entry(doc)
-        }
+        // The listing may be old: the size and time are the document's own, asked now.
+        val now = at(segments) { found -> told(found, store.stat((found.doc ?: throw DriveMissing()).id)) }
+        if (write && !now.dir && now.readOnly) throw DriveFailure("drive_denied")
+        now
     }
 
     /** The whole folder at once, at most [driveMaxListEntries] entries, always asked anew. */
@@ -472,14 +472,19 @@ internal class DriveShare(
         }
     }
 
-    /** Documents have no settable modified time: accepted for an existing file, nothing changes. */
-    fun touch(path: String): Unit = edge {
+    /**
+     * Gives a file the time [modified] (ms; null: only what no document has was asked for, its marks or its creation time), as far
+     * as the store can. The answer is what the document has then.
+     */
+    fun touch(path: String, modified: Long?): DriveEntry = edge {
         if (readOnly) throw DriveFailure("drive_read_only")
         val segments = driveSegments(path)
         if (segments.isEmpty()) throw DriveFailure("drive_is_directory")
         at(segments) { found ->
             val doc = found.doc ?: throw DriveMissing()
-            if (doc.dir) throw DriveFailure("drive_is_directory")
+            if (doc.dir && modified != null) throw DriveFailure("drive_is_directory")
+            requireOpen()
+            told(found, if (modified == null) store.stat(doc.id) else store.setModified(doc.id, modified))
         }
     }
 
@@ -613,6 +618,15 @@ internal class DriveShare(
     }
 
     private fun root(): DriveDoc = rootDoc ?: store.root().also { rootDoc = it }
+
+    /** The entry of [doc], just answered by the provider for what [found] names. */
+    private fun told(found: Found, doc: DriveDoc): DriveEntry {
+        val listed = found.doc ?: throw DriveMissing()
+        if (driveFold(doc.name) != driveFold(listed.name) || doc.dir != listed.dir) throw DriveFailure("drive_not_found")
+        relist(found.parent.id) { it.remove(listed); it.add(doc) }
+        dropReplaced(doc)
+        return entry(doc)
+    }
 
     private fun entry(doc: DriveDoc): DriveEntry {
         val open = if (doc.dir) null else synchronized(lock) { writes[doc.id] }

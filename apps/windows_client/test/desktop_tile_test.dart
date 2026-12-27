@@ -474,6 +474,21 @@ void main() {
       expect(r.detail, 'Console을 끊고 스트리밍으로 연결할 수 있어요.');
       expect(r.primary, ReadinessAction.releaseConsole);
     });
+
+    test('an open Console is the reason in the list of checks and for the greyed 연결 too', () {
+      // The Host says of the display only that it cannot stream now.
+      final held = vm(
+        'a',
+        consoleInUse: true,
+        virtualDisplay: false,
+        preparation: StreamPreparation.checking,
+      );
+      final row = DesktopReadiness.of(held).checks
+          .singleWhere((check) => check.label == '가상 화면');
+      expect(row.detail, 'Console에서 사용 중이에요');
+      expect(row.action, isNull);
+      expect(held.streamReadiness, 'Console에서 사용 중이에요');
+    });
     test('the main button is a reboot only for a restart-required state', () {
       for (final prep in StreamPreparation.values) {
         final r = DesktopReadiness.of(vm('a', preparation: prep));

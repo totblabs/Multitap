@@ -442,6 +442,11 @@ class AndroidStreamPreparation {
       );
     }
     await checkTakeover(token, desktopId);
+    // A Console keeps the display for as long as it is open: said now, as the
+    // broker answers the connection itself, instead of waiting for a display.
+    if (desktop.consoleInUse) {
+      throw const BrokerException('console_busy', 409, 'console_connection');
+    }
     if (options.monitor == 'all') {
       final broker = api;
       if (!desktop.profileTracks || broker is! ProfileTrackBrokerApi) {

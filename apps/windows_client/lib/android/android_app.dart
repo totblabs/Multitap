@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show HttpClient, Platform;
+import 'dart:io' show File, HttpClient, Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -43,6 +43,8 @@ import '../ui/desktop_menu.dart'
         DesktopActions,
         PowerAnswer,
         confirmPowerAction,
+        displayPowerReason,
+        displayPowerRefusal,
         powerActionLabel,
         stopUnavailableReason;
 import '../ui/pc_power_help.dart';
@@ -659,6 +661,13 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _loginRequestRevision = 0,
       _loginRestoreRevision = 0;
 
+  /// The server settings are open over the sign-in screen.
+  bool _serverOpen = false;
+
+  /// The app's own sign-in after its update, until it is answered
+  /// ([_signInAfterUpdate]).
+  Future<void>? _updateSignIn;
+
   void _loginInputChanged() => _loginInputRevision++;
   Timer? _poll, _ticker, _updateTimer;
   DesktopUpdates? _watch;
@@ -1160,6 +1169,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       // Android's confirmation opened: a step of the update dialog, not a
       // result.
       if (code == androidUpdateConfirmOpened) return;
+      // Told no, or refused: this version goes on, and so does its sign-in.
+      if (code != 'installed') _forgetUpdateNote();
       if (mounted) {
         _notice(
           code == 'installed'
@@ -1511,7 +1522,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     } catch (_) {
       _error = l10n.couldntLoadSavedServerSettings;
     }
-    if (mounted) setState(() => _loading = false);
+    if (!mounted) return;
+    setState(() => _loading = false);
+    await _signInAfterUpdate();
   }
 
   Future<void> _selectOrigin(Uri origin) async {
@@ -1571,12 +1584,14 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   }
 
   Future<void> _server() async {
+    _serverOpen = true;
     final result = await showDialog<Uri>(
       context: context,
       barrierDismissible: false,
       builder: (_) =>
           AndroidServerDialog(initial: _origin, save: _store.saveOrigin),
     );
+    _serverOpen = false;
     if (result == null || !mounted) return;
     // The desktops of the server before are not on this one.
     if (result != _origin) unawaited(widget.shortcuts?.show(const []));
@@ -1634,6 +1649,20 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     }
     _mfa.retire();
     FocusManager.instance.primaryFocus?.unfocus();
+    final own = _updateSignIn;
+    if (own != null) {
+      // The app is signing in by itself: this press waits for that one
+      // instead of ending it with a second.
+      setState(() {
+        _busy = true;
+        _error = null;
+      });
+      await own;
+      if (!mounted) return;
+      setState(() => _busy = false);
+      if (_session == null) await _login();
+      return;
+    }
     final origin = _origin!;
     final username = _id.text.trim();
     var password = _password.text;
@@ -1717,7 +1746,6 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         return;
       }
       final list = await readDesktopList(api, authenticated.token);
-      final desktops = list.desktops;
       if (!current()) {
         await api.logout(authenticated.token);
         return;
@@ -1735,32 +1763,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         await api.logout(authenticated.token);
         return;
       }
-      setState(() {
-        _session = authenticated;
-        _hostUpdateReplies.clear();
-        _desktops = desktops;
-        _groups = list.groups;
-        _groupsOf = authenticated;
-        _checkedAt = DateTime.now();
-        _listError = null;
-        _password.clear();
-      });
-      _moments.forget();
-      _momentsListed();
-      ProductLog.instance.record(LogEvent.signIn, {'ok': true});
-      ProductLog.instance.record(LogEvent.inventory, {
-        'ok': true,
-        'available': desktops.length,
-      });
-      _keepAlive(authenticated);
-      // The desktop chosen on the phone's screen, before a newer app offers
-      // itself.
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _shortcutChosen(read: true),
-      );
-      _startUpdateChecks();
-      _startWatch();
-      _bindPreviews();
+      _enter(authenticated, list);
     } catch (error) {
       if (authenticated != null) {
         try {
@@ -1770,6 +1773,155 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       if (current()) setState(() => _error = _message(error));
     } finally {
       if (current()) setState(() => _busy = false);
+    }
+  }
+
+  /// Signed in: the desktop list, and what keeps the sign-in alive.
+  void _enter(BrokerSession session, BrokerDesktopList list) {
+    final desktops = list.desktops;
+    setState(() {
+      _session = session;
+      _hostUpdateReplies.clear();
+      _desktops = desktops;
+      _groups = list.groups;
+      _groupsOf = session;
+      _checkedAt = DateTime.now();
+      _listError = null;
+      _password.clear();
+    });
+    _moments.forget();
+    _momentsListed();
+    ProductLog.instance.record(LogEvent.signIn, {'ok': true});
+    ProductLog.instance.record(LogEvent.inventory, {
+      'ok': true,
+      'available': desktops.length,
+    });
+    _keepAlive(session);
+    // The desktop chosen on the phone's screen, before a newer app offers
+    // itself.
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _shortcutChosen(read: true),
+    );
+    _startUpdateChecks();
+    _startWatch();
+    _bindPreviews();
+  }
+
+  // --- the app's own update and the sign-in (update-sign-in-v1) -------------
+  //
+  // Android puts the new version in this one's place without a word to it, so
+  // the sign-in stays open at the server, which has to ask before another one
+  // ends it. The app therefore takes a one-time code for it just before and
+  // leaves it on the phone: with that and the remembered password the first
+  // start of the new version goes on from it.
+
+  /// The hand-off to Android's installer, which asks the person once more.
+  Future<void> _installUpdate(File file, AndroidRelease release) async {
+    await _noteUpdate(release);
+    try {
+      await _updatePlatform.install(file, release);
+    } catch (_) {
+      _forgetUpdateNote();
+      rethrow;
+    }
+  }
+
+  /// Only where the next start can sign in with it: this account is signed in
+  /// and its password remembered. Otherwise that start is as it always was.
+  Future<void> _noteUpdate(AndroidRelease release) async {
+    final api = _api, origin = _origin, session = _session;
+    if (api is! UpdateSignInBrokerApi || origin == null || session == null) {
+      return;
+    }
+    try {
+      final saved = await _store.login(origin);
+      if (saved.password == null ||
+          saved.username.toLowerCase() != session.username.toLowerCase()) {
+        return;
+      }
+      final code = await (api as UpdateSignInBrokerApi).updateSignInCode(
+        session.token,
+      );
+      // Signed out meanwhile: it stays that way.
+      if (_session?.token != session.token) return;
+      await _store.saveUpdateNote(
+        AndroidUpdateNote(
+          version: release.version,
+          server: origin.origin,
+          username: saved.username,
+          code: code,
+        ),
+      );
+    } catch (_) {
+      // A server without it, or no answer: the update does not wait for one.
+    }
+  }
+
+  void _forgetUpdateNote() =>
+      unawaited(_store.saveUpdateNote(null).catchError((Object _) {}));
+
+  /// The first start after the app's own update signs in once, as
+  /// [_silentLogin] does while the app runs. Nobody asked for it: anything but
+  /// a session leaves the sign-in screen as it is, without a word, and so does
+  /// a person who has begun to use that screen.
+  Future<void> _signInAfterUpdate() async {
+    final api = _api, origin = _origin;
+    final username = _id.text, password = _password.text;
+    final input = _loginInputRevision, request = _loginRequestRevision;
+    bool untouched() =>
+        mounted &&
+        !_serverOpen &&
+        input == _loginInputRevision &&
+        request == _loginRequestRevision;
+    final AndroidUpdateNote? note;
+    try {
+      // Every start takes it: it is for this one or for none.
+      note = await _store.takeUpdateNote();
+    } catch (_) {
+      return;
+    }
+    if (note == null ||
+        api == null ||
+        api is! UpdateSignInBrokerApi ||
+        origin == null ||
+        note.version != _version ||
+        note.server != origin.origin ||
+        note.username != username ||
+        !_remember ||
+        !untouched()) {
+      return;
+    }
+    final answered = Completer<void>();
+    _updateSignIn = answered.future;
+    try {
+      final session = await (api as UpdateSignInBrokerApi).loginAfterUpdate(
+        username,
+        password,
+        note.code,
+      );
+      BrokerDesktopList? list;
+      try {
+        list = await readDesktopList(api, session.token);
+      } catch (_) {
+        // Ended below, as after a press that got no list.
+      }
+      if (list != null && untouched()) {
+        _enter(session, list);
+        _recordRenewal(2, true);
+      } else {
+        await api.logout(session.token);
+      }
+    } on MfaRequiredException catch (required) {
+      required.challenge.forget();
+    } on BrokerException catch (error) {
+      if (_passwordRefused(error) && !error.accountDisabled) {
+        await _forgetRefused(origin, username, password, untouched);
+      }
+    } catch (_) {
+      // The sign-in screen is there, filled in.
+    } finally {
+      _updateSignIn = null;
+      answered.complete();
     }
   }
 
@@ -2148,9 +2300,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         _retireAuthentication(session, error.code);
         return _Silent.rejected;
       }
-      final rejected =
-          error.code == 'invalid_credentials' ||
-          error.code == 'credentials_change_required';
+      final rejected = _passwordRefused(error);
       _recordRenewal(
         2,
         false,
@@ -2158,17 +2308,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         token: session.token,
       );
       if (rejected) {
-        try {
-          // Re-read ownership too: never delete a replacement account/secret.
-          // This is a guard before dispatch, not an atomic native CAS.
-          final latest = await _store.login(origin);
-          if (current() &&
-              latest.username == saved.username &&
-              latest.password == password) {
-            ++_memoryRevision;
-            await _store.forgetPassword(origin);
-          }
-        } catch (_) {}
+        await _forgetRefused(origin, saved.username, password, current);
         return _Silent.rejected;
       }
       return _Silent.unreachable;
@@ -2192,10 +2332,36 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     return _Silent.signedIn;
   }
 
+  static bool _passwordRefused(BrokerException error) =>
+      error.code == 'invalid_credentials' ||
+      error.code == 'credentials_change_required';
+
+  /// The server refused the remembered [password]: it is forgotten, and no
+  /// other that has taken its place.
+  Future<void> _forgetRefused(
+    Uri origin,
+    String username,
+    String password,
+    bool Function() current,
+  ) async {
+    try {
+      // Re-read ownership too: never delete a replacement account/secret.
+      // This is a guard before dispatch, not an atomic native CAS.
+      final latest = await _store.login(origin);
+      if (current() &&
+          latest.username == username &&
+          latest.password == password) {
+        ++_memoryRevision;
+        await _store.forgetPassword(origin);
+      }
+    } catch (_) {}
+  }
+
   void _retireAuthentication(BrokerSession session, String code) {
     _mfa.sessionRetired(session.token, code);
     if (!mounted || _session != session) return;
     final api = _api, owner = _authenticationOwner;
+    _forgetUpdateNote();
     _sessionAccess.retire(code);
     // The navigator-wide boundary removes every Flutter video from paint now.
     // Native console shielding is submitted before any asynchronous cleanup.
@@ -2483,6 +2649,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
             mounted && _origin == origin && scope == _serverRevision,
         updates: () => _updates(origin),
         platform: _updatePlatform,
+        install: _installUpdate,
         onChecked: (newer) {
           if (mounted && _origin == origin && scope == _serverRevision) {
             setState(() => _update = newer);
@@ -2635,6 +2802,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     final request = ++_loginRequestRevision;
     final api = _api, origin = _origin;
     ++_loginRestoreRevision;
+    _forgetUpdateNote();
     _endSessionAccess();
     setState(() {
       _session = null;
@@ -3640,6 +3808,12 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
             hostAwayWait: AndroidRemoteView.hostAwayWait,
             onHostAway: away,
           ),
+          // This check leaves no record of its own; so many list reads would
+          // push out why the stream ended.
+          askServer: api is StreamTakeoverPreflightBrokerApi
+              ? () => (api as StreamTakeoverPreflightBrokerApi)
+                    .checkStreamTakeover(session.token, desktop.id)
+              : null,
         ),
       );
       _remoteRoute = remoteRoute;
@@ -3719,7 +3893,13 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         : action == 'stop' && !replacing
         ? 'invalid_power_action'
         : null;
-    if (refused != null) throw BrokerException(refused);
+    if (refused != null) {
+      throw BrokerException(
+        refused,
+        0,
+        refused == 'display_busy' ? machine.display.changing : null,
+      );
+    }
     final operation = ++_powerSequence;
     bool current() => _powerPending[id] == operation;
     setState(() {
@@ -3874,8 +4054,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           ? switch (error.code) {
               'session_cleanup_pending' =>
                 l10n.waitingPreviousConnectionCleanUp(label),
-              'display_in_progress' ||
-              'display_busy' => l10n.numberMonitorsChangingSoRequest(label),
+              'display_in_progress' || 'display_busy' =>
+                displayPowerRefusal(error.reason, label),
               'host_update_in_progress' => l10n.hostUpdateInstallingSoRequest(
                 label,
               ),
@@ -4322,9 +4502,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         ? l10n.serverLocalPcsHostDoesnt
         : !pc && (m.powerStale || m.powerState == 'unknown')
         ? l10n.checkingDesktopsPowerStateRefresh
-        : m.display.busy
-        ? l10n.numberMonitorsChangingPowerAvailable
-        : null;
+        : displayPowerReason(m);
     final reboot = m.canReboot
         ? () => unawaited(_power(desktop, m.restartAction))
         : null;

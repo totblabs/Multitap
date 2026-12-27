@@ -108,6 +108,27 @@ test('A download that failed with the line of its Host is known as soon as the H
   again.json({ type: 'host.session.resume', sessions: [s.id] }); await again.take(type('host.session.resumed')); again.send(picture(s.epoch, true, 5)); await s.client.take(marked(5));
 });
 
+test('A connection goes on, over a lost line too, while the installer waits for another installation, and ends when the Host stops for it', async t => {
+  const f = await fixture(t), host = await f.updatable(), s = await streaming(f, host);
+  assert.equal((await f.update()).status, 202); const start = await host.take(type('host.update.start')), waits = who => telling(who, start.requestId)('installing', 'installer_waiting');
+  telling(host, start.requestId)('installing'); waits(host); await until(() => f.operation().code === 'installer_waiting'); await watching(f, host, s);
+  // Nothing has been stopped there: this is a line like any other.
+  host.terminate(); await s.client.take(type('session.resuming')); assert.equal(f.server.relay.sessions.size, 1);
+  const again = await f.updatable(from, { requestId: start.requestId, state: 'installing', code: '', version: from, rebootRequired: false });
+  again.json({ type: 'host.session.resume', sessions: [s.id] }); await again.take(type('host.session.resumed')); await s.client.take(type('session.resumed'));
+  again.send(picture(s.epoch, true, 5)); await s.client.take(marked(5));
+  waits(again); await until(() => f.operation().code === 'installer_waiting'); await watching(f, again, s);
+  // Who asks for the Host is not told that it can connect: it would be refused.
+  let answered = null; const wait = f.call(`/desktops/${desktop}/host-ready`).then(value => (answered = value)); await delay(60); assert.equal(answered, null);
+  const before = f.operation().checkedAt; await delay(5);
+  again.json({ type: 'host.closing', reason: 'service_stopping' });
+  assert.equal((await s.client.take(type('session.ended'))).reason, 'host_update'); await until(() => f.reason(s.id) === 'host_update');
+  // The wait is over, and what follows is the installation.
+  assert.equal(f.operation().status, 'installing'); assert.equal(f.operation().code, ''); assert.ok(f.operation().checkedAt > before);
+  const back = await f.updatable(to, { requestId: start.requestId, state: 'completed', code: '', version: to, rebootRequired: false });
+  assert.equal((await wait).body.ready, true); await streaming(f, back);
+});
+
 test('An update that waits for the connection to end still waits for it', async t => {
   const f = await fixture(t), host = await f.updatable(), s = await streaming(f, host);
   const asked = await f.update(false); assert.equal(asked.body.hostUpdate.operation.status, 'waiting'); assert.equal(asked.body.hostUpdate.operation.code, 'session_active');

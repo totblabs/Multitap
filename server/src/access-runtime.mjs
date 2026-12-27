@@ -95,6 +95,10 @@ export class AccessRuntime {
     }
   }
   get outsideSupported() { return typeof this.client?.saveOutside === 'function'; }
+  // The saved settings do not say whether picture and sound may go over UDP (self-access.mjs).
+  get udpUnanswered() { return this.client?.udpUnanswered === true; }
+  // They go over UDP although nobody chose it.
+  get udpByDefault() { return this.client?.udpByDefault === true; }
   // The administrator's proof of an address, from that address.
   async confirm(input, context, options) {
     if (!this.outsideSupported) throw new HttpError(503, 'server_access_unavailable');

@@ -14,6 +14,7 @@ import { startupSecurityWarnings } from './startup-security.mjs';
 import { setupGuide, containerRun } from './initial-setup.mjs';
 import { CertificateMonitor, monitoredOrigin } from './certificate-expiry.mjs';
 import { saveCarried, takeCarried } from './session-carry.mjs';
+import { removeLeaving } from './download-bundle.mjs';
 
 process.umask(0o077);
 let config;
@@ -93,6 +94,10 @@ try {
   // The saved access policy is in use; the address lines in .env name other addresses.
   if (config.selfAccess?.envAddressesIgnored) console.warn(JSON.stringify({ service: 'multitap-broker', event: 'env_addresses_ignored', message: 'The saved server access settings are in use. MULTITAP_PUBLIC_ORIGIN and MULTITAP_HTTP_ORIGIN in .env name other addresses and are ignored.' }));
   console.log(JSON.stringify({ service: 'multitap-broker', version: VERSION, listeners: listeners.map(({ protocol, host, port }) => ({ protocol, host, port })), bootstrapOnly: config.bootstrapOnly }));
+  // Setup files that have left the download list go now that the server answers.
+  void removeLeaving(join(config.dataDir, 'downloads')).then(({ files, bytes, left }) => {
+    if (files || left) console.log(JSON.stringify({ service: 'multitap-broker', event: 'old_installers_removed', files, bytes, left }));
+  });
 } catch (error) { if (server) await new Promise(resolve => server.close(resolve)); store?.close(); throw error; }
 process.on('SIGTERM', () => shutdown());
 process.on('SIGINT', () => shutdown());

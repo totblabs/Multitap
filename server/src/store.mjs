@@ -54,7 +54,7 @@ function findingOf(stored) {
 // value and leaves a new assignment denied. Everything is validated before any
 // row changes so one invalid entry changes nothing.
 const assignmentEntryKeys = ['desktopId', 'clipboardPolicy', 'devicePolicy', 'soundCardAdd'];
-const desktopPermissionKeys = ['username', 'expectedAccountId', 'clipboardPolicy', 'devicePolicy', 'soundCardAdd'];
+const desktopPermissionKeys = ['username', 'expectedAccountId', 'from', 'clipboardPolicy', 'devicePolicy', 'soundCardAdd'];
 function soundCardAddValue(value) {
   if (value !== undefined && typeof value !== 'boolean') throw new Error('invalid_sound_card_add');
   return value;
@@ -66,8 +66,31 @@ function assignmentEntries(entries) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).some(key => !assignmentEntryKeys.includes(key))) throw new Error('invalid_assignment_entry');
     return { id: entry.desktopId, clipboard: entry.clipboardPolicy === undefined ? undefined : clipboardPolicyMask(entry.clipboardPolicy), redirections: entry.devicePolicy === undefined ? undefined : devicePolicyMask(entry.devicePolicy), soundCardAdd: soundCardAddValue(entry.soundCardAdd) };
   });
-  if (result.some(({ id }) => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(id)) || new Set(result.map(({ id }) => id)).size !== result.length) throw new Error('invalid_desktop_ids');
-  return result;
+  return namedOnce(result);
+}
+function namedOnce(entries) {
+  if (entries.some(({ id }) => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(id)) || new Set(entries.map(({ id }) => id)).size !== entries.length) throw new Error('invalid_desktop_ids');
+  return entries;
+}
+// What a window showed of one assignment, as masks: both policies, or null for a desktop that was not assigned.
+const policyEntry = value => !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => key === 'clipboardPolicy' || key === 'devicePolicy');
+function shownMasks(value) {
+  if (value === null) return null;
+  if (!policyEntry(value)) throw new Error('invalid_assignment_entry');
+  return { clipboard: clipboardPolicyMask(value.clipboardPolicy), redirections: devicePolicyMask(value.devicePolicy) };
+}
+const isAsShown = (row, masks) => masks === null ? !row : !!row && row.clipboard_permissions === masks.clipboard && (row.rdp_redirections & devicePolicyBits) === masks.redirections;
+// The changes of one window: { desktopId, from, to } for each assignment it changes. `from` is what it showed, `to`
+// what it shall be: null takes the desktop away; a policy left out stays as shown, and in a new assignment is denied.
+function assignmentChanges(changes) {
+  if (!Array.isArray(changes) || !changes.length || changes.length > 500) throw new Error('invalid_desktop_ids');
+  return namedOnce(changes.map(change => {
+    if (!change || typeof change !== 'object' || Array.isArray(change) || Object.keys(change).sort().join() !== 'desktopId,from,to' || change.from === null && change.to === null) throw new Error('invalid_assignment_entry');
+    const from = shownMasks(change.from), to = change.to;
+    if (to === null) return { id: change.desktopId, from, to };
+    if (!policyEntry(to)) throw new Error('invalid_assignment_entry');
+    return { id: change.desktopId, from, to: { clipboard: to.clipboardPolicy === undefined ? from?.clipboard ?? 0 : clipboardPolicyMask(to.clipboardPolicy), redirections: to.devicePolicy === undefined ? from?.redirections ?? 0 : devicePolicyMask(to.devicePolicy) } };
+  }));
 }
 const assignmentPolicy = row => ({ clipboardPolicy: clipboardPolicyFromMask(row?.clipboard_permissions), devicePolicy: devicePolicyFromMask(row?.rdp_redirections), soundCardAdd: row?.sound_card_add === 1 });
 // A PC's last wake report for the administrator console; null before one.
@@ -920,13 +943,8 @@ export class Store {
         }
       }
       for (const [id, entry] of selected) {
-        if (!current.has(id)) {
-          // An administrator's own favorite/group row becomes the assignment.
-          this.db.prepare('INSERT INTO assignments(user_id,desktop_id,clipboard_permissions,rdp_redirections,sound_card_add) VALUES(?,?,?,?,?) ON CONFLICT(user_id,desktop_id) DO UPDATE SET via_admin=0,clipboard_permissions=excluded.clipboard_permissions,rdp_redirections=excluded.rdp_redirections,sound_card_add=excluded.sound_card_add').run(user.id, id, entry.clipboard ?? 0, entry.redirections ?? 0, entry.soundCardAdd === true ? 1 : 0); added++;
-          if (entry.clipboard) this.audit('clipboard_policy_changed', actor, `${user.id}:${id}`);
-          if (entry.redirections) this.audit('device_policy_changed', actor, `${user.id}:${id}`);
-          if (entry.soundCardAdd === true) this.audit('sound_card_add_permission_changed', actor, `${user.id}:${id}`);
-        } else if (this.writeAssignmentPolicy(user.id, id, entry.clipboard, entry.redirections, actor, entry.soundCardAdd)) policiesChanged++;
+        if (!current.has(id)) { this.addAssignment(user.id, id, entry, actor); added++; }
+        else if (this.writeAssignmentPolicy(user.id, id, entry.clipboard, entry.redirections, actor, entry.soundCardAdd)) policiesChanged++;
       }
       const preservedUnavailable = this.db.prepare(registeredOnly
         ? `SELECT count(*) AS n FROM assignments a JOIN desktops d ON d.id=a.desktop_id WHERE a.user_id=? AND a.via_admin=0 AND NOT ((${availableDesktopSql}) AND (${registeredDesktopSql}))`
@@ -935,15 +953,49 @@ export class Store {
       return { added, removed, count: selected.size, preservedUnavailable, policiesChanged };
     });
   }
+  // The changes one administrator made in a window ({ desktopId, from, to }, assignmentChanges), in one transaction.
+  // Only what it names is touched: what somebody else assigned meanwhile, and a desktop the page could not show, stay.
+  // An assignment that is neither as shown nor as wanted was changed by somebody else: then nothing is saved.
+  changeAssignments(name, changes, actor = 'server-admin', expectedId) {
+    const wanted = assignmentChanges(changes);
+    return this.transaction(() => {
+      const user = this.expectedUser(name, expectedId), given = wanted.filter(change => change.to);
+      // A disabled account is given nothing and its sharing stays; what it has can be taken away.
+      if (user.disabled && given.length) throw new Error('user_or_desktop_unavailable');
+      const available = new Set(this.db.prepare(`SELECT d.id FROM desktops d WHERE ${availableDesktopSql}`).all().map(row => row.id)), registered = this.registeredHostIds();
+      if (given.some(({ id }) => !available.has(id))) throw new Error('user_or_desktop_unavailable');
+      if (given.some(({ id }) => !registered.has(id))) throw new Error('host_not_registered');
+      let added = 0, removed = 0, policiesChanged = 0;
+      for (const { id, from, to } of wanted) {
+        const row = this.db.prepare('SELECT clipboard_permissions,rdp_redirections FROM assignments WHERE user_id=? AND desktop_id=? AND via_admin=0').get(user.id, id);
+        if (isAsShown(row, to)) continue;
+        if (!isAsShown(row, from)) throw new Error('assignment_changed');
+        if (!to) { this.dropAssignment(user, id); removed++; }
+        else if (!row) { this.addAssignment(user.id, id, to, actor); added++; }
+        else if (this.writeAssignmentPolicy(user.id, id, to.clipboard, to.redirections, actor)) policiesChanged++;
+      }
+      if (added || removed) this.audit('assignments_replaced', actor, `${user.id}:+${added}:-${removed}`);
+      return { added, removed, count: wanted.length, policiesChanged };
+    });
+  }
+  // Inside a transaction: a new assignment with these permissions (none given: denied). An administrator's own
+  // favorite/group row becomes the assignment.
+  addAssignment(userId, id, { clipboard, redirections, soundCardAdd }, actor) {
+    this.db.prepare('INSERT INTO assignments(user_id,desktop_id,clipboard_permissions,rdp_redirections,sound_card_add) VALUES(?,?,?,?,?) ON CONFLICT(user_id,desktop_id) DO UPDATE SET via_admin=0,clipboard_permissions=excluded.clipboard_permissions,rdp_redirections=excluded.rdp_redirections,sound_card_add=excluded.sound_card_add').run(userId, id, clipboard ?? 0, redirections ?? 0, soundCardAdd === true ? 1 : 0);
+    if (clipboard) this.audit('clipboard_policy_changed', actor, `${userId}:${id}`);
+    if (redirections) this.audit('device_policy_changed', actor, `${userId}:${id}`);
+    if (soundCardAdd === true) this.audit('sound_card_add_permission_changed', actor, `${userId}:${id}`);
+  }
   // One atomic update of several accounts' permissions on one desktop. Each
   // entry is { username, clipboardPolicy?, devicePolicy?, soundCardAdd? };
   // omitted policies are retained. Every account must be enabled and already
-  // have this desktop, or nothing changes.
+  // have this desktop, or nothing changes. An entry that names what its window
+  // showed (`from`) is not written over a change made meanwhile.
   replaceDesktopPermissions(id, entries, actor = 'server-admin') {
     if (!Array.isArray(entries) || !entries.length || entries.length > 500) throw new Error('invalid_permission_entries');
     const parsed = entries.map(entry => {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.username !== 'string' || Object.keys(entry).some(key => !desktopPermissionKeys.includes(key))) throw new Error('invalid_assignment_entry');
-      return { name: entry.username, expectedId: entry.expectedAccountId, clipboard: entry.clipboardPolicy === undefined ? undefined : clipboardPolicyMask(entry.clipboardPolicy), redirections: entry.devicePolicy === undefined ? undefined : devicePolicyMask(entry.devicePolicy), soundCardAdd: soundCardAddValue(entry.soundCardAdd) };
+      return { name: entry.username, expectedId: entry.expectedAccountId, from: entry.from === undefined ? undefined : shownMasks(entry.from), clipboard: entry.clipboardPolicy === undefined ? undefined : clipboardPolicyMask(entry.clipboardPolicy), redirections: entry.devicePolicy === undefined ? undefined : devicePolicyMask(entry.devicePolicy), soundCardAdd: soundCardAddValue(entry.soundCardAdd) };
     });
     return this.transaction(() => {
       const desktop = this.db.prepare(`SELECT d.id,d.kind FROM desktops d WHERE d.id=? AND ${availableDesktopSql}`).get(desktopId(id));
@@ -952,7 +1004,8 @@ export class Store {
       const users = parsed.map(entry => entry.expectedId === undefined ? this.findUser(entry.name) : this.expectedUser(entry.name, entry.expectedId));
       if (users.some(user => !user || user.disabled)) throw new Error('user_or_desktop_unavailable');
       if (new Set(users.map(user => user.id)).size !== users.length) throw new Error('invalid_assignment_entry');
-      if (users.some(user => !this.db.prepare('SELECT 1 FROM assignments WHERE user_id=? AND desktop_id=? AND via_admin=0').get(user.id, desktop.id))) throw new Error('assignment_changed');
+      const asKnown = (row, { from, clipboard, redirections }) => !!row && (from === undefined || isAsShown(row, from) || isAsShown(row, { clipboard: clipboard ?? from?.clipboard, redirections: redirections ?? from?.redirections }));
+      if (users.some((user, index) => !asKnown(this.db.prepare('SELECT clipboard_permissions,rdp_redirections FROM assignments WHERE user_id=? AND desktop_id=? AND via_admin=0').get(user.id, desktop.id), parsed[index]))) throw new Error('assignment_changed');
       const changedUserIds = users.filter((user, index) => this.writeAssignmentPolicy(user.id, desktop.id, parsed[index].clipboard, parsed[index].redirections, actor, parsed[index].soundCardAdd)).map(user => user.id);
       this.audit('desktop_permissions_replaced', actor, `${desktop.id}:${changedUserIds.length}`);
       return { count: parsed.length, changedUserIds };

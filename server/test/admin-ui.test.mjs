@@ -286,9 +286,9 @@ test('a desktop opens in a window with 쓰는 사람 on 사용자 and a target-b
   assert.equal(f.writes.some(write=>write.path.endsWith('/assignments/batch')),false,'opening the picker never assigns');
   f.change(select,member.username);document.querySelector('#modal-form').dispatchEvent(new f.window.Event('submit'));await f.settle();
   const saves=f.writes.filter(write=>write.path.endsWith('/assignments/batch'));assert.equal(saves.length,1,'exactly one request');
-  assert.deepEqual(saves[0].data,{username:member.username,expectedAccountId:member.id,desktopIds:['pve-101','pve-170']});
+  assert.deepEqual(saves[0].data,{username:member.username,expectedAccountId:member.id,changes:[{desktopId:'pve-170',from:null,to:{}}]});
   const prior=inventory.assignments.find(row=>row.username===member.username&&row.desktop_id==='pve-101');assert.equal(prior.clipboardPolicy.filesToRemote,true);assert.equal(prior.devicePolicy.printers,true);
-  const added=inventory.assignments.find(row=>row.username===member.username&&row.desktop_id==='pve-170');assert.equal(added.clipboardPolicy,undefined,'no sharing permission is silently granted');
+  const added=inventory.assignments.find(row=>row.username===member.username&&row.desktop_id==='pve-170');assert.deepEqual(added.clipboardPolicy,clipDenyFixture,'no sharing permission is silently granted');
   assert.match(document.querySelector('#notice').textContent,/배정할 사용자 님에게 업무 B 배정을 저장했어요/);
   const row=people().querySelector('li.person-row[data-person="배정할 사용자"]');
   assert.match(row.querySelector('small').textContent,/^공유: 기본/,'the new assignment shows the server default: nothing shared');
@@ -751,7 +751,7 @@ test('Account pages use Korean IDs and notes, protect the persistent main admini
   assert.equal(form.elements.notes.value, member.notes);
   form.elements.notes.value = '개발팀';
   await form.onsubmit({ preventDefault() {} }); await settle();
-  assert.deepEqual(writes.pop(), { path: '/api/v1/admin/users/' + encodeURIComponent(member.username), data: { role: 'user', notes: '개발팀', expectedAccountId: member.id } });
+  assert.deepEqual(writes.pop(), { path: '/api/v1/admin/users/' + encodeURIComponent(member.username), data: { notes: '개발팀', expectedAccountId: member.id } }, 'only what was changed in the form');
   click(content, '계정 중지');
   assert.match(dialog.textContent, /배정은 유지돼요/);
   await form.onsubmit({ preventDefault() {} }); await settle();
@@ -793,7 +793,7 @@ test('Account pages use Korean IDs and notes, protect the persistent main admini
   assert.match(document.querySelector('#modal-error').textContent, /배정할 데스크톱을 고르세요/); assert.equal(writes.length, 0, 'nothing chosen, nothing sent');
   box.checked = true;
   await form.onsubmit({ preventDefault() {} }); await settle();
-  assert.deepEqual(writes.filter(write => write.path.endsWith('/assignments/batch')), [{ path: '/api/v1/admin/assignments/batch', data: { username: '김철수', expectedAccountId: 'created', desktopIds: ['fixture-vm'] } }]);
+  assert.deepEqual(writes.filter(write => write.path.endsWith('/assignments/batch')), [{ path: '/api/v1/admin/assignments/batch', data: { username: '김철수', expectedAccountId: 'created', changes: [{ desktopId: 'fixture-vm', from: null, to: {} }] } }]);
   assert.equal(dialog.open, false);
   assert.ok(assignments().querySelector('li.assigned-row[data-desktop="fixture-vm"]'));
   assert.equal(assignments().querySelector('button[data-preset=default][data-vm="fixture-vm"]').getAttribute('aria-pressed'), 'true', 'a new assignment starts with nothing shared');

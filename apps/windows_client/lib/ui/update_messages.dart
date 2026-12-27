@@ -71,13 +71,13 @@ String updateFailureMessage(
     case 'signature_invalid':
       return l10n.releaseSignatureMissingInvalidSo(kept);
     case 'elevation_cancelled':
-      return l10n.administratorApprovalWasCancelledSo(kept);
+      return l10n.administratorApprovalWasCancelledSo;
+    case 'elevation_administrator_required':
+      return l10n.updateNeedsPcAdministrator;
     case 'update_not_newer':
       return l10n.fileServerIsntNewerThan(kept);
     case 'installer_exited':
       return l10n.installerClosedBeforeUpdateStarted(kept);
-    case 'session_windows_open':
-      return l10n.couldntCloseOpenConnectionsDisconnect;
     case 'version_unknown':
       return l10n.couldntCheckRunningVersionRestart;
     case 'update_busy':

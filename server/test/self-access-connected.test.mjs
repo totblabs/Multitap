@@ -135,6 +135,7 @@ test('a save while a Host, an app session and a live channel keep connecting aga
   const f = await connected(t);
   const first = await f.status();
   assert.deepEqual(first.connections, { people: 1, sessions: 1, consoles: 0 });
+  assert.deepEqual(first.hosts, { connected: [{ origin: f.origin, desktopIds: ['pve-149'] }], away: 0 }, 'the HTTP address this Host uses');
   assert.equal(f.activity().activity.hosts.connected, 1); assert.equal(f.activity().activity.live.channels, 1);
   const next = { ...first.applied, http: { ...first.applied.http, extraOrigins: ['http://vdi.example.com:' + f.port] } };
   const tested = await f.call('/api/v1/admin/server-access/test', { method: 'POST', data: { config: next, baseRevision: first.revision }, headers: f.admin });

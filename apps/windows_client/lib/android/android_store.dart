@@ -23,6 +23,48 @@ class AndroidLoginMemory {
   final String? password;
 }
 
+/// What the app leaves for its own next version (update-sign-in-v1): which one
+/// Android is about to put in its place, and the one-time code of the sign-in
+/// that stays open meanwhile.
+class AndroidUpdateNote {
+  const AndroidUpdateNote({
+    required this.version,
+    required this.server,
+    required this.username,
+    required this.code,
+  });
+  final String version, server, username, code;
+
+  /// Null for anything that is not a whole note.
+  static AndroidUpdateNote? parse(String? value) {
+    try {
+      if (jsonDecode(value ?? '') case {
+        'version': final String version,
+        'server': final String server,
+        'username': final String username,
+        'code': final String code,
+      }) {
+        return AndroidUpdateNote(
+          version: version,
+          server: server,
+          username: username,
+          code: code,
+        );
+      }
+    } on FormatException {
+      // None.
+    }
+    return null;
+  }
+
+  String encode() => jsonEncode({
+    'version': version,
+    'server': server,
+    'username': username,
+    'code': code,
+  });
+}
+
 /// The streaming quality this device remembers between connections. The
 /// resolution is never stored: every connection measures the actual screen.
 /// Sound is no choice: every connection asks for it (PC and Android
@@ -275,6 +317,18 @@ class AndroidStore {
       'remember': keep,
     });
   }
+
+  /// Sealed as a password is and, like one, only for an HTTPS server. Null:
+  /// it is not needed any more.
+  Future<void> saveUpdateNote(AndroidUpdateNote? note) =>
+      channel.invokeMethod<void>('saveUpdateNote', {
+        if (note != null) ...{'origin': note.server, 'note': note.encode()},
+      });
+
+  /// Read once: it is gone with the read.
+  Future<AndroidUpdateNote?> takeUpdateNote() async => AndroidUpdateNote.parse(
+    await channel.invokeMethod<String>('takeUpdateNote'),
+  );
 
   Future<Map<String, String>> _preferences() async {
     final value = await channel.invokeMapMethod<String, dynamic>('preferences');

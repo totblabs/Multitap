@@ -1,19 +1,20 @@
 // UDP media of a Docker Compose install that names no relay list: each leg is
 // given the address it already reaches the broker at, on the UDP port Docker
-// publishes. Media goes over it only where it is turned on: by the switch the
-// install saves with its access settings, or by MULTITAP_UDP_MEDIA in .env.
+// publishes. Media goes over it unless somebody turned it off: by the switch the
+// install saves with its access settings, or by MULTITAP_UDP_MEDIA in .env. A
+// saved policy that does not say is off until it is answered.
 // The configuration cases, the list of one leg, and the real
 // broker (HTTP, WebSocket, relay and UDP worker) with a synthetic Host and
 // client that connect at different addresses. No Docker and no network path:
 // whether a datagram reaches that address is not shown here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer, request } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,10 +34,10 @@ const docker = extra => ({ MULTITAP_HOST: '0.0.0.0', MULTITAP_PORT: '18480', MUL
   MULTITAP_PUBLISHED_PORT: '0.0.0.0:18480', MULTITAP_UDP_PORT: '18481', MULTITAP_UDP_PUBLISHED_PORT: '18481', ...extra });
 const udpOf = extra => configuration(docker(extra), noFile).udp;
 
-test('A Compose install without relay lists derives them from the published UDP port; media over UDP is off until it is turned on, and explicit .env values win', () => {
+test('A Compose install without relay lists derives them from the published UDP port; media goes over UDP where nobody was ever asked, and explicit .env values win', () => {
   const derived = udpOf({});
-  assert.equal(derived.derivedPort, 18481); assert.equal(derived.media, false, 'not said anywhere: off'); assert.deepEqual(derived.relays, { host: [], client: [] }); assert.equal(derived.port, 18481);
-  assert.deepEqual(configuration(docker({}), noFile).selfAccess.udpSwitch, { relay: true, env: null }); assert.equal(configuration(docker({}), noFile).selfAccess.udpMedia, false);
+  assert.equal(derived.derivedPort, 18481); assert.equal(derived.media, true, 'no saved policy: nobody was asked, so it is on'); assert.deepEqual(derived.relays, { host: [], client: [] }); assert.equal(derived.port, 18481);
+  assert.deepEqual(configuration(docker({}), noFile).selfAccess.udpSwitch, { relay: true, env: null }); assert.equal(configuration(docker({}), noFile).selfAccess.udpMedia, true);
   for (const [value, env] of [['on', 'on'], ['off', 'off'], ['pve-101,pve-102', 'desktops']]) assert.equal(configuration(docker({ MULTITAP_UDP_MEDIA: value }), noFile).selfAccess.udpSwitch.env, env);
   assert.deepEqual(configuration(docker({ MULTITAP_UDP_PORT: '' }), noFile).selfAccess.udpSwitch, { relay: false, env: null });
   // The port Docker publishes, not the one the relay listens on inside the container.
@@ -48,31 +49,33 @@ test('A Compose install without relay lists derives them from the published UDP 
   assert.equal(udpOf({ MULTITAP_UDP_MEDIA: 'off' }).media, false); assert.equal(udpOf({ MULTITAP_UDP_MEDIA: 'on' }).media, true);
   assert.equal(relayOf({ derivedPort: 18481, media: udpOf({ MULTITAP_UDP_MEDIA: 'off' }).media }).describe().media, 'off');
   assert.equal(relayOf({ derivedPort: 18481, media: udpOf({ MULTITAP_UDP_MEDIA: 'pve-101' }).media }).describe().media, 'desktops');
-  assert.equal(relayOf({ derivedPort: 18481, media: udpOf({}).media }).describe().media, 'off');
+  assert.equal(relayOf({ derivedPort: 18481, media: udpOf({}).media }).describe().media, 'on');
   assert.equal(relayOf({ derivedPort: 18481, media: udpOf({ MULTITAP_UDP_MEDIA: 'on' }).media }).describe().media, 'on');
   // The same on an install with its own lists.
-  for (const [value, media] of [['off', false], ['', false], ['on', true]]) assert.equal(udpOf({ MULTITAP_UDP_HOST_RELAYS: 'vdi.example.com:18481', MULTITAP_UDP_CLIENT_RELAYS: 'vdi.example.com:18481', MULTITAP_UDP_MEDIA: value }).media, media, value);
+  for (const [value, media] of [['off', false], ['', true], ['on', true]]) assert.equal(udpOf({ MULTITAP_UDP_HOST_RELAYS: 'vdi.example.com:18481', MULTITAP_UDP_CLIENT_RELAYS: 'vdi.example.com:18481', MULTITAP_UDP_MEDIA: value }).media, media, value);
   assert.equal(udpOf({ MULTITAP_UDP_MEDIA: 'off' }).derivedPort, 18481, 'the reachability probe still runs');
 
-  // Lists in .env: used as they are, with media as MULTITAP_UDP_MEDIA says (off when unset).
+  // Lists in .env: used as they are, with media as MULTITAP_UDP_MEDIA says (the switch's when unset).
   const lists = { MULTITAP_UDP_HOST_RELAYS: '192.0.2.10:18481,vdi.example.com:18481', MULTITAP_UDP_CLIENT_RELAYS: 'vdi.example.com:18481' };
   const explicit = udpOf(lists);
-  assert.equal(explicit.derivedPort, undefined); assert.equal(explicit.media, false);
+  assert.equal(explicit.derivedPort, undefined); assert.equal(explicit.media, true);
   assert.deepEqual(explicit.relays, { host: [{ host: '192.0.2.10', port: 18481 }, { host: 'vdi.example.com', port: 18481 }], client: [{ host: 'vdi.example.com', port: 18481 }] });
-  assert.equal(udpOf({ ...lists, MULTITAP_UDP_MEDIA: 'on' }).media, true);
-  // One list alone is an unfinished .env setting, not a reason to derive the other.
-  for (const key of Object.keys(lists)) { const half = udpOf({ [key]: lists[key] }); assert.equal(half.derivedPort, undefined, key); assert.equal(half.media, false, key); }
+  assert.equal(udpOf({ ...lists, MULTITAP_UDP_MEDIA: 'off' }).media, false);
+  // One list alone is an unfinished .env setting, not a reason to derive the other. With no address for a leg nothing is granted.
+  const offered = udp => relayOf({ derivedPort: udp.derivedPort ?? null, relays: udp.relays, media: udp.media }).available;
+  assert.equal(offered(derived), true); assert.equal(offered(explicit), true);
+  for (const key of Object.keys(lists)) { const half = udpOf({ [key]: lists[key] }); assert.equal(half.derivedPort, undefined, key); assert.equal(offered(half), false, key); }
 
   // Not derived where the published port is not told, is no port, or is open on loopback only: sessions stay on WebSocket.
   for (const value of [undefined, '', '0', '70000', 'udp', '127.0.0.1:18481', '[::1]:18481', '[::]:18481']) {
-    const off = udpOf({ MULTITAP_UDP_PUBLISHED_PORT: value });
-    assert.equal(off.derivedPort, undefined, String(value)); assert.equal(off.media, false, String(value));
+    const none = udpOf({ MULTITAP_UDP_PUBLISHED_PORT: value });
+    assert.equal(none.derivedPort, undefined, String(value)); assert.equal(offered(none), false, String(value));
   }
   // No relay at all without its port.
   assert.equal(udpOf({ MULTITAP_UDP_PORT: '' }), null);
 });
 
-test('An install with an updater, or outside Docker, never derives relay lists: empty lists keep sessions on WebSocket as before', () => {
+test('An install with an updater, or outside Docker, never derives relay lists, and has no switch to turn off: empty lists keep sessions on WebSocket and media waits for MULTITAP_UDP_MEDIA', () => {
   const production = { NODE_ENV: 'production', MULTITAP_DATA_DIR: '/var/lib/multitap', MULTITAP_PUBLIC_ORIGIN: 'https://vdi.example.com', MULTITAP_UDP_PORT: '18481', MULTITAP_UDP_PUBLISHED_PORT: '18481' };
   for (const settings of [
     { ...production, MULTITAP_DEPLOYMENT_KIND: 'systemd', MULTITAP_UPDATE_SOCKET: '/run/multitap-update/control.sock' },
@@ -134,20 +137,24 @@ const streamInfo = { type: 'stream.info', codec: 'h264', width: 1280, height: 72
 // `hostAt`, the client at `clientAt`; each is one of the configured addresses.
 // `volume`: a data folder, so the install keeps its access settings itself
 // (src/self-access.mjs) as a real one does; `f.access` is that client and
-// `f.exits` counts the restarts it asks for.
-async function broker(t, { hostAt, clientAt, extra = {}, hostRoute = null, volume = null }) {
+// `f.exits` counts the restarts it asks for. `unsaid`: that folder already
+// holds a policy of these addresses without a word about media over UDP.
+async function broker(t, { hostAt, clientAt, extra = {}, hostRoute = null, volume = null, unsaid = false }) {
   const port = await freePort(), lan = 'lan.example.test:' + port, outside = '203.0.113.7:' + port, six = '[2001:db8::10]:' + port;
   const settings = docker({ MULTITAP_HOST: '127.0.0.1', MULTITAP_PORT: String(port), MULTITAP_PUBLISHED_PORT: '0.0.0.0:' + port, MULTITAP_HTTP_ORIGIN: ['http://' + lan, 'http://' + outside, 'http://' + six].join(','), ...(volume ? { MULTITAP_DATA_DIR: volume } : {}), ...extra });
-  const reader = volume ? { readAccessFile: plainFile } : noFile, config = configuration(settings, reader), run = { exits: 0 };
+  const reader = volume ? { readAccessFile: plainFile } : noFile;
+  if (unsaid) { await accessOutput(['set', 'http://' + lan, 'http://' + outside, 'http://' + six], settings, reader); await unsay(volume); }
+  const config = configuration(settings, reader), run = { exits: 0 };
   const access = volume ? SelfAccess.from(config, { exit: () => { run.exits++; }, load: () => configuration(settings, reader), sleep: () => new Promise(resolve => setImmediate(resolve)), pollMs: 1,
-    probeRequest: async (origin, nonce) => ({ answer: { protocol: accessProbeProtocol, nonce, admitted: true } }) }) : null;
+    lookup: async () => null, probeRequest: async (origin, nonce) => ({ answer: { protocol: accessProbeProtocol, nonce, admitted: true } }) }) : null;
   await access?.initialize();
   const store = new Store(':memory:'), sockets = [];
-  store.addUser({ name: 'alice', role: 'user', passwordHash: 'fixture-unused' });
+  store.addUser({ name: 'alice', role: 'user', passwordHash: 'fixture-unused' }); store.addUser({ name: 'owner', role: 'admin', passwordHash: 'fixture-unused' });
   store.syncProxmox([{ vmid: 149, node: 'fixture', name: 'VM149', status: 'running' }], 'fixture');
   store.assign('alice', 'pve-149');
-  const tokens = { alice: newToken(), host: newToken() }, code = newToken(), machine = '12345678-1234-1234-1234-123456789abc';
+  const tokens = { alice: newToken(), owner: newToken(), host: newToken() }, code = newToken(), machine = '12345678-1234-1234-1234-123456789abc';
   store.createSession(store.findUser('alice'), tokenHash(tokens.alice), Date.now(), 3600000, 'client');
+  store.createSession(store.findUser('owner'), tokenHash(tokens.owner), Date.now(), 3600000, 'admin');
   store.issueEnrollment('pve-149', machine, tokenHash(code), 'fixture');
   store.consumeEnrollment(tokenHash(code), machine, { hostname: 'Fixture', version: '9.0.0', tokenHash: tokenHash(tokens.host) });
   // The relay's own socket is a free loopback port here; what the legs are told is the published port.
@@ -165,9 +172,9 @@ async function broker(t, { hostAt, clientAt, extra = {}, hostRoute = null, volum
     await once(ws, 'open'); sockets.push(ws);
     return ws;
   }
-  const call = (path, method = 'GET', data) => new Promise((resolve, reject) => {
+  const call = (path, method = 'GET', data, headers = { Host: at[clientAt], Authorization: 'Bearer ' + tokens.alice }) => new Promise((resolve, reject) => {
     const body = data ? JSON.stringify(data) : null;
-    const req = request({ hostname: '127.0.0.1', port, path: '/api/v1' + path, method, headers: { Host: at[clientAt], Authorization: 'Bearer ' + tokens.alice, ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}) } }, res => {
+    const req = request({ hostname: '127.0.0.1', port, path: '/api/v1' + path, method, headers: { ...headers, ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}) } }, res => {
       const chunks = []; res.on('data', chunk => chunks.push(chunk)); res.once('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
     });
     req.on('error', reject); req.end(body ?? undefined);
@@ -189,14 +196,16 @@ async function broker(t, { hostAt, clientAt, extra = {}, hostRoute = null, volum
     return { client, id };
   };
   const caps = async () => (await call('/desktops')).body.desktops[0].host.capabilities;
-  return { server, host, start, caps, config, port, access, run, settings, lan: 'http://' + lan };
+  // What the administrator's console reads for 홈.
+  const facts = async () => (await call('/admin/server-info', 'GET', null, { Host: lan, Cookie: 'multitap-admin-http-' + createHash('sha256').update('http://' + lan).digest('hex').slice(0, 16) + '=' + tokens.owner })).body;
+  return { server, host, start, caps, facts, config, port, access, run, settings, lan: 'http://' + lan };
 }
 const plainFile = path => { try { return readFileSync(path, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
 const grants = ws => ws.messages.filter(value => value.type === 'udp.grant');
 
-test('The real broker, media over UDP turned on in .env: a Host inside and a client outside each get the address they connect to, with keys, and never the other one\'s', { timeout: 20000 }, async t => {
-  const f = await broker(t, { hostAt: 'lan', clientAt: 'outside', extra: { MULTITAP_UDP_MEDIA: 'on' } });
-  assert.equal(f.config.udp.derivedPort, 18481);
+test('The real broker, a fresh install nobody was asked on: a Host inside and a client outside each get the address they connect to, with keys, and never the other one\'s', { timeout: 20000 }, async t => {
+  const f = await broker(t, { hostAt: 'lan', clientAt: 'outside' });
+  assert.equal(f.config.udp.derivedPort, 18481); assert.equal(f.config.udp.media, true);
   assert.equal((await f.caps()).udpMediaProtocol, udpMediaProtocol, 'a client is offered UDP without any relay list in .env');
   const { client } = await f.start();
   await until(() => grants(client).length === 1 && grants(f.host).length === 1);
@@ -210,8 +219,8 @@ test('The real broker, media over UDP turned on in .env: a Host inside and a cli
   assert.ok(Number.isInteger(described.socket.recvBuffer) && described.socket.recvBuffer > 0, 'the size the system granted the running relay');
 });
 
-test('The real broker, nothing said about media: the addresses are still given (the port can be measured), without keys, so picture and sound stay on WebSocket', { timeout: 20000 }, async t => {
-  const f = await broker(t, { hostAt: 'lan', clientAt: 'outside' });
+test('The real broker, media over UDP turned off in .env: the addresses are still given (the port can be measured), without keys, so picture and sound stay on WebSocket', { timeout: 20000 }, async t => {
+  const f = await broker(t, { hostAt: 'lan', clientAt: 'outside', extra: { MULTITAP_UDP_MEDIA: 'off' } });
   assert.equal(f.config.udp.derivedPort, 18481); assert.equal(f.config.udp.media, false);
   assert.equal((await f.caps()).udpMediaProtocol, udpMediaProtocol, 'the probe is still offered');
   const { client } = await f.start();
@@ -225,40 +234,52 @@ test('The real broker, nothing said about media: the addresses are still given (
   assert.equal(f.server.relay.udp.describe().media, 'off');
 });
 
-// The switch on the server access page, as the console's 연결 테스트 and 변경 저장 reach the server.
-const withSwitch = (applied, on) => { const { udpMedia: _was, ...config } = applied; return on ? { ...config, udpMedia: true } : config; };
-async function saveSwitch(f, on) {
-  const runtime = f.server.accessRuntime, context = { managementOrigin: f.lan }, status = await runtime.status(context), config = withSwitch(status.applied, on);
+// The switch on the server access page, as the console's 연결 테스트 and 변경 저장 reach the server. `on` undefined: the page did not say.
+const withSwitch = (applied, on) => { const { udpMedia: _was, ...config } = applied; return on === undefined ? config : { ...config, udpMedia: on }; };
+async function saveSwitch(f, on, change = {}) {
+  const runtime = f.server.accessRuntime, context = { managementOrigin: f.lan }, status = await runtime.status(context), config = { ...withSwitch(status.applied, on), ...change };
   const tested = await runtime.test({ config, baseRevision: status.revision }, context);
   const saved = await runtime.save({ config, testId: tested.testId, baseRevision: status.revision, confirm: true }, context, { actor: 'owner' });
   await f.access.task;
   return { tested, saved, status: await runtime.status({ ...context, udpMedia: f.server.relay.udp.describe() }) };
 }
 
-test('The real broker, the saved switch: off on a fresh install; turned on and off by a test and a save without a restart or a disconnection; sessions that connect afterwards get keys or not', { timeout: 30000 }, async t => {
+test('The real broker, the switch: on where nothing was ever saved; both answers are saved by a test and a save without a restart or a disconnection; sessions that connect afterwards get keys or not', { timeout: 30000 }, async t => {
   const volume = await mkdtemp(join(tmpdir(), 'multitap-udp-switch-'));
   t.after(() => rm(volume, { recursive: true, force: true }));
   const f = await broker(t, { hostAt: 'lan', clientAt: 'lan', volume });
+  const policy = async () => JSON.parse(await readFile(join(volume, 'access', 'policy.json'), 'utf8'));
   const before = await f.server.accessRuntime.status({ managementOrigin: f.lan });
-  assert.deepEqual(before.udpSwitch, { saved: false, relay: true, env: null }); assert.equal(Object.hasOwn(before.applied, 'udpMedia'), false);
+  assert.deepEqual(before.udpSwitch, { saved: true, relay: true, env: null }); assert.equal(before.applied.udpMedia, true); assert.equal(before.legacy, true, 'and no policy is saved');
+  assert.equal((await f.facts()).service, 'multitap-broker'); assert.equal((await f.facts()).udpUnanswered, undefined, 'nothing to ask: it is on');
+  const zeroth = await f.start();
+  await until(() => grants(zeroth.client).length === 1);
+  assert.equal(grants(zeroth.client)[0].keys, true, 'a fresh install sends picture and sound over UDP');
+  // Turned off: kept as an answer, not as a policy that does not say.
+  const no = await saveSwitch(f, false);
+  assert.equal(no.status.state, 'applied'); assert.equal(no.status.applied.udpMedia, false); assert.deepEqual(no.status.udpSwitch, { saved: false, relay: true, env: null });
+  assert.equal((await policy()).udpMedia, false); assert.equal((await f.facts()).udpUnanswered, undefined);
+  assert.equal(f.server.relay.udp.describe().media, 'off'); assert.equal(f.run.exits, 0); assert.equal(zeroth.client.readyState, WebSocket.OPEN);
+  await delay(2200);
+  zeroth.client.close(); await until(() => !f.server.relay.sessions.has(zeroth.id));
   const first = await f.start();
   await until(() => grants(first.client).length === 1);
-  assert.equal(Object.hasOwn(grants(first.client)[0], 'keys'), false, 'a fresh install: the probe only');
+  assert.equal(Object.hasOwn(grants(first.client)[0], 'keys'), false, 'turned off: the probe only');
   // Turned on. Only the switch changes: no address is asked, nothing restarts, the session that runs stays as it is.
   const on = await saveSwitch(f, true);
   assert.equal(on.tested.addressesUnchanged, true); assert.deepEqual(on.tested.checks.map(check => check.name), ['configuration', 'managed_installation']);
   assert.equal(on.status.state, 'applied'); assert.equal(on.status.applied.udpMedia, true); assert.deepEqual(on.status.udpSwitch, { saved: true, relay: true, env: null });
   assert.equal(f.run.exits, 0, 'no restart'); assert.equal(first.client.readyState, WebSocket.OPEN, 'nobody was disconnected');
   assert.equal(f.server.relay.sessions.has(first.id), true); assert.equal(f.server.relay.udp.describe().media, 'on');
-  assert.equal(JSON.parse(await readFile(join(volume, 'access', 'policy.json'), 'utf8')).udpMedia, true);
+  assert.equal((await policy()).udpMedia, true);
   assert.equal(grants(first.client).length, 1, 'the session already running is not re-granted');
   await delay(2200);
   assert.equal(f.server.accessRuntime.blocked, false, 'the save\'s fence is given back');
   // The next session gets keys.
   first.client.close(); await until(() => !f.server.relay.sessions.has(first.id));
   const second = await f.start();
-  await until(() => grants(second.client).length === 1 && grants(f.host).length === 2);
-  assert.equal(grants(second.client)[0].keys, true); assert.equal(grants(f.host)[1].keys, true);
+  await until(() => grants(second.client).length === 1 && grants(f.host).length === 3);
+  assert.equal(grants(second.client)[0].keys, true); assert.equal(grants(f.host)[2].keys, true);
   // The command line reads the same state, and a start of the server would use it.
   let printed = '';
   assert.equal(await accessCli(['show'], { env: f.settings, stdout: { write: chunk => { printed += chunk; } }, configure: value => configuration(value, { readAccessFile: plainFile }), storage: value => selfAccessStorage(value, { readAccessFile: plainFile }) }), 0);
@@ -266,9 +287,9 @@ test('The real broker, the saved switch: off on a fresh install; turned on and o
   assert.equal(configuration(f.settings, { readAccessFile: plainFile }).udp.media, true);
   // Turned off again: the same, the other way.
   const off = await saveSwitch(f, false);
-  assert.equal(off.status.state, 'applied'); assert.equal(Object.hasOwn(off.status.applied, 'udpMedia'), false); assert.equal(off.status.udpSwitch.saved, false);
+  assert.equal(off.status.state, 'applied'); assert.equal(off.status.applied.udpMedia, false); assert.equal(off.status.udpSwitch.saved, false);
   assert.equal(f.run.exits, 0); assert.equal(second.client.readyState, WebSocket.OPEN); assert.equal(f.server.relay.udp.describe().media, 'off');
-  assert.equal(Object.hasOwn(JSON.parse(await readFile(join(volume, 'access', 'policy.json'), 'utf8')), 'udpMedia'), false, 'a policy with the switch off is the policy an earlier version wrote');
+  assert.equal((await policy()).udpMedia, false);
   await delay(2200);
   second.client.close(); await until(() => !f.server.relay.sessions.has(second.id));
   const third = await f.start();
@@ -290,13 +311,91 @@ test('The real broker, .env decides: the saved switch is kept but does not chang
     t.after(() => rm(volume, { recursive: true, force: true }));
     const f = await broker(t, { hostAt: 'lan', clientAt: 'lan', volume, extra: { MULTITAP_UDP_MEDIA: value } });
     const status = await f.server.accessRuntime.status({ managementOrigin: f.lan });
-    assert.deepEqual(status.udpSwitch, { saved: false, relay: true, env }, value); assert.equal(f.server.relay.udp.describe().media, media, value);
+    assert.deepEqual(status.udpSwitch, { saved: true, relay: true, env }, value); assert.equal(f.server.relay.udp.describe().media, media, value);
     // A save that asks for the other value changes nothing: there is nothing to save.
     const context = { managementOrigin: f.lan }, config = withSwitch(status.applied, value !== 'on');
     const tested = await f.server.accessRuntime.test({ config, baseRevision: status.revision }, context);
     await assert.rejects(f.server.accessRuntime.save({ config, testId: tested.testId, baseRevision: status.revision, confirm: true }, context, { actor: 'owner' }), error => error.code === 'server_access_change_required', value);
     assert.equal(f.server.relay.udp.describe().media, media, value);
   }
+});
+
+test('The first policy of an install nobody was asked on keeps media over UDP on, whoever writes it and without a word about it', { timeout: 30000 }, async t => {
+  const volume = await mkdtemp(join(tmpdir(), 'multitap-udp-first-'));
+  t.after(() => rm(volume, { recursive: true, force: true }));
+  const f = await broker(t, { hostAt: 'lan', clientAt: 'lan', volume }), saved = async at => JSON.parse(await readFile(join(at, 'access', 'policy.json'), 'utf8')).udpMedia;
+  // From the console, by a save about something else that says nothing of the switch.
+  const status = await f.server.accessRuntime.status({ managementOrigin: f.lan });
+  const done = await saveSwitch(f, undefined, { http: { ...status.applied.http, followPublicIp: true } });
+  assert.equal(done.status.state, 'applied'); assert.equal(done.status.applied.udpMedia, true); assert.equal(await saved(volume), true);
+  assert.equal(configuration(f.settings, { readAccessFile: plainFile }).udp.media, true, 'and so it is after a restart');
+  // From the command line, as deploy/docker/multitap does it for `address`, `public-ip on` and the installation.
+  for (const argv of [['set', 'http://192.0.2.10:18480'], ['public-ip', 'on'], ['udp-media', 'on']]) {
+    const folder = await mkdtemp(join(tmpdir(), 'multitap-udp-first-cli-'));
+    t.after(() => rm(folder, { recursive: true, force: true }));
+    const values = await accessOutput(argv, docker({ MULTITAP_DATA_DIR: folder }), { readAccessFile: plainFile });
+    assert.deepEqual([values.ok, values.source, values.udpMedia, values.udpMediaInUse], ['1', 'saved', '1', 'on'], argv.join(' ')); assert.equal(await saved(folder), true, argv.join(' '));
+  }
+  const folder = await mkdtemp(join(tmpdir(), 'multitap-udp-first-off-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const values = await accessOutput(['udp-media', 'off'], docker({ MULTITAP_DATA_DIR: folder }), { readAccessFile: plainFile });
+  assert.deepEqual([values.changed, values.udpMedia, values.udpMediaInUse], ['1', '0', 'off']); assert.equal(await saved(folder), false);
+});
+
+test('The real broker, a relay the system gave a small buffer: 홈 is told its size where UDP is on without anybody having said so, and nowhere else', { timeout: 30000 }, async t => {
+  const fresh = async options => {
+    const volume = await mkdtemp(join(tmpdir(), 'multitap-udp-buffer-'));
+    t.after(() => rm(volume, { recursive: true, force: true }));
+    return broker(t, { hostAt: 'lan', clientAt: 'lan', volume, ...options });
+  };
+  const told = async (f, recvBuffer) => { f.server.relay.udp.buffers = { ...f.server.relay.udp.buffers, recvBuffer }; const facts = await f.facts(); assert.equal(facts.service, 'multitap-broker'); return facts.udpSmallBuffer; };
+  // What a stock Linux grants of the 4 MB asked for, and what it grants once its limit is raised (it reports twice the size).
+  const f = await fresh(), status = await f.server.accessRuntime.status({ managementOrigin: f.lan });
+  assert.equal(await told(f, 425984), 425984); assert.equal(await told(f, 1048576), undefined); assert.equal(await told(f, 8388608), undefined);
+  // Saved, whatever for: UDP stays on, and the page it was saved on says it beside the switch.
+  await saveSwitch(f, undefined, { http: { ...status.applied.http, followPublicIp: true } });
+  assert.equal(f.server.relay.udp.describe().media, 'on'); assert.equal(await told(f, 425984), undefined);
+  // Decided in .env, or off until it is answered.
+  for (const options of [{ extra: { MULTITAP_UDP_MEDIA: 'on' } }, { extra: { MULTITAP_UDP_MEDIA: 'off' } }, { unsaid: true }]) assert.equal(await told(await fresh(options), 425984), undefined, JSON.stringify(options));
+});
+
+test('A policy an earlier version saved without a word about media over UDP: it stays off and is asked about, whatever else is saved, until it is answered with on or off', { timeout: 30000 }, async t => {
+  for (const answer of [true, false]) {
+    const volume = await mkdtemp(join(tmpdir(), 'multitap-udp-unsaid-'));
+    t.after(() => rm(volume, { recursive: true, force: true }));
+    const f = await broker(t, { hostAt: 'lan', clientAt: 'lan', volume, unsaid: true }), path = join(volume, 'access', 'policy.json');
+    assert.equal(f.config.selfAccess.udpMedia, null); assert.equal(f.config.udp.media, false, 'an administrator may have turned it off');
+    const asked = async () => (await f.facts()).udpUnanswered === true, before = await f.server.accessRuntime.status({ managementOrigin: f.lan });
+    assert.deepEqual(before.udpSwitch, { saved: null, relay: true, env: null }); assert.equal(Object.hasOwn(before.applied, 'udpMedia'), false); assert.equal(await asked(), true, '홈 has a line for it');
+    // Another change of the same page, which does not answer it: still unanswered, in the file too.
+    const other = await saveSwitch(f, undefined, { http: { ...before.applied.http, followPublicIp: true } });
+    assert.equal(other.status.state, 'applied'); assert.equal(other.status.udpSwitch.saved, null); assert.equal(await asked(), true);
+    assert.equal(Object.hasOwn(JSON.parse(await readFile(path, 'utf8')), 'udpMedia'), false); assert.equal(f.server.relay.udp.describe().media, 'off');
+    await until(() => !f.server.accessRuntime.blocked);
+    // Either answer is a change of its own, also the one that leaves it as it is.
+    const done = await saveSwitch(f, answer);
+    assert.equal(done.status.state, 'applied', String(answer)); assert.equal(done.status.udpSwitch.saved, answer); assert.equal(await asked(), false);
+    assert.equal(JSON.parse(await readFile(path, 'utf8')).udpMedia, answer); assert.equal(f.server.relay.udp.describe().media, answer ? 'on' : 'off'); assert.equal(f.run.exits, 0);
+  }
+  // Not asked where .env decides, or where the page has no switch to show: no relay, or no address for it.
+  for (const extra of [{ MULTITAP_UDP_MEDIA: 'off' }, { MULTITAP_UDP_PORT: '' }, { MULTITAP_UDP_PUBLISHED_PORT: '' }]) {
+    const volume = await mkdtemp(join(tmpdir(), 'multitap-udp-unsaid-env-'));
+    t.after(() => rm(volume, { recursive: true, force: true }));
+    const f = await broker(t, { hostAt: 'lan', clientAt: 'lan', volume, unsaid: true, extra });
+    const facts = await f.facts();
+    assert.equal(f.config.selfAccess.udpMedia, null); assert.equal(facts.service, 'multitap-broker'); assert.equal(facts.udpUnanswered, undefined, JSON.stringify(extra));
+  }
+});
+
+test('A saved policy that does not load says nothing about media over UDP either: it is off, and the policy saved over it still leaves the question open', async t => {
+  const volume = await mkdtemp(join(tmpdir(), 'multitap-udp-unreadable-'));
+  t.after(() => rm(volume, { recursive: true, force: true }));
+  const settings = docker({ MULTITAP_DATA_DIR: volume }), load = () => configuration(settings, { readAccessFile: plainFile });
+  await mkdir(join(volume, 'access')); await writeFile(join(volume, 'access', 'policy.json'), 'not a policy');
+  assert.equal(load().selfAccess.unreadable, 'server_access_state_invalid'); assert.equal(load().selfAccess.udpMedia, null); assert.equal(load().udp.media, false);
+  const access = SelfAccess.from(load(), { exit: () => {}, load, sleep: () => new Promise(resolve => setImmediate(resolve)), pollMs: 1 });
+  t.after(() => access.close());
+  assert.equal(access.udpUnanswered, false, 'the page has more to say first: the policy cannot be read'); assert.equal(access.status().udpSwitch.saved, null);
 });
 
 test('An install updated from the version that sent media over UDP unasked: its saved policy says nothing about it, so it is off; the command line turns the saved switch on and off', { timeout: 30000 }, async t => {
@@ -307,11 +406,13 @@ test('An install updated from the version that sent media over UDP unasked: its 
     return { code, values: Object.fromEntries(text.split('\n').filter(Boolean).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)])) }; };
   // The policy that version saved (no `udpMedia`), beside the same .env.
   assert.equal((await cli('set', 'http://192.0.2.10:18480', 'http://vdi.example.com:18480')).code, 0);
-  assert.equal(Object.hasOwn(JSON.parse(await readFile(join(volume, 'access', 'policy.json'), 'utf8')), 'udpMedia'), false);
+  await unsay(volume);
   const upgraded = configuration(settings, read);
   assert.equal(upgraded.selfAccess.saved, true); assert.equal(upgraded.udp.derivedPort, 18481); assert.equal(upgraded.udp.media, false, 'back on WebSocket without anybody doing anything');
   const shown = await cli('udp-media', 'status');
-  assert.deepEqual([shown.code, shown.values.udpMedia, shown.values.udpMediaEnv, shown.values.udpMediaInUse], [0, '0', '', 'off']);
+  assert.deepEqual([shown.code, shown.values.udpMedia, shown.values.udpMediaEnv, shown.values.udpMediaInUse], [0, '', '', 'off'], 'no answer is not shown as one');
+  // Other changes leave it unsaid.
+  assert.equal((await cli('set', 'http://192.0.2.10:18480')).values.udpMedia, ''); assert.equal((await cli('set', 'http://192.0.2.10:18480', 'http://vdi.example.com:18480')).values.udpMedia, '');
   // On, from the command line: saved in the policy, the addresses untouched.
   const revision = shown.values.revision, on = await cli('udp-media', 'on');
   assert.deepEqual([on.code, on.values.changed, on.values.udpMedia, on.values.udpMediaInUse, on.values.http], [0, '1', '1', 'on', 'http://192.0.2.10:18480,http://vdi.example.com:18480']);
@@ -322,19 +423,30 @@ test('An install updated from the version that sent media over UDP unasked: its 
   assert.equal((await cli('set', 'http://192.0.2.10:18480')).values.udpMedia, '1'); assert.equal((await cli('public-ip', 'off')).values.udpMedia, '1');
   const off = await cli('udp-media', 'off');
   assert.deepEqual([off.code, off.values.changed, off.values.udpMedia, off.values.udpMediaInUse], [0, '1', '0', 'off']);
+  assert.equal((await cli('udp-media', 'off')).values.changed, '0');
+  // Kept off is an answer too: over a policy that does not say, it is a change.
+  await unsay(volume);
+  assert.deepEqual([(await cli('udp-media', 'off')).values.changed, (await cli('show')).values.udpMedia], ['1', '0']);
   // .env wins over the saved switch, and the output says so.
   await cli('udp-media', 'on');
   const fixed = await accessOutput(['show'], { ...settings, MULTITAP_UDP_MEDIA: 'off' }, read);
   assert.deepEqual([fixed.udpMedia, fixed.udpMediaEnv, fixed.udpMediaInUse], ['1', 'off', 'off']);
   for (const argv of [['udp-media'], ['udp-media', 'maybe'], ['udp-media', 'on', 'extra'], ['udp-media', 'status', '--force']]) assert.equal((await cli(...argv)).code, 64, argv.join(' '));
-  // Without any addresses there is no policy to keep the switch in.
+  // Without any addresses there is no policy to keep either answer in.
   const empty = await mkdtemp(join(tmpdir(), 'multitap-udp-empty-'));
   t.after(() => rm(empty, { recursive: true, force: true }));
   const fresh = { ...docker({ MULTITAP_DATA_DIR: empty, MULTITAP_HTTP_ORIGIN: '', MULTITAP_ALLOW_INSECURE_HTTP: '0' }), NODE_ENV: 'production' };
-  let text = '';
-  assert.equal(await accessCli(['udp-media', 'on'], { env: fresh, stdout: { write: chunk => { text += chunk; } }, configure: value => configuration(value, read), storage: value => selfAccessStorage(value, read) }), 2);
-  assert.match(text, /^ok=0\ncode=server_access_udp_media_unavailable\n$/);
+  for (const word of ['on', 'off']) {
+    let text = '';
+    assert.equal(await accessCli(['udp-media', word], { env: fresh, stdout: { write: chunk => { text += chunk; } }, configure: value => configuration(value, read), storage: value => selfAccessStorage(value, read) }), 2, word);
+    assert.match(text, /^ok=0\ncode=server_access_udp_media_unavailable\n$/, word);
+  }
 });
+// The saved policy as a version wrote it that kept no word while media over UDP was off, or before there was a switch.
+async function unsay(volume) {
+  const path = join(volume, 'access', 'policy.json'), { udpMedia: _word, ...policy } = JSON.parse(await readFile(path, 'utf8'));
+  await writeFile(path, JSON.stringify(policy));
+}
 async function accessOutput(argv, env, read) {
   let text = '';
   await accessCli(argv, { env, stdout: { write: chunk => { text += chunk; } }, configure: value => configuration(value, read), storage: value => selfAccessStorage(value, read) });

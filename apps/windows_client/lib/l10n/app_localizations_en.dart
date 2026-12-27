@@ -208,6 +208,22 @@ class AppLocalizationsEn extends AppLocalizations {
       'The number of monitors is changing. Power is available when it\'s done.';
 
   @override
+  String get consoleOpeningClosingPowerAvailable =>
+      'A Console is opening or closing.\nPower is available when it\'s done.';
+
+  @override
+  String get screenBeingSetUpPowerAvailable =>
+      'The screen is being set up.\nPower is available when it\'s done.';
+
+  @override
+  String get consoleOpeningClosingTryAgain =>
+      'A Console is opening or closing.\nTry again when it\'s done.';
+
+  @override
+  String get screenBeingSetUpTryAgain =>
+      'The screen is being set up.\nTry again when it\'s done.';
+
+  @override
   String get refresh => 'Refresh';
 
   @override
@@ -2104,6 +2120,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get checkUsernamePassword => 'Check your ID or password.';
 
   @override
+  String get accountDisabledAskAdministrator =>
+      'This account is disabled. Ask your administrator.';
+
+  @override
   String get tooManyAttemptsTryAgain =>
       'Too many attempts. Try again in 1 minute.';
 
@@ -2969,6 +2989,14 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get contentCantMovedOnlyText =>
       'This content can\'t be moved. Only text, images, files and folders can.';
+
+  @override
+  String get contentCantMovedShareInstead =>
+      'This content can\'t be moved.\nSend photos and files with Share.';
+
+  @override
+  String get contentCantMovedPasteText =>
+      'This content can\'t be moved.\nOnly text can be pasted.';
 
   @override
   String onlyTextFilesCanMoved(Object sharedFolders) {
@@ -5030,6 +5058,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get updatingHostInstalling => 'Updating Host · installing';
 
   @override
+  String get hostUpdateWaitsForInstallation =>
+      'Host update waiting · another install running';
+
+  @override
   String hostUpdatedWindowsRestartNeeded(Object targetVersion) {
     return 'Host $targetVersion updated · restart Windows';
   }
@@ -5130,6 +5162,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get couldntFinishInstalling => 'Couldn\'t finish installing';
+
+  @override
+  String get waitingForAnotherInstallation =>
+      'Waiting for another installation to finish';
+
+  @override
+  String get anotherInstallationStillRunning =>
+      'Another installation was still running';
 
   @override
   String get noResponseFromHost => 'No response from the Host';
@@ -6662,6 +6702,34 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String wasDeletedSoSharingEnded(Object name) {
     return '‘$name’ was deleted, so sharing ended';
+  }
+
+  @override
+  String get sharedFolderNotReopened =>
+      'Couldn\'t open a shared folder again. Try again in Folders·USB.';
+
+  @override
+  String get folderNotReopened =>
+      'Couldn\'t open a shared folder again.\nTry again in Shared folder.';
+
+  @override
+  String sharedFolderAway(Object name) {
+    return '‘$name’ can\'t be opened right now.\nSharing goes on when it\'s back.';
+  }
+
+  @override
+  String sharedFoldersAway(Object count) {
+    return '$count shared folders can\'t be opened right now.\nSharing goes on when they\'re back.';
+  }
+
+  @override
+  String sharedFolderBack(Object name) {
+    return '‘$name’ is connected again';
+  }
+
+  @override
+  String sharedFoldersBack(Object count) {
+    return '$count shared folders are connected again';
   }
 
   @override
@@ -9441,6 +9509,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get preparingPrint => 'Preparing to print…';
 
   @override
+  String get stoppingPrint => 'Stopping the print…';
+
+  @override
+  String get printingStoppedPagesAlreadySent =>
+      'Printing stopped. Pages already sent may still come out.';
+
+  @override
   String text27(num pages) {
     String _temp0 = intl.Intl.pluralLogic(
       pages,
@@ -9940,7 +10015,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get allOpenConnectionsClosedDesktops =>
-      'All open connections are closed.\nThe desktops and the work running on them stay as they are.';
+      'When the update starts, all open connections are closed.\nThe desktops and the work running on them stay as they are.';
 
   @override
   String get disconnectUpdate2 => 'Disconnect and update';
@@ -10226,7 +10301,11 @@ class AppLocalizationsEn extends AppLocalizations {
       'The printer connection was lost. Reconnect to the desktop to print.';
 
   @override
-  String get printed => 'Printed';
+  String get printed => 'Sent to the printer';
+
+  @override
+  String get printerCouldntPrintDocument =>
+      'The printer couldn\'t print the document. Print it again from the desktop.';
 
   @override
   String get savedAsPdf => 'Saved as PDF.';
@@ -10357,6 +10436,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get connectionLostReconnecting => 'Connection lost, reconnecting';
+
+  @override
+  String get networkAwayReconnects =>
+      'Check the network.\nIt reconnects automatically when it\'s back.';
 
   @override
   String get couldNotChangeScreenSize =>
@@ -11325,9 +11408,12 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String administratorApprovalWasCancelledSo(Object kept) {
-    return 'Administrator approval was cancelled, so nothing was updated.\n$kept\nNext time, choose ‘Yes’ in the approval window.';
-  }
+  String get administratorApprovalWasCancelledSo =>
+      'Administrator approval was cancelled, so nothing was updated.';
+
+  @override
+  String get updateNeedsPcAdministrator =>
+      'An administrator of your PC has to approve the update.';
 
   @override
   String fileServerIsntNewerThan(Object kept) {
@@ -11338,10 +11424,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String installerClosedBeforeUpdateStarted(Object kept) {
     return 'The installer closed before the update started. $kept';
   }
-
-  @override
-  String get couldntCloseOpenConnectionsDisconnect =>
-      'Couldn\'t close the open connections. Disconnect them and try again.';
 
   @override
   String get couldntCheckRunningVersionRestart =>

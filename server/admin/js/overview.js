@@ -9,7 +9,7 @@ import { collect } from './timeline.js';
 import { powerForm } from './desktops.js';
 import { openLog } from './monitor.js';
 import { userForm } from './users.js';
-import { resourcePanel } from './resources.js';
+import { resourcePanel, amount } from './resources.js';
 import { serverAutoText } from './system.js';
 import { t } from './i18n.js';
 
@@ -98,6 +98,9 @@ function todoParts(ctx) {
   const unread = certificate?.failure || proxmox.state === 'error' || ctx.state.pveError ? [] : states.filter(({ status }) => status.key === 'check').map(({ d, status }) => [d.name, [status.why, users(d.id)].filter(Boolean).join(' · '), [ctx.link(t('common.136'), 'desktop', d.id, { class: 'button tonal' })]]);
   if (unread.length) now.push(todoGroup('check', 'warn', 'alert', t('overview.check', { checkCount: unread.length }), null, unread, { unit: t('common.93'), link: go(ctx, t('overview.12'), 'desktops', desktopsView(ctx, 'check'), 'quiet') }));
   if (requests.length) now.push(todoGroup('requests', 'warn', 'link', t('overview.13', { requestsCount: requests.length }), t('overview.14'), requestRows(ctx, requests), { unit: t('overview.15'), link: go(ctx, t('overview.16'), 'desktops', null, 'quiet') }));
+  // update-space-v1 (server/src/update-space.mjs): the server's disk has less room than its next update needs.
+  const space = ctx.state.serverInfo?.updateSpace;
+  if (space) now.push(todoItem('warn', 'server', t('overview.space'), t('overview.spaceText', { needed: amount(space.neededBytes), free: amount(space.freeBytes), installers: amount(space.installerBytes) })));
   // With 서버 자동 업데이트 on the server does it itself, which is nothing to do now, and neither is a version that
   // somebody took the server back from. That it has stopped otherwise is, and that it waits for somebody.
   const auto = update?.auto?.enabled === true ? update.auto : null, left = auto?.state === 'stopped' && auto.code === 'went_back', itself = auto && (left || !['stopped', 'person', 'unsupported'].includes(auto.state));
@@ -109,6 +112,12 @@ function todoParts(ctx) {
   const backup = ctx.state.serverInfo?.backup, backupDays = backup?.last ? Math.floor((Date.now() - Date.parse(backup.last)) / 86400000) : null;
   if (backup && backup.elsewhere !== true && assignments.length && (backupDays === null || backupDays >= 30))
     (backupDays === null ? now : later).push(todoItem('warn', 'server', backupDays === null ? t('overview.backupNone') : t('overview.backupOld', { days: backupDays }), t(backupDays === null ? 'overview.backupNoneText' : 'overview.backupOldText'), [go(ctx, t('common.13'), 'backup')]));
+  // A server whose saved settings do not say whether picture and sound go over UDP (server/src/self-access.mjs): asked once, until either answer is saved.
+  const udpPanel = () => go(ctx, t('common.12'), 'server-access', () => { ctx.state.ui.accessReveal = '.server-access-udp'; });
+  if (ctx.state.serverInfo?.udpUnanswered === true) now.push(todoItem('info', 'server', t('overview.udpAsk'), t('overview.udpAskText'), [udpPanel()]));
+  // One that sends over UDP without having been asked, through a buffer too small for a fast picture (server/src/admin-http.mjs): the panel says how to raise it.
+  const udpBuffer = ctx.state.serverInfo?.udpSmallBuffer;
+  if (udpBuffer) now.push(todoItem('warn', 'server', t('overview.udpBuffer'), t('overview.udpBufferText', { size: (udpBuffer / 1048576).toFixed(1) }), [udpPanel()]));
   if (dayFailures.length) now.push(todoItem('warn', 'activity', t('overview.24', { dayFailuresCount: dayFailures.length }), null, [button(t('overview.26'), () => openLog(ctx, { days: 1 }), 'secondary')]));
   const token = tokenDays !== null && tokenDays <= 30 ? todoItem(tokenDays <= 7 ? 'bad' : 'info', 'key', tokenDays <= 0 ? t('common.18') : t('common.19', { tokenDays }), t('overview.27'), [go(ctx, t('overview.28'), 'proxmox')]) : null;
   if (token) (tokenDays <= 7 ? now : later).push(token);

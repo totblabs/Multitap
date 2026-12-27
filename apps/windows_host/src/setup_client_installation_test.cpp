@@ -46,7 +46,7 @@ static void cloudDesktop(const Roots& base,const qa::Tree& tree,unsigned& checks
   check(SUCCEEDED(CfConnectSyncRoot(sync.c_str(),table,nullptr,CF_CONNECT_FLAG_NONE,&root.key)),"connect the throwaway provider");root.connected=true;
   check(cloudPlaceholder(desktop,true)&&reparseAttribute(desktop),"the desktop is a cloud placeholder (a reparse point)");
   Roots cloud=base;cloud.desktop=desktop;Server server(cloud,"1.0.6");const std::vector<std::string> ok{"payload-v1|ok\n"};
-  check(clientShortcutPreflight(cloud).empty(),"a backed-up desktop passes the preflight");++checks;
+  check(clientShortcutPreflight(cloud).empty()&&desktopRefused(desktop).empty(),"a backed-up desktop passes the preflight");++checks;
   check(qa::feed(server,"-6|shortcut-v1|client|1.0.6\n")==ok&&plainFile(link),"the shortcut is written on a backed-up desktop");++checks;
   // The shortcut OneDrive took over (in sync, its data here): an update reads and replaces it.
   check(cloudPlaceholder(link,false)&&reparseAttribute(link),"the shortcut is a cloud placeholder");
@@ -62,7 +62,45 @@ static void cloudDesktop(const Roots& base,const qa::Tree& tree,unsigned& checks
   // A junction is not a backed-up folder: a desktop, or a folder above it, that names another place is still refused.
   const auto real=tree/L"RealDesktop",above=tree/L"Above";check(qa::makeDirectory(real)&&qa::makeJunction(tree/L"LinkedDesktop",real)&&qa::makeJunction(above,tree.root()),"junction fixtures");
   Roots linked=base;linked.desktop=tree/L"LinkedDesktop";check(clientShortcutPreflight(linked)=="payload_link_refused","a junction desktop refused");
-  linked.desktop=above+L"\\RealDesktop";check(clientShortcutPreflight(linked)=="payload_link_refused","a junction above the desktop refused");++checks;
+  linked.desktop=above+L"\\RealDesktop";check(clientShortcutPreflight(linked)=="payload_link_refused"&&desktopRefused(linked.desktop)=="desktop_link","a junction above the desktop refused");++checks;
+}
+// A desktop whose folder the setup cannot use ends no installation and no removal: the icon goes on everyone's desktop, which
+// Windows shows on every account's too, or there is none. Never looked at here: a mapped drive this process does see.
+static void desktops(const Roots& base,const qa::Tree& tree,unsigned& checks){
+  using Lines=std::vector<std::string>;
+  const auto at=tree/L"Desktops",real=at+L"\\Real",linked=at+L"\\Linked",gone=at+L"\\Gone",everyone=at+L"\\Everyone",menu=at+L"\\Menu",icon=everyone+L"\\Multitap.lnk",program=install::clientExecutable(base);
+  check(qa::makeDirectory(real)&&qa::makeDirectory(everyone)&&qa::makeDirectory(menu)&&qa::makeJunction(linked,real),"desktop fixtures");
+  std::wstring noDrive;for(wchar_t letter=L'Z';letter>L'C'&&noDrive.empty();--letter)if(!(GetLogicalDrives()&(1u<<(letter-L'A'))))noDrive=std::wstring(1,letter)+L":\\Desktop";
+  const std::vector<std::pair<std::wstring,std::string>> cases{{L"\\\\server.invalid\\people\\Desktop","desktop_on_network"},{noDrive,"desktop_drive_missing"},{linked,"desktop_link"},{gone,"desktop_missing"},{L"C:\\","desktop_drive_root"},{L"","desktop_unknown"}};
+  for(const auto& [own,why]:cases){
+    Roots roots=base;roots.ownDesktop=own;roots.publicDesktop=everyone;roots.startMenu=menu;
+    Roots shown=roots;placeIcon(shown,false);check(shown.desktop==everyone&&shown.icon==why,why.c_str());++checks;
+    Server server(shown,"1.0.6");
+    check(qa::feed(server,"-6|shortcut-preflight-v1|client|1.0.6\n")==Lines{"payload-v1|ok\n"}&&qa::feed(server,"-6|shortcut-v1|client|1.0.6\n")==Lines{"payload-v1|icon|public|"+why+"\n"}&&sameText(qa::readLink(icon)->target,program),("on everyone's desktop: "+why).c_str());++checks;
+    Roots later=roots;placeIcon(later,false);check(later.desktop==everyone&&later.icon=="already_there",("it stays there: "+why).c_str());++checks;
+    check(DeleteFileW(icon.c_str())!=FALSE,"remove the icon");
+    // Everyone's desktop is no place for it either: the installation goes on, and the Start menu has its entry.
+    Roots none=roots;none.publicDesktop=gone;placeIcon(none,false);check(none.desktop.empty()&&none.icon==why,("nowhere: "+why).c_str());
+    Server bare(none,"1.0.6");
+    check(qa::feed(bare,"-6|shortcut-preflight-v1|client|1.0.6\n")==Lines{"payload-v1|ok\n"}&&qa::feed(bare,"-6|shortcut-v1|client|1.0.6\n")==Lines{"payload-v1|icon|none|"+why+"\n"}&&
+      qa::feed(bare,"-6|start-menu-v1|client|1.0.6\n")==Lines{"payload-v1|ok\n"}&&plainFile(menu+L"\\Multitap.lnk"),("no icon, and no end of the installation: "+why).c_str());++checks;
+    try{install::removeIcon(none,own);}catch(const Failure&){check(false,("the removal looks for an icon there: "+why).c_str());}++checks;
+  }
+  check(qa::listTree(real).empty(),"nothing was written through the junction");++checks;
+  // Another program's file of this name on everyone's desktop is left alone.
+  {Shortcut other;other.path=icon;other.boundary=real;other.target=real+L"\\Multitap.exe";other.icon=other.target;other.directory=real;check(qa::writeBytes(other.target,qa::pattern(100,6))&&WriteShortcut(other).ok,"another program's icon");const auto bytes=*qa::readBytes(icon);
+   Roots roots=base;roots.ownDesktop=gone;roots.publicDesktop=everyone;placeIcon(roots,true);Server server(roots,"1.0.6");
+   check(roots.desktop.empty()&&qa::feed(server,"-6|shortcut-v1|client|1.0.6\n")==Lines{"payload-v1|icon|none|desktop_missing\n"}&&*qa::readBytes(icon)==bytes,"another program's icon was replaced");++checks;}
+  // An icon of this program behind a junction (the person moved the desktop's folder there): the removal leaves it.
+  {Shortcut moved;moved.path=real+L"\\Multitap.lnk";moved.boundary=base.programFiles;moved.target=program;moved.icon=program;moved.directory=base.programFiles;check(WriteShortcut(moved).ok,"the moved icon");
+   try{install::removeIcon(base,linked);}catch(const Failure&){check(false,"an icon behind a junction ends the removal");}check(plainFile(moved.path),"an icon was removed through a junction");++checks;}
+  // A desktop that Windows lets this setup read and not write to: told, and the installation goes on.
+  {const auto closed=at+L"\\Closed";check(qa::makeDirectory(closed),"a closed desktop");
+   const auto rights=[&](const wchar_t* text){PSECURITY_DESCRIPTOR value=nullptr;check(ConvertStringSecurityDescriptorToSecurityDescriptorW(text,SDDL_REVISION_1,&value,nullptr)!=FALSE,"rights");const bool set=SetFileSecurityW(closed.c_str(),DACL_SECURITY_INFORMATION,value)!=FALSE;LocalFree(value);check(set,"set the rights");};
+   Roots roots=base;roots.ownDesktop=closed;roots.publicDesktop=gone;rights(L"D:P(D;;0x2;;;WD)(A;OICI;FA;;;WD)");  // no new files
+   placeIcon(roots,false);Server server(roots,"1.0.6");const auto answer=qa::feed(server,"-6|shortcut-preflight-v1|client|1.0.6\n"),written=qa::feed(server,"-6|shortcut-v1|client|1.0.6\n");rights(L"D:P(A;OICI;FA;;;WD)");
+   check(roots.desktop==closed&&roots.icon.empty()&&answer==Lines{"payload-v1|ok\n"}&&written==Lines{"payload-v1|icon|none|shortcut_write_failed\n"}&&qa::listTree(closed).empty(),"a desktop that cannot be written to ends the installation");++checks;
+   check(qa::feed(server,"-6|shortcut-v1|client|1.0.6\n")==Lines{"payload-v1|ok\n"}&&plainFile(closed+L"\\Multitap.lnk"),"the same desktop once it can be written to");++checks;}
 }
 // setup-close-v1: the installer and the uninstaller ask a running client to close the way its own update does and wait
 // for it (its remote windows end through their cleanup); an earlier client, which cannot answer, gets the plain WM_CLOSE
@@ -161,10 +199,11 @@ int wmain(int argc,wchar_t** argv){
    check(qa::feed(menu,"-6|start-menu-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"}&&qa::feed(menu,"-6|shortcut-restore-v1|client\n")==std::vector<std::string>{"payload-v1|error|shortcut_restore_unavailable\n"},"written again by an update; it is not what a rollback puts back");++checks;}
   // Installed with another account's approval: the icon is on everyone's desktop.
   roots.ownDesktop=roots.desktop;
-  {Roots shared=roots;placeIcon(shared,false);check(shared.desktop==roots.ownDesktop,"approved by the person at the screen: their own desktop");++checks;
+  const std::vector<std::string> onEveryones{"payload-v1|icon|public|approved_by_another_account\n"};
+  {Roots shared=roots;placeIcon(shared,false);check(shared.desktop==roots.ownDesktop&&shared.icon.empty(),"approved by the person at the screen: their own desktop");++checks;
    placeIcon(shared,true);check(shared.desktop==roots.publicDesktop,"approved by another account: everyone's desktop");++checks;
    install::removeOwnIcon(shared);check(plainFile(old.path),"the own icon stays while there is none on everyone's desktop");++checks;
-   Server channelShared(shared,"1.0.6");check(clientShortcutPreflight(shared).empty()&&qa::feed(channelShared,"-6|shortcut-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"}&&plainFile(everyones),"the icon on everyone's desktop");++checks;
+   Server channelShared(shared,"1.0.6");check(clientShortcutPreflight(shared).empty()&&qa::feed(channelShared,"-6|shortcut-v1|client|1.0.6\n")==onEveryones&&plainFile(everyones),"the icon on everyone's desktop");++checks;
    Roots later=roots;placeIcon(later,false);check(later.desktop==roots.publicDesktop,"an update keeps the icon on everyone's desktop");++checks;
    install::removeOwnIcon(roots);check(plainFile(old.path),"an icon of the own desktop is not removed for being there");++checks;
    install::removeOwnIcon(later);check(!plainFile(old.path)&&plainFile(everyones),"one icon is left, on everyone's desktop");++checks;
@@ -173,7 +212,7 @@ int wmain(int argc,wchar_t** argv){
    const auto foreign=tree/L"Foreign";check(qa::makeDirectory(foreign)&&qa::writeBytes(foreign+L"\\Multitap.exe",qa::pattern(100,5))&&DeleteFileW(everyones.c_str()),"foreign program");
    Shortcut other;other.path=everyones;other.boundary=foreign;other.target=foreign+L"\\Multitap.exe";other.icon=other.target;other.directory=foreign;check(WriteShortcut(other).ok,"foreign icon");const auto bytes=*qa::readBytes(everyones);
    Roots kept=roots;placeIcon(kept,true);check(kept.desktop==roots.ownDesktop&&clientShortcutPreflight(kept).empty()&&*qa::readBytes(everyones)==bytes,"another program's icon is left alone and stops nothing");++checks;
-   check(DeleteFileW(everyones.c_str()),"foreign icon removed");check(qa::feed(channelShared,"-6|shortcut-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"},"the icon on everyone's desktop for the removal");}
+   check(DeleteFileW(everyones.c_str()),"foreign icon removed");check(qa::feed(channelShared,"-6|shortcut-v1|client|1.0.6\n")==onEveryones,"the icon on everyone's desktop for the removal");}
   marker(leftover,L"multitap-client.json","OtherProduct","1.0.5");check(!clientShortcutPreflight(roots).empty()&&*qa::readBytes(old.path)==original,"foreign marker refused");++checks;
   marker(leftover,L"multitap-client.json","Multitap","1.0.4");check(!clientShortcutPreflight(roots).empty(),"wrong version refused");++checks;
   marker(leftover,L"multitap-client.json","Multitap","1.0.5");
@@ -183,6 +222,7 @@ int wmain(int argc,wchar_t** argv){
   const auto alias=roots.desktop+L"\\alias.lnk";check(CreateHardLinkW(alias.c_str(),old.path.c_str(),nullptr),"link hardlink");check(!clientShortcutPreflight(roots).empty(),"hardlinked shortcut refused");check(DeleteFileW(alias.c_str()),"remove link hardlink");++checks;
   check(DeleteFileW(old.path.c_str()),"remove fixture shortcut");
   cloudDesktop(roots,tree,checks);
+  desktops(roots,tree,checks);
   const auto setup=roots.source+L"\\Setup.exe";check(qa::writeBytes(setup,qa::pattern(200,7)),"setup");
   {auto actual=install::verifiedFile(install::modulePath(),false);install::verifyMappedModule(actual.get());auto fake=install::verifiedFile(setup,false);refused([&]{install::verifyMappedModule(fake.get());},"on-disk replacement cannot become the native uninstaller");++checks;}
   refused([&]{install::verifyRemovalWorker(roots,GetCurrentProcess(),nullptr);},"untrusted child path/parent cannot trigger removal");++checks;

@@ -522,13 +522,14 @@ adopt_host_timer() { # adopt_host_timer [quiet]: quiet says nothing unless it mo
 #
 # The copy `multitap update` makes (see "the copy before an update") leaves out
 # the app and Host setup files in downloads/ (*.exe, *.apk). They are most of
-# the volume: every release this server has run keeps its files there, about
-# 150 MB each. They never change once written, the server never deletes them,
-# and the list that names them (downloads/releases.json) stays in the copy. So
-# on this same server such a copy still goes back exactly: restore leaves the
-# files in the volume where they are and puts the list back. `multitap backup`
-# copies everything, because that file is also what moves a server to another
-# machine, where the files of earlier releases exist nowhere else.
+# the volume: about 200 MB for each of the last ten releases. They never change
+# once written, and the list that names them (downloads/releases.json) stays in
+# the copy. So on this same server such a copy still goes back: restore leaves
+# the files in the volume where they are and puts the list back, and the server
+# takes out of it what has left the volume since (src/download-bundle.mjs).
+# `multitap backup` copies everything, because that file is also what moves a
+# server to another machine, where the files of earlier releases exist nowhere
+# else.
 #
 # The archive is written in the POSIX (pax) format, which keeps file times to
 # the fraction of a second. The server dates a release by its setup file's
@@ -556,10 +557,14 @@ save_volume() { # save_volume <file name in $DIR/backups>; the server is already
 # installer files, see save_volume). A copy someone asked for, and a
 # restore's safety copy, are never removed here.
 backup() {
-  local file was_running=no
+  local file installers was_running=no
   not_beside_update
   file="multitap-data-$(version)-$(date +%Y%m%d-%H%M%S).tar.gz"
+  installers=$(kv installers "$(update_space)")
+  say "$(t "데이터를 복사하고 압축해요." "Copying and compressing the data.")"
+  [ -z "$installers" ] || note "$(t "앱·Host 설치 파일도 모두 담아요: $(gigabytes "$installers")" "All app and Host setup files go in too: $(gigabytes "$installers")")"
   running && was_running=yes
+  [ "$was_running" = no ] || note "$(t "끝날 때까지 서버가 멈춰 있어요." "The server is stopped until this is done.")"
   [ "$was_running" = yes ] && compose stop broker >/dev/null 2>&1
   if ! save_volume "$file"; then
     [ "$was_running" = yes ] && compose start broker >/dev/null 2>&1
@@ -664,20 +669,30 @@ prune_images() { # prune_images <release now> <release before>
     fi
   done < <(docker image ls --format '{{.Tag}}' "$(image)" 2>/dev/null || true)
 }
-# Free space where Docker keeps the volume and the images. An update needs
-# room for the new image and for the copy it makes first.
-LOW_SPACE_KB=2097152 # 2 GB
+# What the next update needs of the disk and what the app and Host setup files
+# take of it, in KB, as the server itself counts them for the console
+# (src/update-space.mjs). Nothing from a release that does not know this yet.
+update_space() {
+  docker run --rm --network none --user "$BROKER_UID:$BROKER_GID" --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --pids-limit 128 -v "$(volume):/var/lib/multitap:ro" --entrypoint node "$(image):$(version)" \
+    /app/src/update-space-cli.mjs /var/lib/multitap 2>/dev/null < /dev/null || true
+}
+gigabytes() { awk -v kb="${1:-0}" 'BEGIN { printf "%.1f GB", kb / 1048576 }'; }
+# Free space where Docker keeps the volume and the images, and what takes the
+# room when the next update would not fit.
 disk_space() {
-  local root free gigabytes
+  local root free space needed copies
   root=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)
   [ -n "$root" ] && [ -d "$root" ] || root=$DIR
   free=$( { df -Pk "$root" 2>/dev/null | awk 'NR == 2 { print $4 }'; } || true)
   [[ $free =~ ^[0-9]+$ ]] || return 0
-  gigabytes=$(awk -v kb="$free" 'BEGIN { printf "%.1f", kb / 1048576 }')
-  note "$(t "남은 디스크 공간: $gigabytes GB ($root)" "Free disk space: $gigabytes GB ($root)")"
-  if [ "$free" -lt "$LOW_SPACE_KB" ]; then
-    warn "$(t "디스크 공간이 얼마 안 남았어요. 업데이트와 백업에 공간이 필요해요." "Disk space is low. Updates and backups need room.")"
-    note "$(t "필요 없는 백업은 $DIR/backups 에서 지울 수 있어요." "Backups you no longer need can be deleted from $DIR/backups.")"
+  note "$(t "남은 디스크 공간: $(gigabytes "$free") ($root)" "Free disk space: $(gigabytes "$free") ($root)")"
+  space=$(update_space); needed=$(kv needed "$space")
+  if [[ $needed =~ ^[0-9]+$ ]] && [ "$free" -lt "$needed" ]; then
+    copies=$( { du -sk "$DIR/backups" 2>/dev/null | cut -f 1; } || true)
+    warn "$(t "다음 업데이트를 못 할 수 있어요. 빈 공간이 $(gigabytes "$needed")쯤 필요해요." "The next update may not fit. It needs about $(gigabytes "$needed") of free space.")"
+    note "$(t "앱·Host 설치 파일: $(gigabytes "$(kv installers "$space")")   $DIR/backups 의 백업: $(gigabytes "$copies")" "App and Host setup files: $(gigabytes "$(kv installers "$space")")   Backups in $DIR/backups: $(gigabytes "$copies")")"
+    note "$(t "필요 없는 백업을 지우거나 서버의 디스크를 늘려 주세요." "Delete backups you no longer need, or enlarge the server's disk.")"
   fi
 }
 
@@ -746,9 +761,9 @@ plain_copy() { # plain_copy <file>
 # does not carry (below). `keep` leaves two things of the volume where they are:
 #  - its own access/ folder, and unpacks none from the copy (see above);
 #  - the installer files in downloads/ (*.exe, *.apk). A copy made before an
-#    update does not carry them (save_volume), and they only ever get added,
-#    so the ones the copy's list names are there. A copy that does carry them
-#    writes its own over them.
+#    update does not carry them (save_volume): the ones its list names are
+#    there, or the server takes them out of the list at its start. A copy that
+#    does carry them writes its own over them.
 put_volume() { # put_volume <file> <keep|back|whole>
   local empty unpack=()
   plain_copy "$1" || { warn "$(t "이 복사본에는 보통 파일과 폴더가 아닌 것이 있어요." "This copy holds something other than plain files and folders.")"; return 1; }

@@ -173,8 +173,10 @@ inline void removeShortcut(const std::wstring& path,const std::function<bool(con
     const auto current=readFile(file.get(),1<<20);ensure(current==*bytes&&deleteByHandle(file.get()),"uninstall_shortcut_changed");SHChangeNotify(SHCNE_DELETE,SHCNF_PATHW,path.c_str(),nullptr);
   }catch(const Failure&){throw;}
 }
+// Not in a folder that this setup cannot use (desktopRefused): it never made an icon there, and a look at a folder that is
+// gone must not end the removal of the program.
 inline void removeIcon(const Roots& roots,const std::wstring& folder){
-  if(!folder.empty())removeShortcut(folder+L"\\Multitap.lnk",[&](const auto& target,const auto&){return ownedClientTarget(target,clientShortcutRoots(roots));});
+  if(!folder.empty()&&desktopRefused(folder).empty())removeShortcut(folder+L"\\Multitap.lnk",[&](const auto& target,const auto&){return ownedClientTarget(target,clientShortcutRoots(roots));});
 }
 // After an installation whose icon is on everyone's desktop: the one an earlier installation left on this account's own.
 inline void removeOwnIcon(const Roots& roots){

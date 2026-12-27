@@ -9,8 +9,8 @@ const androidAbis = new Set(['arm64-v8a', 'armeabi-v7a', 'x86_64']);
 export const maxDownloadSize = 128 * 1024 * 1024;
 // The on-disk immutable history is larger than the legacy client's public feed.
 // Keep both limits independent of the total UTF-8 manifest byte budget.
-// 1024 files: disk is plentiful. A full list drops its oldest releases
-// (download-bundle.mjs). Release notes do not depend on this limit: every
+// The server image keeps far fewer (keptVersions in download-bundle.mjs); this
+// is the most that is read at all. Release notes do not depend on either: every
 // published version also keeps a notes-only record (release-history.mjs).
 export const maxCatalogEntries = 1024;
 export const maxPublicCatalogEntries = 32;

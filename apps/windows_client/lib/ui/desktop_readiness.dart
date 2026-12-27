@@ -362,6 +362,9 @@ class DesktopReadiness {
                 l10n.checkingScreenRestoreFromLast,
               );
       }
+      if (m.consoleInUse) {
+        return ReadinessCheck(label, CheckState.unknown, l10n.useConsole);
+      }
       if (m.display.busy) {
         return ReadinessCheck(
           label,

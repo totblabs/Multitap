@@ -80,8 +80,9 @@ const refusalPages = Object.fromEntries(Object.entries(refusalPageText).map(([ki
 export const refusalPage = (kind, lang) => Object.hasOwn(refusalPages, kind) ? refusalPages[kind][lang === 'ko' ? 'ko' : 'en'] : null;
 
 export class BrowserConsole {
-  constructor({ store, vault, relay, sessionTtlMs, sessionMaxLifetimeMs, assetDirectory, webviewOptions }) {
-    Object.assign(this, { store, vault, relay, sessionTtlMs, sessionMaxLifetimeMs });
+  // now: the clock of client sign-ins (http.mjs).
+  constructor({ store, vault, relay, sessionTtlMs, sessionMaxLifetimeMs, now = Date.now, assetDirectory, webviewOptions }) {
+    Object.assign(this, { store, vault, relay, sessionTtlMs, sessionMaxLifetimeMs, now });
     this.assets = new BrowserConsoleAssets(assetDirectory);
     this.webviews = new ConsoleWebviews(store, webviewOptions);
     relay.consoleAuthenticate = (hash, desktopId, origin, readOnly = false) => this.webviews.authenticate(hash, { desktopId, origin, readOnly })?.user ?? null;
@@ -211,7 +212,7 @@ export class BrowserConsole {
       send(action === 'setup' ? 201 : 200, await mfaRoutes.manage(action, action === 'status' ? {} : await body(req, 1024), { user: principal.user, hash: principal.hash, purpose: 'console', admin: false, lifetime: true })); return true;
     }
     if (path === '/console/api/session' && req.method === 'GET') {
-      if (!principal.derived) this.store.renewSession(principal.hash, Date.now(), this.sessionTtlMs, this.sessionMaxLifetimeMs);
+      if (!principal.derived) this.store.renewSession(principal.hash, this.now(), this.sessionTtlMs, this.sessionMaxLifetimeMs);
       send(200, this.sessionBody(principal, origin), false); return true;
     }
     if ((path === '/console/api/logout' && req.method === 'POST') || (path === '/console/api/session' && req.method === 'DELETE')) {
@@ -226,7 +227,7 @@ export class BrowserConsole {
     const id = match[1]; this.desktop(principal, id);
     if (match[2] === 'connect' && req.method === 'POST') {
       const input = await body(req, 256); fields(input, ['takeover']);
-      if (input.takeover !== undefined && input.takeover !== true) throw new HttpError(400, 'invalid_takeover');
+      if (![undefined, true, 'console'].includes(input.takeover)) throw new HttpError(400, 'invalid_takeover');
       const current = this.current(req, origin, principal, true), desktop = this.desktop(current, id);
       const abort = new AbortController();
       const closed = () => { if (!res.writableEnded) abort.abort(); };
@@ -235,8 +236,6 @@ export class BrowserConsole {
         let grant;
         try { grant = await this.relay.console.create(current.user, current.hash, id, { origin, signal: abort.signal, profile: 'novnc' }); }
         catch (error) {
-          // Only an actual retained stop barrier is pending cleanup. Active
-          // streaming or unrelated operations keep their ordinary refusal.
           // '스트리밍 끊고 연결': the streams on this assigned VM end,
           // another account's too (same rule as stream takeover); their stop
           // barrier then answers console_cleanup_pending and the page connects again.
@@ -253,7 +252,14 @@ export class BrowserConsole {
             try { this.relay.store.audit('session_taken_over', current.user.id, JSON.stringify({ desktopId: id, sessions: own.length, otherUser: own.some(session => session.userId !== current.user.id), via: 'console' })); } catch { /* Optional audit. */ }
             this.current(req, origin, current, true); this.desktop(current, id); send(202, { code: 'console_cleanup_pending' }); return true;
           }
-          if (error?.code === 'console_busy' && this.relay.sessionStop.blocked(id, 'stream')) { this.current(req, origin, current, true); this.desktop(current, id); send(202, { code: 'console_cleanup_pending' }); return true; }
+          if (error?.code !== 'console_busy') throw error;
+          this.current(req, origin, current, true); this.desktop(current, id);
+          // '콘솔 끊고 연결': the Console that somebody has on this assigned VM ends, another account's too, as a
+          // stream does above. Only a page that was told of a Console (reason 'console') asks for this.
+          const ended = input.takeover === 'console' && this.relay.console.release(current.user, id) > 0;
+          // Only the end of the last connection is pending cleanup: a retained stop barrier, connections that still
+          // close, the display the Host puts back. Everything else keeps its refusal, and says what it is.
+          if (ended || error.details?.reason === 'cleanup') { send(202, { code: 'console_cleanup_pending' }); return true; }
           throw error;
         }
         try { const fresh = this.current(req, origin, current, true); this.desktop(fresh, id); if (abort.signal.aborted || res.destroyed) throw new HttpError(409, 'console_cancelled'); }

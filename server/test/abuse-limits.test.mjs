@@ -21,8 +21,8 @@ async function server(t, options) {
   await new Promise(resolve => built.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${built.address().port}`;
   t.after(async () => { await new Promise(resolve => built.close(resolve)); store.close(); await rm(directory, { recursive: true }); });
-  const login = async (from, secret = password) => (await fetch(url + '/api/v1/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': from }, body: JSON.stringify({ username: 'alice', password: secret }) })).status;
-  return { login };
+  const login = async (from, secret = password, name = 'alice') => (await fetch(url + '/api/v1/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': from }, body: JSON.stringify({ username: name, password: secret }) })).status;
+  return { store, login };
 }
 
 test('Failed sign-ins from one address lock that address out, not the account', async t => {
@@ -38,6 +38,26 @@ test('The account still has a budget across all addresses together', async t => 
   // 2 per address, 16 (8 x 2) for the account in all.
   for (let i = 0; i < 8; i++) for (let j = 0; j < 2; j++) assert.equal(await f.login(`203.0.113.${10 + i}`, 'wrong-fixture'), 401);
   assert.equal(await f.login('198.51.100.1'), 429);
+});
+
+// Nothing in the records said that somebody had been kept out for a minute, or was still trying.
+test('Attempts refused because there were too many leave one record for the account and its minute, and ten at most for an address that makes names up', async t => {
+  const f = await server(t, { loginLimit: 2, addressLimit: 12 });
+  const refused = () => f.store.db.prepare("SELECT actor FROM audit_events WHERE event='login_failed' AND subject='too_many_attempts' ORDER BY id").all().map(row => row.actor);
+  for (let i = 0; i < 2; i++) assert.equal(await f.login('203.0.113.7', 'wrong-fixture'), 401);
+  assert.deepEqual(refused(), [], 'an attempt that was looked at is no refusal');
+  for (let i = 0; i < 5; i++) assert.equal(await f.login('203.0.113.7'), 429);
+  assert.deepEqual(refused(), ['alice']);
+  // From another address too: it is the account that the record is about.
+  for (let i = 0; i < 2; i++) assert.equal(await f.login('198.51.100.1', 'wrong-fixture'), 401);
+  assert.equal(await f.login('198.51.100.1'), 429);
+  assert.deepEqual(refused(), ['alice']);
+  // Another account of the first address has its own, once that address is out of attempts (12, of which 7 are gone).
+  for (let i = 0; i < 5; i++) assert.equal(await f.login('203.0.113.7', 'wrong-fixture', 'made-up-' + i), 401);
+  for (let i = 0; i < 3; i++) assert.equal(await f.login('203.0.113.7', password, 'bobby'), 429);
+  assert.deepEqual(refused(), ['alice', 'bobby']);
+  for (let i = 0; i < 40; i++) assert.equal(await f.login('203.0.113.7', password, 'invented-' + i), 429);
+  assert.equal(refused().length, 10);
 });
 
 test('One sign-in keeps at most 4 Console views and one account 16; others still open theirs', t => {

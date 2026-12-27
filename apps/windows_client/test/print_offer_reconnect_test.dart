@@ -15,6 +15,7 @@ import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/session_windows.dart';
 import 'package:multitap_client/l10n/l10n.dart';
 import 'package:multitap_client/models/session_display_mode.dart';
+import 'package:multitap_client/ui/app_dialog.dart' show AppConfirmDialog;
 import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/ui/print_dialog.dart';
 import 'package:multitap_client/ui/remote_view.dart';
@@ -35,6 +36,8 @@ class _File extends Fake implements File {
   final String path;
   @override
   Future<int> length() async => throw const FileSystemException('no fixture');
+  @override
+  File get absolute => throw const FileSystemException('no fixture');
 }
 
 class _Printer extends PrintSession {
@@ -127,6 +130,12 @@ class _Windows {
   final socket = SessionSocket(), media = SessionMedia();
   final printers = <_Printer>[];
   final saves = <Completer<bool>>[];
+
+  /// The printers of this PC, the print that runs (what Windows answers), and
+  /// what is asked about it.
+  List<Object?> local = const [];
+  final print = Completer<Map<String, Object?>>(), spooled = Completer<String>();
+  final asked = <String>[];
   SessionWindowActions? actions;
   int closes = 0;
   late final session = RemoteSession(
@@ -157,8 +166,18 @@ class _Windows {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
-      if (call.method == 'printers') return <Object?>[];
+      if (call.method == 'printers') return local;
       if (call.method == 'pages') return null;
+      if (local.isNotEmpty) {
+        asked.add(call.method);
+        if (call.method == 'print') return print.future;
+        if (call.method == 'cancel') {
+          print.complete({'ok': false, 'code': 'print_cancelled', 'pages': 0});
+          return null;
+        }
+        if (call.method == 'spooled') return spooled.future;
+        return null;
+      }
       if (call.method == 'save') {
         final done = Completer<bool>();
         saves.add(done);
@@ -446,6 +465,92 @@ void main() {
         },
         windowed: true,
       );
+
+      _windowsTest(
+        'Windows stops the print that runs when the person closes its window',
+        (t, window) async {
+          window.local = [
+            {'name': 'Office', 'default': true},
+          ];
+          final a = window.printers.single;
+          final first = a.receive('A');
+          await _frames(t);
+          await t.tap(find.byKey(const Key('print-confirm')));
+          await _frames(t);
+          unawaited(window.actions!.requestClose());
+          await _frames(t);
+          expect(window.asked, isNot(contains('cancel')));
+          await t.tap(
+            find.descendant(
+              of: find.byType(AppConfirmDialog),
+              matching: find.text(l10n.disconnect),
+            ),
+          );
+          await _frames(t);
+          expect(window.asked.where((method) => method == 'cancel'), hasLength(1));
+          expect(a.finished, [(first, PrintOutcome.cancelled)]);
+          expect(window.closes, 1);
+        },
+        windowed: true,
+      );
+
+      _windowsTest(
+        'Windows lets the print that runs go on when the app closes its window',
+        (t, window) async {
+          window.local = [
+            {'name': 'Office', 'default': true},
+          ];
+          final a = window.printers.single;
+          final first = a.receive('A');
+          await _frames(t);
+          await t.tap(find.byKey(const Key('print-confirm')));
+          await _frames(t);
+          await window.actions!.retire();
+          await _frames(t);
+          expect(window.asked, isNot(contains('cancel')));
+          expect(a.finished, [(first, PrintOutcome.cancelled)]);
+          expect(window.closes, 1);
+          window.print.complete({'ok': true, 'code': '', 'pages': 1});
+          await _frames(t);
+        },
+        windowed: true,
+      );
+
+      for (final code in ['', 'print_failed', 'print_cancelled']) {
+        _windowsTest(
+          'Windows closes the dialog with the last page; the spooler then says "$code"',
+          (t, window) async {
+            window.local = [
+              {'name': 'Office', 'default': true},
+            ];
+            final a = window.printers.single;
+            final first = a.receive('A');
+            await _frames(t);
+            await t.tap(find.byKey(const Key('print-confirm')));
+            window.print.complete({
+              'ok': true,
+              'code': 'print_in_progress',
+              'pages': 1,
+              'job': 7,
+            });
+            await _frames(t);
+            expect(find.byType(PrintDialog), findsNothing);
+            expect(a.finished, [(first, PrintOutcome.printed)]);
+            expect(find.text(l10n.printed), findsOneWidget);
+            expect(window.asked.last, 'spooled');
+            window.spooled.complete(code);
+            await _frames(t);
+            expect(
+              find.text(l10n.printerCouldntPrintDocument),
+              code == 'print_failed' ? findsOneWidget : findsNothing,
+            );
+            expect(
+              find.text(l10n.printingCanceledPrintAgainFrom),
+              code == 'print_cancelled' ? findsOneWidget : findsNothing,
+            );
+          },
+        );
+      }
 
       _windowsTest('Windows successful redial does not ask to reconnect', (
         t,

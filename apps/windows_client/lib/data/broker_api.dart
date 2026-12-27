@@ -165,6 +165,11 @@ class BrokerException implements Exception {
   /// The desktop is off: somebody shut Windows down. Nothing to wait for.
   bool get desktopOff => reason == 'desktop_off';
 
+  /// A sign-in with the right password of an account an administrator has
+  /// disabled (계정 중지): the password is not wrong, so a remembered one
+  /// stays.
+  bool get accountDisabled => reason == 'account_disabled';
+
   /// This PC has no working network path right now (no DNS answer, a timeout,
   /// another socket failure): Wi-Fi switching, a dropped line, just woken from
   /// sleep. A connection being recovered waits it out, on Windows as on
@@ -276,6 +281,7 @@ class BrokerException implements Exception {
     'invalid_initial_viewport' =>
       l10n.cantOpenVirtualDisplayScreen,
     'host_maintenance' => l10n.hostPreparingVirtualDisplayConnect,
+    'account_disabled' => l10n.accountDisabledAskAdministrator,
     'admin_required' => l10n.onlyAdministratorAccountsCanUpdate,
     'host_update_unsupported' =>
       l10n.hostDoesntSupportRemoteUpdates,
@@ -1230,6 +1236,7 @@ class BrokerConnection {
     this.caret = false,
     this.driveWebSocketUrl,
     this.driveFs = false,
+    this.otherAccountLast = false,
     this.streamSize,
     this.streamSizeV2 = false,
     this.hardwareDecode,
@@ -1682,6 +1689,7 @@ class BrokerConnection {
       caret: data['caretProtocol'] == caretProtocol,
       driveWebSocketUrl: drive,
       driveFs: driveFs == true,
+      otherAccountLast: data['otherAccountLast'] == true,
       streamSize:
           [
             streamSizeProtocol,
@@ -1779,8 +1787,13 @@ class BrokerConnection {
   final Uri? driveWebSocketUrl;
 
   /// The drive grant includes the "fs" revision: the Host may also send
-  /// `setsize` and `flush` requests. False with no drive grant.
+  /// `setsize`, `flush` and `deletable` requests. False with no drive grant.
   final bool driveFs;
+
+  /// The last to have this desktop before this connection was another account
+  /// (a stream or its Console), beside a drive grant. An older broker does not
+  /// say.
+  final bool otherAccountLast;
 
   /// The broker granted stream-size-v1 with these declared decoder limits:
   /// full-size pictures within them, portrait outputs up to 2160x3840,
@@ -2200,6 +2213,21 @@ abstract interface class LoginConfirmationBrokerApi {
   Future<BrokerSession> confirmLogin(LoginConfirmation challenge);
 }
 
+/// update-sign-in-v1: Android puts a new version in the app's place without a
+/// word to it, so the sign-in stays open at the server. With a code taken for
+/// it just before, the new version goes on from it without a question.
+abstract interface class UpdateSignInBrokerApi {
+  /// The one-time code for this sign-in, which stays as it is.
+  Future<String> updateSignInCode(String token);
+
+  /// An automatic sign-in ([BrokerApi.login]) that ends the one [code] is for.
+  Future<BrokerSession> loginAfterUpdate(
+    String username,
+    String password,
+    String code,
+  );
+}
+
 abstract interface class SessionActivityBrokerApi {
   Future<SessionAccess> recordHumanActivity(String token);
   Future<SessionAccess> setIdleEnabled(String token, bool enabled);
@@ -2219,6 +2247,7 @@ class HttpBrokerApi
         InteractiveLoginBrokerApi,
         InitialPasswordBrokerApi,
         LoginConfirmationBrokerApi,
+        UpdateSignInBrokerApi,
         SessionActivityBrokerApi,
         MfaBrokerApi,
         MfaAccountBrokerApi,
@@ -2666,6 +2695,7 @@ class HttpBrokerApi
     String? token,
     Map<String, Object?>? data,
     PcLoginIntent? loginIntent,
+    String? updateCode,
     void Function(String?)? onPcPolicy,
   }) async {
     if (token != null && path != '/api/v1/auth/logout') {
@@ -2781,6 +2811,7 @@ class HttpBrokerApi
         token: token,
         data: data,
         loginIntent: loginIntent,
+        updateCode: updateCode,
         onPcPolicy: onPcPolicy,
         onRequestId: _diagnostics == null ? null : (value) => requestId = value,
       );
@@ -3039,6 +3070,7 @@ class HttpBrokerApi
     void Function(String?)? onRequestId,
     HttpClient? client,
     PcLoginIntent? loginIntent,
+    String? updateCode,
     void Function(String?)? onPcPolicy,
   }) async {
     HttpClientRequest? request;
@@ -3090,6 +3122,9 @@ class HttpBrokerApi
         if (requestPcLoginReplacement &&
             loginIntent == PcLoginIntent.confirmable) {
           request.headers.set('X-Multitap-Login-Context', 'v1');
+        }
+        if (updateCode != null) {
+          request.headers.set('X-Multitap-Update-Code', updateCode);
         }
       }
       final takeoverTarget = RegExp(
@@ -3948,6 +3983,35 @@ class HttpBrokerApi
       _loginWithIntent(username, password, PcLoginIntent.recovery);
 
   @override
+  Future<BrokerSession> loginAfterUpdate(
+    String username,
+    String password,
+    String code,
+  ) => _loginWithIntent(
+    username,
+    password,
+    PcLoginIntent.recovery,
+    updateCode: code,
+  );
+
+  @override
+  Future<String> updateSignInCode(String token) async {
+    final value = await _request(
+      '/api/v1/auth/update-code',
+      method: 'POST',
+      token: token,
+      data: const {},
+    );
+    final code = value['code'];
+    if (value['protocol'] != 'update-sign-in-v1' ||
+        code is! String ||
+        !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(code)) {
+      throw const BrokerException('invalid_response');
+    }
+    return code;
+  }
+
+  @override
   Future<BrokerSession> loginInteractively(String username, String password) =>
       requestPcLoginReplacement
       ? _replacingOwn(
@@ -4051,8 +4115,9 @@ class HttpBrokerApi
   Future<BrokerSession> _loginWithIntent(
     String username,
     String password,
-    PcLoginIntent intent,
-  ) async {
+    PcLoginIntent intent, {
+    String? updateCode,
+  }) async {
     String? accepted;
     final elapsed = Stopwatch()..start();
     final value = await _request(
@@ -4060,6 +4125,7 @@ class HttpBrokerApi
       method: 'POST',
       data: {'username': username, 'password': password},
       loginIntent: intent,
+      updateCode: updateCode,
       onPcPolicy: (policy) => accepted = policy,
     );
     return _signedIn(

@@ -434,6 +434,30 @@ void main() {
     c.dispose();
   });
 
+  test('An installer that waits for another installation says so, and one that waited in vain says why', () async {
+    final c = bulkController(FakeBulkApi(), [bulkMachine('pve-149')]);
+    c.selectAll(true);
+    await c.submitSelected();
+    void server(String status, String code, int tick) => c.synchronize([
+      bulkMachine(
+        'pve-149',
+        state: bulkState(
+          operation: bulkOperation(status, code: code, tick: tick),
+        ),
+      ),
+    ]);
+    server('installing', 'installer_waiting', 2);
+    expect(c.rows.single.phase, BulkHostPhase.installing);
+    expect(c.rows.single.message, '다른 프로그램의 설치가 끝나기를 기다려요');
+    expect(c.finished, isFalse);
+    server('installing', '', 3);
+    expect(c.rows.single.message, 'Host 설치 중');
+    server('failed', 'installer_busy', 4);
+    expect(c.rows.single.phase, BulkHostPhase.failed);
+    expect(c.rows.single.message, '다른 프로그램의 설치가 끝나지 않았어요');
+    c.dispose();
+  });
+
   test('Observed version alone is not success; server terminal result, restart and checks stay distinct', () async {
     final cases = <(String, String, bool, BulkHostPhase)>[
       ('accepted', '', false, BulkHostPhase.acknowledged),

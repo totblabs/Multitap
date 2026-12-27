@@ -18,7 +18,9 @@ public class ProbeScreen : Form {
   readonly string file; readonly bool small; readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer(); int step; Size last; Bitmap busy; readonly string busyFile;
   public ProbeScreen(string file, bool small) {
     this.file = file; this.small = small; busyFile = Path.Combine(Path.GetDirectoryName(file), "busy"); Text = "Multitap probe screen"; FormBorderStyle = FormBorderStyle.None; TopMost = true; KeyPreview = true;
-    StartPosition = FormStartPosition.Manual; DoubleBuffered = true; Fit();
+    // ResizeRedraw: what it draws depends on its size. When Windows made it smaller and larger again between two looks of Fit, it was asked only
+    // for the new parts, and the band drawn meanwhile stayed (GitHub 52081336344, 52081535579, 52081608413).
+    StartPosition = FormStartPosition.Manual; DoubleBuffered = true; ResizeRedraw = true; Fit();
     timer.Interval = 16; timer.Tick += (s, e) => { step++; if (step % 3 == 0) Fit(); if (busy != null) Invalidate(); else Invalidate(new Rectangle(0, Height / 2 - Side, Width, Side * 2)); }; timer.Start();
     KeyDown += (s, e) => Write("key", (int)e.KeyCode, true); KeyUp += (s, e) => Write("key", (int)e.KeyCode, false);
     MouseDown += (s, e) => Press(e, true); MouseUp += (s, e) => Press(e, false);

@@ -8,6 +8,7 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { Relay } from '../src/relay.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
+import { HttpError } from '../src/errors.mjs';
 import { activitySnapshot } from '../src/activity.mjs';
 import { safeClientDiagnosticReport } from '../src/client-diagnostics.mjs';
 import { enrollFixtureHosts } from './fixtures/admin-assignment-input.mjs';
@@ -158,6 +159,39 @@ test('Power/display/console-preparation operations cannot be interleaved under a
   f.relay.powerBusy=()=>true;f.manager.revalidate();assert.equal(f.manager.grants.has(g.id),false);
   await assert.rejects(f.grant(),e=>e.code==='console_busy');
 });
+test('A power action refuses a Console that is being opened and says which it is; one that is open goes on',async t=>{
+  const f=fixture(t),g=await f.grant(),{client,value,upstream}=await activePacedConsole(f,g),frames=()=>client.wire.sent.length;
+  f.relay.powerBusy=()=>true;f.relay.powerAction=()=>'reboot';
+  f.manager.revalidate();const before=frames();upstream.packet(Buffer.from([2]),true);await settle();
+  assert.equal(value.closed,false);assert.ok(frames()>before,'Windows is seen going down');
+  await assert.rejects(f.grant(150),e=>e.code==='console_busy'&&e.details.reason==='power'&&e.details.action==='reboot');
+  // The next question to Proxmox and a key of the person change nothing either.
+  f.clock.time+=5000;f.manager.revalidate();await settle();client.wire.packet(Buffer.from([4,1,0,0,0,0,0,0x61]),true);await settle();
+  assert.equal(value.closed,false);assert.equal(endSubject(f),undefined);
+  // One that Proxmox was still asked about when the action began is refused with its name too, not as cancelled.
+  f.relay.powerBusy=()=>false;let answer;f.proxmox.consoleSnapshot=()=>new Promise(done=>{answer=done;});
+  const opening=assert.rejects(f.grant(150),e=>e.code==='console_busy'&&e.details.reason==='power');await settle();
+  f.relay.powerBusy=()=>true;f.manager.revalidate();answer({node:'memory',vmid:150,machineUuid:machine(150)});await opening;
+});
+test('A Console that cannot be opened now says what is in the way: a stream, whose Console it is, the end of the last one, or other work on the desktop',async t=>{
+  const f=fixture(t),relay=f.relay,why=async(name='alice')=>{let told;await assert.rejects(f.grant(149,name),e=>{told=e.details;return e.status===409&&e.code==='console_busy';});return told;};
+  relay.sessions.set('stream',{id:'stream',desktopId:'pve-149'});assert.deepEqual(await why(),{reason:'stream'});relay.sessions.delete('stream');
+  // Another account by its name, as the list names it for a stream; one's own, in another window or on another device, as that.
+  const g=await f.grant(149,'bobby'),{wire}=f.claim(g,'bobby');
+  assert.deepEqual(await why(),{reason:'console',mine:false,account:'bobby'});assert.deepEqual(await why('bobby'),{reason:'console',mine:true});
+  // Ended, and its connection is still closing: nobody has it any more.
+  wire.terminate=()=>{};wire.readyState=2;f.manager.cancel(f.store.findUser('bobby'),tokenHash(f.tokens.bobby),'pve-149',g.id);
+  assert.equal(relay.console.blocked('pve-149'),true);assert.deepEqual(await why(),{reason:'cleanup'});
+  wire.readyState=3;wire.emit('close',1006);assert.equal(relay.console.blocked('pve-149'),false);
+  // What the Host does with the display: put back after a Console, or changed.
+  relay.displayBusy.set('pve-149',{kind:'qemu-console',status:'releasing'});assert.deepEqual(await why(),{reason:'cleanup'});
+  relay.displayBusy.set('pve-149',{status:'pending',deadline:Infinity});assert.deepEqual(await why(),{reason:'display'});relay.displayBusy.delete('pve-149');
+  const refuse=code=>()=>{throw new HttpError(409,code);},guard=relay.sessionStop.guard;
+  relay.sessionStop.guard=refuse('session_cleanup_pending');assert.deepEqual(await why(),{reason:'cleanup'});relay.sessionStop.guard=guard;
+  relay.hostUpdate={guard:refuse('host_update_in_progress')};assert.deepEqual(await why(),{reason:'host_update'});relay.hostUpdate=undefined;
+  relay.vmConfigBusy=id=>id==='pve-149';assert.deepEqual(await why(),{reason:'vm_config'});relay.vmConfigBusy=undefined;
+  assert.equal((await f.grant()).relayPath.startsWith('/relay/console/'),true,'nothing is left in the way');
+});
 test('VM identity is checked again after dialing before a buffered banner can be authenticated or shown',async t=>{
   const f=fixture(t),g=await f.grant();let calls=0,resolve,upstream;
   f.proxmox.consoleSnapshot=async()=>{if(++calls===2)return new Promise(done=>{resolve=done;});return {node:'memory',vmid:149,machineUuid:machine(149)};};
@@ -230,8 +264,11 @@ test('Console access audit correlates grant, upstream-ready and first retirement
   // qemu: whether the console-only display was asked of the Host;
   // this fixture has no Host, so it reads host_unsupported.
   assert.deepEqual(consoleAudit(f),[{event:'console_granted',actor,subject:{desktopId:'pve-149',consoleSessionId:g.id,qemu:'host_unsupported'},created_at:f.clock.time}]);
+  assert.equal(f.relay.consoleLast.size,0);
   const {client,value,upstream}=await readyConsole(f,g);
   assert.equal(value.state,'rfb');assert.deepEqual(consoleAudit(f).map(row=>row.event),['console_granted','console_ready']);
+  // From here on this account is the last one that had the desktop (relay.otherAccountLast).
+  assert.deepEqual([...f.relay.consoleLast],[['pve-149',{userId:actor,at:f.clock.time}]]);
   client.wire.packet(Buffer.concat([Buffer.from('RFB 003.008\n'),Buffer.from([1,1])]),true);await settle();
   assert.equal(value.state,'active');assert.equal(consoleAudit(f).filter(row=>row.event==='console_ready').length,1);
   f.manager.cancel(f.store.findUser('alice'),tokenHash(f.tokens.alice),'pve-149',g.id);
@@ -318,7 +355,7 @@ for (const side of ['client', 'upstream']) test(`Console end diagnostics: ${side
   const f=fixture(t),g=await f.grant(),{client,value,upstream}=await activePacedConsole(f,g);
   const wire=side==='client'?client.wire:upstream;
   wire.readyState=3;wire.emit('close',1011,Buffer.from('PRIVATE_URL_PASSWORD_OR_DESKTOP'));
-  f.manager.retire(value,'console_timeout',undefined,{trigger:'session_deadline'});
+  f.manager.retire(value,'console_timeout',undefined,{trigger:'pong_deadline'});
   await settle();
   assert.deepEqual(endSubject(f),{desktopId:'pve-149',consoleSessionId:g.id,code:'console_transport_closed',phase:'active',trigger:side+'_close',transportCode:1011});
   assert.equal(JSON.stringify(consoleAudit(f)).includes('PRIVATE'),false);
@@ -335,19 +372,59 @@ for (const side of ['client', 'upstream']) test(`Console end diagnostics: ${side
   assert.equal(JSON.stringify(consoleAudit(f)).includes('PRIVATE'),false);
 });
 
-for (const phase of ['issued','auth','opening','rfb','active']) test(`Console end diagnostics: ${phase} deadline is distinguishable without changing its deadline`, async t => {
+test('The end of the VM\'s screen is explained by one question to Proxmox: off, on its way back in a restart, or a connection that broke',async t=>{
+  const off=new HttpError(409,'console_vm_unavailable'),on={node:'memory',vmid:149,machineUuid:machine(149)};
+  const late=new HttpError(502,'proxmox_unreachable');
+  for(const [answer,returning,end,action] of [[off,null,'console_vm_unavailable'],[off,'reboot','console_vm_restarting'],[on,null,'console_transport_closed'],[late,null,'console_transport_closed'],
+    // A power action under way is the reason also where Proxmox does not say in time that the VM is off, or does not see it yet.
+    [late,'reboot','console_vm_restarting','reboot'],[on,'reboot','console_vm_restarting','reboot'],[late,null,'console_busy','stop'],[off,null,'console_vm_unavailable','stop']]){
+    const f=fixture(t),g=await f.grant(),{client,value,upstream}=await activePacedConsole(f,g);let reply,asked=0;f.relay.powerAction=()=>action??null;
+    f.proxmox.consoleSnapshot=()=>{++asked;return new Promise((resolve,reject)=>{reply=answer instanceof Error?()=>reject(answer):()=>resolve(answer);});};
+    upstream.readyState=3;upstream.emit('close',1006);await settle();
+    assert.equal(asked,1);assert.equal(value.closed,false);assert.equal(client.wire.readyState,1,'the last picture stays until the answer');
+    // The person still moves the mouse: into nothing, and not into another reason.
+    client.wire.packet(Buffer.from([5,0,0,1,0,1]),true);f.manager.revalidate();await settle();assert.equal(value.closed,false);assert.equal(asked,1);
+    f.relay.powerReturning=()=>returning;reply();await settle();
+    assert.deepEqual(endSubject(f),{desktopId:'pve-149',consoleSessionId:g.id,code:end,phase:'active',trigger:'upstream_close',transportCode:1006});
+    assert.equal(client.wire.closeReason??JSON.parse(client.wire.sent.at(-1).bytes).code,end);assert.equal(f.manager.grants.size,0);
+  }
+});
+
+test('A look at the VM that was under way when its screen ended may be the first to say that it is off',async t=>{
+  const f=fixture(t),g=await f.grant(),{client,value,upstream}=await activePacedConsole(f,g),questions=[];
+  f.proxmox.consoleSnapshot=()=>new Promise((_resolve,reject)=>questions.push(()=>reject(new HttpError(409,'console_vm_unavailable'))));
+  f.relay.powerReturning=()=>'reboot';f.clock.time+=5001;f.manager.revalidate();await settle();assert.equal(questions.length,1);
+  upstream.readyState=3;upstream.emit('close',1006);await settle();assert.equal(questions.length,2);assert.equal(value.closed,false);
+  questions[0]();await settle();
+  assert.deepEqual(endSubject(f),{desktopId:'pve-149',consoleSessionId:g.id,code:'console_vm_restarting',phase:'active',trigger:'upstream_close',transportCode:1006});
+  assert.equal(JSON.parse(client.wire.sent.at(-1).bytes).code,'console_vm_restarting');
+  questions[1]();await settle();assert.equal(f.manager.grants.size,0);
+});
+
+test('A VM that is off in the middle of a restart refuses a Console as the power action it is, without using up the attempts',async t=>{
+  const f=fixture(t),good=f.proxmox.consoleSnapshot;f.proxmox.consoleSnapshot=async()=>{throw new HttpError(409,'console_vm_unavailable');};
+  f.relay.powerReturning=()=>'start';
+  for(let n=0;n<8;n++)await assert.rejects(f.grant(),e=>e.status===409&&e.code==='console_busy'&&e.details.reason==='power'&&e.details.action==='start');
+  f.relay.powerReturning=()=>null;await assert.rejects(f.grant(),e=>e.code==='console_vm_unavailable');
+  f.proxmox.consoleSnapshot=good;assert.ok((await f.grant()).id);
+  // The look every five seconds can be the first to see it: an open Console then ends as on the way back too.
+  const g=await f.grant(150),{value}=await activePacedConsole(f,g);f.proxmox.consoleSnapshot=async()=>{throw new HttpError(409,'console_vm_unavailable');};
+  f.relay.powerReturning=()=>'reboot';f.clock.time+=5001;f.manager.revalidate();await settle();
+  assert.equal(value.closed,true);assert.equal(consoleAudit(f).findLast(row=>row.subject.consoleSessionId===g.id).subject.code,'console_vm_restarting');
+});
+
+for (const phase of ['issued','auth','opening','rfb']) test(`Console end diagnostics: ${phase} deadline is distinguishable without changing its deadline`, async t => {
   const f=fixture(t),g=await f.grant(),value=f.manager.grants.get(g.id);
   if(phase!=='issued')f.claim(g);
   value.state=phase;value.checkedAt=f.clock.time;
   if(phase==='issued')value.expiresAt=f.clock.time;
-  else if(phase==='active'){value.sessionDeadline=f.clock.time;value.pongAt=f.clock.time;}
   else value.deadline=f.clock.time;
   f.manager.revalidate();await settle();
   assert.equal(endSubject(f).code,'console_timeout');assert.equal(endSubject(f).phase,phase);
-  assert.equal(endSubject(f).trigger,phase==='issued'?'grant_deadline':phase==='active'?'session_deadline':phase==='auth'?'auth_deadline':'handshake_deadline');
+  assert.equal(endSubject(f).trigger,phase==='issued'?'grant_deadline':phase==='auth'?'auth_deadline':'handshake_deadline');
 });
 
-test('Console end diagnostics: heartbeat expiry is distinct from the one-hour session ceiling',async t=>{
+test('Console end diagnostics: a page that no longer answers the pings ends its open console',async t=>{
   const f=fixture(t),g=await f.grant(),{value}=await activePacedConsole(f,g);
   f.clock.time+=30001;value.checkedAt=f.clock.time;
   f.manager.revalidate();await settle();
@@ -355,13 +432,83 @@ test('Console end diagnostics: heartbeat expiry is distinct from the one-hour se
   assert.equal(endSubject(f).code,'console_timeout');
 });
 
-test('Console end diagnostics: failed background identity refresh is identified and still fails closed',async t=>{
-  const f=fixture(t),g=await f.grant(),{value}=await activePacedConsole(f,g);
-  f.proxmox.consoleSnapshot=async()=>{throw new Error('PRIVATE_API_URL_PASSWORD');};
-  f.clock.time+=5001;f.manager.revalidate();await settle();
-  assert.equal(endSubject(f).trigger,'identity_check');assert.equal(endSubject(f).phase,'active');
-  assert.equal(endSubject(f).code,'console_unavailable');assert.equal(value.closed,true);
-  assert.equal(f.manager.grants.has(g.id),false);assert.equal(JSON.stringify(consoleAudit(f)).includes('PRIVATE'),false);
+// An open Console whose page answers every ping. `speak` says how Proxmox answers the server's: 'pong', or not at all.
+async function besideProxmox(t,speak='pong'){
+  const f=fixture(t),open=await activeBrowser(f),p={...f,...open,speak,asked:0};
+  open.upstream.ping=()=>{++p.asked;if(p.speak==='pong')open.upstream.emit('pong');};
+  // The server's next look at it, ms later; the identity question gets its answer.
+  p.look=async(ms=10001)=>{f.clock.time+=ms;open.client.wire.emit('pong');f.manager.revalidate();await settle();};
+  await p.look(0);assert.equal(p.asked,1,'pinged as soon as it is open');return p;
+}
+test('A Proxmox that falls silent ends an open Console after three pings without a word, and is named as the reason',async t=>{
+  const p=await besideProxmox(t);for(let n=0;n<30;n++)await p.look();assert.equal(p.asked,31);assert.equal(p.value.closed,false);
+  p.speak='';for(let n=0;n<3;n++){await p.look();assert.equal(p.value.closed,false,'ping '+(n+1));}
+  await p.look(10000);assert.equal(p.asked,34,'one every ten seconds, however often it looks');assert.equal(p.value.closed,false,'the third has its ten seconds too');
+  await p.look(1);assert.equal(p.client.wire.closeCode,1008);assert.equal(p.client.wire.closeReason,'console_proxmox_silent');
+  assert.deepEqual(endSubject(p),{desktopId:'pve-149',consoleSessionId:p.grant.id,code:'console_proxmox_silent',phase:'active',trigger:'upstream_silent'});
+  assert.equal(p.upstream.readyState,3);assert.equal(p.manager.grants.size,0);
+});
+
+test('A Proxmox that is late, that only sends the picture, that never answered a ping, or whose answer the server cannot read yet keeps the Console, and so does a jump of the clock',async t=>{
+  // Two pings and almost ten seconds without a word, then one: the count starts anew.
+  const late=await besideProxmox(t);late.speak='';
+  for(let round=0;round<5;round++){for(let n=0;n<2;n++)await late.look();await late.look(9000);late.upstream.emit('pong');await settle();assert.equal(late.value.closed,false);}
+  await late.look();await late.look();await late.look();assert.equal(late.value.closed,false);await late.look();assert.equal(late.value.closed,true);
+  // Every byte of the VM's screen is a sign of life as well.
+  const picture=await besideProxmox(t);picture.speak='';
+  for(let n=0;n<60;n++){await picture.look();picture.upstream.packet(Buffer.from([2]),true);await settle();}
+  assert.equal(picture.value.closed,false);
+  // One that has never answered a ping is no worse than before: nothing is concluded from its silence.
+  const mute=await besideProxmox(t,'');for(let n=0;n<100;n++)await mute.look();assert.equal(mute.asked,101);assert.equal(mute.value.closed,false);
+  // The clock is put forward, or the server stood still for a while: ten minutes at once are one ping.
+  const jump=await besideProxmox(t);jump.speak='';await jump.look();await jump.look();for(let n=0;n<20;n++)await jump.look(0);
+  await jump.look(600000);assert.equal(jump.asked,4);assert.equal(jump.value.closed,false);
+  // A slow page keeps the server from reading on: what Proxmox answers waits in the connection.
+  const slow=await besideProxmox(t);slow.speak='';slow.value.readBudget.pause();assert.equal(slow.upstream.paused,true);
+  for(let n=0;n<10;n++)await slow.look();assert.equal(slow.value.closed,false);
+  slow.value.readBudget.drain();assert.equal(slow.upstream.paused,false);
+  for(let n=0;n<3;n++){await slow.look();assert.equal(slow.value.closed,false);}await slow.look();assert.equal(slow.value.closed,true);
+});
+
+test('Console end diagnostics: an answer that something is wrong with the VM or the permission ends an open Console at the next question',async t=>{
+  for(const [error,end] of [[new HttpError(403,'console_permission_denied'),'console_permission_denied'],[new HttpError(502,'proxmox_permission_denied'),'console_permission_denied'],
+    [new HttpError(409,'proxmox_machine_uuid_mismatch'),'console_unavailable'],[new HttpError(409,'proxmox_machine_uuid_missing'),'console_unavailable'],[new HttpError(404,'proxmox_vm_not_found'),'console_unavailable'],
+    [new HttpError(409,'console_vm_unavailable'),'console_vm_unavailable'],[new HttpError(409,'console_no_display'),'console_no_display'],[new HttpError(502,'proxmox_certificate_error'),'console_certificate_error'],
+    // A failure of the server itself is no silence of Proxmox.
+    [new Error('PRIVATE_API_URL_PASSWORD'),'console_unavailable']]){
+    const f=fixture(t),g=await f.grant(),{value}=await activePacedConsole(f,g);
+    f.proxmox.consoleSnapshot=async()=>{throw error;};
+    f.clock.time+=5001;f.manager.revalidate();await settle();
+    assert.equal(endSubject(f)?.trigger,'identity_check',error.code);assert.equal(endSubject(f).phase,'active');
+    assert.equal(endSubject(f).code,end);assert.equal(value.closed,true);
+    assert.equal(f.manager.grants.has(g.id),false);assert.equal(JSON.stringify(consoleAudit(f)).includes('PRIVATE'),false);
+  }
+});
+
+test('A question to Proxmox that stays without an answer leaves an open Console alone; only a minute without a good answer ends it',async t=>{
+  for(const missing of ['proxmox_unreachable','proxmox_request_failed','proxmox_invalid_response']){
+    const f=fixture(t),g=await f.grant(),{value}=await activePacedConsole(f,g),good=f.proxmox.consoleSnapshot;let asked=0,answers=false;
+    f.proxmox.consoleSnapshot=async(...args)=>{++asked;if(!answers)throw new HttpError(502,missing);return good(...args);};
+    const wait=async ms=>{f.clock.time+=ms;value.pongAt=f.clock.time;f.manager.revalidate();await settle();};
+    await wait(5000);assert.equal(asked,1);assert.equal(value.closed,false,missing);
+    await wait(250);assert.equal(asked,1,'asked again after five seconds, not at once');
+    await wait(4750);assert.equal(asked,2);assert.equal(value.closed,false);
+    // One good answer, and the minute starts anew.
+    answers=true;await wait(5000);assert.equal(asked,3);answers=false;
+    for(let n=0;n<11;n++)await wait(5000);
+    assert.equal(asked,14);assert.equal(value.closed,false);assert.equal(value.state,'active');
+    await wait(5000);assert.equal(value.closed,true);assert.equal(f.manager.grants.has(g.id),false);
+    assert.equal(endSubject(f).trigger,'identity_check');assert.equal(endSubject(f).phase,'active');assert.equal(endSubject(f).code,'console_unavailable');
+  }
+});
+
+test('What opens a Console must be answered: silence refuses the grant and ends the opening, while a grant waiting for its page outlives one',async t=>{
+  const f=fixture(t),good=f.proxmox.consoleSnapshot,silent=async()=>{throw new HttpError(502,'proxmox_unreachable');};
+  f.proxmox.consoleSnapshot=silent;await assert.rejects(f.grant(),error=>error.code==='console_unavailable');assert.equal(f.manager.grants.size,0);
+  f.proxmox.consoleSnapshot=good;const g=await f.grant(),value=f.manager.grants.get(g.id);
+  f.proxmox.consoleSnapshot=silent;f.clock.time+=5001;f.manager.revalidate();await settle();assert.equal(value.state,'issued');assert.equal(value.closed,false);
+  const client=f.claim(g);client.wire.packet({type:'console-auth',ticket:g.ticket});await settle();
+  assert.equal(value.closed,true);assert.equal(f.calls.some(call=>call[0]==='open'),false);
 });
 
 test('Console end diagnostics: unrecognized metadata and invalid close codes cannot reach audit storage',async t=>{
@@ -620,9 +767,43 @@ test('Browser late upstream opener cancellation retains its slot until actual cl
   assert.equal(late.readyState,3);assert.equal(f.manager.grants.size,0);assert.equal(client.wire.sent.some(v=>!v.binary),false);
 });
 
-test('Browser reuses pong and session lifetime deadlines with automatic WebSocket control frames only',async t=>{
-  const f=fixture(t),{client,value}=await activeBrowser(f);let pings=0;client.wire.ping=()=>++pings;
-  f.clock.time+=10001;client.wire.emit('pong');f.manager.revalidate();await settle();assert.equal(pings,1);
-  f.clock.time=value.sessionDeadline;client.wire.emit('pong');f.manager.revalidate();await settle();
-  assert.equal(client.wire.closeReason,'console_timeout');assert.equal(client.wire.sent.some(v=>!v.binary),false);
+// What a person does in the picture: a key, the same with its place on the keyboard (QEMU's own message), a move of the pointer.
+const personInput={key:Buffer.from([4,1,0,0,0,0,0,97]),qemuKey:Buffer.from([255,0,0,1,0,0,0,97,0,0,0,30]),move:Buffer.from([5,0,0,1,0,1])};
+test('An open Console that is used goes on for as long as the sign-in it was opened from, and its end says which of the two is over',async t=>{
+  for(const [end,reason] of [[f=>f.store.logout(tokenHash(f.tokens.alice)),'session_expired'],[f=>f.store.revoke('alice','pve-149'),'authorization_revoked']]){
+    const f=fixture(t),{grant,client,value}=await activeBrowser(f);let pings=0;client.wire.ping=()=>++pings;
+    // A working day on the relay's clock, with one move of the pointer in the last moment of each hour; the page answers
+    // the pings and asks for its console all the while.
+    for(let hour=0;hour<9;hour++){f.clock.time+=3599999;client.wire.emit('pong');f.manager.revalidate();await settle();client.wire.packet(personInput.move,true);await settle();}
+    assert.equal(value.closed,false);assert.equal(pings,9);
+    assert.equal(f.manager.browserGrant(f.store.findUser('alice'),tokenHash(f.tokens.alice),'pve-149',grant.id,'https://broker.invalid'),value);
+    end(f);f.manager.revalidate();await settle();
+    assert.equal(client.wire.closeReason,reason);assert.equal(endSubject(f).code,reason);assert.equal(client.wire.sent.some(v=>!v.binary),false);
+  }
+});
+
+test('An open Console ends after an hour without a key or a move of the pointer: either of them in the last second keeps it, and nothing that the page or the VM sends by itself does',async t=>{
+  for(const [name,input] of Object.entries(personInput)){
+    const f=fixture(t),{grant,client,value,upstream}=await activeBrowser(f);
+    const wait=async ms=>{f.clock.time+=ms;client.wire.emit('pong');f.manager.revalidate();await settle();};
+    // noVNC asks for QEMU's keyboard, and QEMU says that it has one.
+    const encodings=Buffer.from([2,0,0,1,255,255,254,254]),keyboard=Buffer.from([0,0,0,1,0,0,0,0,0,2,0,2,255,255,254,254]);
+    client.wire.packet(encodings,true);upstream.packet(keyboard,true);await settle();
+    await wait(3599000);client.wire.packet(input,true);await settle();assert.equal(value.closed,false,name);
+    // The page asks for a picture and gets one.
+    await wait(1800000);client.wire.packet(Buffer.from([3,1,0,0,0,0,0,2,0,2]),true);client.wire.packet(encodings,true);
+    upstream.packet(Buffer.concat([Buffer.from([0,0,0,1,0,0,0,0,0,2,0,2,0,0,0,0]),Buffer.alloc(16,7)]),true);await settle();
+    await wait(1799999);assert.equal(value.closed,false,name);
+    await wait(1);assert.equal(value.closed,true,name);
+    assert.equal(client.wire.closeCode,1008);assert.equal(client.wire.closeReason,'console_idle');
+    assert.deepEqual(endSubject(f),{desktopId:'pve-149',consoleSessionId:grant.id,code:'console_idle',phase:'active',trigger:'input_deadline'});
+    assert.equal(f.manager.grants.size,0);
+  }
+});
+
+test('A server clock that was behind and is put right does not end the Console of somebody who typed ten seconds ago',async t=>{
+  const f=fixture(t),{client,value}=await activeBrowser(f);
+  f.clock.time-=4000000;client.wire.packet(personInput.key,true);f.clock.time+=10000;client.wire.packet(personInput.key,true);await settle();
+  f.clock.time+=4000000;client.wire.emit('pong');f.manager.revalidate();await settle();assert.equal(value.closed,false);
+  f.clock.time+=3600000;client.wire.emit('pong');f.manager.revalidate();await settle();assert.equal(client.wire.closeReason,'console_idle');
 });

@@ -88,6 +88,19 @@ export function connectionCounts(relay) {
   const people = new Set([...sessions, ...consoles.filter(grant => !grant.closed)].map(row => row.userId).filter(id => typeof id === 'string' && id));
   return { people: people.size, sessions: sessions.length, consoles: consoles.length };
 }
+// At which of the server's addresses each connected Host came in, and how many registered Hosts are not connected:
+// which address one of those uses is not known. Before a save that takes an address away the console names the
+// desktops that would lose their Host with it (js/server-access.js hostsLeft).
+export function hostAddresses(relay, store) {
+  const at = new Map();
+  let away = 0;
+  for (const id of store.registeredHostIds()) {
+    const host = relay.hosts.get(id);
+    if (!relay.hostAuthenticated(host)) { away++; continue; }
+    at.set(host.origin, [...at.get(host.origin) ?? [], id]);
+  }
+  return { connected: [...at].map(([origin, desktopIds]) => ({ origin, desktopIds })), away };
+}
 // Ends them the way a stopping server does (relay.close): each client is told
 // server_stopping and waits for the server to come back. Side channels close
 // with their session. Returns what was ended.

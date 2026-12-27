@@ -87,7 +87,7 @@ for (const reason of ['qemu_console_active', 'qemu_console_restored']) test(`A v
   assert.equal(f.relay.displayBusy.get('pve-149'), operation); assert.equal(operation.status, 'held');
   assert.equal(f.relay.qemuConsole.operations.size, 1);
   assert.doesNotThrow(() => f.relay.console.current(operation.grant), 'only the exact held grant passes its own reservation');
-  assert.throws(() => f.relay.assertPowerAllowed('pve-149'), error => error.code === 'display_in_progress');
+  assert.doesNotThrow(() => f.relay.assertPowerAllowed('pve-149'), 'a Console that is open is where a person restarts a desktop from');
   assert.deepEqual(f.calls, ['snapshot', 'snapshot']);
   assert.equal(JSON.stringify(grant).includes(request.nonce), false);
   const deadline = operation.leaseDeadline;
@@ -155,7 +155,7 @@ test('Wrong nonce, Host instance or operation cannot complete another mutation',
   f.reply(); await pending;
 });
 
-test('Timeout never unlocks power or retries mutation; exact late worker completion releases without reviving ticket', async t => {
+test('Timeout never retries mutation and frees power only after its own time; exact late worker completion releases without reviving ticket', async t => {
   const f = fixture(t), pending = f.grant(), rejected = assert.rejects(pending, error => error.code === 'console_timeout'); await settle();
   const operation = f.relay.displayBusy.get('pve-149'); f.clock.time += 25001; f.relay.qemuConsole.revalidate(); await rejected;
   assert.equal(operation.status, 'releasing'); assert.equal(f.relay.displayBusy.get('pve-149'), operation);
@@ -166,6 +166,9 @@ test('Timeout never unlocks power or retries mutation; exact late worker complet
   f.reply({ ok: false, reason: 'qemu_console_timeout', workerQuiescent: false }); assert.equal(f.relay.displayBusy.get('pve-149'), operation);
   f.clock.time += 5001; f.relay.qemuConsole.revalidate(); assert.equal(f.wire.sent.filter(value => value.type === 'host.qemu-console.status').length, 2);
   f.reply(); assert.equal(f.relay.displayBusy.get('pve-149'), operation, 'late success does not acknowledge hold release');
+  f.clock.time += 19998; assert.throws(() => f.relay.assertPowerAllowed('pve-149'), error => error.code === 'display_in_progress');
+  f.clock.time += 1; assert.doesNotThrow(() => f.relay.assertPowerAllowed('pve-149'), 'a Host that never answers keeps the power for 25 seconds, not for good');
+  assert.throws(() => f.relay.assertDisplayIdle('pve-149'), error => error.code === 'display_in_progress', 'the display itself waits for the answer');
   f.reply({ ok: false, reason: 'qemu_console_timeout' });
   assert.equal(f.relay.displayBusy.size, 0); assert.equal(f.relay.console.grants.size, 0); assert.equal(operation.status, 'releasing');
 });
@@ -324,21 +327,41 @@ test('A final PVE identity read cannot turn a lease that expired during the awai
   assert.equal(f.relay.displayBusy.get('pve-149').status, 'held', 'the getter does not mutate the existing bounded teardown policy');
 });
 
-for (const mode of ['missing-ack', 'late-ack', 'ttl', 'overflow']) test(`${mode} retires the grant without converting timeout to release proof`, async t => {
-  const f = await heldFixture(t), op = f.operation;
-  if (mode === 'overflow') op.sequence = op.ackSequence = 0xffffffff;
-  f.clock.time += mode === 'ttl' ? 30000 : 10000; f.relay.qemuConsole.revalidate();
-  if (mode === 'missing-ack' || mode === 'late-ack') {
-    f.clock.time += 5000;
-    if (mode === 'late-ack') f.acknowledge(); else f.relay.qemuConsole.revalidate();
+test('A Host that answers a renewal late, or not yet, costs the open console its proof and nothing else', async t => {
+  const f = await heldFixture(t), op = f.operation, sent = type => f.wire.sent.filter(value => value.type === 'host.qemu-console.' + type);
+  f.clock.time += 10000; f.relay.qemuConsole.revalidate();
+  for (const ms of [5000, 9000]) { // Five seconds without the answer, then fourteen.
+    f.clock.time += ms; f.relay.qemuConsole.revalidate();
+    assert.equal(f.relay.qemuConsole.preparation(op.grant).status, 'unknown');
+    assert.equal(op.status, 'held'); assert.equal(op.grant.closed, false); assert.doesNotThrow(() => f.relay.console.current(op.grant));
   }
-  assert.equal(op.status, 'releasing'); assert.equal(op.grant.closed, true);
-  assert.equal(f.wire.sent.filter(value => value.type === 'host.qemu-console.cancel').length, 1);
-  assert.equal(f.relay.displayBusy.get('pve-149'), op);
-  f.clock.time += 100000; f.relay.qemuConsole.revalidate();
-  assert.equal(f.relay.displayBusy.get('pve-149'), op, 'lease expiry is not worker exit proof');
-  assert.equal(f.wire.sent.filter(value => value.type === 'host.qemu-console.prepare').length, 1);
-  f.reply({ ok: false, reason: 'qemu_console_timeout' }); assert.equal(f.relay.displayBusy.size, 0);
+  assert.equal(sent('renew').length, 1, 'the next renewal waits for the answer'); assert.equal(sent('cancel').length, 0);
+  f.acknowledge();
+  assert.equal(op.leaseDeadline, op.renewSentAt + 30000, 'a late answer cannot lengthen the lease');
+  assert.equal(f.relay.qemuConsole.preparation(op.grant).status, 'isolated');
+  f.relay.qemuConsole.revalidate(); assert.equal(sent('renew').length, 2); f.acknowledge(); assert.equal(op.ackSequence, 2);
+});
+
+for (const mode of ['no answer', 'an answer after the lease', 'overflow', 'the Host\'s own hold ran out']) test(`A hold that ended without one good answer (${mode}) is released once, leaves the console open, and is asked for again with the Host's next report`, async t => {
+  const f = await heldFixture(t), op = f.operation, grant = op.grant, sent = type => f.wire.sent.filter(value => value.type === 'host.qemu-console.' + type);
+  const report = () => f.wire.packet({ type: 'host.capabilities', capabilities: f.capabilities });
+  if (mode === 'overflow') op.sequence = op.ackSequence = 0xffffffff;
+  f.clock.time += 10000; f.relay.qemuConsole.revalidate();
+  if (mode === 'the Host\'s own hold ran out') f.reply({ ok: false, reason: 'qemu_console_timeout' });
+  else {
+    if (mode !== 'overflow') { f.clock.time += 20000; if (mode === 'no answer') f.relay.qemuConsole.revalidate(); else f.acknowledge(); }
+    assert.equal(op.status, 'releasing'); assert.equal(grant.closed, false);
+    assert.equal(f.relay.displayBusy.get('pve-149'), op);
+    f.clock.time += 100000; f.relay.qemuConsole.revalidate(); report();
+    assert.equal(f.relay.displayBusy.get('pve-149'), op, 'lease expiry is not worker exit proof');
+    assert.equal(sent('prepare').length, 1); assert.doesNotThrow(() => f.relay.console.current(grant));
+    f.reply({ ok: false, reason: 'qemu_console_timeout' });
+  }
+  assert.equal(sent('cancel').length, 1); assert.equal(f.relay.displayBusy.size, 0);
+  assert.equal(grant.closed, false); assert.equal(f.relay.qemuConsole.preparation(grant).status, 'unknown');
+  report(); assert.equal(sent('prepare').length, 2); assert.notEqual(sent('prepare')[1].operationId, op.id);
+  f.reply({ attempted: true, reason: 'qemu_console_restored' }, sent('prepare')[1]); await settle();
+  assert.equal(f.relay.qemuConsole.preparation(grant).status, 'isolated'); assert.equal(grant.closed, false);
 });
 
 for (const extra of [{ sequence: 0 }, { sequence: -1 }, { sequence: 0x100000000 }, { sequence: 1.5 }, { leaseMs: 30001 }, { extra: true }, { protocol: legacyQemuConsoleProtocol }]) test(`Malformed hold ACK ${JSON.stringify(extra)} cannot extend or release the display`, async t => {
@@ -402,6 +425,46 @@ test('An old exact release or ACK cannot remove a later grant on the same authen
   assert.equal(f.relay.displayBusy.get('pve-149'), current); assert.equal(current.status, 'held');
 });
 
+test('What keeps the power of a desktop back is named and has its own time; an open Console that holds the display keeps nothing back', async t => {
+  const f = fixture(t), pending = f.grant(); await settle();
+  const seen = () => { const { busy, stale, changing } = f.relay.displayView('pve-149'); return { busy, stale, changing }; };
+  const refused = reason => assert.throws(() => f.relay.assertPowerAllowed('pve-149'), error => error.code === 'display_in_progress' && error.details?.reason === reason);
+  assert.deepEqual(seen(), { busy: true, stale: true, changing: 'console' }); refused('console');
+  f.reply(); await pending; const { grant } = f.relay.displayBusy.get('pve-149');
+  assert.deepEqual(seen(), { busy: true, stale: true, changing: null }); assert.doesNotThrow(() => f.relay.assertPowerAllowed('pve-149'));
+  f.relay.console.retire(grant, 'console_cancelled');
+  assert.deepEqual(seen(), { busy: true, stale: true, changing: 'console' }); refused('console');
+  f.clock.time += 25000;
+  assert.deepEqual(seen(), { busy: true, stale: true, changing: null }); assert.doesNotThrow(() => f.relay.assertPowerAllowed('pve-149'));
+  // The other two that change a display: another number of monitors, and Windows handed to its own console session.
+  for (const [kind, reason] of [[undefined, 'monitors'], ['console', 'session']]) {
+    const operation = { kind, status: 'pending', deadline: Date.now() + 10000 }; f.relay.displayBusy.set('pve-149', operation);
+    assert.deepEqual(seen(), { busy: true, stale: true, changing: reason }); refused(reason);
+    operation.deadline = Date.now() - 1; assert.deepEqual(seen(), { busy: true, stale: true, changing: null }); assert.doesNotThrow(() => f.relay.assertPowerAllowed('pve-149'));
+  }
+  f.relay.displayBusy.clear(); assert.equal(seen().busy, false); assert.equal(seen().changing, null);
+});
+
+test('A Host that gives the display back while a power action runs takes only the proof from an open Console, and is asked again when the action is over', async t => {
+  const f = await heldFixture(t), { grant } = f.operation, asked = () => f.wire.sent.filter(value => value.type === 'host.qemu-console.prepare').length;
+  const report = () => f.wire.packet({ type: 'host.capabilities', capabilities: f.capabilities });
+  grant.state = 'active'; f.relay.powerBusy = () => true;
+  f.reply({ ok: false, reason: 'qemu_console_identity_changed' });
+  assert.equal(grant.closed, false); assert.equal(f.relay.qemuConsole.preparation(grant).status, 'unknown'); assert.equal(f.relay.displayBusy.size, 0);
+  // Asked now, a Windows on its way out would leave the request without an answer, and that would keep back the stop of a restart that hangs.
+  f.clock.time += 5000; report(); assert.equal(asked(), 1);
+  f.relay.powerBusy = () => false; report(); assert.equal(asked(), 2, 'the restart did not come about: Windows is still the same');
+  // Without a power action the same answer ends the Console, as before.
+  const other = await heldFixture(t); other.operation.grant.state = 'active'; other.reply({ ok: false, reason: 'qemu_console_identity_changed' });
+  assert.equal(other.operation.grant.closed, true);
+});
+
+test('A Console that holds the display ends with the reason it really has', async t => {
+  const ended = f => JSON.parse(f.store.db.prepare("SELECT subject FROM audit_events WHERE event='console_ended'").get().subject).code;
+  const signedOut = await heldFixture(t); signedOut.store.logout(signedOut.hash); signedOut.relay.revalidate(); assert.equal(ended(signedOut), 'session_expired');
+  const restarted = await heldFixture(t); restarted.relay.powerBusy = () => true; restarted.relay.revalidate(); assert.equal(ended(restarted), 'console_busy', 'opened, but no page has come for it yet');
+});
+
 // A Windows restart under an open console: the Host returns on a new connection and knows nothing of the console.
 function returned(f) {
   const wire = new Wire(), hash = f.host.tokenHash;
@@ -433,6 +496,21 @@ test('A Host that comes back under an open console is asked again once it report
   // The old connection's operation cannot answer for the new one.
   f.reply({ ok: false, reason: 'qemu_console_cancelled' }, f.request(), f.wire);
   assert.equal(operation.status, 'held'); assert.equal(grant.closed, false);
+});
+test('A Console that was opened while no Host could answer is prepared for once the Host reports a signed-in session', async t => {
+  for (const model of ['std', 'virtio']) {
+    const f = fixture(t, { model }), back = returned(f), opened = await f.grant();
+    assert.equal(Object.hasOwn(opened, 'qemuConsolePreparation'), false); assert.deepEqual(back.prepares(), []);
+    back.report({ interactiveSession: false, streaming: false, virtualDisplayReady: false }); assert.deepEqual(back.prepares(), []);
+    back.report(); assert.equal(back.prepares().length, model === 'std' ? 1 : 0, 'only a display the Host can keep for the Console');
+    if (model !== 'std') continue;
+    const grant = f.relay.console.grants.get(opened.id);
+    // It was open without the proof: a refusal costs nothing, and it is asked again like every other repeat.
+    f.reply({ ok: false, reason: 'qemu_console_busy' }, back.prepares()[0], back.wire); await settle(); assert.equal(grant.closed, false);
+    f.clock.time += 5000; back.report(); assert.equal(back.prepares().length, 2);
+    f.reply({ attempted: true, reason: 'qemu_console_restored' }, back.prepares()[1], back.wire); await settle();
+    assert.equal(f.relay.qemuConsole.preparation(grant).status, 'isolated'); assert.equal(grant.closed, false);
+  }
 });
 test('A repeat that is refused or unanswered never closes the open console; it is asked again five seconds apart and stops after six requests', async t => {
   const f = await heldFixture(t), grant = f.operation.grant, back = returned(f);

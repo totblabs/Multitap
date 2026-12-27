@@ -845,12 +845,13 @@ test('Polish: power offers only valid actions and asks before it interrupts, una
   assert.equal(controls().length, 4); assert.ok(controls().every(node => !node.disabled && !node.hasAttribute('title')));
   follow(content, stopped.username); await settle();
   assert.equal(controls().length, 4);
-  for (const node of controls()) { assert.equal(node.disabled, true, node.textContent); assert.equal(node.title, '사용 중지된 계정은 바꿀 수 없어요.'); }
-  assert.match(content.querySelector('#assignments .note').textContent, /사용 중지된 계정이에요\. 다시 켜면 배정과 공유를 바꿀 수 있어요/);
+  for (const node of controls()) { assert.equal(node.disabled, true, node.textContent); assert.equal(node.title, '사용 중지된 계정이에요. 다시 켜야 바꿀 수 있어요.'); }
+  assert.match(content.querySelector('#assignments .note').textContent, /사용 중지된 계정이에요\. 새로 배정하거나 공유를 바꾸려면 다시 켜세요\./);
   // Deleting names what goes with the account and starts on 취소.
   follow(content, member.username); await settle();
   f.click(content, '삭제');
-  assert.match(dialog.textContent, /배정된 데스크톱 1대와 공유 설정도 함께 지워져요/); assert.match(dialog.textContent, /되돌릴 수 없어요/);
+  // What cannot be got back, in three lines: its history goes too, and disabling the account keeps it.
+  assert.equal(dialog.querySelector('.modal-description').textContent, member.username + ' 계정을 삭제해요. 되돌릴 수 없어요.\n배정된 데스크톱 1대와 공유 설정도 함께 지워져요.\n로그인·연결 기록도 지워져요. 남기려면 삭제하지 말고 중지해 두세요.');
   assert.equal(f.focused() === document.querySelector('#modal-cancel'), true);
   dialog.close();
   // Account creation names its action and starts in the login ID field.
@@ -1028,25 +1029,22 @@ test('one sharing choice for all of a user\'s desktops is saved at once in one a
   assert.notEqual(f.dialog.open, true, 'turning sharing on is not asked about');
   assert.equal(batches().length, 1, 'both desktops in one request');
   const saved = batches()[0].data;
-  assert.deepEqual(Object.keys(saved).sort(), ['assignments', 'expectedAccountId', 'username']);
+  assert.deepEqual(Object.keys(saved).sort(), ['changes', 'expectedAccountId', 'username']);
   assert.equal(saved.username, member.username); assert.equal(saved.expectedAccountId, member.id);
-  assert.deepEqual(saved.assignments.map(row => row.desktopId), ['pve-101', 'pve-170']);
-  for (const row of saved.assignments) {
-    assert.deepEqual(Object.keys(row).sort(), ['clipboardPolicy', 'desktopId', 'devicePolicy'], 'the retired sound-card flag is never sent');
-    assert.deepEqual(row.clipboardPolicy, { textToRemote: true, textToLocal: true, filesToRemote: true, filesToLocal: true });
-    assert.deepEqual(row.devicePolicy, Object.fromEntries(deviceKeysFixture.map(key => [key, true])), 'every device is on');
-  }
+  assert.deepEqual(saved.changes.map(row => row.desktopId), ['pve-101', 'pve-170']);
+  const everything = { clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: true, filesToLocal: true }, devicePolicy: Object.fromEntries(deviceKeysFixture.map(key => [key, true])) };
+  for (const row of saved.changes) assert.deepEqual([row.from, row.to], [{ clipboardPolicy: clipDenyFixture, devicePolicy: deviceDenyFixture }, everything], 'every device is on; the retired sound-card flag is never sent');
   assert.equal(document.querySelector('#notice').getAttribute('class'), 'is-success');
   assert.equal(document.querySelector('#notice .notice-text').textContent, '저장했어요.\n권한 사용자: 데스크톱 2대 · 모두 허용');
   assert.deepEqual(['pve-101', 'pve-170'].map(pressed), [['all'], ['all']]);
   assert.equal(f.content.querySelectorAll('#assignments .saved-mark').length, 2);
-  // Narrowing one desktop names every assigned desktop and carries a value only for the changed one.
+  // Narrowing one desktop names that one only, with what the page showed of it.
   // Nobody is connected, so turning things off needs no question.
   f.content.querySelector('button[data-preset=clipboard][data-vm="pve-101"]').dispatchEvent(new f.window.Event('click')); await f.settle();
   assert.notEqual(f.dialog.open, true);
   assert.equal(batches().length, 2);
-  assert.deepEqual(batches()[1].data, { username: member.username, expectedAccountId: member.id, assignments: [
-    { desktopId: 'pve-101', clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: false, filesToLocal: false }, devicePolicy: deviceDenyFixture }, { desktopId: 'pve-170' }] });
+  assert.deepEqual(batches()[1].data, { username: member.username, expectedAccountId: member.id, changes: [
+    { desktopId: 'pve-101', from: everything, to: { clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: false, filesToLocal: false }, devicePolicy: deviceDenyFixture } }] });
   assert.equal(document.querySelector('#notice .notice-text').textContent, '저장했어요.\n권한 사용자 · 업무 A: 글·그림 복사');
   assert.deepEqual(['pve-101', 'pve-170'].map(pressed), [['clipboard'], ['all']]);
   // Pressing the choice that is already saved requests nothing.
@@ -1070,7 +1068,7 @@ test('a refused sharing save shows the saved state again, says so, and does not 
   assert.equal(box().hasAttribute('checked'), false); assert.equal(box().getAttribute('data-account'), member.username);
   f.change(box(), true); await f.settle();
   assert.deepEqual(batches(), [{ path: '/api/v1/admin/assignments/batch', data: { username: member.username, expectedAccountId: member.id,
-    assignments: [{ desktopId: 'pve-101', clipboardPolicy: { ...clipDenyFixture, filesToLocal: true }, devicePolicy: deviceDenyFixture }] } }]);
+    changes: [{ desktopId: 'pve-101', from: { clipboardPolicy: clipDenyFixture, devicePolicy: deviceDenyFixture }, to: { clipboardPolicy: { ...clipDenyFixture, filesToLocal: true }, devicePolicy: deviceDenyFixture } }] } }]);
   const notice = document.querySelector('#notice');
   assert.equal(notice.hidden, false); assert.equal(notice.getAttribute('class'), 'is-error'); assert.doesNotMatch(notice.textContent, /저장했어요/);
   // The page shows what is saved, not what was tried.
@@ -1140,13 +1138,12 @@ test('with eighteen desktops, one sharing editor opens at a time, a change touch
   assert.equal(detail('pve-104').getAttribute('aria-expanded'), 'false');
   assert.deepEqual(switches().filter(input => input.checked).map(input => input.getAttribute('data-clipboard-permission')), ['filesToRemote']);
   assert.deepEqual(f.writes, [], 'opening and closing editors writes nothing');
-  // One switch: one request that names every desktop of this account and carries a value only for the changed one.
+  // One switch: one request that names the desktop it belongs to, and no other one of this account.
   click(detail('pve-104'));
   f.change(editors()[0].querySelector('[data-clipboard-permission=filesToLocal]'), false); await f.settle();
   assert.notEqual(f.dialog.open, true, 'nobody is connected, so turning it off is not asked about');
-  assert.deepEqual(batches(), [{ path: '/api/v1/admin/assignments/batch', data: { username: member.username, expectedAccountId: member.id, assignments: [
-    { desktopId: 'pve-101' }, { desktopId: 'pve-102' },
-    { desktopId: 'pve-104', clipboardPolicy: { ...fullClipboard, filesToLocal: false }, devicePolicy: fullDevices }, { desktopId: 'pve-105' }] } }]);
+  assert.deepEqual(batches(), [{ path: '/api/v1/admin/assignments/batch', data: { username: member.username, expectedAccountId: member.id, changes: [
+    { desktopId: 'pve-104', from: { clipboardPolicy: fullClipboard, devicePolicy: fullDevices }, to: { clipboardPolicy: { ...fullClipboard, filesToLocal: false }, devicePolicy: fullDevices } }] } }]);
   assert.deepEqual(shown('pve-104'), ['custom']);
   assert.equal(row('pve-104').querySelector('.row-text small').textContent, 'VM 104 · 글·그림 복사 양쪽, 파일은 데스크톱으로만, 공유 폴더, 프린터, USB 장치, 스마트 카드, 직렬(COM) 포트');
   assert.ok(row('pve-104').querySelector('.saved-mark')); assert.equal(f.content.querySelectorAll('.saved-mark').length, 1);
@@ -1178,7 +1175,7 @@ test('with eighteen desktops, one sharing editor opens at a time, a change touch
   assert.equal(batches().length, 1, 'choosing is not a request');
   await document.querySelector('#modal-form').onsubmit({ preventDefault() {} }); await f.settle();
   assert.equal(batches().length, 2);
-  assert.deepEqual(batches()[1].data, { username: member.username, expectedAccountId: member.id, desktopIds: ['pve-101', 'pve-102', 'pve-104', 'pve-105', 'pve-107', 'pve-110'] });
+  assert.deepEqual(batches()[1].data, { username: member.username, expectedAccountId: member.id, changes: ['pve-107', 'pve-110'].map(desktopId => ({ desktopId, from: null, to: {} })) });
   assert.deepEqual(rows(), ['pve-101', 'pve-102', 'pve-104', 'pve-105', 'pve-107', 'pve-110']);
   // A new assignment starts with every sharing item denied; the earlier ones keep their values.
   for (const id of ['pve-107', 'pve-110']) assert.deepEqual(shown(id), ['default']);

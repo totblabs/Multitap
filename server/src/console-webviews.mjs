@@ -5,10 +5,12 @@ export const consoleWebViewProtocol = 'console-webview-v1';
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 
 // One-use handoff codes and derived console principals exist only in memory.
-// They never become independent Store sessions or renew the parent login.
+// They never become independent Store sessions or renew the parent login; a
+// Console view lives as long as the login it was opened from.
 export class ConsoleWebviews {
-  constructor(store, { now = Date.now, codeMs = 30000, childMs = 3600000 } = {}) {
-    this.store = store; this.now = now; this.codeMs = codeMs; this.childMs = childMs;
+  constructor(store, { now = Date.now, codeMs = 30000 } = {}) {
+    this.store = store; this.now = now; this.codeMs = codeMs;
+    // `children` is kept in the order they were last seen (authenticate), the longest ago first.
     this.codes = new Map(); this.children = new Map(); this.attempts = new Map();
   }
   parent(binding) {
@@ -20,7 +22,7 @@ export class ConsoleWebviews {
   prune() {
     const now = this.now();
     for (const [hash, entry] of this.codes) if (entry.expiresAt <= now || !this.parent(entry)) this.codes.delete(hash);
-    for (const [hash, entry] of this.children) if (entry.expiresAt <= now || !this.parent(entry)) this.children.delete(hash);
+    for (const [hash, entry] of this.children) if (!this.parent(entry)) this.children.delete(hash);
     for (const [hash, entry] of this.attempts) if (now - entry.started >= 60000) this.attempts.delete(hash);
   }
   create(user, parentHash, desktopId, origin) {
@@ -28,7 +30,7 @@ export class ConsoleWebviews {
     const binding = { parentHash, userId: user.id, desktopId, origin };
     if (!this.parent(binding)) throw new HttpError(404, 'desktop_not_found');
     const now = this.now(), bucket = this.attempts.get(parentHash);
-    if ((!bucket && this.attempts.size >= 512) || bucket?.count >= 10 || this.codes.size >= 256 || this.children.size >= 128) throw new HttpError(429, 'console_webview_limit');
+    if ((!bucket && this.attempts.size >= 512) || bucket?.count >= 10 || this.codes.size >= 256) throw new HttpError(429, 'console_webview_limit');
     if (bucket) ++bucket.count; else this.attempts.set(parentHash, { started: now, count: 1 });
     // A repeated open replaces only an unused handoff for this exact owner.
     for (const [hash, old] of this.codes) if (old.parentHash === parentHash && old.desktopId === desktopId && old.origin === origin) this.codes.delete(hash);
@@ -45,19 +47,20 @@ export class ConsoleWebviews {
     const user = this.parent(binding);
     if (!user) throw new HttpError(401, 'authentication_required');
     this.prune();
-    // One sign-in keeps at most 4 Console views and one account 16; past that
-    // the oldest of them goes (a view opened again takes its place). Without
-    // this one account could fill the server-wide 128 and keep Console from
-    // everyone else for an hour.
+    // One sign-in keeps at most 4 Console views, one account 16 and the server
+    // 128. Past that the one not seen for the longest time makes room: a window
+    // that went away without a word leaves its view behind for as long as the
+    // sign-in lasts, while the view of an open Console is seen all the time
+    // (console-relay.mjs revalidate). An account at its own limit never costs
+    // anyone else a view.
     const mine = [...this.children].filter(([, entry]) => entry.userId === binding.userId);
     const sameSignIn = mine.filter(([, entry]) => entry.parentHash === binding.parentHash);
     if (sameSignIn.length >= 4) this.children.delete(sameSignIn[0][0]);
     else if (mine.length >= 16) this.children.delete(mine[0][0]);
-    if (this.children.size >= 128) throw new HttpError(429, 'console_webview_limit');
-    const token = newToken(), childHash = tokenHash(token), expiresAt = Math.min(this.now() + this.childMs, user.expires_at);
-    if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) throw new HttpError(401, 'authentication_required');
-    this.children.set(childHash, { ...binding, expiresAt });
-    return { token, hash: childHash, user, derived: true, desktopId, origin, expiresAt };
+    else if (this.children.size >= 128) this.children.delete(this.children.keys().next().value);
+    const token = newToken(), childHash = tokenHash(token), { parentHash, userId, ownerId } = binding;
+    this.children.set(childHash, { parentHash, userId, ownerId, desktopId, origin });
+    return { token, hash: childHash, user, derived: true, desktopId, origin, expiresAt: user.expires_at };
   }
   authenticate(hash, { origin, desktopId, readOnly = false } = {}) {
     const child = this.children.get(hash);
@@ -65,11 +68,11 @@ export class ConsoleWebviews {
       const user = this.store.authenticate(hash);
       return user ? { user, derived: false } : null;
     }
-    if (child.expiresAt <= this.now()) { if (!readOnly) this.children.delete(hash); return null; }
     if ((origin !== undefined && origin !== child.origin) || (desktopId !== undefined && desktopId !== child.desktopId)) return null;
     const user = this.parent(child);
     if (!user) { if (!readOnly) this.children.delete(hash); return null; }
-    return { user, derived: true, desktopId: child.desktopId, origin: child.origin, expiresAt: child.expiresAt };
+    this.children.delete(hash); this.children.set(hash, child); // Seen now, so the last to make room.
+    return { user, derived: true, desktopId: child.desktopId, origin: child.origin, expiresAt: user.expires_at };
   }
   parentHash(hash) {
     const child = this.children.get(hash);

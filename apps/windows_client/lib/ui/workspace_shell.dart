@@ -1934,8 +1934,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           ? switch (error.code) {
               'session_cleanup_pending' =>
                 l10n.waitingPreviousConnectionCleanUp(label),
-              'display_in_progress' =>
-                l10n.numberMonitorsChangingSoRequest(label),
+              'display_in_progress' || 'display_busy' =>
+                displayPowerRefusal(error.reason, label),
               'host_update_in_progress' =>
                 l10n.hostUpdateInstallingSoRequest(label),
               _ => error.toString(),
@@ -2484,11 +2484,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           : m.kind == MachineKind.vm &&
                 (m.powerStale || m.powerState == 'unknown')
           ? l10n.checkingPowerStatusRefreshMoment
-          : m.display.busy
-          ? l10n.numberMonitorsChangingPowerAvailable
-          : busy
-          ? l10n.refreshingList
-          : null,
+          : displayPowerReason(m) ?? (busy ? l10n.refreshingList : null),
       // An offline PC the server cannot wake still answers 켜기 with why.
       start:
           powerOk &&

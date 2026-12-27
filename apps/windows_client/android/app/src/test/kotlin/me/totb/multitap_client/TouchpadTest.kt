@@ -8,7 +8,9 @@ import org.junit.Test
 // Touchpad.kt without a device: the events AOSP sends for a touchpad, read from its TouchInputMapper
 // (Android 11, 12 and 13) and GestureConverter (14, 15 and 16), and what Flutter makes of what goes on.
 class TouchpadTest {
-    private val pad = Touchpad(slop = 16f, tapMillis = 400)
+    private var pad = pad()
+    /** [marks]: Android 12 and later. */
+    private fun pad(marks: Boolean = true) = Touchpad(slop = 16f, tapMillis = 400, marks)
     private val flutter = Flutter()
     private var down: Event? = null
 
@@ -108,6 +110,17 @@ class TouchpadTest {
         assertEquals(listOf("press 1 at 50.0,60.0", "cancel"), sent(down(400, 50f, 60f, primary), Event(MotionEvent.ACTION_CANCEL, 420, 50f, 60f)))
     }
 
+    @Test fun aFingerThatComesBackAfterATapDrags() {
+        // Android 12 and 13: the tap's contact goes on with the finger that came back, without a button and without the mark of a gesture.
+        assertEquals(listOf("press 1 at 50.0,60.0", "drag 1 to 70.0,60.0", "drag 1 to 52.0,60.0", "release at 52.0,60.0", "hover 52.0,60.0"),
+            sent(down(0, 50f, 60f), move(60, 55f, 60f), move(70, 70f, 60f), move(90, 52f, 60f), up(900, 52f, 60f), hover(52f, 60f, 900)))
+        // One taken back, or whose end never came, leaves no button down.
+        assertEquals(listOf("press 1 at 50.0,60.0", "drag 1 to 90.0,60.0", "cancel"),
+            sent(down(1000, 50f, 60f), move(1070, 90f, 60f), Event(MotionEvent.ACTION_CANCEL, 1100, 90f, 60f)))
+        assertEquals(listOf("press 1 at 50.0,60.0", "drag 1 to 90.0,60.0", "cancel", "press 1 at 90.0,60.0", "release at 90.0,60.0"),
+            sent(down(2000, 50f, 60f), move(2070, 90f, 60f), down(2200, 90f, 60f), up(2350, 90f, 60f)))
+    }
+
     @Test fun buttonsMayComeAfterTheContact() {
         assertEquals(listOf("press 2 at 50.0,60.0", "release at 50.0,60.0"),
             sent(down(0, 50f, 60f), Event(MotionEvent.ACTION_BUTTON_PRESS, 1, 50f, 60f, secondary), Event(MotionEvent.ACTION_BUTTON_RELEASE, 90, 50f, 60f), up(90, 50f, 60f)))
@@ -120,9 +133,12 @@ class TouchpadTest {
         assertEquals(listOf("scroll at 50.0,60.0", "by 0.0,-3.0", "by 0.0,-40.0", "scroll ends", "hover 50.0,60.0"),
             sent(down(0, 50f, 60f, kind = swipe), move(0, 50f, 57f, kind = swipe), move(16, 50f, 20f, kind = swipe), up(30, 50f, 20f, kind = swipe), hover(50f, 60f, 30)))
         // Android 13 and 12 mark it as a gesture, 11 says nothing: a contact without buttons that moves. Nothing of the way is lost.
-        for (gesture in listOf(true, false)) assertEquals(listOf("scroll at 50.0,60.0", "by 17.0,0.0", "by 60.0,2.0", "scroll ends", "hover 50.0,60.0"),
-            sent(down(100, 50f, 60f, gesture = gesture), move(110, 58f, 60f, gesture = gesture), move(120, 67f, 60f, gesture = gesture),
-                move(130, 110f, 62f, gesture = gesture), up(140, 110f, 62f, gesture = gesture), hover(50f, 60f, 140)))
+        for (marks in listOf(false, true)) {
+            pad = pad(marks)
+            assertEquals(listOf("scroll at 50.0,60.0", "by 17.0,0.0", "by 60.0,2.0", "scroll ends", "hover 50.0,60.0"),
+                sent(down(100, 50f, 60f, gesture = marks), move(110, 58f, 60f, gesture = marks), move(120, 67f, 60f, gesture = marks),
+                    move(130, 110f, 62f, gesture = marks), up(140, 110f, 62f, gesture = marks), hover(50f, 60f, 140)))
+        }
         // Android 14 with its older reader tells it only once the fingers move.
         assertEquals(listOf("scroll at 50.0,60.0", "by 0.0,4.0", "scroll ends"),
             sent(down(200, 50f, 60f, gesture = true), move(210, 50f, 64f, kind = swipe, gesture = true), up(220, 50f, 64f, gesture = true)))

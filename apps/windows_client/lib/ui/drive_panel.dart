@@ -76,6 +76,15 @@ String? driveEndedMessage(DriveSession drive) =>
 /// Said when a shared folder was deleted on this PC and its share ended.
 String driveGoneMessage(String name) => l10n.wasDeletedSoSharingEnded(name);
 
+/// Said when the disk or server of shared folders went out of reach, and when
+/// it is back ([DriveSession.lastAway], [DriveSession.lastBack]).
+String driveAwayMessage(List<String> names) => names.length == 1
+    ? l10n.sharedFolderAway(names.single)
+    : l10n.sharedFoldersAway(names.length);
+String driveBackMessage(List<String> names) => names.length == 1
+    ? l10n.sharedFolderBack(names.single)
+    : l10n.sharedFoldersBack(names.length);
+
 String _samePath(String path) => path;
 
 /// What the panel says about the device the folders are on. The defaults are

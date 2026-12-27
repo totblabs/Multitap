@@ -171,6 +171,10 @@ test('sign-in refusals on the password step: no recovery code hint, an unreadabl
   const many={error:{code:'too_many_attempts',message:'too_many_attempts'}};
   await assert.rejects(ask({username:'owner',password:'x'},many,429),e=>e.status===429&&e.code==='too_many_attempts'&&e.message==='시도가 많아요. 잠시 기다린 뒤 다시 로그인하세요.'&&!e.message.includes('복구 코드'));
   await assert.rejects(ask({username:'has space',password:'x'},{error:{code:'invalid_credentials_format',message:'invalid_credentials_format'}},400),e=>e.status===400&&e.message.startsWith('아이디 또는 비밀번호를 확인해 주세요.'));
+  // The server says a disabled account only to who knows its password; without the reason the password was wrong.
+  const refused=details=>({error:{code:'invalid_credentials',message:'invalid_credentials',...details}});
+  await assert.rejects(ask({username:'owner',password:'x'},refused({details:{reason:'account_disabled'}}),401),e=>e.status===401&&e.message==='사용 중지된 계정이에요. 관리자에게 문의하세요.');
+  for(const other of [{},{details:{reason:'something_new'}}])await assert.rejects(ask({username:'owner',password:'x'},refused(other),401),e=>e.code==='invalid_credentials'&&e.message.startsWith('아이디 또는 비밀번호를 확인해 주세요.'));
   // The code step keeps the recovery code hint.
   await assert.rejects(ask({challengeToken:proofToken,code:'123456'},many,429),e=>e.message.includes('복구 코드'));
 });

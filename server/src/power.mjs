@@ -81,7 +81,9 @@ export class PowerControl {
   // startMs: a VM this server stopped longer ago than this is left as it is.
   // blindMs: how long a Windows whose disk writes Proxmox does not tell is given.
   // lateMs, lateBackMs, lateAliveMs, lateEveryMs: late-start-v1, see above.
-  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000, answerMs = 3000, submitMs = 10000, cycleMs = 300000, quietMs = 20000, quietBytes = 1048576, startMs = 3600000, blindMs = 240000, lateMs = 1800000, lateBackMs = 300000, lateAliveMs = 60000, lateEveryMs = 10000 }) {
+  // configMs: how often a round asks again whether every VM still is the machine that was registered, and what it is called; the
+  // rounds in between ask only for its state. An action asks both itself (proxmox.mjs, power).
+  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000, answerMs = 3000, submitMs = 10000, cycleMs = 300000, quietMs = 20000, quietBytes = 1048576, startMs = 3600000, blindMs = 240000, lateMs = 1800000, lateBackMs = 300000, lateAliveMs = 60000, lateEveryMs = 10000, configMs = 45000 }) {
     this.store = store; this.vault = vault; this.proxmox = proxmox; this.cacheMs = cacheMs; this.settleMs = settleMs; this.now = now; this.mutationGuard = mutationGuard;
     this.relocation = relocation; this.relocationWaitMs = relocationWaitMs; this.answerMs = answerMs; this.submitMs = submitMs; this.cycleMs = cycleMs; this.quietMs = quietMs; this.quietBytes = quietBytes; this.startMs = startMs;
     this.cycles = new Set(); // ids of power tasks whose account agreed to a power cut
@@ -94,6 +96,7 @@ export class PowerControl {
     this.hostBack = () => false; // desktop id -> its Host is connected again (http.mjs wires the relay)
     this.agentUp = () => false; // desktop id -> its guest agent answers (http.mjs wires the state machine)
     this.outdated = 0; this.pendingSince = 0;
+    this.configMs = configMs; this.configsAt = null; this.configsRevision = null; // the last round that asked for both
     this.attemptAt = null; this.snapshotRevision = null; this.snapshotTargets = null; this.snapshotError = null; this.pendingSnapshot = null;
     this.polls = new Map(); this.mutations = 0; this.probed = new Map();
     this.resources = new Map(); this.resourcesRevision = null;
@@ -105,20 +108,24 @@ export class PowerControl {
     return { revision, value: this.vault.open(revision) };
   }
   current(revision) { if (this.store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed'); }
+  // How long ago something was. A time that lies ahead was written before the server's clock was set back: as long ago as can be, or
+  // what it holds would stay held until the clock is there again.
+  ago(at) { const ms = this.now() - (at ?? NaN); return ms >= 0 ? ms : Infinity; }
   // Registration owns the list. Poll only those exact node/VM/UUID bindings;
   // a different registration invalidates the shared observation cache.
   async refresh({ maxAgeMs = this.cacheMs } = {}) {
     const revision = this.store.setting('proxmox');
     let targets = this.store.registeredVmTargets(), targetStamp = JSON.stringify(targets);
     if (this.pendingSnapshot) { await this.pendingSnapshot; return this.refresh({ maxAgeMs }); }
-    if (this.snapshotRevision === revision && this.snapshotTargets === targetStamp && this.attemptAt !== null && this.now() - this.attemptAt < maxAgeMs) return;
+    if (this.snapshotRevision === revision && this.snapshotTargets === targetStamp && this.ago(this.attemptAt) < maxAgeMs) return;
     this.pendingSince = performance.now();
     this.pendingSnapshot = (async () => {
-      const outdated = this.outdated;
+      const outdated = this.outdated, began = this.now(), known = this.configsRevision === revision && this.ago(this.configsAt) < this.configMs;
       this.snapshotRevision = revision; this.snapshotTargets = targetStamp;
       try {
         const config = this.config();
-        const read = await readRegisteredInventory({ proxmox: this.proxmox, relocation: this.relocation, store: this.store, config: config.value, revision: config.revision, targets, enrich: false, waitMs: this.relocationWaitMs });
+        const read = await readRegisteredInventory({ proxmox: this.proxmox, relocation: this.relocation, store: this.store, config: config.value, revision: config.revision, targets, enrich: false, waitMs: this.relocationWaitMs, known });
+        if (!known) { this.configsAt = began; this.configsRevision = revision; }
         const vms = read.vms;
         // A desktop followed its VM to a new place: these are its targets now.
         if (read.targets !== targets) { targets = read.targets; targetStamp = JSON.stringify(targets); this.snapshotTargets = targetStamp; }
@@ -195,13 +202,20 @@ export class PowerControl {
   settling(id, power) {
     const last = this.store.db.prepare('SELECT action,status,exit_status,checked_at FROM power_tasks WHERE desktop_id=? AND active=0 ORDER BY submitted_at DESC,rowid DESC LIMIT 1').get(id);
     const expected = last && resultState[last.action];
-    return !!expected && last.status === 'stopped' && last.exit_status === 'OK' && last.checked_at !== null &&
-      this.now() - last.checked_at < this.settleMs && power.state !== expected;
+    return !!expected && last.status === 'stopped' && last.exit_status === 'OK' && this.ago(last.checked_at) < this.settleMs && power.state !== expected;
   }
   // Any account's tasks for the VM: the one in flight and the last finished.
   taskState(id) {
     const last = this.store.db.prepare("SELECT action,status,exit_status,checked_at FROM power_tasks WHERE desktop_id=? AND active=0 AND status<>'superseded' ORDER BY submitted_at DESC,rowid DESC LIMIT 1").get(id);
     return { active: this.active(id) ?? null, last: last ?? null };
+  }
+  // The action that turns a VM on again which is off just now, or null: it stays off. Proxmox ends a restart's task at the shutdown and
+  // starts the VM after it, a start is over before the VM says that it runs (settleMs, as vm-state.mjs reads it), and a restart that
+  // Windows was too slow for is finished by this server (late-start-v1).
+  returning(id) {
+    const { active, last } = this.taskState(id), task = active ?? last;
+    if (['start', 'reboot'].includes(task?.action) && (active || (last.status === 'stopped' && last.exit_status === 'OK' && last.checked_at !== null && this.now() - last.checked_at < this.settleMs))) return task.action;
+    return !active && this.late.has(id) ? 'reboot' : null;
   }
   // The live status of this one VM (a single Proxmox call, no inventory),
   // written to the same power record the inventory sync keeps. Null when the
@@ -264,7 +278,7 @@ export class PowerControl {
     if (!row || !row.active) return row;
     if (this.polls.has(row.id)) return this.polls.get(row.id);
     if (this.polls.size >= 16) throw new HttpError(503, 'power_busy');
-    if (row.checked_at !== null && this.now() - row.checked_at < 1000) return row;
+    if (this.ago(row.checked_at) < 1000) return row;
     const promise = (async () => {
       if (!row.pve_task) {
         if (this.now() >= row.guard_until) this.store.db.prepare("UPDATE power_tasks SET status='unknown',active=0,checked_at=? WHERE id=? AND active=1").run(this.now(), row.id);

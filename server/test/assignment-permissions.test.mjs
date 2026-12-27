@@ -185,3 +185,105 @@ test('the batch update is atomic: any invalid entry changes no assignment or per
   const large = Array.from({ length: 500 }, (_, i) => ({ desktopId: 'vm-' + i, clipboardPolicy: clipAll, devicePolicy: deny }));
   assert.equal((await f.batch(large)).body.error.code, 'user_or_desktop_unavailable');
 });
+
+// The console's own form of the two requests: what its window showed (`from`) goes with what it changes.
+const shares = (clipboard = {}, devices = {}) => ({ clipboardPolicy: { ...clipDeny, ...clipboard }, devicePolicy: { ...deny, ...devices } });
+const changesForm = f => {
+  const row = id => f.store.db.prepare('SELECT clipboard_permissions,rdp_redirections,sound_card_add,favorite,via_admin FROM assignments WHERE user_id=? AND desktop_id=?').get(f.alice, id);
+  return { put: (changes, username = 'alice') => f.call('/admin/assignments/batch', { method: 'PUT', as: 'admin', data: { username, changes } }), row: id => row(id) ? { ...row(id) } : null,
+    audit: () => f.store.db.prepare("SELECT event,subject FROM audit_events WHERE event IN ('assignments_replaced','clipboard_policy_changed','device_policy_changed') ORDER BY id").all().map(r => [r.event, r.subject.replace(f.alice, 'alice')]) };
+};
+test('the changes of one window touch only what they name; an assignment that is not as the window showed it refuses them all', async t => {
+  const f = await fixture(t), { put, row, audit } = changesForm(f);
+  let result = await put([{ desktopId: 'pve-750', from: null, to: {} }, { desktopId: 'pve-751', from: null, to: { clipboardPolicy: { ...clipDeny, textToRemote: true } } }]);
+  assert.deepEqual([result.status, result.body], [200, { ok: true, added: 2, removed: 0, count: 2, policiesChanged: 0 }]);
+  assert.deepEqual([row('pve-750'), row('pve-751')].map(r => [r.clipboard_permissions, r.rdp_redirections]), [[0, 0], [1, 0]], 'a new assignment is denied what it does not name');
+  // Two bits that belong to no permission, and the sound-card flag no window shows: neither compared nor changed.
+  f.store.db.prepare("UPDATE assignments SET rdp_redirections=18,sound_card_add=1,favorite=1 WHERE desktop_id='pve-750'").run();
+  result = await put([{ desktopId: 'pve-750', from: shares({}, { printers: true }), to: { devicePolicy: { ...deny, drives: true } } }]);
+  assert.deepEqual([result.status, result.body.policiesChanged], [200, 1]);
+  assert.deepEqual(row('pve-750'), { clipboard_permissions: 0, rdp_redirections: 17, sound_card_add: 1, favorite: 1, via_admin: 0 });
+  assert.equal(row('pve-751').clipboard_permissions, 1, 'the desktop that was not named keeps its assignment and sharing');
+  const before = [row('pve-750'), row('pve-751'), row('pve-752'), audit()], unchanged = why => assert.deepEqual([row('pve-750'), row('pve-751'), row('pve-752'), audit()], before, why);
+  // Somebody else changed it, took it away or gave it meanwhile: 409, and the other entries of the request are not saved either.
+  for (const [why, entry] of [['changed', { desktopId: 'pve-751', from: shares(), to: shares({}, { printers: true }) }], ['taken away', { desktopId: 'pve-752', from: shares(), to: shares({ textToLocal: true }) }],
+    ['given', { desktopId: 'pve-751', from: null, to: {} }], ['changed before it was to go', { desktopId: 'pve-750', from: shares(), to: null }]]) {
+    result = await put([{ desktopId: 'pve-750', from: shares({}, { drives: true }), to: shares({ filesToLocal: true }) }].filter(first => first.desktopId !== entry.desktopId).concat(entry));
+    assert.deepEqual([result.status, result.body.error.code], [409, 'assignment_changed'], why); unchanged(why);
+  }
+  // Already as wanted: nothing to save, nothing written down.
+  result = await put([{ desktopId: 'pve-751', from: shares(), to: shares({ textToRemote: true }) }, { desktopId: 'pve-752', from: shares(), to: null }]);
+  assert.deepEqual([result.status, result.body], [200, { ok: true, added: 0, removed: 0, count: 2, policiesChanged: 0 }]); unchanged('already so');
+  // Taking away names one desktop too.
+  result = await put([{ desktopId: 'pve-750', from: shares({}, { drives: true }), to: null }]);
+  assert.deepEqual([result.status, result.body.removed, row('pve-750'), row('pve-751').clipboard_permissions], [200, 1, null, 1]);
+  assert.deepEqual(audit(), [['clipboard_policy_changed', 'alice:pve-751'], ['assignments_replaced', 'alice:+2:-0'], ['device_policy_changed', 'alice:pve-750'], ['assignments_replaced', 'alice:+0:-1']]);
+});
+
+test('a desktop that is away or has no Host is not given, but one that was given is taken away; an administrator’s own mark becomes the assignment', async t => {
+  const f = await fixture(t), { put, row } = changesForm(f);
+  assert.equal((await put(['pve-750', 'pve-751'].map(desktopId => ({ desktopId, from: null, to: {} })))).status, 200);
+  f.store.db.prepare("UPDATE desktops SET pve_available=0 WHERE id IN ('pve-750','pve-752')").run();
+  for (const change of [{ desktopId: 'pve-752', from: null, to: {} }, { desktopId: 'pve-750', from: shares(), to: shares({ textToLocal: true }) }, { desktopId: 'pve-missing', from: null, to: {} }])
+    assert.deepEqual((await put([change])).body.error.code, 'user_or_desktop_unavailable', change.desktopId);
+  assert.deepEqual([(await put([{ desktopId: 'pve-750', from: shares(), to: null }])).body.removed, row('pve-750')], [1, null]);
+  f.store.db.prepare("UPDATE desktops SET pve_available=1").run(); f.store.db.prepare("DELETE FROM hosts WHERE desktop_id='pve-752'").run();
+  assert.equal((await put([{ desktopId: 'pve-752', from: null, to: {} }])).body.error.code, 'host_not_registered');
+  const admin = f.store.findUser('fixture-admin').id, own = () => ({ ...f.store.db.prepare("SELECT favorite,via_admin FROM assignments WHERE user_id=? AND desktop_id='pve-751'").get(admin) });
+  f.store.db.prepare("INSERT INTO assignments(user_id,desktop_id,favorite,via_admin) VALUES(?,'pve-751',1,1)").run(admin);
+  assert.equal((await put([{ desktopId: 'pve-751', from: null, to: {} }], 'fixture-admin')).body.added, 1, 'its own favorite is no assignment');
+  assert.deepEqual(own(), { favorite: 1, via_admin: 0 });
+  assert.equal((await put([{ desktopId: 'pve-751', from: shares(), to: null }], 'fixture-admin')).body.removed, 1);
+  assert.deepEqual(own(), { favorite: 1, via_admin: 1 });
+});
+
+test('changes that cannot be read, or stand beside the older forms, change nothing; the largest ones fit', async t => {
+  const f = await fixture(t), { put, row } = changesForm(f);
+  assert.equal((await put([{ desktopId: 'pve-750', from: null, to: {} }])).status, 200);
+  const kept = row('pve-750'), good = { desktopId: 'pve-750', from: shares(), to: shares({ textToRemote: true }) };
+  for (const [changes, code] of [[[], 'invalid_desktop_ids'], ['pve-750', 'invalid_desktop_ids'], [[good, good], 'invalid_desktop_ids'], [[good, { ...good, desktopId: 'no id' }], 'invalid_desktop_ids'],
+    [[good, 'pve-751'], 'invalid_assignment_entry'], [[good, { desktopId: 'pve-751', to: {} }], 'invalid_assignment_entry'], [[good, { desktopId: 'pve-751', from: null, to: null }], 'invalid_assignment_entry'],
+    [[{ ...good, soundCardAdd: true }], 'invalid_assignment_entry'], [[{ ...good, to: { ...good.to, soundCardAdd: true } }], 'invalid_assignment_entry'], [[{ ...good, from: 'nothing' }], 'invalid_assignment_entry'],
+    [[{ ...good, from: {} }], 'invalid_clipboard_policy'], [[{ ...good, from: { clipboardPolicy: clipDeny } }], 'invalid_device_policy'], [[{ ...good, to: { clipboardPolicy: { textToRemote: true } } }], 'invalid_clipboard_policy']]) {
+    const result = await put(changes); assert.deepEqual([result.status, result.body.error.code], [400, code], JSON.stringify(changes)); assert.deepEqual(row('pve-750'), kept);
+  }
+  for (const other of [{ desktopIds: [] }, { assignments: [] }]) {
+    const result = await f.call('/admin/assignments/batch', { method: 'PUT', as: 'admin', data: { username: 'alice', changes: [good], ...other } });
+    assert.deepEqual([result.status, result.body.error.code, row('pve-750')], [400, 'invalid_desktop_ids', kept]);
+  }
+  const large = Array.from({ length: 500 }, (_, i) => ({ desktopId: 'vm-' + i, from: shares(), to: shares() }));
+  assert.equal((await put(large)).body.error.code, 'user_or_desktop_unavailable', 'read, then refused for what it names');
+  const people = Array.from({ length: 500 }, (_, i) => ({ username: '가'.repeat(60) + i, expectedAccountId: 'x'.repeat(36), from: shares(), ...shares() }));
+  assert.equal((await f.call('/admin/desktops/pve-750/permissions', { method: 'PUT', as: 'admin', data: { permissions: people } })).body.error.code, 'account_identity_changed');
+});
+
+test("a desktop's people: an entry that says what its window showed is not written over a change made meanwhile", async t => {
+  const f = await fixture(t), put = permissions => f.call('/admin/desktops/pve-750/permissions', { method: 'PUT', as: 'admin', data: { permissions } });
+  const stored = () => ['alice', 'bobby'].map(name => { const { clipboardPolicy, devicePolicy } = f.store.userAssignments(f.store.findUser(name).id)[0]; return { clipboardPolicy, devicePolicy }; });
+  for (const name of ['alice', 'bobby']) f.store.assign(name, 'pve-750');
+  const printers = shares({}, { printers: true });
+  let result = await put([{ username: 'alice', from: shares(), ...printers }, { username: 'bobby', from: shares(), devicePolicy: printers.devicePolicy }]);
+  assert.deepEqual([result.status, result.body.policiesChanged, stored()], [200, 2, [printers, printers]]);
+  result = await put([{ username: 'alice', from: printers, ...shares({ textToLocal: true }) }, { username: 'bobby', from: shares(), ...shares({ textToLocal: true }) }]);
+  assert.deepEqual([result.status, result.body.error.code, stored()], [409, 'assignment_changed', [printers, printers]], 'nobody of the request is saved');
+  result = await put([{ username: 'alice', from: shares(), ...printers }]);
+  assert.deepEqual([result.status, result.body.policiesChanged], [200, 0], 'already as wanted');
+  // Without it the request writes as it always did (an older page, a script).
+  assert.equal((await put([{ username: 'bobby', ...shares({ textToLocal: true }) }])).status, 200);
+  assert.deepEqual(stored(), [printers, shares({ textToLocal: true })]);
+  for (const from of ['nothing', {}, { ...shares(), soundCardAdd: false }]) assert.equal((await put([{ username: 'alice', from, ...shares() }])).status, 400);
+});
+
+test('a change of one window reaches the connection it is about: a clipboard direction ends, the stream stays; a desktop taken away ends', async t => {
+  const f = await fixture(t), { put } = changesForm(f);
+  assert.equal((await f.batch([{ desktopId: 'pve-750', clipboardPolicy: clipAll }, { desktopId: 'pve-751', clipboardPolicy: clipAll }])).status, 200);
+  const first = await f.controller('pve-750'), second = await f.controller('pve-751');
+  const local = await f.open(new URL(first.connection.clipboardWebSocketUrl).pathname, 'Bearer ' + f.tokens.alice);
+  await f.open(new URL(first.start.clipboardUrl).pathname, 'Host ' + f.hostTokens[750]); await local.take(v => v.type === 'clipboard.ready');
+  assert.equal((await put([{ desktopId: 'pve-750', from: shares(clipAll), to: shares({ ...clipAll, filesToLocal: false }) }])).body.policiesChanged, 1);
+  await assert.rejects(local.take(() => false), /closed/);
+  assert.equal(first.media.readyState, WebSocket.OPEN);
+  assert.equal((await put([{ desktopId: 'pve-750', from: shares({ ...clipAll, filesToLocal: false }), to: null }])).body.removed, 1);
+  assert.equal((await first.media.take(v => v.type === 'session.ended')).reason, 'authorization_revoked');
+  assert.equal(second.media.readyState, WebSocket.OPEN); assert.equal(second.media.queue.some(v => v.type === 'session.ended'), false);
+});

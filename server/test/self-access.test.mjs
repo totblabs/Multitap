@@ -17,7 +17,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { spawnSync } from 'node:child_process';
 import { configuration, revertUnloadableSelfAccess, readProtectedAccessFile } from '../src/config.mjs';
-import { SelfAccess, selfAccessRestartCode, publicIpv4, lookupPublicIp, defaultGateway, probeAddress, accessProbeProtocol } from '../src/self-access.mjs';
+import { SelfAccess, selfAccessRestartCode, selfPolicyRevision, publicIpv4, lookupPublicIp, defaultGateway, probeAddress, accessProbeProtocol } from '../src/self-access.mjs';
 import { buildServer, VERSION } from '../src/http.mjs';
 import { main as accessCli } from '../src/access-cli.mjs';
 import { selfAccessStorage } from '../src/config.mjs';
@@ -29,7 +29,7 @@ import { restorePendingSetting } from '../src/backup-database.mjs';
 import { resolveRequestAccess } from '../src/request-origin.mjs';
 import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
-import { serverAccessHash, serverAccessUnconfiguredRevision } from '../update/server-access-policy.mjs';
+import { serverAccessHash } from '../update/server-access-policy.mjs';
 
 const lan = 'http://192.0.2.10:18480', extra = 'http://vdi.example.com:18480', secure = 'https://vdi.example.com';
 // The data folder's own files, without the owner and mode rules a real volume adds (server-access-storage-reader.test.mjs has those).
@@ -84,7 +84,7 @@ test('a save writes the policy into the volume, asks for a restart, and the rest
   assert.equal(first.config.selfAccess.saved, false, 'the .env lines are the policy until one is saved');
   const before = first.access.status();
   assert.equal(before.selfManaged, true); assert.equal(before.applySupported, true); assert.equal(before.managed, true); assert.equal(before.deploymentKind, 'docker'); assert.equal(before.legacy, true);
-  assert.equal(before.revision, first.config.accessRevision);
+  assert.equal(before.revision, first.config.selfAccess.revision);
   assert.deepEqual(before.fixed, { listenHost: '0.0.0.0', listenPort: 18480, httpsMode: 'proxy', certFile: null, keyFile: null, idlePorts: { https: 18443, http: 18481 }, publishedPort: 18480, publishedHost: '0.0.0.0', serverAddress: '192.0.2.10' });
   assert.deepEqual(before.dockerPorts, ['https', 'http'].map(scheme => ({ hostPort: 18480, containerPort: 18480, protocol: 'tcp', scheme })));
 
@@ -94,7 +94,7 @@ test('a save writes the policy into the volume, asks for a restart, and the rest
   assert.equal(selfAccessRestartCode, 75);
   assert.equal(first.access.status().state, 'applying'); assert.deepEqual(first.access.status().applied ?? first.access.status().config, before.config);
   const saved = JSON.parse(await readFile(join(directory, 'access', 'policy.json'), 'utf8'));
-  assert.deepEqual(Object.keys(saved).sort(), ['config', 'envSeed', 'protocol', 'revision', 'schema', 'updatedAt']);
+  assert.deepEqual(Object.keys(saved).sort(), ['config', 'envSeed', 'protocol', 'revision', 'schema', 'udpMedia', 'updatedAt']);
   assert.equal(saved.envSeed, first.config.selfAccess.envSeed, 'the .env address lines it was saved beside');
   assert.equal(saved.config.http.listenPort, 18480); assert.deepEqual(saved.config.http.extraOrigins, [extra]);
   assert.match(await readFile(join(directory, 'access', 'identity'), 'utf8'), /^[a-f0-9]{64}\n$/);
@@ -123,7 +123,7 @@ test('a save writes the policy into the volume, asks for a restart, and the rest
   assert.deepEqual(second.probes, [lan], 'the main address only; an extra one may be a router forward the server cannot reach');
   const applied = second.access.status();
   assert.equal(applied.state, 'succeeded'); assert.equal(applied.operationId, operationId); assert.equal(applied.pendingConfig, null); assert.equal(applied.legacy, false);
-  assert.equal(applied.revision, second.config.accessRevision); assert.deepEqual(applied.config.http.extraOrigins, [extra]);
+  assert.equal(applied.revision, second.config.selfAccess.revision); assert.deepEqual(applied.config.http.extraOrigins, [extra]);
   assert.equal(second.access.startupOperationId, null); assert.equal(second.exits, 0);
   const read = await runtime.status({ managementOrigin: lan });
   assert.equal(read.state, 'applied'); assert.equal(read.supported, true); assert.equal(read.pending, null); assert.equal(runtime.blocked, false, 'open again');
@@ -273,7 +273,7 @@ test('the first setup of a fresh install saves its first address; an unreachable
   assert.equal(first.config.bootstrapOnly, true); assert.equal(first.config.accessConfig, null);
   await first.access.initialize();
   const empty = first.access.status();
-  assert.equal(empty.config, null); assert.equal(empty.revision, serverAccessUnconfiguredRevision); assert.equal(empty.applySupported, true);
+  assert.equal(empty.config, null); assert.equal(empty.revision, selfPolicyRevision(null, { follow: false, origin: null }, true)); assert.equal(empty.applySupported, true);
   await first.change(policy());
   const second = start(directory, { env: fresh, healthy: false });
   assert.equal(second.config.bootstrapOnly, false); assert.deepEqual(second.config.allowedOrigins, [lan]);
@@ -377,7 +377,7 @@ test('following the public IP: turned on by a test and a save without a restart,
   assert.equal(fourth.exits, 0, 'no restart for the switch alone');
   const stopped = fourth.access.status();
   assert.deepEqual(stopped.publicIp, { offered: true, follow: false, origin: null }); assert.equal(Object.hasOwn(stopped.config.http, 'followPublicIp'), false);
-  assert.deepEqual(stopped.config.http.extraOrigins, [extra, 'http://198.51.100.20:18480']); assert.equal(stopped.revision, fourth.config.accessRevision);
+  assert.deepEqual(stopped.config.http.extraOrigins, [extra, 'http://198.51.100.20:18480']); assert.equal(stopped.revision, selfPolicyRevision(fourth.config.accessConfig, { follow: false, origin: null }, true));
   assert.equal(Object.hasOwn(JSON.parse(await readFile(join(directory, 'access', 'policy.json'), 'utf8')), 'publicIp'), false);
   ip = '203.0.113.99';
   const asked = fourth.lookups;
@@ -449,7 +449,7 @@ test('the real server: the console\'s test and save reach the in-process client 
   const runtime = server.accessRuntime, context = { managementOrigin: lan };
   const status = await runtime.status(context);
   assert.equal(status.supported, true, 'the page shows its editor, not a command to copy'); assert.equal(status.selfManaged, true); assert.equal(status.managementOrigin, lan);
-  assert.deepEqual(status.applied, config.accessConfig); assert.equal(status.fixed.listenPort, 18480);
+  assert.deepEqual(status.applied, { ...config.accessConfig, udpMedia: true }); assert.equal(status.fixed.listenPort, 18480);
   const next = policy({ http: [lan, extra] });
   const tested = await runtime.test({ config: next, baseRevision: status.revision }, context);
   const saved = await runtime.save({ config: next, testId: tested.testId, baseRevision: status.revision, confirm: true }, context, { actor: 'owner' });

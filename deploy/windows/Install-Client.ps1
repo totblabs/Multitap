@@ -41,6 +41,8 @@ function Invoke-ClientSetupRequest([string]$Request,[int]$TimeoutMs){
   if(-not $reply.Wait($TimeoutMs)){throw (Words '설치 프로그램이 응답하지 않아요. 설치 파일을 다시 실행하세요.' 'The setup is not responding. Run the setup file again.')}
   $line=[string]$reply.Result
   if($line -cmatch '\Apayload-v1\|ok(\|[0-9]{1,9}){0,2}\z'){return}
+  # The desktop icon is on everyone's desktop, or nowhere, and why. Neither ends the installation.
+  if($line -cmatch '\Apayload-v1\|icon\|(public|none)\|([a-z0-9_]{1,64})\z'){return $Matches[1]+', '+$Matches[2]}
   if($line -cmatch '\Apayload-v1\|error\|([a-z0-9_]{1,64})\z'){
     $code=$Matches[1]
     if($code -ceq 'shortcut_foreign'){throw (Words '바탕 화면의 Multitap 바로가기가 다른 프로그램을 가리켜요. 그 바로가기의 이름을 바꾼 뒤 다시 설치하세요. 확인 코드: shortcut_foreign.' 'The Multitap shortcut on the desktop points to another program. Rename that shortcut, then install again. Code: shortcut_foreign.')}
@@ -56,7 +58,11 @@ function Request-ClientPayloadPlacement($Files,[string]$Version){
   [void]$request.Append("-6|commit`n")
   Invoke-ClientSetupRequest $request.ToString() 1800000
 }
+# Says where the icon is and why when it is not simply on this account's own desktop: 'public, <why>' or 'none, <why>'.
 function Request-ClientShortcut([string]$Version){Invoke-ClientSetupRequest "-6|shortcut-v1|client|$Version`n" 120000}
+# The shortcut on this account's own desktop. Nothing when Windows gives no folder for that desktop (it is gone, or on a
+# drive that this elevated script does not see), and nothing for one on the network: that is not looked at.
+function Get-ClientDesktopShortcut([string]$Desktop){if($Desktop -and -not $Desktop.StartsWith('\\')){return [IO.Path]::Combine($Desktop,'Multitap.lnk')}}
 function Request-ClientStartMenu([string]$Version){Invoke-ClientSetupRequest "-6|start-menu-v1|client|$Version`n" 120000}
 function Restore-ClientShortcut{Invoke-ClientSetupRequest "-6|shortcut-restore-v1|client`n" 120000}
 # The verified installation replaces an earlier per-user one:
@@ -130,10 +136,8 @@ try{
   # Native preflight and placement share one exact marked ownership rule.
   # Installed versions are verified without mutation.
   Invoke-ClientSetupRequest "-6|shortcut-preflight-v1|client|$($metadata.version)`n" 120000
-  $shortcutPath=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Multitap.lnk'
-  $previousShortcutPath=$shortcutPath
-  $shell=New-Object -ComObject WScript.Shell
-  $shortcut=$shell.CreateShortcut($shortcutPath)
+  $previousShortcutPath=Get-ClientDesktopShortcut ([Environment]::GetFolderPath('Desktop'))
+  if($previousShortcutPath){$shell=New-Object -ComObject WScript.Shell;$shortcut=$shell.CreateShortcut($previousShortcutPath)}
   $executable=Join-Path $target 'Multitap.exe'
   # Every package, version and path check passed. A seamless update
   # (update-handoff-v1) lets the running client close itself here, before
@@ -157,8 +161,9 @@ try{
   # A previous Client\<version> folder still exists here; a later failure puts the
   # earlier shortcut back (the setup keeps its exact bytes) so the installed
   # client keeps starting. The setup writes the shortcut (payload-v1).
-  if(Test-Path -LiteralPath $previousShortcutPath){$previousShortcut=@{TargetPath=$shortcut.TargetPath}}
-  Request-ClientShortcut $metadata.version;$shortcutChanged=$true
+  if($previousShortcutPath -and (Test-Path -LiteralPath $previousShortcutPath)){$previousShortcut=@{TargetPath=$shortcut.TargetPath}}
+  $icon=Request-ClientShortcut $metadata.version;$shortcutChanged=$icon -notlike 'none,*'
+  if($icon){Write-ClientInstallLog ('desktop icon: '+$icon)}
   # The Start menu of every account of this PC. The installation stands without it.
   try{Request-ClientStartMenu $metadata.version}catch{Write-ClientInstallLog ('start menu: '+$_.Exception.Message)}
   Report 4 (Words '설치된 파일을 확인하고 있어요.' 'Checking the installed files.')

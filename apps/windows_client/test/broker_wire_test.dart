@@ -16,13 +16,25 @@ void main() {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final origin = Uri.parse('http://127.0.0.1:${server.port}');
     final approval = BrokerTransport.approve(origin, origin.origin);
-    final seen = <({String path, String? wire, String? bearer})>[];
+    final seen =
+        <
+          ({
+            String path,
+            String? wire,
+            String? bearer,
+            String? range,
+            String? entity,
+          })
+        >[];
     server.listen((request) async {
       final wire = request.headers.value('x-multitap-wire');
+      final range = request.headers.value('range');
       seen.add((
         path: request.uri.path,
         wire: wire,
         bearer: request.headers.value('authorization'),
+        range: range,
+        entity: request.headers.value('if-range'),
       ));
       request.response.headers.contentType = ContentType.json;
       if (request.uri.path == '/healthz') {
@@ -60,6 +72,10 @@ void main() {
             ],
           }),
         );
+      } else if (range != null) {
+        request.response.statusCode = HttpStatus.partialContent;
+        request.response.headers.set('content-range', 'bytes 8-23/24');
+        request.response.add(List.filled(16, 0));
       } else {
         request.response.add(List.filled(24, 0));
       }
@@ -82,11 +98,20 @@ void main() {
     final response = await transport.get(release.url);
     expect(response.status, HttpStatus.ok);
     expect(await response.body.expand((bytes) => bytes).length, 24);
+    // An interrupted one goes on where it stopped.
+    final rest = await transport.getFrom(release.url, 8, '"sha256-fixture"');
+    expect(rest.status, HttpStatus.partialContent);
+    expect(rest.contentRange, 'bytes 8-23/24');
+    expect(await rest.body.expand((bytes) => bytes).length, 16);
     expect(seen.every((request) => request.wire == '1'), isTrue);
     expect(seen.every((request) => request.bearer == null), isTrue);
     expect(
-      seen.where((request) => request.path.startsWith('/downloads/')),
-      hasLength(1),
+      [
+        for (final request in seen)
+          if (request.path.startsWith('/downloads/'))
+            (request.range, request.entity),
+      ],
+      [(null, null), ('bytes=8-', '"sha256-fixture"')],
     );
   });
 

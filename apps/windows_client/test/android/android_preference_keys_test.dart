@@ -37,4 +37,33 @@ void main() {
     // Only these two are written with a computed key.
     expect(RegExp(r"_save\(\s*'[^']*\$").allMatches(store), hasLength(2));
   });
+
+  // The other tests answer these calls themselves, and the app goes on without
+  // its note for an update: a name that is not there would go unseen.
+  test('every call of the Android store is one the native store answers', () {
+    final native = File(
+      'android/app/src/main/kotlin/me/totb/multitap_client/AndroidStore.kt',
+    ).readAsStringSync();
+    final answered = {
+      for (final match in RegExp(
+        r'^ +"(\w+)" -> ',
+        multiLine: true,
+      ).allMatches(native))
+        match.group(1)!,
+    };
+    final store = File('lib/android/android_store.dart').readAsStringSync();
+    final called = [
+      for (final match in RegExp(
+        r"\.invoke\w*Method(?:<[^(]*>)?\(\s*'(\w+)'",
+      ).allMatches(store))
+        match.group(1)!,
+    ];
+    expect(called, containsAll(['login', 'saveUpdateNote', 'takeUpdateNote']));
+    expect(called.toSet().difference(answered), isEmpty);
+    // None is written in a way that was not read here.
+    expect(
+      RegExp(r'\.invoke\w*Method').allMatches(store),
+      hasLength(called.length),
+    );
+  });
 }

@@ -1,4 +1,4 @@
-import { request } from 'node:https';
+import { Agent, request } from 'node:https';
 import { X509Certificate } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { HttpError } from './errors.mjs';
@@ -31,6 +31,12 @@ function measuredStatus(value) {
     diskWriteBytes: Number.isSafeInteger(value.diskwrite) && value.diskwrite >= 0 ? value.diskwrite : null,
   };
 }
+// The connections of one round of reads from a pinned Proxmox: four at most, each for one request after the other and each with a
+// handshake that compares the pin. The TLS options are the agent's own: Node uses no connection twice that was checked by a function
+// a single request brought along.
+const roundAgent = config => new Agent({ ...proxmoxTls(config), keepAlive: true, maxSockets: 4, maxCachedSessions: 0 });
+// One registered VM under one set of Proxmox settings.
+const machineKey = (config, target) => JSON.stringify([config?.endpoint, config?.tokenId, target.node, target.vmid, target.expectedUuid]);
 const targetReadErrors = new Set(['proxmox_machine_uuid_mismatch', 'proxmox_machine_uuid_missing', 'proxmox_vm_not_found', 'proxmox_permission_denied', 'proxmox_certificate_error', 'proxmox_unreachable', 'proxmox_invalid_response', 'proxmox_request_failed']);
 
 export function classifyOs(ostype) {
@@ -111,16 +117,19 @@ const pinError = message => Object.assign(new Error(message), { code: 'ERR_TLS_C
 
 export class Proxmox {
   // health: the last certificate refusal, for the admin console (proxmox-health.mjs).
-  constructor({ consoleSocket = (url, protocols, options) => new WebSocket(url, protocols, options), health = new ProxmoxHealth() } = {}) { this.consoleSocket = consoleSocket; this.health = health; }
-  async call(config, path, method = 'GET', body = '', { signal } = {}) {
+  // configs: what the last whole read of a registered VM said beside its state (inventory, `known`).
+  constructor({ consoleSocket = (url, protocols, options) => new WebSocket(url, protocols, options), health = new ProxmoxHealth() } = {}) { this.consoleSocket = consoleSocket; this.health = health; this.configs = new Map(); }
+  async call(config, path, method = 'GET', body = '', { signal, agent } = {}) {
     return new Promise((resolve, reject) => {
+      let answered = false;
       const req = request(new URL('/api2/json' + path, config.endpoint), {
         // A pinned connection never shares the pooled sockets or resumed
-        // sessions of other settings: every request makes its own handshake.
-        method, ...proxmoxTls(config), ...(config.fingerprint ? { agent: false } : {}), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000),
+        // sessions of other settings: a request makes its own handshake,
+        // unless it is one of a round of reads (roundAgent).
+        method, ...(agent ? { agent } : { ...proxmoxTls(config), ...(config.fingerprint ? { agent: false } : {}) }), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000),
         headers: { Authorization: `PVEAPIToken=${config.tokenId}=${config.secret}`, Accept: 'application/json', ...(['POST', 'PUT'].includes(method) ? { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': String(Buffer.byteLength(body)) } : {}) },
       }, res => {
-        this.health?.reached(config);
+        answered = true; this.health?.reached(config);
         let length = 0; const chunks = [];
         res.on('data', chunk => { length += chunk.length; if (length > 1048576) req.destroy(new Error('response_too_large')); else chunks.push(chunk); });
         res.on('error', () => reject(new HttpError(502, 'proxmox_unreachable')));
@@ -131,23 +140,31 @@ export class Proxmox {
         });
       });
       req.setTimeout(8000, () => req.destroy(new Error('timeout')));
-      req.on('error', error => { this.health?.observe(config, error); reject(new HttpError(502, certificateFailure(error) ? 'proxmox_certificate_error' : 'proxmox_unreachable')); });
+      req.on('error', error => {
+        // A kept connection that Proxmox closed at that moment: nothing was answered, and a read is asked again on another one.
+        if (req.reusedSocket && !answered && method === 'GET' && ['ECONNRESET', 'EPIPE'].includes(error.code)) { resolve(this.call(config, path, method, body, { signal })); return; }
+        this.health?.observe(config, error); reject(new HttpError(502, certificateFailure(error) ? 'proxmox_certificate_error' : 'proxmox_unreachable'));
+      });
       req.end(body);
     });
   }
   // Host registrations supply these exact bindings. Missing targets NEVER means
   // discover the cluster. Per-target failures preserve requested identity only.
-  async inventory(config, { targets, enrich = true, signal } = {}) {
+  // known: one of the rounds that repeat every few seconds. A VM whose configuration was read before is taken for the machine it was then,
+  // with that name, those tags and that guest agent option, and only its state is asked: one request instead of two. Not with `enrich`.
+  async inventory(config, { targets, enrich = true, signal, known = false } = {}) {
     if (targets === undefined) throw new HttpError(400, 'proxmox_registered_targets_required');
     if (!Array.isArray(targets) || targets.length > 10000 || typeof enrich !== 'boolean') throw new HttpError(400, 'invalid_proxmox_target');
     const scoped = Array.from(targets, registeredTarget), seen = new Set();
     for (const target of scoped) { if (seen.has(target.vmid)) throw new HttpError(400, 'invalid_proxmox_target'); seen.add(target.vmid); }
     const results = new Array(scoped.length); let next = 0;
-    await Promise.all(Array.from({ length: Math.min(4, scoped.length) }, async () => {
+    // (Unpinned connections are kept by Node's shared agent.)
+    const agent = config?.fingerprint ? roundAgent(config) : undefined;
+    try { await Promise.all(Array.from({ length: Math.min(4, scoped.length) }, async () => {
       while (next < scoped.length) {
         const index = next++, target = scoped[index];
         try {
-          const { value, status, machineUuid } = await this._registeredTarget(config, target, { signal });
+          const { value, status, machineUuid } = await this._registeredTarget(config, target, { signal, agent, known: known && !enrich });
           results[index] = { node: target.node, vmid: target.vmid,
             name: typeof value.name === 'string' && value.name.length > 0 && value.name.length <= 256 ? value.name : null,
             machineUuid, ...status,
@@ -159,28 +176,44 @@ export class Proxmox {
           results[index] = { ...target, status: 'unknown', powerError };
         }
       }
-    }));
+    })); } finally { agent?.destroy(); }
     return results;
   }
-  async _registeredTarget(config, rawTarget, { signal, withStatus = true } = {}) {
-    const target = registeredTarget(rawTarget);
+  async _registeredTarget(config, rawTarget, { signal, withStatus = true, agent, known = false } = {}) {
+    const target = registeredTarget(rawTarget), key = machineKey(config, target);
     signal?.throwIfAborted();
-    const value = await this.vmConfig(config, target.node, target.vmid, { current: true, signal });
-    if (value.template === 1 || value.template === true) throw new HttpError(404, 'proxmox_vm_not_found');
-    const machineUuid = smbiosUuid(value.smbios1);
-    if (!validMachineUuid(machineUuid)) throw new HttpError(409, 'proxmox_machine_uuid_missing');
-    if (machineUuid !== target.expectedUuid) throw new HttpError(409, 'proxmox_machine_uuid_mismatch');
-    let status;
-    if (withStatus) status = signal
-      ? measuredStatus(await this.call(config, '/nodes/' + encodeURIComponent(target.node) + '/qemu/' + target.vmid + '/status/current', 'GET', '', { signal }))
+    const state = async () => signal || agent
+      ? measuredStatus(await this.call(config, '/nodes/' + encodeURIComponent(target.node) + '/qemu/' + target.vmid + '/status/current', 'GET', '', { signal, agent }))
       : await this.vmStatus(config, target.node, target.vmid);
-    signal?.throwIfAborted();
-    return { target, value, machineUuid, status };
+    const before = known && withStatus ? this.configs.get(key) : undefined;
+    try {
+      if (before) {
+        try {
+          const status = await state(); signal?.throwIfAborted();
+          // A whole read that began in the meantime has the word: it may have found another machine there.
+          if (this.configs.get(key) === before) return { target, value: before, machineUuid: target.expectedUuid, status };
+        } catch (error) {
+          // Refused, not unanswered: the VM may be elsewhere or gone. Then its configuration has the word, as in every whole read.
+          if (error?.code !== 'proxmox_request_failed') throw error;
+        }
+      }
+      this.configs.delete(key);
+      const value = await this.vmConfig(config, target.node, target.vmid, { current: true, signal, agent });
+      if (value.template === 1 || value.template === true) throw new HttpError(404, 'proxmox_vm_not_found');
+      const machineUuid = smbiosUuid(value.smbios1);
+      if (!validMachineUuid(machineUuid)) throw new HttpError(409, 'proxmox_machine_uuid_missing');
+      if (machineUuid !== target.expectedUuid) throw new HttpError(409, 'proxmox_machine_uuid_mismatch');
+      const status = withStatus ? await state() : undefined;
+      signal?.throwIfAborted();
+      if (this.configs.size >= 4096) this.configs.clear();
+      this.configs.set(key, { name: value.name, tags: value.tags, pool: value.pool, agent: value.agent });
+      return { target, value, machineUuid, status };
+    } catch (error) { this.configs.delete(key); throw error; } // after a failure nothing is taken from memory
   }
-  async vmConfig(config, node, vmid, { current = false, signal } = {}) {
+  async vmConfig(config, node, vmid, { current = false, signal, agent } = {}) {
     if (!validNode(node) || !validVmid(vmid)) throw new HttpError(400, 'invalid_proxmox_vm');
     const path = `/nodes/${encodeURIComponent(node)}/qemu/${vmid}/config${current ? '?current=1' : ''}`;
-    const result = signal ? await this.call(config, path, 'GET', '', { signal }) : await this.call(config, path);
+    const result = signal || agent ? await this.call(config, path, 'GET', '', { signal, agent }) : await this.call(config, path);
     if (!result || typeof result !== 'object' || Array.isArray(result)) throw new HttpError(502, 'proxmox_invalid_response');
     return result;
   }

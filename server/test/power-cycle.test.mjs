@@ -342,6 +342,26 @@ test('a restart nobody follows is read by the server, and its VM is started when
   assert.deepEqual([w.status, d.row().action, d.row().exit_status], ['running', 'start', 'OK']);
 });
 
+// What an open Console asks when its VM went off (console-relay.mjs): does it come back, or is it off?
+test('what turns a VM on again that is off just now is told for as long as that holds, and nothing after a stop', async () => {
+  const w = pve({ guest: 'fine' }), d = desktop(w), told = () => d.power.returning(ID);
+  assert.equal(told(), null);
+  await d.submit('reboot'); assert.equal(told(), 'reboot');
+  await d.follow(); assert.equal(told(), 'reboot', 'Proxmox starts the VM after the end of the task');
+  w.clock += 20000; assert.equal(told(), null);
+  await d.submit('stop'); assert.equal(told(), null); await d.follow(); assert.equal(told(), null);
+  await d.submit('start'); assert.equal(told(), 'start'); await d.follow(); w.clock += 20000; assert.equal(told(), null);
+  // A Windows that was too slow for its restart turns itself off after all, and this server starts it.
+  const slow = pve({ written: s => 5e9 + s * 400000 }), e = desktop(slow);
+  await e.submit('reboot'); await e.follow(); await e.later(30);
+  slow.status = 'stopped'; assert.equal(e.power.returning(ID), 'reboot');
+  await e.later(10); assert.deepEqual([slow.log, e.power.returning(ID)], [['reboot', 'start'], 'start']);
+  // One that hung was stopped by a person: known at the server's next look at it.
+  const hung = pve(), f = desktop(hung);
+  await f.submit('reboot'); await f.follow(); hung.status = 'stopped'; await f.later(10);
+  assert.equal(f.power.returning(ID), null);
+});
+
 test('what this server holds back for a moment does not use up the tries of a late start', async () => {
   const w = pve({ written: s => 5e9 + s * 400000 }), d = desktop(w); let held = true;
   await d.submit('reboot'); await d.follow();

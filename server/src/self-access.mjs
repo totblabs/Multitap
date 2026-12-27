@@ -8,7 +8,7 @@
 // Files, all in <data>/access and owned by the broker's own account:
 //   policy.json            the saved policy: the shape of server-access.json,
 //                          plus `publicIp` while the public IP is followed,
-//                          `udpMedia` while picture and sound may go over UDP,
+//                          `udpMedia`, whether picture and sound may go over UDP,
 //                          and `envSeed`, the .env address lines it was saved beside
 //   identity               this installation's ID, made with the first policy
 //   journal.json           the save in flight, then its result
@@ -22,13 +22,16 @@
 // port> as the last extra HTTP address, replacing it when the IP changes. It
 // asks only while following is on, and an answer it cannot use changes nothing.
 //
-// Picture and sound over UDP (`udpMedia`): off unless an administrator turns it
-// on, here or with MULTITAP_UDP_MEDIA in .env, which wins where it is set
-// (config.mjs). The relay runs and measures whether its port is reached either
-// way; the switch only decides whether a session is given keys to send media
-// through it. It does not touch the addresses, so saving it restarts nothing
-// and disconnects nobody: the running server takes the new value at once
-// (hooks.udpMedia), for sessions that connect from then on.
+// Picture and sound over UDP (`udpMedia`): on until an administrator turns it
+// off, here or with MULTITAP_UDP_MEDIA in .env, which wins where it is set
+// (config.mjs). Every policy written here says which of the two it is. One that
+// does not say is from a version that wrote only "on": it stays off, and the
+// console asks until either answer is saved (udpUnanswered). The relay runs and
+// measures whether its port is reached either way; the switch only decides
+// whether a session is given keys to send media through it. It does not touch
+// the addresses, so saving it restarts nothing and disconnects nobody: the
+// running server takes the new value at once (hooks.udpMedia), for sessions
+// that connect from then on.
 //
 // 연결 테스트 reaches the addresses before anything is saved: for each main
 // address of the change the server asks itself, at that address, for a
@@ -247,12 +250,13 @@ async function writeText(path, text) {
   if (process.platform === 'linux') { const directory = await open(dirname(path), 'r'); try { await directory.sync(); } finally { await directory.close(); } }
 }
 async function remove(path) { try { await unlink(path); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
-// The revision the console and the journal compare: the policy's own hash,
-// and another value while the public IP is followed.
-export function selfPolicyRevision(config, publicIp = notFollowing, udpMedia = false) {
+// The revision the console and the journal compare: the policy's own hash, and
+// another value while the public IP is followed and for each answer about media
+// over UDP (null: the policy does not say).
+export function selfPolicyRevision(config, publicIp = notFollowing, udpMedia = null) {
   const base = config ? serverAccessHash(config) : serverAccessUnconfiguredRevision;
   const followed = publicIp.follow ? createHash('sha256').update(base + ':public-ip:' + (publicIp.origin ?? '')).digest('hex') : base;
-  return udpMedia ? createHash('sha256').update(followed + ':udp-media').digest('hex') : followed;
+  return udpMedia === null ? followed : createHash('sha256').update(followed + (udpMedia ? ':udp-media' : ':udp-media-off')).digest('hex');
 }
 // The .env address lines as one value, null when there are none. A policy
 // keeps the value an administrator's save was made beside: lines that are
@@ -262,17 +266,17 @@ export function selfEnvSeed(env) {
   const lines = [env.MULTITAP_PUBLIC_ORIGIN ?? '', env.MULTITAP_HTTP_ORIGIN ?? ''];
   return lines.some(Boolean) ? createHash('sha256').update(JSON.stringify(lines)).digest('hex') : null;
 }
-export function selfPolicyText(config, publicIp = notFollowing, now = Date.now, envSeed = null, udpMedia = false) {
+export function selfPolicyText(config, publicIp = notFollowing, now = Date.now, envSeed = null, udpMedia = null) {
   const normalized = normalizeServerAccess(config);
   return JSON.stringify({ schema: 1, protocol: serverAccessProtocol, revision: serverAccessHash(normalized), config: normalized, updatedAt: new Date(now()).toISOString(),
-    ...(publicIp.follow ? { publicIp: { follow: true, origin: followedOrigin(normalized, publicIp) } } : {}), ...(udpMedia ? { udpMedia: true } : {}), ...(envSeed ? { envSeed } : {}) });
+    ...(publicIp.follow ? { publicIp: { follow: true, origin: followedOrigin(normalized, publicIp) } } : {}), ...(udpMedia === null ? {} : { udpMedia }), ...(envSeed ? { envSeed } : {}) });
 }
 // A policy file as this container runs it.
 export function decodeSelfPolicy(text, fixed) {
   let state, follow, seed, udp;
   try {
-    const { publicIp, envSeed = null, udpMedia = false, ...rest } = JSON.parse(text);
-    if ((envSeed !== null && !hex.test(envSeed)) || typeof udpMedia !== 'boolean') throw Error();
+    const { publicIp, envSeed = null, udpMedia = null, ...rest } = JSON.parse(text);
+    if ((envSeed !== null && !hex.test(envSeed)) || (udpMedia !== null && typeof udpMedia !== 'boolean')) throw Error();
     state = decodeServerAccessState(rest); follow = publicIp; seed = envSeed; udp = udpMedia;
   } catch { fail('state_invalid'); }
   const config = conformSelfAccess(state.config, fixed);
@@ -326,7 +330,7 @@ export async function revertUnloadableSelfPolicy(paths, read) {
 // the revision of them all. `current` is what runs now; its
 // registered public address, when the new list still has it, stays the last
 // extra HTTP address.
-export function selfAccessCandidate(value, follow, { fixed, current }, udpMedia = current.udpMedia === true) {
+export function selfAccessCandidate(value, follow, { fixed, current }, udpMedia = current.udpMedia ?? null) {
   if (fixed.httpsMode === 'direct' && value?.http?.enabled === true) fail('direct_tls_http_conflict');
   let config = conformSelfAccess(value, fixed), origin = null;
   selfAccessRules(config, fixed, current.config);
@@ -344,11 +348,11 @@ export function selfAccessCandidate(value, follow, { fixed, current }, udpMedia 
 }
 
 // The policy as the console edits it: the HTTP section says whether the
-// public IP is followed, and `udpMedia` whether media may go over UDP. Each is
-// there only while it is on.
-const shown = (config, publicIp, udpMedia = false) => !config ? null
-  : { ...(publicIp?.follow ? { ...config, http: { ...config.http, followPublicIp: true } } : config), ...(udpMedia ? { udpMedia: true } : {}) };
-// `udpMedia` is undefined where the console did not say: like the follow flag, a switch that is not there is off.
+// public IP is followed (there only while it is), and `udpMedia` whether media
+// may go over UDP (there only where that was said).
+const shown = (config, publicIp, udpMedia) => !config ? null
+  : { ...(publicIp?.follow ? { ...config, http: { ...config.http, followPublicIp: true } } : config), ...(typeof udpMedia === 'boolean' ? { udpMedia } : {}) };
+// `udpMedia` is undefined where the console did not say: it stays as it is.
 function splitFollow(value) {
   if (!record(value)) return { config: value, follow: false };
   let { udpMedia, ...config } = value, follow = false;
@@ -369,7 +373,7 @@ export class SelfAccess {
   // What a process runs, from what config.mjs loaded.
   static currentOf(configuration) {
     const { saved, revision, publicIp, udpMedia } = configuration.selfAccess;
-    return { config: configuration.accessConfig, healthRevision: configuration.accessRevision, revision, saved, publicIp, udpMedia: udpMedia === true, installationId: configuration.accessInstallationId };
+    return { config: configuration.accessConfig, healthRevision: configuration.accessRevision, revision, saved, publicIp, udpMedia, installationId: configuration.accessInstallationId };
   }
   // `load` loads the configuration again (reconcile).
   static from(configuration, options) {
@@ -394,6 +398,10 @@ export class SelfAccess {
   // The server's own activity report, its "end the connections", its admission
   // fence and its activity log (http.mjs).
   attach(hooks) { this.hooks = hooks; for (const row of this.records.splice(0)) this.record(...row); }
+  // The saved policy does not say whether media may go over UDP, where that is the console's to say: 홈 asks (admin-http.mjs).
+  get udpUnanswered() { return this.current.saved && this.current.udpMedia === null && this.udpSwitch.relay === true && this.udpSwitch.env === null; }
+  // It is on although nobody ever said so: no policy is saved (config.mjs), and .env does not decide.
+  get udpByDefault() { return !this.current.saved && this.current.udpMedia === true && this.udpSwitch.env === null; }
   // The saved switch reaches the running relay, unless .env decides.
   applyUdpMedia() { if (this.udpSwitch.env === null) { try { this.hooks?.udpMedia?.(this.current.udpMedia === true); } catch { /* The next start takes it from the policy. */ } } }
   // One row of the activity log. What happened before the server could write
@@ -485,10 +493,10 @@ export class SelfAccess {
     // While a new policy is being checked the previous one is still "applied".
     const checking = ['health_check', 'rolling_back'].includes(state.state);
     const result = { protocol: serverAccessProtocol, managed: true, applySupported: !unverified, deploymentKind: 'docker', selfManaged: true,
-      revision: checking ? state.previousRevision : this.current.revision, config: checking ? shown(state.previousConfig, state.previousPublicIp, state.previousUdpMedia === true) : shown(config, publicIp, this.current.udpMedia),
-      pendingConfig: selfAccessActiveStates.has(state.state) || unverified ? shown(state.config, state.publicIp, state.udpMedia === true) : null,
-      // Media over UDP: what is saved, whether this container runs the relay at all, and the value .env fixes (null: the saved one decides).
-      udpSwitch: { saved: this.current.udpMedia === true, relay: this.udpSwitch.relay === true, env: this.udpSwitch.env ?? null },
+      revision: checking ? state.previousRevision : this.current.revision, config: checking ? shown(state.previousConfig, state.previousPublicIp, state.previousUdpMedia) : shown(config, publicIp, this.current.udpMedia),
+      pendingConfig: selfAccessActiveStates.has(state.state) || unverified ? shown(state.config, state.publicIp, state.udpMedia) : null,
+      // Media over UDP: the switch (null: the saved policy does not say), whether this container runs the relay at all, and the value .env fixes (null: the switch decides).
+      udpSwitch: { saved: this.current.udpMedia ?? null, relay: this.udpSwitch.relay === true, env: this.udpSwitch.env ?? null },
       state: state.state === 'rolling_back' ? 'health_check' : state.state, legacy: !this.current.saved,
       scope: unverified ? 'unverified' : state.state === 'succeeded' ? 'applied' : 'preflight', testing: this.testing,
       dockerPorts: this.dockerPorts(), plannedDockerPorts: [], rollbackVerified: state.rollbackVerified === true, unchangedVerified: state.unchangedVerified === true,
@@ -524,7 +532,7 @@ export class SelfAccess {
   // The switch for media over UDP is the console's to change only where it decides anything.
   candidate(value) {
     const { config, follow, udpMedia } = splitFollow(value), open = this.udpSwitch.relay === true && this.udpSwitch.env === null;
-    return selfAccessCandidate(config, follow, this, open ? udpMedia === true : this.current.udpMedia === true);
+    return selfAccessCandidate(config, follow, this, open ? udpMedia : undefined);
   }
   enter() {
     if (this.busy) fail('busy');
@@ -612,11 +620,11 @@ export class SelfAccess {
     return { protocol: accessProbeProtocol, nonce, admitted, ...(reason ? { reason } : {}), ...(isIP(peer) ? { peer } : {}) };
   }
   // The journal of a change, written before anything else happens.
-  begin({ operationId, config, publicIp, udpMedia = this.current.udpMedia === true, revision, checks = [], kind = 'save', state = 'waiting_idle', outside = null }) {
+  begin({ operationId, config, publicIp, udpMedia, revision, checks = [], kind = 'save', state = 'waiting_idle', outside = null }) {
     this.cancelRequested = false; this.committed = false;
     const previous = this.read(this.paths.policy, 32768);
     this.state = {};
-    return this.set({ schema: 1, operationId, kind, state, revision, config, publicIp, udpMedia, previousRevision: this.current.revision, previousConfig: this.current.config, previousPublicIp: this.current.publicIp, previousUdpMedia: this.current.udpMedia === true, previous,
+    return this.set({ schema: 1, operationId, kind, state, revision, config, publicIp, udpMedia, previousRevision: this.current.revision, previousConfig: this.current.config, previousPublicIp: this.current.publicIp, previousUdpMedia: this.current.udpMedia, previous,
       checks, errorCode: null, rollbackVerified: false, unchangedVerified: false, idleReasons: [], blockers: [], waitUntil: null, starts: 0, ...(outside ? { outside } : {}) });
   }
   async save(input, context) {
@@ -788,7 +796,7 @@ export class SelfAccess {
       await this.sleep(Math.min(250, this.pollMs));
     }
   }
-  async perform({ config, publicIp, udpMedia = this.current.udpMedia === true, revision }) {
+  async perform({ config, publicIp, udpMedia, revision }) {
     let written = false;
     try {
       // An administrator's save is made beside the .env lines of now; the
@@ -918,7 +926,7 @@ export class SelfAccess {
       if (!others.length || config.primaryOrigin === origin) { this.followError = 'server_access_public_ip_conflict'; return; }
       if (others.length > maxExtraOrigins) { this.followError = 'server_access_http_addresses_full'; return; }
       this.followError = null;
-      const next = { config: selfAccessPolicy({ primaryOrigin: config.primaryOrigin, https: enabledOrigins(config.https), http: [...others, origin], trustedProxies: config.trustedProxies }, this.fixed), publicIp: { follow: true, origin }, udpMedia: this.current.udpMedia === true };
+      const next = { config: selfAccessPolicy({ primaryOrigin: config.primaryOrigin, https: enabledOrigins(config.https), http: [...others, origin], trustedProxies: config.trustedProxies }, this.fixed), publicIp: { follow: true, origin }, udpMedia: this.current.udpMedia ?? null };
       next.revision = selfPolicyRevision(next.config, next.publicIp, next.udpMedia);
       const operationId = randomUUID();
       // The fence a save holds; it opens here once this process knows the end,

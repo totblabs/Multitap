@@ -48,6 +48,10 @@ const clipboardPullQueueHeaderValue = '1';
 const clipboardPullQueueProtocol = 'pull-queue-4-v1';
 const clipboardPullQueueDepth = 4;
 
+/// UTF-8 bytes of text a phone sends or takes at once, whatever the pair's limits are: a clip crosses in one binder transaction
+/// (ClipboardReceive.MAX_TEXT_BYTES).
+const clipboardPhoneTextBytes = 128 * 1024;
+
 /// Deferred manifest (on top of the on-paste revision, like RDP): a copy of files that is not small is announced without its list,
 /// which is walked when the peer pastes (clipboard.manifest). docs/remote-session-protocol.md, "Deferred manifest".
 const clipboardDeferredHeader = 'X-Multitap-Clipboard-Deferred';

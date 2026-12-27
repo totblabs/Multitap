@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -45,13 +46,25 @@ int64_t Integer(const M& map, const char* key) {
   if (const auto* number = std::get_if<int64_t>(&value)) return *number;
   Invalid();
 }
+// An argument that need not be there.
+std::optional<int64_t> Given(const M& map, const char* key) {
+  return map.count(V(key)) ? std::optional<int64_t>(Integer(map, key)) : std::nullopt;
+}
+std::optional<uint32_t> Marks(const M& map) {
+  const auto given = Given(map, "attributes");
+  if (given && (*given & ~int64_t{drive_core::kFileMarks})) Invalid();
+  return given ? std::optional<uint32_t>(static_cast<uint32_t>(*given)) : std::nullopt;
+}
 V EntryValue(const drive_core::Entry& entry) {
   M out{{V("name"), V(drive_core::WideToUtf8(entry.name))},
         {V("dir"), V(entry.dir)},
         {V("size"), V(static_cast<int64_t>(entry.size))},
         {V("modified"), V(entry.modified)},
         {V("created"), V(entry.created)},
-        {V("readOnly"), V(entry.readOnly)}};
+        {V("modifiedTicks"), V(entry.modifiedTicks)},
+        {V("createdTicks"), V(entry.createdTicks)},
+        {V("readOnly"), V(entry.readOnly)},
+        {V("attributes"), V(static_cast<int32_t>(entry.attributes))}};
   if (entry.hasSpace) {
     out[V("free")] = V(static_cast<int64_t>(entry.free));
     out[V("total")] = V(static_cast<int64_t>(entry.total));
@@ -94,6 +107,10 @@ std::wstring Leaf(std::wstring path) {
 }
 }  // namespace
 
+// Every shared folder's calls run on these. lib/data/drive_rules.dart (driveWorkers) shares them out, so that a folder or a file that
+// does not answer leaves one free.
+constexpr int kWorkers = 4;
+
 struct ClientDriveChannel::State {
   struct Job {
     std::string method;
@@ -118,13 +135,16 @@ struct ClientDriveChannel::State {
   void Start() {
     // Called with `mutex` held; threads start on first use only.
     if (!workers.empty()) return;
-    for (int i = 0; i < 3; ++i) workers.emplace_back([this] { Work(); });
+    for (int i = 0; i < kWorkers; ++i) workers.emplace_back([this] { Work(); });
   }
 
   void Work() {
     HANDLE token = nullptr;
+    // A card reader without its card is an error at once, not an "insert a disk" window that holds this thread.
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS, nullptr);
     for (;;) {
       Job job;
+      std::shared_ptr<drive_core::Files> back;
       {
         std::unique_lock lock(mutex);
         changed.wait(lock, [this] { return stopped || shares.PendingRelease() || !jobs.empty(); });
@@ -151,6 +171,9 @@ struct ClientDriveChannel::State {
           }
         }
         job.value = Run(*owner, job.share, job.method, job.args);
+        // The query is also what brings a folder back whose device was away: the answer is then the returned one's.
+        if (job.method == "status") back = owner->Back(job.share);
+        if (back) job.value = Run(*back, job.share, job.method, job.args);
       } catch (const drive_core::Failure& failure) {
         job.error = failure.what();
         job.win32 = failure.win32();
@@ -160,6 +183,7 @@ struct ClientDriveChannel::State {
       {
         std::lock_guard lock(mutex);
         if (job.method == "open" && !job.error.empty()) shares.FailedOpen(job.share, job.opening);
+        if (back && shares.Replace(job.share, job.opening, back)) job.opening = back;
         complete.push_back(std::move(job));
       }
       PostMessageW(window, completed_message, 0, 0);
@@ -172,8 +196,8 @@ struct ClientDriveChannel::State {
 
   V Run(drive_core::Files& files, const std::string& share, const std::string& method, const M& args) {
     if (method == "open") {
-      const auto label = files.Open(share, Path(args, "path"), Bool(args, "readOnly"));
-      return V(M{{V("name"), V(drive_core::WideToUtf8(label))}});
+      files.Open(share, Path(args, "path"), Bool(args, "readOnly"), args.count(V("only")) ? String(args, "only") : std::string());
+      return V(M{{V("mark"), V(files.MarkOf(share))}});
     }
     if (method == "status") {
       const auto status = files.StatusOf(share);
@@ -183,7 +207,7 @@ struct ClientDriveChannel::State {
                  {V("name"), V(drive_core::WideToUtf8(status.label))}});
     }
     const auto path = Path(args, "path");
-    if (method == "stat") return EntryValue(files.Stat(share, path));
+    if (method == "stat") return EntryValue(files.Stat(share, path, args.count(V("write")) && Bool(args, "write")));
     if (method == "list") {
       L entries;
       for (const auto& entry : files.List(share, path)) entries.push_back(EntryValue(entry));
@@ -212,7 +236,7 @@ struct ClientDriveChannel::State {
       return V();
     }
     if (method == "create") {
-      files.Create(share, path, Bool(args, "dir"), Bool(args, "truncate"));
+      files.Create(share, path, Bool(args, "dir"), Bool(args, "truncate"), Marks(args));
       return V();
     }
     if (method == "rename") {
@@ -228,8 +252,13 @@ struct ClientDriveChannel::State {
       return V();
     }
     if (method == "touch") {
-      files.Touch(share, path, Integer(args, "modified"));
-      return V();
+      drive_core::Change change;
+      change.modified = Given(args, "modified");
+      change.created = Given(args, "created");
+      change.modifiedTicks = static_cast<int>(Given(args, "modifiedTicks").value_or(0));
+      change.createdTicks = static_cast<int>(Given(args, "createdTicks").value_or(0));
+      change.attributes = Marks(args);
+      return EntryValue(files.Touch(share, path, change));
     }
     Invalid();
   }

@@ -229,6 +229,42 @@ void main() {
     expect(folderIcon(), p.green);
   });
 
+  testWidgets('a pulled USB stick that is in again: the row is as before, with nothing pressed', (
+    tester,
+  ) async {
+    final drive = await open(tester, const [
+      DriveFolder(path: r'E:\Photos', label: 'Photos'),
+    ]);
+    await show(tester, drive);
+    final share = drive.shares.single;
+    await tester.runAsync(() async {
+      socket.emit({
+        'type': 'drive.mounted',
+        'shares': [
+          {'id': share.id, 'state': 'mapped', 'letter': 'Y'},
+        ],
+      });
+      await flush();
+      files.offline.add(share.id);
+      await drive.checkFolders();
+      // Pressed too early.
+      files.failOpen[r'E:\Photos'] = 'drive_not_found';
+    });
+    await tester.pump();
+    await tester.tap(find.byKey(ValueKey('drive-retry-${share.id}')));
+    await tester.runAsync(flush);
+    await pumpWork(tester);
+    expect(find.text(driveOfflineText), findsOneWidget);
+    await tester.runAsync(() async {
+      files.offline.clear();
+      await drive.checkFolders();
+    });
+    await tester.pump();
+    expect(find.text(driveOfflineText), findsNothing);
+    expect(find.text('Y: 연결됨'), findsOneWidget);
+    expect(find.byKey(ValueKey('drive-retry-${share.id}')), findsNothing);
+  });
+
   testWidgets('a cut listing is said once in the panel', (tester) async {
     final drive = await open(tester, const [
       DriveFolder(path: r'C:\Data', label: 'Data'),

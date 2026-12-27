@@ -8,7 +8,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
@@ -250,11 +250,47 @@ test('Console 끊고 연결: an assigned app session ends the VM console', async
   await new Promise(resolve=>setTimeout(resolve,50));assert.equal(f.server.relay.console.blocked('pve-149'),false);
   assert.equal((await app('/desktops/pve-999/console/release','POST')).status,404,'only an assigned VM');
 });
+test('콘솔 끊고 연결: the page is told whose Console has the desktop; one press of an assigned account ends it and it connects', async t => {
+  const f=await fixture(t),bobby=await f.login('bobby'),auth=await f.login(),{relay}=f.server,path='/console/api/desktops/pve-149/connect';
+  const press=(who,takeover)=>f.call(path,{...who,method:'POST',data:{takeover}});
+  const held=await f.connect(bobby);assert.equal(held.status,200);
+  const ws=f.socket(held.body.id,bobby);t.after(()=>ws.terminate());await once(ws,'open');const ended=once(ws,'close');
+  const refused=await f.connect(auth);assert.equal(refused.status,409);assert.equal(refused.body.error.code,'console_busy');
+  assert.deepEqual(refused.body.error.details,{reason:'console',mine:false,account:'bobby'});
+  // The button for a stream (a page from before this) does nothing to a Console.
+  assert.equal((await press(auth,true)).status,409);assert.equal(relay.console.grants.get(held.body.id).closed,false);
+  const pressed=await press(auth,'console');assert.equal(pressed.status,202);assert.deepEqual(pressed.body,{code:'console_cleanup_pending'});
+  const [code,reason]=await ended;assert.equal(code,1008);assert.equal(reason.toString(),'console_taken_over');
+  const audit=f.store.db.prepare("SELECT actor,subject FROM audit_events WHERE event='console_taken_over'").all();
+  assert.equal(audit.length,1);assert.equal(audit[0].actor,f.store.findUser('alice').id);assert.deepEqual(JSON.parse(audit[0].subject),{desktopId:'pve-149',consoles:1,otherUser:true});
+  await until(()=>!relay.console.blocked('pve-149'));
+  const own=await f.connect(auth);assert.equal(own.status,200);
+  // One's own in another window is ended the same way; nothing says a name.
+  assert.deepEqual((await f.connect(auth)).body.error.details,{reason:'console',mine:true});
+  assert.equal((await press(auth,'console')).status,202);await until(()=>!relay.console.blocked('pve-149'));
+  // With nobody there it is an ordinary connection, and a stream is not ended by it.
+  const alone=await press(auth,'console');assert.equal(alone.status,200);assert.equal((await f.call(path.replace('connect','sessions/'+alone.body.id),{...auth,method:'DELETE'})).status,204);
+  const alice=f.store.findUser('alice'),hash=tokenHash(newToken());f.store.createSession(alice,hash,Date.now(),3600000,'client');
+  relay.sessions.set('own-stream',{id:'own-stream',desktopId:'pve-149',userId:alice.id,tokenHash:hash,expiresAt:Date.now()+60000});
+  const stream=await press(auth,'console');assert.equal(stream.status,409);assert.deepEqual(stream.body.error.details,{reason:'stream'});assert.equal(relay.sessions.has('own-stream'),true);
+  relay.sessions.delete('own-stream');
+  // Who may use the desktop may do that, and nobody else.
+  const again=await f.connect(bobby);assert.equal(again.status,200);f.store.revoke('alice','pve-149');
+  assert.equal((await press(auth,'console')).status,404);assert.equal(relay.console.grants.get(again.body.id).closed,false);
+});
+test('A Console that has just ended is no Console in use: the page is told to wait for the display to be put back', async t => {
+  const f=await fixture(t),auth=await f.login(),{relay}=f.server;
+  relay.displayBusy.set('pve-149',{kind:'qemu-console',status:'releasing',deadline:Infinity});
+  const waiting=await f.connect(auth);assert.equal(waiting.status,202);assert.deepEqual(waiting.body,{code:'console_cleanup_pending'});
+  relay.displayBusy.set('pve-149',{status:'pending',deadline:Infinity});
+  const change=await f.connect(auth);assert.equal(change.status,409);assert.deepEqual(change.body.error.details,{reason:'display'});
+  relay.displayBusy.delete('pve-149');assert.equal((await f.connect(auth)).status,200);
+});
 test('browser grants remain assigned VM only, hide private tickets and scope both cancellation IDs', async t => {
   const f=await fixture(t), auth=await f.login(), admin=await f.login('admin'), bobby=await f.login('bobby');
   assert.equal((await f.connect(admin)).status,404,'administrator does not bypass assignment');
   assert.equal((await f.call('/console/api/desktops/pve-149/connect',{...auth,method:'POST',data:{ticket:'invented'}})).status,400);
-  // takeover is true or absent; with no stream running it is an ordinary connect.
+  // takeover is true (a stream), 'console' or absent; with no stream running it is an ordinary connect.
   assert.equal((await f.call('/console/api/desktops/pve-149/connect',{...auth,method:'POST',data:{takeover:'yes'}})).status,400);
   const result=await f.call('/console/api/desktops/pve-149/connect',{...auth,method:'POST',data:{takeover:true}}); assert.equal(result.status,200);
   assert.deepEqual(Object.keys(result.body).sort(),['clipboardPolicy','desktop','expiresAt','id','qemuConsolePreparation','wsPath']);
@@ -430,6 +466,25 @@ test('browser WebSocket requires cookie plus Origin, is single-use and carries R
   assert.equal(Buffer.concat(frames.map(frame=>frame.data)).includes(Buffer.from('console-ready')),false);
   const closed=once(ws,'close');assert.equal((await f.call('/console/api/logout',{...auth,method:'POST',data:{}})).status,204);await closed;
   assert.equal(f.upstream[0].readyState,3);assert.equal((await f.call('/console/api/session',auth)).status,401);
+});
+
+test('the real socket to the VM\'s screen is asked for a sign of life: one that answers late keeps the Console, one that stands still ends it', async t => {
+  const f=await fixture(t),auth=await f.login(),screens=new WebSocketServer({ port:0, host:'127.0.0.1', perMessageDeflate:false });await once(screens,'listening');
+  t.after(()=>{for(const peer of screens.clients)peer.terminate();screens.close();});
+  f.proxmox.openConsole=async()=>({ socket:new WebSocket('ws://127.0.0.1:'+screens.address().port,{ perMessageDeflate:false }), password:'PRIVATE_VNC_SECRET' });
+  const connected=once(screens,'connection'),{id}=(await f.connect(auth)).body,ws=f.socket(id,auth),closed=once(ws,'close');await once(ws,'open');t.after(()=>ws.terminate());
+  const [peer]=await connected,value=f.server.relay.console.grants.get(id);let pings=0;peer.on('ping',()=>++pings);
+  const init=Buffer.alloc(24);init.writeUInt16BE(2,0);init.writeUInt16BE(2,2);Buffer.from([32,24,0,1,0,255,0,255,0,255,16,8,0,0,0,0]).copy(init,4);
+  peer.send(Buffer.concat([Buffer.from('RFB 003.008\n'),Buffer.from([1,1]),Buffer.alloc(4),init]));await until(()=>value.state==='rfb');
+  ws.send(Buffer.concat([Buffer.from('RFB 003.008\n'),Buffer.from([1,1])]));await until(()=>value.state==='active');
+  // The server's next look, ten seconds later; the page answers its ping.
+  const look=async()=>{f.clock.time+=10001;f.server.relay.console.revalidate();if(!value.closed)await until(()=>value.pongAt===f.clock.time);};
+  await look();await until(()=>value.answersPings&&value.unheard===0);assert.equal(pings,1);
+  peer.pause();await look();await look();assert.equal(value.unheard,2);
+  peer.resume();await until(()=>value.unheard===0&&pings===3);assert.equal(value.closed,false);
+  peer.pause();for(let n=0;n<3;n++){await look();assert.equal(value.closed,false);}
+  await look();const [code,reason]=await closed;assert.deepEqual([code,String(reason)],[1008,'console_proxmox_silent']);
+  assert.equal(value.upstream.readyState===WebSocket.OPEN,false);
 });
 
 test('expired grants and actual session expiry fail closed before dialing upstream', async t => {

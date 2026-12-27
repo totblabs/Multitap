@@ -877,14 +877,16 @@ inline LegacyResult RemoveOldClientVersions(const std::wstring& programFiles,con
 //   -6|source-remove-v1|client             (the extracted package under %TEMP%)
 // One reply line per commit/shortcut request: "payload-v1|ok|<placed>|<kept>"
 // (legacy-remove: "payload-v1|ok|<removed>|<kept>") or "payload-v1|error|<code>".
+// shortcut-v1 also answers "payload-v1|icon|public|<why>" (the icon is on everyone's desktop)
+// and "payload-v1|icon|none|<why>" (there is none; the installation stands without it).
 // Every destination is computed here from the roots and this setup's own
 // version; the script names none of them. The client lives in
 // %ProgramFiles%\Multitap\Client; %LOCALAPPDATA% only for the old per-user
 // installation it replaces.
-// [desktop] is where the icon goes: the desktop of the person at the screen, or [publicDesktop], everyone's, when another
-// account approved the installation (placeIcon). [ownDesktop] is the desktop of the account this setup runs as.
+// [desktop] is where the icon goes (placeIcon): the desktop of the person at the screen, [publicDesktop], everyone's, or
+// nowhere (empty, and [icon] says why). [ownDesktop] is the desktop of the account this setup runs as.
 // [startMenu] is every account's. Empty: not used.
-struct Roots {std::wstring source,programFiles,localAppData,desktop;bool qa=false;std::wstring publicDesktop,startMenu,ownDesktop;};
+struct Roots {std::wstring source,programFiles,localAppData,desktop;bool qa=false;std::wstring publicDesktop,startMenu,ownDesktop;std::string icon;};
 inline std::vector<ClientShortcutRoot> clientShortcutRoots(const Roots& roots){
   std::vector<ClientShortcutRoot> out;
   for(const auto& base:std::vector<std::pair<std::wstring,bool>>{{roots.programFiles,!roots.qa},{roots.localAppData,false}}){
@@ -893,7 +895,28 @@ inline std::vector<ClientShortcutRoot> clientShortcutRoots(const Roots& roots){
   }
   return out;
 }
+// Why this setup makes no icon in [path], a desktop's folder; empty: it can. Windows lets a person keep the desktop on the
+// network, on a mapped drive (one that an elevated process does not see) or behind a link, and its folder can be gone. What is
+// on the network is not looked at: it may not answer for minutes.
+inline std::string desktopRefused(const std::wstring& path){
+  if(startsWithText(path,L"\\\\"))return "desktop_on_network";
+  if(!canonicalPath(path))return "desktop_unknown";
+  if(path.size()<=3)return "desktop_drive_root";
+  const UINT drive=GetDriveTypeW(path.substr(0,3).c_str());
+  if(drive==DRIVE_REMOTE)return "desktop_on_network";
+  if(drive==DRIVE_NO_ROOT_DIR)return "desktop_drive_missing";
+  try{
+    desktopChain(path);
+    // A drive letter that stands for a folder (subst) names another place as a link does.
+    Handle folder(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    if(!folder)return "desktop_missing";
+    return sameText(finalPath(folder.get()),expectedFinal(path))?"":"desktop_link";
+  }catch(const Failure& failure){
+    const std::string code=failure.code;return code=="payload_link_refused"?"desktop_link":code=="payload_destination_missing"?"desktop_missing":"desktop_unverified";
+  }
+}
 inline std::string clientShortcutPreflight(const Roots& roots){
+  if(roots.desktop.empty()&&!roots.icon.empty())return {};  // no icon is made (placeIcon): nothing is in its way
   try{
     if(!canonicalPath(roots.desktop))return "shortcut_unavailable";
     desktopChain(roots.desktop);
@@ -902,14 +925,19 @@ inline std::string clientShortcutPreflight(const Roots& roots){
     return {};
   }catch(const Failure& failure){return failure.code;}catch(...){return "shortcut_unavailable";}
 }
-// The icon goes where the person at the screen sees it, and once it is on everyone's desktop it stays there. A file of
-// another program under its name there is left alone: the icon then stays on this account's own desktop.
+// The icon goes where the person at the screen sees it: on their own desktop, or on everyone's, which Windows shows on every
+// account's desktop too, when another account approved the installation or the setup cannot use the folder of their own. Once
+// it is on everyone's desktop it stays there. A file of another program under its name there is left alone: the icon then
+// stays on this account's own desktop, or there is none. [Roots::icon] says why it is not simply on the own one.
 inline void placeIcon(Roots& roots,bool approvedByAnotherAccount){
-  roots.desktop=roots.ownDesktop;if(roots.publicDesktop.empty())return;
-  try{
+  const auto refused=desktopRefused(roots.ownDesktop);
+  if(desktopRefused(roots.publicDesktop).empty())try{
     const auto icon=shortcutBytes(roots.publicDesktop+L"\\Multitap.lnk");
-    if(icon?ownedClientTarget(shortcutTarget(*icon),clientShortcutRoots(roots)):approvedByAnotherAccount)roots.desktop=roots.publicDesktop;
+    if(icon?ownedClientTarget(shortcutTarget(*icon),clientShortcutRoots(roots)):approvedByAnotherAccount||!refused.empty()){
+      roots.desktop=roots.publicDesktop;roots.icon=icon?"already_there":approvedByAnotherAccount?"approved_by_another_account":refused;return;
+    }
   }catch(...){}
+  roots.desktop=refused.empty()?roots.ownDesktop:std::wstring();roots.icon=refused;
 }
 struct ServerStats {size_t requests=0,placed=0,kept=0,shortcuts=0,restores=0,failures=0,legacyRemoved=0,legacyKept=0;std::string lastCode;};
 inline bool validVersion(const std::string& value){
@@ -989,6 +1017,7 @@ class Server {
   bool open_=false;std::string failure_;Plan plan_;std::set<std::wstring,NoCase> names_;
   std::optional<std::vector<char>> clientPrevious_;bool clientCaptured_=false;
   std::string error(const std::string& code){++stats_.failures;stats_.lastCode=code;return "payload-v1|error|"+code+"\n";}
+  static std::string icon(const char* where,const std::string& why){return std::string("payload-v1|icon|")+where+"|"+why+"\n";}
   // One fixed folder (not Client\<version>); [version] stays in the signature.
   std::wstring clientDirectory(const std::wstring&)const{return roots_.programFiles+L"\\Multitap\\Client";}
   bool rootsReady()const{return canonicalPath(roots_.source)&&canonicalPath(roots_.programFiles);}
@@ -1029,6 +1058,7 @@ class Server {
     const std::wstring wide(version.begin(),version.end());
     if(kind!="client")return error("payload_request_invalid");
     if(!canonicalPath(roots_.programFiles))return error("payload_unavailable");
+    if(!menu&&roots_.desktop.empty()&&!roots_.icon.empty())return icon("none",roots_.icon);
     const auto& folder=menu?roots_.startMenu:roots_.desktop;if(!canonicalPath(folder))return error("shortcut_unavailable");
     Shortcut link;const std::wstring directory=clientDirectory(wide);
     link.path=folder+L"\\Multitap.lnk";link.boundary=roots_.programFiles+L"\\Multitap\\Client";link.target=directory+L"\\Multitap.exe";
@@ -1036,11 +1066,16 @@ class Server {
     // The roots include the per-user installation (an earlier layout): its shortcut moves here.
     link.clientRoots=clientShortcutRoots(roots_);
     const auto result=WriteShortcut(link);
-    if(!result.ok)return error(result.code);
+    if(!result.ok){
+      // The program stands without its icon: a desktop that Windows does not let this setup write to (controlled folder
+      // access can do that to a program it does not know), or that has just gone, ends no installation.
+      for(const char* folderOnly:{"shortcut_write_failed","shortcut_folder_missing","shortcut_unavailable"})if(!menu&&result.code==folderOnly)return icon("none",result.code);
+      return error(result.code);
+    }
     // The first change of this run keeps what the desktop had before it.
     if(!menu&&!clientCaptured_){clientCaptured_=true;if(result.existed)clientPrevious_=result.previous;}
     ++stats_.shortcuts;
-    return "payload-v1|ok\n";
+    return menu||roots_.icon.empty()?std::string("payload-v1|ok\n"):icon("public",roots_.icon);
   }
 };
 

@@ -8,21 +8,23 @@ import kotlin.math.hypot
  * own pointer with a touchpad but calls the tool of its events a finger, under the source MOUSE.
  * Flutter reads the tool alone: a finger on the glass, which never hovers and has no buttons.
  *
- * What an event means is read from what it says, never from Android's version (AOSP's
- * TouchInputMapper up to Android 13, its GestureConverter from 14):
+ * What an event means is read from what it says (AOSP's TouchInputMapper up to Android 13, its
+ * GestureConverter from 14); the version tells only whether a gesture says that it is one ([marks]):
  * - a contact with buttons is a press, and moving with it a drag;
- * - one without buttons is a scroll once Android calls it that (from 14) or once it moves (before),
- *   and a tap when it ends where it began. Until then it is held back: a press that turns out to be
- *   a scroll cannot be taken back from the desktop;
+ * - one without buttons is a tap when it ends where it began, and a scroll once it is called that
+ *   (from 14) or moves (before). Where gestures are marked and this is none, it is a tap whose
+ *   finger came back and moves on: a drag (12 and 13). Until it is known the contact is held back:
+ *   a press that turns out to be a scroll cannot be taken back from the desktop;
  * - several pointers are the fingers of a pinch, which zooms the picture as on the glass;
  * - a swipe with three or more is the system's own (home, back) and goes nowhere.
  *
  * Only Android's constants here, so the JVM tests cover all of it; AndroidTouchpad.kt is the glue.
  */
-internal class Touchpad(private val slop: Float, private val tapMillis: Long) {
+internal class Touchpad(private val slop: Float, private val tapMillis: Long, private val marks: Boolean) {
     /**
      * What of a MotionEvent matters. [gesture]: Android says it cannot bring a window to the front,
-     * as a tap or a press can: two fingers resting on the pad (from Android 12).
+     * as a tap or a press can: two fingers on the pad, resting or moving. Android 11 never says so,
+     * and there a tap's drag cannot be told from a scroll.
      */
     data class Event(
         val action: Int, val time: Long, val x: Float = 0f, val y: Float = 0f, val buttons: Int = 0,
@@ -35,7 +37,7 @@ internal class Touchpad(private val slop: Float, private val tapMillis: Long) {
     /** As it is, a finger's; [cancel]: every finger taken back. */
     data class Finger(val kept: Boolean = false, val cancel: Boolean = false) : Step
 
-    private enum class Contact { NONE, HELD, PRESS, SCROLL, FINGERS, PINCH, IGNORED }
+    private enum class Contact { NONE, HELD, PRESS, DRAG, SCROLL, FINGERS, PINCH, IGNORED }
     private var contact = Contact.NONE
     private var x = 0f
     private var y = 0f
@@ -70,7 +72,7 @@ internal class Touchpad(private val slop: Float, private val tapMillis: Long) {
 
     private fun down(event: Event): List<Step> {
         // A contact whose end never came would leave its button down, or Flutter's scroll open for good.
-        val lost = if (contact == Contact.PRESS || contact == Contact.SCROLL) cancel() else emptyList()
+        val lost = if (contact == Contact.PRESS || contact == Contact.DRAG || contact == Contact.SCROLL) cancel() else emptyList()
         x = event.x; y = event.y; since = event.time; tap = !event.gesture
         contact = when {
             event.classification == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE -> Contact.SCROLL
@@ -90,13 +92,18 @@ internal class Touchpad(private val slop: Float, private val tapMillis: Long) {
     private fun move(event: Event): List<Step> = when (contact) {
         Contact.HELD -> when {
             event.buttons != 0 -> press(event)
-            event.classification == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE || far(event) -> {
+            event.classification == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE || far(event) && !(marks && tap) -> {
                 contact = Contact.SCROLL
                 listOf(Mouse(MotionEvent.ACTION_DOWN, kept = true), Mouse(event.action))
+            }
+            far(event) -> {
+                contact = Contact.DRAG
+                listOf(Mouse(MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_PRIMARY, kept = true), Mouse(event.action, MotionEvent.BUTTON_PRIMARY))
             }
             else -> emptyList()
         }
         Contact.PRESS -> listOf(Mouse(event.action, event.buttons))
+        Contact.DRAG -> listOf(Mouse(event.action, MotionEvent.BUTTON_PRIMARY))
         Contact.SCROLL -> listOf(Mouse(event.action))
         Contact.FINGERS, Contact.PINCH -> listOf(Finger())
         else -> emptyList()
@@ -113,14 +120,14 @@ internal class Touchpad(private val slop: Float, private val tapMillis: Long) {
         Contact.HELD -> if (tap && event.buttons == 0 && !event.canceled && !far(event) && event.time - since < tapMillis)
             listOf(Mouse(MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_PRIMARY, kept = true), Mouse(event.action, kept = true))
         else emptyList()
-        Contact.PRESS, Contact.SCROLL -> listOf(Mouse(event.action))
+        Contact.PRESS, Contact.DRAG, Contact.SCROLL -> listOf(Mouse(event.action))
         Contact.FINGERS -> listOf(Finger())
         Contact.PINCH -> listOf(Finger(cancel = true))
         else -> emptyList()
     }.also { contact = Contact.NONE }
 
     private fun cancel(): List<Step> = when (contact) {
-        Contact.PRESS, Contact.SCROLL -> listOf(Mouse(MotionEvent.ACTION_CANCEL))
+        Contact.PRESS, Contact.DRAG, Contact.SCROLL -> listOf(Mouse(MotionEvent.ACTION_CANCEL))
         Contact.FINGERS, Contact.PINCH -> listOf(Finger(cancel = true))
         else -> emptyList()
     }.also { contact = Contact.NONE }

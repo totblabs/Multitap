@@ -74,10 +74,11 @@ async function fixture(t, relayOptions = {}) {
     return { response, controller, start, sessionId: response.body.sessionId };
   }
   // A granted stream with both drive sockets attached and ready.
-  async function pair(hostSocket, { shares, notices = false, driveFs = false, deletable = false } = {}) {
+  async function pair(hostSocket, { shares, notices = false, driveFs = false, second = false } = {}) {
+    const fs = second ? { 'X-Multitap-Drive-Fs': '2' } : {};
     const session = await stream(hostSocket, { driveProtocol: 'drive-v1', ...(driveFs ? { driveFs: true } : {}) });
-    const client = await socket(local(session.response.body.driveWebSocketUrl), 'Bearer ' + alice, { ...(notices ? { 'X-Multitap-Drive-Notices': '1' } : {}), ...(deletable ? { 'X-Multitap-Drive-Deletable': '1' } : {}) });
-    const hostDrive = await socket(local(session.start.driveUrl), 'Host ' + hostToken);
+    const client = await socket(local(session.response.body.driveWebSocketUrl), 'Bearer ' + alice, { ...(notices ? { 'X-Multitap-Drive-Notices': '1' } : {}), ...fs });
+    const hostDrive = await socket(local(session.start.driveUrl), 'Host ' + hostToken, fs);
     const ready = [await client.take(value => value.type === 'drive.ready'), await hostDrive.take(value => value.type === 'drive.ready')];
     if (shares) { client.json({ type: 'drive.shares', shares }); await hostDrive.take(value => value.type === 'drive.shares'); }
     return { ...session, client, hostDrive, ready };
@@ -550,31 +551,70 @@ test('setsize and flush are relayed only on an fs pair and are strictly validate
   host.close();
 });
 
-test('deletable, "would the PC delete this now?", is asked only where drive.ready told the Host that the client answers it', async t => {
+test('Revision 2: the op deletable, marks and exact times are relayed as they are sent', async t => {
   const f = await fixture(t);
   const host = await f.host(fsHost); f.allow();
   const shares = [{ id: 'a1', name: 'Docs', readOnly: false }, { id: 'b2', name: 'Ro', readOnly: true }];
-  const p = await f.pair(host, { shares, driveFs: true, deletable: true });
-  assert.equal(p.ready[1].deletable, true);
-  assert.equal(Object.hasOwn(p.ready[0], 'deletable'), false, 'the app reads its drive.ready exactly');
-  for (const [id, answer] of [[1, { ok: false, error: 'drive_busy' }], [2, { ok: true }]]) {
-    const value = { type: 'drive.request', id, op: 'deletable', share: 'a1', path: 'open.docx' };
+  const p = await f.pair(host, { shares, driveFs: true, second: true });
+  assert.deepEqual(p.ready, [
+    { type: 'drive.ready', sessionId: p.sessionId, protocol: 'drive-v1', limits: driveLimits, fsRevision: 2 },
+    { type: 'drive.ready', sessionId: p.sessionId, protocol: 'drive-v1', limits: driveLimits, fsRevision: 2, notices: true }]);
+  let id = 0;
+  const through = async (request, answer) => {
+    const value = { type: 'drive.request', id: ++id, share: 'a1', ...request };
     p.hostDrive.json(value); assert.deepEqual(await p.client.take(item => item.id === id), value);
     p.client.json({ type: 'drive.response', id, ...answer });
     assert.deepEqual(await p.hostDrive.take(item => item.id === id), { type: 'drive.response', id, ...answer });
+  };
+  // "Would the PC delete this now?"
+  await through({ op: 'deletable', path: 'open.docx' }, { ok: false, error: 'drive_busy' });
+  await through({ op: 'deletable', path: 'open.docx' }, { ok: true });
+  // "Would it let this be written now?" The answer is that of a lookup, or why not.
+  await through({ op: 'stat', path: 'open.docx', write: true }, { ok: false, error: 'drive_busy' });
+  await through({ op: 'stat', path: 'open.docx', write: true }, { ok: true, entry: entry('open.docx', { attributes: 0x22 }) });
+  // What a file is made with, and what it is given later: all of it, or one thing alone. The answer says what it has then.
+  await through({ op: 'create', path: '~$open.docx', dir: false, truncate: false, attributes: 0x22 }, { ok: true });
+  await through({ op: 'create', path: 'hidden', dir: true, truncate: false, attributes: 0x02 }, { ok: true });
+  const all = { modified: 1700000000123, modifiedTicks: 4567, created: 1690000000001, createdTicks: 9999, attributes: 0x27 };
+  await through({ op: 'touch', path: 'a.txt', ...all }, { ok: true, entry: entry('a.txt', { ...all, readOnly: true }) });
+  for (const one of [{ modified: 0 }, { created: 5 }, { attributes: 0 }]) await through({ op: 'touch', path: 'a.txt', ...one }, { ok: true, entry: entry('a.txt', one) });
+  // What a listing and a lookup say of them; an entry that says nothing of it is as before.
+  await through({ op: 'stat', path: 'a.txt' }, { ok: true, entry: entry('a.txt', { attributes: 0x26, modifiedTicks: 1, createdTicks: 0 }) });
+  await through({ op: 'stat', path: 'online.jpg' }, { ok: true, entry: entry('online.jpg', { attributes: 0x401020 }) });
+  await through({ op: 'list', path: '', cursor: 0 }, { ok: true, entries: [entry('a.txt', { attributes: 0 }), entry('online.jpg', { attributes: 0x401027 }), entry('b.txt', { modifiedTicks: 9999 }), entry('c.txt'), entry('$RECYCLE.BIN', { dir: true, size: 0, attributes: 0x06 })] });
+  // Neither is asked of a share for reading only; a lookup is.
+  for (const question of [{ op: 'deletable' }, { op: 'stat', write: true }]) {
+    p.hostDrive.json({ type: 'drive.request', id: ++id, share: 'b2', path: 'x', ...question });
+    assert.deepEqual(await p.hostDrive.take(item => item.id === id), { type: 'drive.response', id, ok: false, error: 'drive_read_only' });
   }
-  p.hostDrive.json({ type: 'drive.request', id: 3, op: 'deletable', share: 'b2', path: 'x' });
-  assert.deepEqual(await p.hostDrive.take(item => item.id === 3), { type: 'drive.response', id: 3, ok: false, error: 'drive_read_only' });
+  await through({ op: 'stat', share: 'b2', path: 'x' }, { ok: true, entry: entry('x') });
   host.close();
-  // An app that did not say so, a WebDAV session, the share's root and a field too many: an invalid message, as ever.
-  for (const [offered, request] of [[{ driveFs: true }, { path: 'x' }], [{ deletable: true }, { path: 'x' }], [{ driveFs: true, deletable: true }, { path: '' }], [{ driveFs: true, deletable: true }, { path: 'x', dir: false }]]) {
-    const g = await fixture(t); const h = await g.host(fsHost); g.allow();
-    const q = await g.pair(h, { shares, ...offered });
-    assert.equal(q.ready[1].deletable, offered.driveFs && offered.deletable ? true : undefined, JSON.stringify(offered));
-    q.hostDrive.json({ type: 'drive.request', id: 1, op: 'deletable', share: 'a1', ...request });
-    assert.equal((await q.client.take(driveError)).reason, 'drive_invalid_message', JSON.stringify([offered, request]));
-    h.close();
-  }
+});
+
+// A window that comes back opens the folders it shared again by itself (the app's folder_carry.dart), but not after somebody else.
+test('A grant of shared folders says when the last to have the desktop was another account, and nothing else does', async t => {
+  const f = await fixture(t), host = await f.host(fsHost); f.allow(); f.allow('bob');
+  const ask = { driveProtocol: 'drive-v1', driveFs: true };
+  const used = async (token, extra) => {
+    const { response, controller } = await f.stream(host, extra, token); controller.close(); await closed(controller);
+    await host.take(value => value.type === 'session.stop'); return response.body.otherAccountLast;
+  };
+  assert.equal(await used(f.alice, ask), undefined, 'nobody was there before');
+  assert.equal(await used(f.alice, ask), undefined, 'the same account');
+  assert.equal(await used(f.bob, ask), true);
+  assert.equal(await used(f.bob, ask), undefined, 'only until its own connection');
+  assert.equal(await used(f.alice, {}), undefined, 'folders were not asked for');
+  // A place that was granted and never taken is no use of the desktop.
+  const id = (await f.connect(ask, f.bob)).body.sessionId; assert.equal((await f.call('/sessions/' + id, { method: 'DELETE', token: f.bob })).status, 200);
+  assert.equal(await used(f.alice, ask), undefined);
+  // The Console of the desktop counts as well, by whoever was there last.
+  const alice = f.store.findUser('alice').id, bob = f.store.findUser('bob').id, relay = f.relay();
+  relay.consoleLast.set('pve-187', { userId: bob, at: Date.now() + 1 }); assert.equal(relay.otherAccountLast(alice, 'pve-187'), true); assert.equal(relay.otherAccountLast(bob, 'pve-187'), false);
+  relay.consoleLast.set('pve-187', { userId: bob, at: 1 }); assert.equal(relay.otherAccountLast(alice, 'pve-187'), false); assert.equal(relay.otherAccountLast(bob, 'pve-187'), true);
+  assert.equal(relay.otherAccountLast(alice, 'pve-999'), false, 'nothing is known');
+  // History never blocks a connection.
+  relay.consoleLast.clear(); f.store.db.exec('ALTER TABLE usage_connections RENAME TO usage_away'); assert.equal(relay.otherAccountLast(bob, 'pve-187'), false);
+  f.store.db.exec('ALTER TABLE usage_away RENAME TO usage_connections'); host.close();
 });
 
 test('Without a negotiated driveFs the new ops are invalid messages (released peers and WebDAV sessions)', async t => {

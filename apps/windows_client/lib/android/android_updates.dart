@@ -10,11 +10,15 @@ import 'package:flutter/services.dart';
 
 import '../data/product_updates.dart'
     show
+        RangeUpdateTransport,
         ReleaseHistoryPage,
         ReleaseNote,
         UpdateFailure,
         UpdateResponse,
-        UpdateTransport;
+        UpdateTransport,
+        downloadFailureCodes,
+        interruptedDownloadFailures,
+        receiveRelease;
 import '../l10n/l10n.dart';
 
 /// Android versions as the server's catalog accepts them
@@ -78,6 +82,10 @@ class AndroidRelease {
   final DateTime? releasedAt;
 
   String get filename => 'Multitap-$version-android-$abi.apk';
+
+  /// Its file while it is still arriving, named after what it has to become:
+  /// no other release can go on with it.
+  String get unfinished => '$sha256.part';
 
   /// Null for anything that is not an android-client APK of [abi]; an entry
   /// of this product and ABI that breaks the server's own rules makes the
@@ -153,10 +161,19 @@ class AndroidRelease {
 }
 
 /// Authorized broker GET without redirects, for the catalog and the APK.
-class AndroidUpdateTransport implements UpdateTransport {
+class AndroidUpdateTransport implements RangeUpdateTransport {
   final _client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
   @override
-  Future<UpdateResponse> get(Uri uri) async {
+  Future<UpdateResponse> get(Uri uri) => _get(uri);
+  @override
+  Future<UpdateResponse> getFrom(Uri uri, int from, String entityTag) =>
+      _get(uri, from: from, entityTag: entityTag);
+
+  Future<UpdateResponse> _get(
+    Uri uri, {
+    int from = 0,
+    String? entityTag,
+  }) async {
     final origin = normalizeBrokerOrigin(uri.origin);
     final admission = BrokerTransport.token(origin);
     if (origin.scheme == 'http') {
@@ -178,11 +195,16 @@ class AndroidUpdateTransport implements UpdateTransport {
       HttpHeaders.acceptHeader,
       'application/json, application/vnd.android.package-archive',
     );
+    if (from > 0 && entityTag != null) {
+      request.headers.set(HttpHeaders.rangeHeader, 'bytes=$from-');
+      request.headers.set(HttpHeaders.ifRangeHeader, entityTag);
+    }
     final response = await request.close().timeout(const Duration(seconds: 15));
     return UpdateResponse(
       response.statusCode,
       response.contentLength,
       response,
+      contentRange: response.headers.value(HttpHeaders.contentRangeHeader),
     );
   }
 
@@ -190,19 +212,14 @@ class AndroidUpdateTransport implements UpdateTransport {
   void close() => _client.close(force: true);
 }
 
-class _DigestSink implements Sink<Digest> {
-  Digest? value;
-  @override
-  void add(Digest data) => value = data;
-  @override
-  void close() {}
-}
-
 /// Reads the configured server's public catalog and downloads one release.
 /// Checking never downloads; installing stays the user's choice.
 class AndroidUpdates {
-  AndroidUpdates(this.origin, {UpdateTransport? transport})
-    : _transport = transport ?? AndroidUpdateTransport() {
+  AndroidUpdates(
+    this.origin, {
+    UpdateTransport? transport,
+    this.retryDelay = const Duration(seconds: 2),
+  }) : _transport = transport ?? AndroidUpdateTransport() {
     try {
       _transportToken = BrokerTransport.token(origin);
     } catch (_) {
@@ -213,12 +230,29 @@ class AndroidUpdates {
   final Uri origin;
   late final Object? _transportToken;
   final UpdateTransport _transport;
+
+  /// The pause before the n-th retry of an interrupted download is n times
+  /// this; tests pass zero.
+  final Duration retryDelay;
+
+  /// What a download that gave up has received, for the next one.
+  File? _unfinished;
   bool _closed = false;
 
   void close() {
     if (_closed) return;
     _closed = true;
     _transport.close();
+    final unfinished = _unfinished;
+    if (unfinished != null) unawaited(_remove(unfinished));
+  }
+
+  static Future<void> _remove(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+    } on FileSystemException {
+      /* Nothing else to remove. */
+    }
   }
 
   void _check() {
@@ -454,75 +488,71 @@ class AndroidUpdates {
   }
 
   /// Downloads [release] into [directory] (app-private) and returns the
-  /// file only when its exact size and SHA-256 match the catalog. Any
-  /// failure removes the partial file.
+  /// file only when its exact size and SHA-256 match the catalog. An
+  /// interrupted transfer goes on where it stopped, as in the Windows app
+  /// ([receiveRelease]; [retrying] runs before each request that does). A
+  /// phone can be without a network for longer than that: what arrived then
+  /// stays for the next call, until [close]. Any other failure removes it.
   Future<File> download(
     AndroidRelease release,
     Directory directory,
     void Function(int received, int total) progress, {
     void Function()? verifying,
+    void Function(int attempt)? retrying,
   }) async {
     _check();
     release.validateFor(origin);
-    final partial = File('${directory.path}/${release.filename}.part');
+    final partial = File('${directory.path}/${release.unfinished}');
     final target = File('${directory.path}/${release.filename}');
-    IOSink? sink;
+    RandomAccessFile? output;
     try {
-      final response = await _transport.get(release.url);
-      _check();
-      if (response.status != 200 ||
-          (response.contentLength >= 0 &&
-              response.contentLength != release.size)) {
-        throw const UpdateFailure('download_failed');
-      }
-      sink = partial.openWrite();
-      final digest = _DigestSink();
-      final hashing = sha256.startChunkedConversion(digest);
-      var count = 0;
-      final clock = Stopwatch()..start();
-      await for (final chunk in response.body.timeout(
-        const Duration(seconds: 20),
-      )) {
-        _check();
-        count += chunk.length;
-        if (count > release.size ||
-            clock.elapsed > const Duration(minutes: 10)) {
-          throw const UpdateFailure('download_failed');
-        }
-        hashing.add(chunk);
-        sink.add(chunk);
-        await sink.flush();
-        progress(count, release.size);
-      }
-      hashing.close();
-      await sink.close();
-      sink = null;
+      // Not emptied; a new one when Android has cleared the cache since.
+      output = await partial.open(mode: FileMode.append);
+      await receiveRelease(
+        _transport,
+        output,
+        url: release.url,
+        size: release.size,
+        sha256: release.sha256,
+        check: _check,
+        progress: progress,
+        retrying: retrying,
+        retryDelay: retryDelay,
+      );
+      await output.close();
+      output = null;
       _check();
       verifying?.call();
-      if (count != release.size ||
-          digest.value?.toString() != release.sha256 ||
-          await partial.length() != release.size) {
+      if (await partial.length() != release.size ||
+          (await sha256.bind(partial.openRead()).first).toString() !=
+              release.sha256) {
         throw const UpdateFailure('hash_mismatch');
       }
+      _check();
       return await partial.rename(target.path);
     } catch (error) {
       try {
-        await sink?.close();
+        await output?.close();
       } catch (_) {
         /* Keep the original failure. */
       }
-      for (final file in [partial, target]) {
-        try {
-          if (await file.exists()) await file.delete();
-        } on FileSystemException {
-          /* Nothing else to remove. */
-        }
+      final code = switch (error) {
+        _ when _closed => 'cancelled',
+        UpdateFailure(:final code) => code,
+        FileSystemException() => 'download_file_error',
+        _ => 'download_failed',
+      };
+      if (interruptedDownloadFailures.contains(code)) {
+        _unfinished = partial;
+      } else {
+        await _remove(partial);
+        await _remove(target);
       }
-      if (error is UpdateFailure) rethrow;
-      if (error is FileSystemException) {
-        throw const UpdateFailure('storage_failed');
-      }
-      throw const UpdateFailure('download_failed');
+      throw UpdateFailure(switch (code) {
+        'download_disk_full' || 'download_file_error' => 'storage_failed',
+        _ when downloadFailureCodes.contains(code) => 'download_failed',
+        _ => code,
+      });
     }
   }
 }
@@ -532,8 +562,12 @@ abstract class AndroidUpdatePlatform {
   /// The installed split's ABI, or null (debug build / unsupported).
   Future<String?> abi();
 
-  /// App-private download directory, emptied of earlier downloads.
-  Future<Directory> directory();
+  /// App-private download directory, emptied of earlier downloads but for the
+  /// file named [keep], which this one goes on with.
+  Future<Directory> directory({String? keep});
+
+  /// Keeps the screen on, or lets it go off by itself again.
+  Future<void> keepScreenOn(bool on);
 
   /// Android's "install unknown apps" permission for this app.
   Future<bool> canInstall();
@@ -626,11 +660,14 @@ class NativeAndroidUpdatePlatform
   @override
   Future<String?> abi() => _call<String>('abi');
   @override
-  Future<Directory> directory() async {
-    final path = await _call<String>('directory');
+  Future<Directory> directory({String? keep}) async {
+    final path = await _call<String>('directory', {'keep': keep});
     if (path == null) throw const UpdateFailure('storage_failed');
     return Directory(path);
   }
+
+  @override
+  Future<void> keepScreenOn(bool on) => _call<void>('keepScreenOn', {'on': on});
 
   @override
   Future<bool> canInstall() async => await _call<bool>('canInstall') == true;

@@ -11,6 +11,7 @@
 //                                whose HTTP address is already registered
 //   public-ip off                stop following; the registered address stays
 //   udp-media status             whether picture and sound may go over UDP
+//                                (udpMedia is empty where that was never answered)
 //   udp-media on | off           turn that on or off (MULTITAP_UDP_MEDIA in .env
 //                                wins where it is set: udpMediaEnv in the output)
 //   revert                       put back what the last set / public-ip replaced
@@ -52,8 +53,8 @@ function describe(config) {
     ['trustedProxies', (access?.trustedProxies ?? []).join(',')], ['follow', self.publicIp.follow ? 1 : 0], ['followed', followedOrigin(access, self.publicIp)], ['followOffered', publicIpOffered(access, self.fixed) ? 1 : 0],
     ['tlsMode', self.fixed.httpsMode], ['publishedHost', self.fixed.published?.host], ['publishedPort', self.fixed.published?.port], ['serverAddress', self.fixed.serverAddress],
     ['pending', pending], ['envAddressesIgnored', self.envAddressesIgnored ? 1 : 0],
-    // The saved switch for media over UDP, the value .env fixes instead (empty: none), and what a start of the server uses.
-    ['udpMedia', self.udpMedia ? 1 : 0], ['udpMediaEnv', self.udpSwitch.env ?? ''], ['udpMediaInUse', !config.udp ? 'off' : config.udp.media === true ? 'on' : config.udp.media ? 'desktops' : 'off']];
+    // The switch for media over UDP (empty: the saved policy does not say), the value .env fixes instead (empty: none), and what a start of the server uses.
+    ['udpMedia', self.udpMedia === null ? '' : self.udpMedia ? 1 : 0], ['udpMediaEnv', self.udpSwitch.env ?? ''], ['udpMediaInUse', !config.udp ? 'off' : config.udp.media === true ? 'on' : config.udp.media ? 'desktops' : 'off']];
 }
 const format = rows => rows.map(([key, value]) => key + '=' + line(value)).join('\n') + '\n';
 
@@ -98,10 +99,10 @@ function following(config, on, flags) {
   }
   return selfAccessCandidate(access, on, { fixed: self.fixed, current: { config: access, publicIp, udpMedia: self.udpMedia } });
 }
-// The switch is kept with the addresses: there have to be some.
+// Either answer is kept with the addresses: there have to be some.
 function udpMedia(config, on) {
   const self = config.selfAccess, access = config.accessConfig;
-  if (!access) { if (on) fail('udp_media_unavailable'); return null; }
+  if (!access) fail('udp_media_unavailable');
   return selfAccessCandidate(access, self.publicIp.follow, { fixed: self.fixed, current: { config: access, publicIp: self.publicIp, udpMedia: self.udpMedia } }, on);
 }
 
@@ -159,8 +160,8 @@ export async function main(argv, { stdout = process.stdout, env = process.env, c
       guard(self, flags.force);
       const next = command === 'set' ? requested(config, values, flags, env) : command === 'udp-media' ? udpMedia(config, values[0] === 'on') : following(config, values[0] === 'on', flags);
       changed = next !== null && next.revision !== self.revision;
-      // `set` also makes the .env addresses the saved policy when they are the same.
-      if (changed || (command === 'set' && !self.saved)) await write(self, next);
+      // `set` also makes the .env addresses the saved policy when they are the same, and `udp-media` saves the answer that already holds unasked.
+      if (changed || (['set', 'udp-media'].includes(command) && !self.saved)) await write(self, next);
     }
     const config = load();
     stdout.write(format([['ok', 1], ...(changed === null ? [] : [['changed', changed ? 1 : 0]]), ...describe(config)]));

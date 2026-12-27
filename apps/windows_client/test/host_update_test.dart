@@ -191,6 +191,17 @@ void main() {
         state({'status': 'installing'}).tileStatus(now),
         'Host 업데이트 중 · 설치',
       );
+      // Another program is being installed there: the update waits for it, and
+      // one that waited in vain says that it was not the Host's fault.
+      expect(
+        state({'status': 'installing', 'code': 'installer_waiting'})
+            .tileStatus(now),
+        'Host 업데이트 대기 · 다른 프로그램 설치 중',
+      );
+      expect(
+        state({'status': 'failed', 'code': 'installer_busy'}).tileStatus(now),
+        'Host 업데이트 실패 · 다른 프로그램의 설치가 끝나지 않았어요',
+      );
       expect(
         state({'status': 'waiting', 'code': 'session_active'}).tileStatus(now),
         'Host 업데이트 대기 · 연결이 끝나면 시작해요',

@@ -76,8 +76,8 @@ class AndroidClipboard internal constructor(context: Activity, engine: FlutterEn
     private fun own(description: ClipDescription?) = ownMark != 0L && description?.extras?.getLong(OWN_MARK, 0L) == ownMark
     // A clip its app marked sensitive (a password manager's copy; Android 13's
     // ClipDescription.EXTRA_IS_SENSITIVE, which apps set on older versions too)
-    // is never shared automatically. Sending it
-    // on purpose (보내기) still works.
+    // is never shared automatically. A paste in the desktop asks for it and
+    // sends it.
     private fun sensitive(description: ClipDescription?) =
         try { description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true } catch (_: Exception) { false }
 
@@ -118,20 +118,19 @@ class AndroidClipboard internal constructor(context: Activity, engine: FlutterEn
                 }
                 "capture" -> {
                     require(owner == null || owner == next)
-                    // Automatic sharing sends text only: an empty clipboard, an
-                    // image, this app's own clip or a sensitive one is nothing
-                    // to share (not a failure to report at every session start).
                     val automatic = call.argument<Boolean>("skipOwn") == true
-                    if (automatic && description().let { own(it) || sensitive(it) }) return result.success(mapOf("own" to true, "sequence" to sequence))
-                    val clip = clipboard.primaryClip
+                    // The description first: a clip that stays here is not read either.
+                    val seen = description()
+                    val clip = if (automatic && (own(seen) || sensitive(seen))) null else clipboard.primaryClip
                     // The clip read is the one checked (it may have changed since).
-                    if (automatic && clip != null && sensitive(clip.description)) return result.success(mapOf("own" to true, "sequence" to sequence))
+                    val about = clip?.description ?: seen
                     val item = clip?.takeIf { it.itemCount == 1 }?.getItemAt(0)
-                        ?: return if (automatic) result.success(mapOf("own" to true, "sequence" to sequence)) else result.error("clipboard_empty", null, null)
                     // Never resolve content URIs or HTML into text behind the user's back.
-                    val text = if (item.uri != null || item.intent != null) null else item.text?.toString()
-                    if (text == null) {
-                        return if (automatic) result.success(mapOf("own" to true, "sequence" to sequence)) else result.error("unsupported_clipboard_format", null, null)
+                    val plain = if (item == null || item.uri != null || item.intent != null) null else item.text?.toString()
+                    val text = when (val found = ClipboardFound.of(automatic, own(about), sensitive(about), clip?.itemCount ?: 0, plain)) {
+                        ClipboardFound.NothingToShare -> return result.success(mapOf("own" to true, "sequence" to sequence))
+                        is ClipboardFound.Stays -> return result.error(found.code, found.detail, null)
+                        is ClipboardFound.Text -> found.text
                     }
                     require(!text.contains('\u0000'))
                     val bytes = text.toByteArray(Charsets.UTF_8)

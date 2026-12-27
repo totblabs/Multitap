@@ -2,10 +2,10 @@
 // desktops are listed there with their sharing as one named choice each;
 // assigning, removing and every sharing change is saved at once
 // (permissions.js).
-import { el, icon, button, stateDot, panel, facts, emptyState, loadingState, errorState, select, disable, tally, listHead, queryBox, queryField, queryText, board, detailWindow } from './dom.js';
+import { el, icon, button, stateDot, panel, facts, emptyState, loadingState, errorState, select, disable, tally, listHead, queryBox, queryField, queryText, board, detailWindow, changedFields } from './dom.js';
 import { vmOrder, desktopKind, desktopLabel } from './desktops.js';
 import { vmSearchText, messages } from './labels.js';
-import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, presetButtons, sharingSwitches, savedMark, saveUserSharing, removeAssignment, presetChoices, presetValue, assignable, awaitsCheck } from './permissions.js';
+import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, presetButtons, sharingSwitches, savedMark, saveUserSharing, saveAssignments, removeAssignment, presetChoices, presetValue, assignable } from './permissions.js';
 import { collect, logBoard } from './timeline.js';
 import { localPc, registeredHostIds } from './hosts.js';
 import { openLog } from './monitor.js';
@@ -31,7 +31,7 @@ const roleText = user => user.is_primary_admin ? t('users.2') : user.role === 'a
 export const findUser = (ctx, name) => ctx.userByName(name) ?? ctx.state.data.users.find(u => u.username.toLowerCase() === String(name).toLowerCase()) ?? null;
 
 export function userForm(ctx, user = null) {
-  const target = user ? mutationTarget(ctx, user) : null;
+  const target = user ? mutationTarget(ctx, user) : null, shown = user && { role: user.role, notes: user.notes };
   if (user && !target) return;
   const fields = [
     user ? { label: t('users.3'), value: user.username, readonly: true } : { name: 'username', label: t('users.3'), min: 2, max: 64, hint: t('users.4') },
@@ -41,7 +41,11 @@ export function userForm(ctx, user = null) {
   ];
   ctx.modal(user ? t('users.11') : t('common.139'), fields, async input => {
     const action = ctx.pageAction('user-form');
-    if (user) { await ctx.change(target.path, 'PUT', { ...input, expectedAccountId: target.expectedAccountId }); action.check(); await ctx.refresh({ sync: false }); action.check(); return; }
+    if (user) {
+      const changed = changedFields(input, shown);
+      if (!Object.keys(changed).length) return;
+      await ctx.change(target.path, 'PUT', { ...changed, expectedAccountId: target.expectedAccountId }); action.check(); await ctx.refresh({ sync: false }); action.check(); return;
+    }
     await ctx.api('/users', 'POST', input); action.check(); await ctx.refresh(); action.check();
     // The new account's window opens next, on 데스크톱, so its desktops can be assigned right away.
     const made = findUser(ctx, input.username);
@@ -135,7 +139,6 @@ function assignDesktops(ctx, user) {
   if (ctx.state.assignmentSaving) return;
   let owner;
   try { owner = requireAccountOwner(ctx, user); } catch (error) { ctx.notice(error.message, true); return; }
-  if (awaitsCheck(ctx, owner.username)) return;
   if (!registeredHostIds(ctx)) { ctx.notice(messages.host_identity_required, true); return; }
   const has = new Set(ctx.state.data.assignments.filter(a => a.username === owner.username).map(a => a.desktop_id));
   const choices = assignable(ctx).filter(d => !has.has(d.id)).sort(assignmentOrder);
@@ -151,13 +154,11 @@ function assignDesktops(ctx, user) {
     const current = requireAccountOwner(ctx, owner), action = ctx.pageAction('assignment-save');
     const registered = registeredHostIds(ctx);
     if (!registered || picked.some(id => !registered.has(id))) throw new Error(messages.host_not_registered);
-    const available = new Set(assignable(ctx).map(d => d.id));
-    const saved = ctx.state.data.assignments.filter(a => a.username === current.username && available.has(a.desktop_id)).map(a => a.desktop_id);
     ctx.state.assignmentSaving = true;
     try {
-      const result = await ctx.api('/assignments/batch', 'PUT', { username: current.username, expectedAccountId: current.id, desktopIds: [...new Set([...saved, ...picked])] });
-      action.check(); await ctx.refresh({ sync: false }); action.check();
-      ctx.notice(t('users.55', { username: current.username, value: result.added ?? picked.length }));
+      const result = await saveAssignments(ctx, action, () => ctx.api('/assignments/batch', 'PUT', { username: current.username, expectedAccountId: current.id, changes: picked.map(desktopId => ({ desktopId, from: null, to: {} })) }));
+      // 0: another administrator gave the same ones meanwhile.
+      if (result) ctx.notice(result.added === 0 ? t('desktops.32') : t('users.55', { username: current.username, value: result.added ?? picked.length }));
     } finally { if (action.current()) { ctx.state.assignmentSaving = false; if (ctx.state.user) ctx.render(); } }
   }, { save: t('common.35'), reload: false, description: t('common.48') });
 }
@@ -174,7 +175,7 @@ function desktopsPanel(ctx, user) {
   const available = new Map(assignable(ctx).map(d => [d.id, d]));
   const assigned = ctx.state.data.assignments.filter(a => a.username === owner.username && available.has(a.desktop_id)).map(a => available.get(a.desktop_id)).sort(assignmentOrder);
   const current = accountCurrent(ctx, owner);
-  const locked = ctx.state.assignmentSaving ? t('users.57') : awaitsCheck(ctx, owner.username) ? t('common.149') : user.disabled ? t('common.51') : !current ? messages.account_identity_changed : null;
+  const removing = ctx.state.assignmentSaving ? t('users.57') : !current ? messages.account_identity_changed : null, locked = removing ?? (user.disabled ? t('common.51') : null);
   const ui = ctx.state.ui, live = new Set(liveSessions(ctx, user).map(s => s.desktopId));
   const rows = assigned.map(d => {
     const key = `${owner.id}:${d.id}`, open = ui.sharingOpen === key, value = savedPermissions(ctx, owner, d.id);
@@ -185,7 +186,7 @@ function desktopsPanel(ctx, user) {
         el('div', { class: 'row-text' }, el('strong', {}, ctx.link(d.name, 'desktop', d.id, { class: 'row-link' }), live.has(d.id) ? stateDot(t('common.49'), 'green') : null, savedMark(ctx, key)), el('small', {}, `${desktopKind(d)} · ${sharingSentence(value)}`)),
         el('div', { class: 'row-actions' }, presetButtons(ctx, options),
           button(open ? t('common.31') : t('users.58'), toggle, 'quiet small', null, { 'aria-expanded': String(open), 'aria-controls': 'sharing-' + key, 'aria-label': t('users.59', { name: d.name, value: open ? t('common.31') : t('users.58') }), 'data-permission-vm': d.id, 'data-focus': 'share-toggle:' + key }),
-          disable(button(t('common.52'), () => removeAssignment(ctx, owner, d), 'quiet small', null, { 'aria-label': t('common.53', { name: d.name }), 'data-remove-vm': d.id }), locked))),
+          disable(button(t('common.52'), () => removeAssignment(ctx, owner, d), 'quiet small', null, { 'aria-label': t('common.53', { name: d.name }), 'data-remove-vm': d.id }), removing))),
       open ? sharingSwitches(ctx, options) : null);
   });
   // The same choice for every desktop of this account, in one atomic request.

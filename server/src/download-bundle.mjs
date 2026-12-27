@@ -1,4 +1,4 @@
-// Image build/startup tooling only. This module never opens the broker DB/vault.
+// Image build/startup tooling; the running server uses removeLeaving alone. This module never opens the broker DB/vault.
 import { open, lstat, realpath, readdir, mkdir, copyFile, link, unlink, rename, chmod, chown } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -46,7 +46,7 @@ async function boundedBytes(path, cap) {
   });
 }
 
-async function fileIntegrity(path, entry) {
+async function fileIntegrity(path, entry, rest = null) {
   return safeFile(path, maxDownloadSize, async (handle, stat) => {
     if (stat.size !== entry.size) throw Error('Immutable release size conflict');
     const digest = createHash('sha256'); let count = 0;
@@ -54,6 +54,7 @@ async function fileIntegrity(path, entry) {
       count += chunk.length;
       if (count > entry.size) throw Error('Immutable release size conflict');
       digest.update(chunk);
+      if (rest) await rest();
     }
     if (count !== entry.size || digest.digest('hex') !== entry.sha256) throw Error('Immutable release hash conflict');
     return { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
@@ -253,38 +254,31 @@ export function mergeDownloadCatalog(existing, incoming) {
       }
     } else { next.push(entry); byName.set(entry.filename, entry); }
   }
-  const { entries, bytes, dropped } = makeRoom(next, incoming);
-  return { entries, bytes, dropped, changed: next.length !== existing.length || signed };
+  const { entries, bytes, dropped } = keepNewest(next, incoming);
+  return { entries, bytes, dropped, changed: next.length !== existing.length || dropped.length > 0 || signed };
 }
 
-// A full list must not stop the server from starting with a new release: the
-// oldest version of the product that has the most of them leaves it, never one
-// of the release being added. Its notes stay in the release history, and the
-// seed removes its file.
-function makeRoom(entries, incoming) {
-  const added = new Set(incoming.map(entry => entry.filename)), series = new Map(), dropped = new Set();
+// The list keeps the newest ten versions of each product, and every one of the
+// release that starts, which can be older than they are (a server taken back).
+// The apps, the pages and the Host updates of the console only ever name the
+// newest; the others are there for a server or a Host that goes back. A release
+// brings about 200 MB, and a server that kept them all was full within weeks.
+// The notes of a version that leaves stay in the release history.
+export const keptVersions = 10;
+function keepNewest(entries, incoming) {
+  const added = new Set(incoming.map(entry => entry.filename)), series = new Map(), old = new Set();
   for (const entry of entries) {
-    if (added.has(entry.filename)) continue;
-    const key = `${entry.product}:${entry.abi ?? ''}`;
+    const { product, format, abi } = publishedRelease(entry), key = `${product}:${format}:${abi ?? ''}`;
     if (!series.has(key)) series.set(key, []);
     series.get(key).push(entry);
   }
-  for (const list of series.values()) list.sort((a, b) => compareReleaseVersions(b.version, a.version));
-  const drop = count => {
-    for (; count > 0; count--) {
-      const longest = [...series.values()].reduce((a, b) => b.length > a.length ? b : a, []);
-      if (!longest.length) return false;
-      dropped.add(longest.pop());
-    }
-    return true;
-  };
-  if (!drop(entries.length - maxCatalogEntries)) throw Error('Release catalog is full');
-  for (;;) {
-    const kept = dropped.size ? entries.filter(entry => !dropped.has(entry)) : entries, bytes = jsonBytes(kept);
-    const over = bytes.length - maxReleaseManifestBytes;
-    if (over <= 0) return { entries: kept, bytes, dropped: [...dropped] };
-    if (!drop(Math.ceil(over / (bytes.length / kept.length)))) throw Error('Release manifest exceeds limit');
+  for (const list of series.values()) {
+    for (const entry of list.sort((a, b) => compareReleaseVersions(b.version, a.version)).slice(keptVersions)) if (!added.has(entry.filename)) old.add(entry);
   }
+  const kept = entries.filter(entry => !old.has(entry)), bytes = jsonBytes(kept);
+  if (kept.length > maxCatalogEntries) throw Error('Release catalog is full');
+  if (bytes.length > maxReleaseManifestBytes) throw Error('Release manifest exceeds limit');
+  return { entries: kept, bytes, dropped: entries.filter(entry => old.has(entry)) };
 }
 
 // Every catalog entry of the volume also gets its notes-only history record
@@ -378,14 +372,61 @@ async function releaseSeedLock({ lockPath, nonce }) {
   if ((await seedLockOf(lockPath))?.nonce === nonce) await unlink(lockPath);
 }
 
-// The files of releases that left the full list (makeRoom), once the new list
-// is in place. Only the exact file the list named is removed.
-async function removeDropped(target, dropped) {
-  for (const entry of dropped) {
-    const path = join(target, entry.filename);
-    try { await fileIntegrity(path, entry); await unlink(path); } catch { /* Already gone, or another file: it is left alone. */ }
+// Installers here that no list names any more. A start does not remove them:
+// each has to be read to be sure that it is the very file the list named, and
+// for a server that has collected them for weeks that takes minutes. It writes
+// them down, before the list without them is in place, and the server removes
+// them once it answers (removeLeaving). `stage` writes down what it is about
+// to put here, or the installers of an update that failed would never leave.
+// The next start takes out what is gone and what its list names. Written only
+// under the seed's lock.
+const leavingName = '.leaving-installers.json';
+const absent = async path => { try { await lstat(path); return false; } catch (error) { return error.code === 'ENOENT'; } };
+async function readLeaving(target) {
+  try {
+    const value = parseReleaseJson(await boundedBytes(join(target, leavingName), maxReleaseManifestBytes));
+    return value?.schema === 1 && Array.isArray(value.files) ? value.files.filter(row => publishedRelease(row)) : [];
+  } catch { return []; }
+}
+async function writeLeaving(target, leaving, listed, temporary) {
+  const names = new Set(listed.map(entry => entry.filename)), before = await readLeaving(target), rows = new Map();
+  for (const row of before) if (!await absent(join(target, row.filename))) rows.set(row.filename, row);
+  for (const { product, version, abi, filename, size, sha256, format } of leaving) rows.set(filename, { product, version, abi, filename, size, sha256, format });
+  const files = [...rows.values()].filter(row => !names.has(row.filename));
+  if (JSON.stringify(files) === JSON.stringify(before)) return;
+  if (!files.length) { await unlink(join(target, leavingName)); return; }
+  const part = join(target, '.seed-' + randomUUID()); temporary.push(part);
+  await writeExclusive(part, jsonBytes({ schema: 1, files })); await rename(part, join(target, leavingName));
+}
+
+// The running server's part: the installers in that note, one after the other,
+// read 64 KB at a time with a rest after each piece, so that whoever asks the
+// server something meanwhile waits for one piece at most. Only a file that the
+// list does not name and that is exactly the one noted is removed; anything
+// else under its name is somebody else's and stays (`left`).
+// An update that failed can be asked for again while its files go: `stage` then
+// reads the same files, and one that goes meanwhile looks damaged to it. So
+// nothing goes while somebody holds the lock (`wait` between two looks at it),
+// nor what that staging has verified: the next release counts on finding it.
+// Both are asked before a file is read and again before it goes.
+export async function removeLeaving(directory, { rest = () => delay(1), wait = () => delay(5000) } = {}) {
+  const target = resolve(directory), result = { files: 0, bytes: 0, left: 0 };
+  for (const row of await readLeaving(target)) {
+    const path = join(target, row.filename);
+    for (let read = false; ; read = true) {
+      while (!await absent(join(target, '.publish.lock'))) { await wait(); read = false; }
+      let listed;
+      try { listed = bundleEntries(await boundedBytes(join(target, 'releases.json'), maxReleaseManifestBytes)); }
+      catch { result.left++; break; } // Without a list there is nothing to go by.
+      if (listed.some(entry => entry.filename === row.filename) || (await readVerified(target)).has(row.filename)) break;
+      try {
+        if (!read) { await fileIntegrity(path, row, rest); continue; }
+        await unlink(path); result.files++; result.bytes += row.size;
+      } catch (error) { if (error.code !== 'ENOENT') result.left++; }
+      break;
+    }
   }
-  return dropped.map(entry => entry.filename);
+  return result;
 }
 
 // A copy beside a running server (`stage`), which waits for this same disk at
@@ -430,7 +471,10 @@ export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { a
     const manifestPath = join(target, 'releases.json'); let original = null, existing = [];
     try { original = await boundedBytes(manifestPath, maxReleaseManifestBytes); existing = bundleEntries(original); }
     catch (e) { if (e.code !== 'ENOENT') throw e; }
-    const plan = mergeDownloadCatalog(existing, bundle.entries);
+    // A list put back from a copy can name installers that have left since (put_volume in deploy/docker/multitap): what is not here is not offered.
+    const bundled = new Set(bundle.entries.map(entry => entry.filename)), gone = [];
+    for (const entry of existing) if (!bundled.has(entry.filename) && await absent(join(target, entry.filename))) gone.push(entry);
+    const plan = mergeDownloadCatalog(existing.filter(entry => !gone.includes(entry)), bundle.entries), left = [...gone, ...plan.dropped];
     const additions = [], rows = new Map();
     // Detect every catalog/file conflict before publishing a single new byte.
     for (const entry of bundle.entries) {
@@ -439,6 +483,7 @@ export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { a
       try { rows.set(entry.filename, verifiedRow(entry, await fileIntegrity(join(target, entry.filename), entry))); }
       catch (e) { if (e.code !== 'ENOENT') throw e; additions.push(entry); }
     }
+    if (stage) await writeLeaving(target, additions, existing, temporary);
     for (const entry of additions) {
       const part = join(target, '.seed-' + randomUUID()); temporary.push(part);
       if (stage) await copyQuietly(join(bundle.root, entry.filename), part);
@@ -461,7 +506,8 @@ export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { a
     let current = null;
     try { current = await boundedBytes(manifestPath, maxReleaseManifestBytes); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     if ((original === null) !== (current === null) || (original && !original.equals(current))) throw Error('Release manifest changed during seed');
-    if (plan.changed) {
+    await writeLeaving(target, plan.dropped, plan.entries, temporary);
+    if (plan.changed || gone.length) {
       const part = join(target, '.seed-' + randomUUID()); temporary.push(part);
       await writeExclusive(part, plan.bytes);
       await rename(part, manifestPath);
@@ -472,9 +518,9 @@ export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { a
       try { await directory.sync(); } finally { await directory.close(); }
     }
     await writeVerified(target, bundle.entries.map(entry => rows.get(entry.filename)), verified);
-    const history = await recordSeededHistory(target, [...plan.dropped, ...plan.entries]);
+    const history = await recordSeededHistory(target, [...left, ...plan.entries]);
     // recoveredLeftovers: lock/temporary files of an interrupted earlier start that this seed cleared.
-    return { seeded: created.length, catalogChanged: plan.changed, catalogEntries: plan.entries.length, empty: false, history, ...(plan.dropped.length ? { droppedReleases: await removeDropped(target, plan.dropped) } : {}), ...(lock.recovered ? { recoveredLeftovers: lock.recovered } : {}) };
+    return { seeded: created.length, catalogChanged: plan.changed || gone.length > 0, catalogEntries: plan.entries.length, empty: false, history, ...(left.length ? { droppedReleases: left.map(entry => entry.filename) } : {}), ...(lock.recovered ? { recoveredLeftovers: lock.recovered } : {}) };
   } catch (error) {
     if (stage && (await seedLockOf(lock.lockPath))?.nonce !== lock.nonce) throw Object.assign(Error('The server started again while its next installers were being copied', { cause: error }), { code: 'ESTAGEOFF' });
     throw error;

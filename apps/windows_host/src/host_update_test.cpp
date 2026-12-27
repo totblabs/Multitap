@@ -131,6 +131,28 @@ void handoffDecisions() {
   require(is(DecideHandoff(true, multitap::kStagedNoHandoff, "", ""), "", true), "an update approved by another account is not reported as not started");
 }
 
+// A client update Windows did not let through (ElevationFailureCode in product_update.hpp) and whose account it was.
+void elevationFailures() {
+  namespace detail = multitap::update_detail;
+  const auto is = [](DWORD error, std::optional<bool> administrator, const std::string& code) { return multitap::ElevationFailureCode(error, administrator) == code; };
+  require(is(ERROR_CANCELLED, true, "elevation_cancelled"), "an administrator said no");
+  require(is(ERROR_CANCELLED, false, "elevation_administrator_required"), "a standard account has no administrator's password");
+  require(is(ERROR_ACCESS_DISABLED_BY_POLICY, false, "elevation_administrator_required"), "a standard account refused by a policy");
+  require(is(ERROR_CANCELLED, std::nullopt, "elevation_cancelled"), "an account Windows did not tell about is not called a standard one");
+  require(is(ERROR_FILE_NOT_FOUND, false, "installer_start_failed") && is(ERROR_ACCESS_DISABLED_BY_POLICY, true, "installer_start_failed"), "any other failure is not about the approval");
+  const auto known = [](WELL_KNOWN_SID_TYPE type) { std::vector<BYTE> sid(SECURITY_MAX_SID_SIZE); DWORD size = DWORD(sid.size()); require(CreateWellKnownSid(type, nullptr, sid.data(), &size) != FALSE, "well-known group"); return sid; };
+  auto everyone = known(WinWorldSid), users = known(WinBuiltinUsersSid), administrators = known(WinBuiltinAdministratorsSid);
+  const auto names = [](std::vector<SID_AND_ATTRIBUTES> members) {
+    std::vector<uint8_t> bytes(sizeof(TOKEN_GROUPS) + members.size() * sizeof(SID_AND_ATTRIBUTES)); auto& groups = *reinterpret_cast<TOKEN_GROUPS*>(bytes.data());
+    groups.GroupCount = DWORD(members.size()); std::copy(members.begin(), members.end(), groups.Groups);
+    return detail::NamesAdministrators(groups);
+  };
+  require(!names({{everyone.data(), SE_GROUP_ENABLED}, {users.data(), SE_GROUP_ENABLED}}), "a standard account's token");
+  require(names({{everyone.data(), SE_GROUP_ENABLED}, {administrators.data(), SE_GROUP_USE_FOR_DENY_ONLY}, {users.data(), SE_GROUP_ENABLED}}), "an administrator's token before the approval");
+  const auto own = detail::AccountIsAdministrator();
+  require(own.has_value() && (*own || !detail::ProcessElevated()), "the account of this very process");
+}
+
 void verifier() {
   std::vector<uint8_t> bytes{'M', 'Z', 1, 2, 3};
   const auto sha = digestOf(bytes);
@@ -203,26 +225,28 @@ void installerEnvironment(const std::filesystem::path& base) {
   const auto block = host::hostUpdateEnvironmentBlock(base / L"stage-temp");
   require(block.size() > 2 && block[block.size() - 1] == L'\0' && block[block.size() - 2] == L'\0', "environment block ends with two NULs");
   std::vector<std::wstring> entries; for (size_t at = 0; at < block.size() && block[at]; at += entries.back().size() + 1) entries.emplace_back(block.c_str() + at);
-  size_t temp = 0, tmp = 0, resultProtocol = 0; bool sorted = true, path = false;
-  const std::wstring protocolPrefix=L"MULTITAP_HOST_UPDATE_RESULT_PROTOCOL=";
+  size_t temp = 0, tmp = 0, resultProtocol = 0, wait = 0; bool sorted = true, path = false;
+  const std::wstring protocolPrefix=L"MULTITAP_HOST_UPDATE_RESULT_PROTOCOL=",waitPrefix=L"MULTITAP_HOST_UPDATE_WAIT=";
   for (size_t i = 0; i < entries.size(); ++i) {
     if (_wcsnicmp(entries[i].c_str(), L"TEMP=", 5) == 0) { ++temp; require(entries[i] == L"TEMP=" + (base / L"stage-temp").wstring(), "TEMP is the stage folder"); }
     if (_wcsnicmp(entries[i].c_str(), L"TMP=", 4) == 0) { ++tmp; require(entries[i] == L"TMP=" + (base / L"stage-temp").wstring(), "TMP is the stage folder"); }
     if (_wcsnicmp(entries[i].c_str(), L"PATH=", 5) == 0) path = true;
     if (_wcsnicmp(entries[i].c_str(),protocolPrefix.c_str(),protocolPrefix.size())==0) { ++resultProtocol;require(entries[i]==protocolPrefix+L"2","child capability is exact result protocol2"); }
+    if (_wcsnicmp(entries[i].c_str(),waitPrefix.c_str(),waitPrefix.size())==0) { ++wait;require(entries[i]==waitPrefix+L"1","the installer is told that this service knows of its wait"); }
     if (i) { const auto a = entries[i - 1].substr(0, entries[i - 1].find(L'=', 1)), b = entries[i].substr(0, entries[i].find(L'=', 1)); if (CompareStringOrdinal(a.c_str(), int(a.size()), b.c_str(), int(b.size()), TRUE) == CSTR_GREATER_THAN) sorted = false; }
   }
-  require(temp == 1 && tmp == 1 && resultProtocol == 1 && path && sorted, "one TEMP/TMP/fixed receiver capability; rest kept and sorted");
+  require(temp == 1 && tmp == 1 && resultProtocol == 1 && wait == 1 && path && sorted, "one TEMP/TMP/fixed receiver capability; rest kept and sorted");
   const auto replaced=host::hostUpdateEnvironmentFromEntries(base/L"stage-temp",{
-    L"TEMP=old",L"tmp=old",L"MULTITAP_HOST_UPDATE_RESULT_PROTOCOL=1",
+    L"TEMP=old",L"tmp=old",L"MULTITAP_HOST_UPDATE_RESULT_PROTOCOL=1",L"multitap_host_update_wait=0",
     L"multitap_host_update_result_protocol=garbage",L"PATH=synthetic",L"UNCHANGED=synthetic"});
-  size_t capabilities=0;bool keptPath=false,keptOther=false;
+  size_t capabilities=0,waits=0;bool keptPath=false,keptOther=false;
   for(size_t at=0;at<replaced.size()&&replaced[at];){
     const std::wstring entry(replaced.c_str()+at);at+=entry.size()+1;
     if(_wcsnicmp(entry.c_str(),protocolPrefix.c_str(),protocolPrefix.size())==0){++capabilities;require(entry==protocolPrefix+L"2","stale/case-duplicate opt-in replaced");}
+    if(_wcsnicmp(entry.c_str(),waitPrefix.c_str(),waitPrefix.size())==0){++waits;require(entry==waitPrefix+L"1","a stale word about the wait is replaced");}
     keptPath|=entry==L"PATH=synthetic";keptOther|=entry==L"UNCHANGED=synthetic";
   }
-  require(capabilities==1&&keptPath&&keptOther,"exactly one explicit child opt-in, unrelated environment retained");
+  require(capabilities==1&&waits==1&&keptPath&&keptOther,"exactly one explicit child opt-in, unrelated environment retained");
   require(replaced.size()>2&&replaced[replaced.size()-1]==L'\0'&&replaced[replaced.size()-2]==L'\0',"synthetic child environment double-NUL terminated");
 }
 
@@ -449,7 +473,7 @@ void reporting(const std::filesystem::path& base) {
   // These are the existing broker/service diagnostic vocabulary, not local
   // installer handoff strings. A failed preflight stays failed and keeps its
   // fixed cause even if a different running version reports it.
-  for(const auto* code:{"not_newer","stage_failed","launch_failed"}){
+  for(const auto* code:{"not_newer","stage_failed","launch_failed","installer_busy"}){
     const std::string bytes=std::string("{\"schema\":1,\"product\":\"host\",\"version\":\"0.2.60\",\"outcome\":\"failed\",\"completed\":0,\"rebootRequired\":false,\"attention\":false,\"code\":\"")+code+"\"}";
     const auto failure=host::parseHostUpdateResult(bytes);
     require(failure&&failure->code==code&&!failure->completed,"fixed preflight cause parsed without promotion");
@@ -522,6 +546,75 @@ void resultSoon(const std::filesystem::path& base) {
   require(quiet.wait(idle) == soon, "waiting again"); f.clock += 5 * 60 * 1000; require(quiet.wait(idle) == idle, "not for ever");
   f.clock -= 6 * 60 * 1000; require(quiet.wait(idle) == idle, "a clock set back is not waited out");
 }
+
+// An installer that meets another Windows installation waits before it stops anything (host_installer.cpp):
+// the service, which runs on, says so, and says why when the update did not come to its turn.
+void waitingInstaller(const std::filesystem::path& base) {
+  const std::string old = "{\"type\":\"host.update.hello.ack\",\"protocol\":\"host-update-v1\",\"releaseSignature\":\"multitap-windows-release-signature-v1\"",
+    knows = old + ",\"installerWait\":\"host-update-wait-v1\"";
+  const auto hold = [](const std::filesystem::path& stage) {  // as the installer does
+    return CreateFileW((stage / L"waiting").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr); };
+  const auto end = [](const std::filesystem::path& stage, const char* code) { std::ofstream result(stage / L"result.json", std::ios::binary);
+    result << "{\"schema\":1,\"product\":\"host\",\"version\":\"0.2.60\",\"outcome\":\"failed\",\"completed\":0,\"rebootRequired\":false,\"attention\":false,\"code\":\"" << code << "\"}"; };
+  const auto last = [](Fixture& f) { const auto all = f.messages(); return all.empty() ? std::string("nothing") : all.back().get("state").string() + ':' + all.back().get("code").string(); };
+  for (const bool current : {true, false}) {
+    Fixture f(base); host::HostUpdater updater(f.environment(), f.sink());
+    updater.hello(); updater.acknowledged(parse((current ? knows : old) + "}"));
+    updater.start(parse(signedRequest(id1))); require(f.waitFor(id1, {"installing"}), "installing"); updater.stop();
+    const auto stage = f.launched.at(0).parent_path(); f.clear();
+    updater.poll(); require(f.sent.empty(), "an installer that does not wait is not said to wait");
+    HANDLE waiting = hold(stage); require(waiting != INVALID_HANDLE_VALUE && host::hostInstallerWaits(stage), "the installer waits");
+    for (int i = 0; i < 5; ++i) updater.poll();
+    require(current ? f.sent.size() == 1 && last(f) == "installing:installer_waiting" : f.sent.empty(), "said once, and only to a broker that knows the word");
+    // The line is lost meanwhile: the first word of the next one is that it installs, the rest follows the answer.
+    f.clear(); auto result = parse(updater.hello()).get("result");
+    require(result.get("state").string() == "installing" && result.get("code").string().empty(), "a broker whose answer is not here yet is not told a word it may not know");
+    updater.poll(); require(f.sent.empty(), "and nothing before the answer");
+    updater.acknowledged(parse((current ? knows : old) + ",\"result\":\"" + id1 + "\"}")); updater.poll();
+    require(updater.pending().has_value() && (current ? f.sent.size() == 1 && last(f) == "installing:installer_waiting" : f.sent.empty()), "said again after the answer");
+    // The other installation is over: this one goes on.
+    f.clear(); CloseHandle(waiting); require(!std::filesystem::exists(stage / L"waiting") && !host::hostInstallerWaits(stage), "the installer does not wait any more");
+    updater.poll(); updater.poll(); require(current ? f.sent.size() == 1 && last(f) == "installing:" : f.sent.empty(), "the end of the wait is said once");
+    // It never came to its turn. The answer to a hello that could not say so does not end the record.
+    end(stage, "installer_busy"); f.clear(); result = parse(updater.hello()).get("result");
+    require(result.get("state").string() == "installing" && result.get("code").string().empty(), "how it ended waits for the answer too");
+    updater.acknowledged(parse((current ? knows : old) + ",\"result\":\"" + id1 + "\"}")); require(updater.pending().has_value(), "the record stays until the broker has heard it");
+    updater.poll(); require(f.sent.size() == 1 && last(f) == (current ? "failed:installer_busy" : "failed:install_failed"), "the reason, in a word the broker knows");
+    updater.acknowledged(parse("{\"type\":\"host.update.status.ack\",\"requestId\":\"" + id1 + "\"}"));
+    require(!updater.pending() && !std::filesystem::exists(f.pendingPath) && f.stageCount() == 0, "heard: nothing is left");
+  }
+  {  // A file nobody holds (the power went while it waited) is no wait, and goes with the stage.
+    Fixture f(base); host::HostUpdater updater(f.environment(), f.sink());
+    updater.hello(); updater.acknowledged(parse(knows + "}"));
+    updater.start(parse(signedRequest(id2))); require(f.waitFor(id2, {"installing"}), "installing"); updater.stop();
+    const auto stage = f.launched.at(0).parent_path(); f.clear(); { std::ofstream left(stage / L"waiting", std::ios::binary); }
+    updater.poll(); require(f.sent.empty() && !host::hostInstallerWaits(stage), "a file nobody holds is no wait");
+    end(stage, "install_failed"); updater.poll(); require(last(f) == "failed:install_failed", "another failure keeps its reason");
+    updater.acknowledged(parse("{\"type\":\"host.update.status.ack\",\"requestId\":\"" + id2 + "\"}")); require(f.stageCount() == 0, "the file goes with the stage");
+  }
+  // Windows restarted while it waited (or the power went): the service that starts then finds the request, and no
+  // installer that could still say how it ended. It says so at once; one whose installer runs waits for it.
+  for (const auto& [running, runs, said] : {std::tuple{"0.2.59", false, "failed:install_result_missing"}, std::tuple{"0.2.60", false, "completed:result_unreported"},
+                                            std::tuple{"0.2.59", true, "installing:"}, std::tuple{"0.2.60", true, "installing:"}}) {
+    Fixture f(base); { host::HostUpdater before(f.environment(), f.sink()); before.start(parse(signedRequest(id3))); require(f.waitFor(id3, {"installing"}), "installing"); before.stop(); }
+    f.clock += 60 * 1000; auto environment = f.environment(running); environment.installerRuns = [value = runs] { return value; };
+    host::HostUpdater updater(environment, f.sink()); const auto result = parse(updater.hello()).get("result");
+    require(result.get("requestId").string() == id3 && result.get("state").string() + ':' + result.get("code").string() == said, "an installer that went with Windows is not waited for");
+    updater.acknowledged(parse(knows + ",\"result\":\"" + id3 + "\"}")); require(updater.pending().has_value() == runs, "and the record ends with the broker's answer");
+    if (runs || running == std::string("0.2.60")) continue;
+    // The next request is not judged by the installer of the last one.
+    f.clear(); updater.start(parse(signedRequest(id1))); require(f.waitFor(id1, {"installing"}), "installing again"); updater.stop();
+    f.clear(); updater.poll(); require(f.sent.empty() && updater.pending().has_value(), "its installer is waited for");
+  }
+  // A result that was written before the installer went is the result.
+  {
+    Fixture f(base); { host::HostUpdater before(f.environment(), f.sink()); before.start(parse(signedRequest(id2))); require(f.waitFor(id2, {"installing"}), "installing"); before.stop(); }
+    auto environment = f.environment(); environment.installerRuns = [&] { end(f.launched.at(0).parent_path(), "install_failed"); return false; };
+    host::HostUpdater updater(environment, f.sink()); require(parse(updater.hello()).get("result").get("code").string() == "install_failed", "what the installer wrote last is read");
+  }
+  require(!host::parseHostUpdateResult("{\"schema\":1,\"product\":\"host\",\"version\":\"0.2.60\",\"outcome\":\"failed\",\"completed\":0,\"rebootRequired\":false,\"attention\":false,\"code\":\"installer_waiting\"}") &&
+      host::hostUpdateCode("installer_waiting") && host::hostUpdateCode("installer_busy"), "waiting is no result");
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -530,7 +623,7 @@ int wmain(int argc, wchar_t** argv) {
     wchar_t temporary[MAX_PATH + 1]{}; GetTempPathW(MAX_PATH, temporary);
     const std::filesystem::path base = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path(temporary);
     std::filesystem::create_directories(base);
-    parsingAndDecisions(); handoffDecisions(); verifier(); signatures(); installerEnvironment(base); foreignUpdateRoot(base); signedUpdates(base); endToEnd(base); failures_(base); reporting(base); resultSoon(base);
+    parsingAndDecisions(); handoffDecisions(); elevationFailures(); verifier(); signatures(); installerEnvironment(base); foreignUpdateRoot(base); signedUpdates(base); endToEnd(base); failures_(base); reporting(base); resultSoon(base); waitingInstaller(base);
     if (SUCCEEDED(initialized)) CoUninitialize();
   } catch (const std::exception& error) { std::cout << "FAILED: exception " << error.what() << '\n'; ++failures; }
   std::cout << "{\"kind\":\"host-remote-update\",\"checks\":" << checks << ",\"failures\":" << failures << ",\"releaseSignature\":true,\"network\":false,\"installerExecuted\":false,\"programDataChanged\":false}\n";

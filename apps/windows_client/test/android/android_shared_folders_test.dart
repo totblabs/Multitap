@@ -59,7 +59,7 @@ class _Engine {
   // Off unless a test turns it on: the device of the tests written for
   // Android's picker (Android 10 and older; newer ones use this app's list).
   bool storageSupported = false, storageGranted = false;
-  bool revoked = false, gone = false;
+  bool revoked = false, gone = false, away = false;
   final open = <String, bool>{};
 
   void dispose() => TestDefaultBinaryMessengerBinding
@@ -135,7 +135,7 @@ class _Engine {
       case 'status':
         return {
           'deleted': revoked || gone,
-          'offline': false,
+          'offline': away,
           'revoked': revoked,
           'path': _tree,
           'name': 'Documents',
@@ -1149,6 +1149,37 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
       expect(h.drive.closed, isTrue);
       expect(find.text('관리자가 공유 폴더 권한을 해제했어요.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await _close(tester);
+    }
+  });
+
+  testWidgets('A folder that is out of reach for a while is said once on the '
+      'picture, and once when it is back', (tester) async {
+    final h = await _open(tester, files);
+    try {
+      expect(await h.drive.addFolder(), isNull);
+      await tester.pump();
+      const away = '‘Documents’ 폴더를 지금 열 수 없어요.\n다시 연결되면 이어서 공유해요.';
+      engine.away = true;
+      for (var i = 0; i < 15 && !h.drive.shares.single.offline; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(h.drive.shares.single.offline, isTrue);
+      expect(find.text(away), findsNothing);
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(find.text(away), findsOneWidget);
+      engine.away = false;
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(h.drive.shares.single.offline, isFalse);
+      expect(find.text(away), findsNothing);
+      expect(find.text('‘Documents’ 폴더가 다시 연결됐어요'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 7));
+      expect(find.text('‘Documents’ 폴더가 다시 연결됐어요'), findsNothing);
+      expect(h.drive.shares, hasLength(1));
       expect(tester.takeException(), isNull);
     } finally {
       await _close(tester);

@@ -25,6 +25,7 @@ import { availableParallelism, totalmem, hostname as osHostname, release as osRe
 import { readFile, statfs, opendir, lstat } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { mergeResources, pcResources } from './host-resources.mjs';
+import { updateSpace } from './update-space.mjs';
 
 export const adminResourcesProtocol = 'admin-resources-v1';
 const maxUptimeSeconds = 100 * 366 * 86400;
@@ -199,11 +200,11 @@ async function bounded(read, path, ms) {
 // The server: its process as before, and on Linux the machine and the
 // Multitap container or service.
 export class ServerResources {
-  constructor({ dataDir = null, deploymentKind = 'unknown', now = Date.now, cpuUsage = () => process.cpuUsage(), rss = () => process.memoryUsage.rss(), uptime = () => process.uptime(), cores = availableParallelism,
+  constructor({ dataDir = null, downloadDir = null, deploymentKind = 'unknown', now = Date.now, cpuUsage = () => process.cpuUsage(), rss = () => process.memoryUsage.rss(), uptime = () => process.uptime(), cores = availableParallelism,
     statfs: fsStat = statfs, readFile: read = readFile, platform = process.platform, totalMemory = totalmem, limitTtlMs = 60000,
     hostname = osHostname, release = osRelease, machineCores = () => osCpus().length, quickTtlMs = 1000, slowTtlMs = 60000, readTimeoutMs = 1000,
     sizeOf = dir => dataSize(dir), dataSizeTtlMs = 60000 } = {}) {
-    Object.assign(this, { dataDir, deploymentKind, now, cpuUsage, rss, uptime, cores, fsStat, read, platform, totalMemory, limitTtlMs, hostname, release, machineCores, quickTtlMs, slowTtlMs, readTimeoutMs, sizeOf, dataSizeTtlMs });
+    Object.assign(this, { dataDir, downloadDir, deploymentKind, now, cpuUsage, rss, uptime, cores, fsStat, read, platform, totalMemory, limitTtlMs, hostname, release, machineCores, quickTtlMs, slowTtlMs, readTimeoutMs, sizeOf, dataSizeTtlMs });
     this.base = null; this.cpuPercent = null; this.limit = { at: -Infinity, value: null };
     this.machineWindow = new CpuWindow(); this.cgroupWindow = new CpuWindow();
     this.slow = { at: -Infinity, value: null, pending: null }; this.quick = { at: -Infinity, value: null, pending: null }; this.size = { at: -Infinity, value: null, pending: null };
@@ -270,7 +271,21 @@ export class ServerResources {
         cgroupUsage: parseCpuStat(cpuStat), memoryCurrent: typeof memoryCurrent === 'string' ? whole(memoryCurrent.trim()) : null, inactiveFile: parseInactiveFile(memoryStat), io: typeof ioStat === 'string' ? parseIoStat(ioStat) : null };
     });
   }
-  dataBytes() { return this.dataDir ? this.cached(this.size, this.dataSizeTtlMs, () => this.sizeOf(this.dataDir)) : Promise.resolve(null); }
+  // The data folder's size and, on a Docker server, what its next update needs
+  // (update-space.mjs). Both from one moment: the server may just be removing
+  // old setup files (removeLeaving in download-bundle.mjs).
+  sizes() {
+    return this.dataDir ? this.cached(this.size, this.dataSizeTtlMs, async () => {
+      const data = await this.sizeOf(this.dataDir);
+      return { data, update: this.deploymentKind === 'docker' && this.downloadDir ? await updateSpace(this.downloadDir, data).catch(() => null) : null };
+    }) : Promise.resolve(null);
+  }
+  async dataBytes() { return (await this.sizes())?.data ?? null; }
+  // What is free beside that; null when one of the numbers is not known.
+  async updateSpace() {
+    const [disk, sizes] = await Promise.all([this.disk(), this.sizes()]);
+    return disk && sizes?.update ? { freeBytes: disk.freeBytes, ...sizes.update } : null;
+  }
 
   // The machine and the Multitap container/service. On another platform
   // than Linux nothing is read and every number is null.

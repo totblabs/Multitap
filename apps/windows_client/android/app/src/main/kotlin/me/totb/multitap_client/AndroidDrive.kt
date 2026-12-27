@@ -407,8 +407,8 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
 
     private fun entry(value: DriveEntry): Map<String, Any?> = mapOf(
         "name" to value.name, "dir" to value.dir, "size" to value.size, "modified" to value.modified,
-        // Documents carry no creation time: the modified one stands in.
-        "created" to value.modified, "readOnly" to value.readOnly, "free" to value.free, "total" to value.total,
+        // Documents carry no creation time (the modified one stands in) and no marks.
+        "created" to value.modified, "readOnly" to value.readOnly, "attributes" to 0, "free" to value.free, "total" to value.total,
     )
 
     private fun number(call: MethodCall, name: String): Long = when (val value = call.argument<Any>(name)) {
@@ -460,7 +460,7 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
         val share = root?.share ?: throw DriveFailure("drive_share_unknown")
         val relative = path ?: throw DriveFailure("drive_invalid_path")
         return when (call.method) {
-            "stat" -> entry(share.stat(relative))
+            "stat" -> entry(share.stat(relative, call.argument<Boolean>("write") == true))
             "list" -> mapOf("entries" to share.list(relative).map(::entry))
             "read" -> share.read(relative, number(call, "offset"), number(call, "length").toInt())
             "write" -> { share.write(relative, number(call, "offset"), call.argument<ByteArray>("data") ?: throw DriveFailure("drive_invalid_path"), call.argument<Boolean>("truncate") == true); null }
@@ -470,7 +470,7 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
             "rename" -> { share.rename(relative, call.argument<String>("to") ?: throw DriveFailure("drive_invalid_path"), call.argument<Boolean>("replace") == true); null }
             "delete" -> { share.delete(relative); null }
             "deletable" -> { share.deletable(relative); null }
-            "touch" -> { share.touch(relative); null }
+            "touch" -> entry(share.touch(relative, if (call.hasArgument("modified")) number(call, "modified") else null))
             else -> throw DriveFailure("drive_unavailable")
         }
     }
@@ -568,6 +568,9 @@ internal class SafDriveStore(
         if (!guarded { DocumentsContract.deleteDocument(resolver, uri(id)) }) throw DriveFailure("drive_io_failed")
     }
 
+    /** DocumentsContract has no way to set it. */
+    override fun setModified(id: String, at: Long): DriveDoc = stat(id)
+
     private fun descriptor(id: String, mode: String): ParcelFileDescriptor? {
         val signal = CancellationSignal()
         return calls.run(signal::cancel) { resolver.openFileDescriptor(uri(id), mode, signal) }
@@ -635,8 +638,10 @@ internal class FileDriveStore(private val root: File, private val allowed: () ->
         if (!dir && !OsConstants.S_ISREG(stat.st_mode)) return null
         val changeable = parentWritable ?: (file.parentFile?.canWrite() == true)
         val writable = file.canWrite()
+        // Before Android 8.1 it is told in whole seconds only.
+        val modified = if (Build.VERSION.SDK_INT >= 27) stat.st_mtim.tv_sec * 1000 + stat.st_mtim.tv_nsec / 1_000_000 else stat.st_mtime * 1000
         return DriveDoc(id = file.path, name = file.name, dir = dir, size = if (dir) 0 else stat.st_size.coerceAtLeast(0),
-            modified = (stat.st_mtime * 1000).coerceAtLeast(0), writable = writable, deletable = changeable,
+            modified = modified.coerceAtLeast(0), writable = writable, deletable = changeable,
             renamable = changeable, movable = changeable, creatable = dir && writable)
     }
 
@@ -693,6 +698,9 @@ internal class FileDriveStore(private val root: File, private val allowed: () ->
 
     /** A file, or a folder with nothing in it (ENOTEMPTY otherwise). */
     override fun delete(id: String) = guarded { Os.remove(id) }
+
+    /** False where the volume does not let it: the file then still has its own time, and [stat] says so. */
+    override fun setModified(id: String, at: Long): DriveDoc = guarded { File(id).setLastModified(at); stat(id) }
 
     override fun open(id: String, mode: DriveOpenMode): DriveChannel = guarded {
         SafChannel(ParcelFileDescriptor.open(File(id), when (mode) {

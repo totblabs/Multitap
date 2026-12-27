@@ -411,6 +411,27 @@ test('A release signature reaches only Hosts that announced release-signature su
   assert.equal(Object.hasOwn(older, 'signature'), false);
 });
 
+test('An installer that waits for another installation is shown as that, and one that gave up left the Host as it was', async t => {
+  const f = await fixture(t), host = await f.host('pve-149');
+  assert.equal(host.ack.installerWait, 'host-update-wait-v1', 'the ack tells new Hosts this broker knows the two codes');
+  await f.admin('POST', '/desktops/pve-149/host-update', { version: '0.2.60' });
+  const { requestId } = await host.take(v => v.type === 'host.update.start'), say = (state, code = '') => host.json({ type: 'host.update.status', requestId, state, code, version: '0.2.58' });
+  say('installing'); say('installing', 'installer_waiting');
+  await f.until(v => v.operation.status === 'installing' && v.operation.code === 'installer_waiting', 'the wait');
+  // Nobody comes in while it waits: the update may begin at any moment.
+  assert.equal((await f.client('alice', 'POST', '/desktops/pve-149/connect', { mode: 'stream', options: {} })).body.error.code, 'host_update_in_progress');
+  say('installing'); await f.until(v => v.operation.status === 'installing' && v.operation.code === '', 'its turn');
+  say('installing', 'installer_waiting'); say('failed', 'installer_busy');
+  assert.deepEqual(await host.take(v => v.type === 'host.update.status.ack'), { type: 'host.update.status.ack', requestId });
+  const ended = await f.until(v => v.operation.status === 'failed', 'given up'); assert.equal(ended.operation.code, 'installer_busy'); assert.equal(ended.available, true, 'it can be asked again');
+  assert.ok(f.store.auditLog().some(row => row.event === 'host_update_failed' && row.subject === 'pve-149:0.2.58>0.2.60:installer_busy'));
+  // Whatever that Host does later, this attempt does not explain it; after a restart of the broker neither.
+  const updates = f.server.relay.hostUpdate; assert.equal(updates.outcomes.has('pve-149'), false); assert.equal(updates.restore().has('pve-149'), false);
+  await f.admin('POST', '/desktops/pve-149/host-update', { version: '0.2.60' }); const again = await host.take(v => v.type === 'host.update.start');
+  host.json({ type: 'host.update.status', requestId: again.requestId, state: 'failed', code: 'install_failed', version: '0.2.58' });
+  await f.until(v => v.operation.code === 'install_failed', 'a real failure'); assert.equal(updates.outcomes.has('pve-149'), true); assert.equal(updates.restore().has('pve-149'), true);
+});
+
 test('Update all requests every eligible host once and reports the rest', async t => {
   const f = await fixture(t), first = await f.host('pve-149'), second = await f.host('pve-150', { hello: false });
   const response = await f.admin('POST', '/host-updates/all', { version: '0.2.60' });

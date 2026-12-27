@@ -112,7 +112,7 @@ for (const kind of ['assignment', 'enable', 'console']) test('ST14 old ' + kind 
   assert.deepEqual([afterOld.dialog, afterOld.error], [true, ''], 'the old answer neither closes nor marks the newer dialog');
   const writes = h.requests.filter(value => value.path === path && value.method === 'PUT');
   assert.equal(writes.length, 2, 'one write per explicit submit; the old one is never replayed');
-  assert.deepEqual(writes[1].body, { username: 'target', expectedAccountId: 'target-id', desktopIds: ['pve-149'] });
+  assert.deepEqual(writes[1].body, { username: 'target', expectedAccountId: 'target-id', changes: [{ desktopId: 'pve-149', from: null, to: {} }] });
   assert.match(h.node('#notice').textContent, /target 님에게 데스크톱 1대 배정을 저장했어요\./);
  }
 });
@@ -221,7 +221,8 @@ test('Desktop sharing saved under an old login cannot mark, notify or clear the 
  assert.deepEqual(h.qa.state.ui.sharingSaved.keys, ['target-id:pve-149']);
  const writes = h.requests.filter(value => value.path === path && value.method === 'PUT');
  assert.equal(writes.length, 2, 'one write per explicit choice; the old one is never replayed');
+ const devicePolicy = { drives: false, printers: false, usbDevices: false, smartCards: false, serialPorts: false };
  for (const write of writes) assert.deepEqual(write.body, { permissions: [{ username: 'target', expectedAccountId: 'target-id',
-  clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: false, filesToLocal: false },
-  devicePolicy: { drives: false, printers: false, usbDevices: false, smartCards: false, serialPorts: false } }] });
+  from: { clipboardPolicy: { textToRemote: false, textToLocal: false, filesToRemote: false, filesToLocal: false }, devicePolicy },
+  clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: false, filesToLocal: false }, devicePolicy }] });
 });

@@ -20,14 +20,16 @@ import { compareReleaseVersions } from './downloads.mjs';
 //   administrator turns the switch off and on, or a newer Host is published.
 // - How an own request ended:
 //     done       the Host runs the version
-//     occupied   the desktop was busy at that moment: it waits its idle time
-//                again, and after `tries` such answers it is left to a person
+//     occupied   the desktop was busy at that moment (somebody connected, or
+//                another program was being installed there and the installer
+//                gave up its wait): it waits its idle time again, and after
+//                `tries` such answers it is left to a person
 //     unreached  the request or the download did not get through before the
 //                installer began: the desktop waits its idle time again (an
 //                answer that comes late is followed), then it is asked again,
 //                up to `tries` times; before the proof `tries` of these in
 //                all stop the version
-//     failed     anything else, and every end after the installer began
+//     failed     anything else, and every other end after the installer began
 //   A failed desktop is not asked again for that version.
 // - Virtual machines only. A local PC has a person in front of it whom the
 //   broker cannot see; its Host is updated by an administrator or its user.
@@ -45,15 +47,16 @@ export const hostAutoUpdateRoundSetting = 'host_auto_update_round';
 const running = new Set(['waiting', 'dispatched', 'accepted', 'downloading', 'verifying', 'installing']);
 // The Host already runs this version or a newer one.
 const satisfied = new Set(['not_newer', 'same_version']);
-const occupied = new Set(['busy', 'session_active', 'wait_expired']);
+const occupied = new Set(['busy', 'session_active', 'wait_expired', 'installer_busy']);
 const unreached = new Set(['host_disconnected', 'host_no_response', 'host_no_progress', 'download_failed']);
 
 // How an operation this module asked for ended: 'running', 'done', 'occupied',
-// 'unreached' or 'failed'. began: its installer was started.
+// 'unreached' or 'failed'. began: its installer was started. One that never came to its turn (installer_busy)
+// has touched nothing: that is the desktop's moment, not the version's fault.
 export function hostAutoUpdateVerdict(operation, began = false) {
   if (running.has(operation.status)) return 'running';
   if (operation.status === 'completed' || satisfied.has(operation.code)) return 'done';
-  if (began) return 'failed';
+  if (began && operation.code !== 'installer_busy') return 'failed';
   return occupied.has(operation.code) ? 'occupied' : unreached.has(operation.code) ? 'unreached' : 'failed';
 }
 
@@ -175,7 +178,7 @@ export class HostAutoUpdates {
   judge(id, verdict, code) {
     const round = this.round, first = !round.proven && round.first === id;
     if (verdict === 'done') { if (first) { round.spent = true; this.proofSince = this.now(); } return; }
-    if (verdict === 'occupied') { this.usedAt.set(id, this.now()); if (first) round.first = null; return; }
+    if (verdict === 'occupied') { this.usedAt.set(id, this.now()); if (first) { round.first = null; round.spent = false; } return; }
     if (verdict === 'unreached') {
       // Whether its Host began is not known. The desktop waits its idle time again, which gives a late answer its
       // time; the first one stays the first until its Host shows which it was (step).

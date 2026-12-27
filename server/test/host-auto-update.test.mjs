@@ -76,6 +76,39 @@ test('every way an asked update can end has one verdict, and after the installer
   for (const [status, code] of [['unknown', 'host_disconnected'], ['failed', 'download_failed'], ['unknown', 'host_no_response'], ['unknown', 'host_no_progress']]) { assert.equal(verdict(status, code), 'unreached', code); assert.equal(verdict(status, code, true), 'failed', code + ' after the installer began'); }
   for (const [status, code] of [['failed', 'install_failed'], ['failed', 'hash_mismatch'], ['rejected', 'signature_invalid'], ['failed', 'driver_install_required'], ['failed', 'certificate_trust_required'], ['unknown', 'host_not_returned'],
     ['unknown', 'install_result_missing'], ['rejected', 'invalid_request'], ['failed', '']]) assert.equal(verdict(status, code), 'failed', code);
+  // An installer that waits for another installation is under way, and one that never came to its turn changed nothing.
+  assert.equal(verdict('installing', 'installer_waiting', true), 'running');
+  for (const began of [false, true]) assert.equal(verdict('failed', 'installer_busy', began), 'occupied', 'installer_busy, began ' + began);
+});
+
+test('another program being installed on a desktop is not the new version\'s fault: that desktop is asked again later, and the others are updated meanwhile', async t => {
+  const w = world({ desktops: { a: {}, b: {} }, settings: on }); t.after(w.close);
+  await w.idle(); assert.deepEqual(w.asked(), ['a']);
+  for (const state of ['accepted', 'downloading', 'verifying', 'installing']) w.say('a', state);
+  // Its installer waits for the other one: the Host runs on, and nobody else is asked yet.
+  w.say('a', 'installing', { code: 'installer_waiting' });
+  let view = await w.step(5 * minute); assert.deepEqual(brief(view), { state: 'first', first: 'a', updating: 1, remaining: 1, needsPerson: 0 });
+  assert.equal(w.op('a').code, 'installer_waiting');
+  w.say('a', 'failed', { code: 'installer_busy' });
+  view = await w.step(look);
+  assert.deepEqual(w.asked(), ['a', 'b'], 'another desktop goes first'); assert.deepEqual({ ...brief(view), failed: view.failed, stoppedBy: view.stoppedBy }, { state: 'first', first: 'b', updating: 1, remaining: 1, needsPerson: 0, failed: [], stoppedBy: null });
+  assert.deepEqual(w.own(), [], 'the version was not stopped');
+  w.update('b'); await w.step(look); await w.step(2 * minute);
+  // Its idle time again, then once more.
+  assert.deepEqual(w.asked(), ['a', 'b']); await w.step(8 * minute); await w.step(look); assert.deepEqual(w.asked(), ['a', 'b', 'a']);
+  w.update('a'); view = await w.step(look); assert.deepEqual({ ...brief(view), failed: view.failed }, { state: 'current', first: null, updating: 0, remaining: 0, needsPerson: 0, failed: [] });
+});
+
+test('a desktop where something is always being installed is left to a person after two tries, and stops nothing', async t => {
+  const w = world({ desktops: { a: {} }, settings: on }); t.after(w.close);
+  await w.idle();
+  for (let round = 0; round < 2; round++) {
+    assert.equal(w.asked().length, round + 1); for (const state of ['accepted', 'downloading', 'verifying', 'installing']) w.say('a', state);
+    w.say('a', 'failed', { code: 'installer_busy' }); await w.step(look); await w.step(10 * minute); await w.step(look);
+  }
+  const view = await w.step(30 * minute);
+  assert.equal(w.asked().length, 2); assert.deepEqual({ ...brief(view), failed: view.failed }, { state: 'current', first: null, updating: 0, remaining: 0, needsPerson: 1, failed: [] });
+  assert.deepEqual(w.own(), []);
 });
 
 test('off unless turned on: nothing is asked, and the bookkeeping row never travels in a backup', async t => {

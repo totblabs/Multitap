@@ -334,11 +334,33 @@ void requests() {
   auto again = multiplexer.submit(read);
   CHECK(!multiplexer.receive(JsonParser::parse("{\"type\":\"drive.response\",\"id\":5,\"ok\":false,\"error\":\"C:\\\\secret\"}")));
   CHECK(!multiplexer.receive(JsonParser::parse("{\"type\":\"drive.response\",\"id\":5,\"ok\":true}")));
-  // `deletable` goes only to an app that answers it; for another one it is answered here and nothing is sent.
-  Call able; able.op = Op::deletable; able.share = "docs"; able.path = "d"; auto sent = texts.size();
-  CHECK(multiplexer.submit(able).get().error == "drive_unsupported" && texts.size() == sent && multiplexer.inFlight() == 1);
-  multiplexer.deletable(true); auto asked = multiplexer.submit(able); CHECK(texts.size() == sent + 1 && texts.back() == "{\"type\":\"drive.request\",\"id\":6,\"op\":\"deletable\",\"share\":\"docs\",\"path\":\"d\"}");
-  CHECK(multiplexer.receive(JsonParser::parse("{\"type\":\"drive.response\",\"id\":6,\"ok\":false,\"error\":\"drive_busy\"}")) && asked.get().error == "drive_busy");
+  // What revision 2 brought is sent only where it holds; elsewhere it is answered here and nothing is sent.
+  const auto make = [](Op op, const std::string& path, const std::function<void(Call&)>& say = {}) { Call c; c.op = op; c.share = "docs"; c.path = path; if (say) say(c); return c; };
+  const Call able = make(Op::deletable, "d"); const auto sent = texts.size();
+  for (const Call& call : {able, make(Op::stat, "f", [](Call& c) { c.write = true; }), make(Op::create, "f", [](Call& c) { c.attributes = 0x22; }), make(Op::touch, "f", [](Call& c) { c.attributes = 0; }), make(Op::touch, "f", [](Call& c) { c.created = 5; }), make(Op::touch, "f", [](Call& c) { c.modified = 5; c.modifiedTicks = 1; })})
+    CHECK(multiplexer.submit(call).get().error == "drive_unsupported" && texts.size() == sent && multiplexer.inFlight() == 1);
+  // Without it a time alone goes out as it always did, and is answered without an entry. An entry that says more is a broken app.
+  const std::string request = "{\"type\":\"drive.request\",\"id\":", plain = "\"name\":\"f\",\"dir\":false,\"size\":3,\"modified\":1761300000000,\"created\":1761200000000,\"readOnly\":false";
+  const auto answer = [&](int id, const std::string& rest) { return multiplexer.receive(JsonParser::parse("{\"type\":\"drive.response\",\"id\":" + std::to_string(id) + ",\"ok\":true" + rest + "}")); };
+  auto touched = multiplexer.submit(make(Op::touch, "f", [](Call& c) { c.modified = 5; }));
+  CHECK(texts.back() == request + "6,\"op\":\"touch\",\"share\":\"docs\",\"path\":\"f\",\"modified\":5}"); CHECK(answer(6, "") && touched.get().ok());
+  auto looked = multiplexer.submit(make(Op::stat, "f")); for (const char* extra : {"\"attributes\":2", "\"modifiedTicks\":1", "\"createdTicks\":0"}) CHECK(!answer(7, ",\"entry\":{" + plain + "," + extra + "}"));
+  CHECK(answer(7, ",\"entry\":{" + plain + "}")); { const auto seen = looked.get().entry; CHECK(seen.attributes == -1 && !seen.modifiedTicks && !seen.createdTicks); }
+  multiplexer.revision(2); auto asked = multiplexer.submit(able); CHECK(texts.size() == sent + 3 && texts.back() == request + "8,\"op\":\"deletable\",\"share\":\"docs\",\"path\":\"d\"}");
+  CHECK(multiplexer.receive(JsonParser::parse("{\"type\":\"drive.response\",\"id\":8,\"ok\":false,\"error\":\"drive_busy\"}")) && asked.get().error == "drive_busy");
+  auto created = multiplexer.submit(make(Op::create, "f", [](Call& c) { c.attributes = 0x22; }));
+  CHECK(texts.back() == request + "9,\"op\":\"create\",\"share\":\"docs\",\"path\":\"f\",\"dir\":false,\"truncate\":false,\"attributes\":34}"); CHECK(answer(9, "") && created.get().ok());
+  touched = multiplexer.submit(make(Op::touch, "f", [](Call& c) { c.modified = 5; c.modifiedTicks = 4567; c.created = 6; c.createdTicks = 1; c.attributes = 0x27; }));
+  CHECK(texts.back() == request + "10,\"op\":\"touch\",\"share\":\"docs\",\"path\":\"f\",\"modified\":5,\"modifiedTicks\":4567,\"created\":6,\"createdTicks\":1,\"attributes\":39}");
+  // It is answered with what the file has now, and only within the contract.
+  for (const char* bad : {"", ",\"entry\":{\"attributes\":2}"}) CHECK(!answer(10, bad));
+  for (const char* extra : {"\"attributes\":16", "\"attributes\":-1", "\"attributes\":128", "\"attributes\":262176", "\"attributes\":\"2\"", "\"modifiedTicks\":10000", "\"createdTicks\":-1", "\"createdTicks\":0.5", "\"marks\":1"}) CHECK(!answer(10, ",\"entry\":{" + plain + "," + extra + "}"));
+  for (const char* marks : {"32", "4198400"}) CHECK(!answer(10, ",\"entry\":{\"name\":\"f\",\"dir\":true,\"size\":0,\"modified\":0,\"created\":0,\"readOnly\":false,\"attributes\":" + std::string(marks) + "}"));  // a folder has no such mark
+  CHECK(answer(10, ",\"entry\":{" + plain + ",\"attributes\":38,\"modifiedTicks\":9999,\"createdTicks\":7}")); { const auto now = touched.get().entry; CHECK(now.attributes == 38 && now.modifiedTicks == 9999 && now.createdTicks == 7 && now.modified == 1761300000000); }
+  looked = multiplexer.submit(make(Op::stat, "f")); CHECK(answer(11, ",\"entry\":{" + plain + ",\"attributes\":4198432}")); CHECK(looked.get().entry.attributes == 0x401020);  // online-only
+  looked = multiplexer.submit(make(Op::stat, "f", [](Call& c) { c.write = true; }));
+  CHECK(texts.back() == request + "12,\"op\":\"stat\",\"share\":\"docs\",\"path\":\"f\",\"write\":true}"); CHECK(answer(12, ",\"entry\":{" + plain + "}") && looked.get().entry.size == 3);
+  multiplexer.revision(1);
   // At most 8 in flight: the ninth waits, then times out.
   std::vector<std::future<Result>> waiting; for (int i = 0; i < 7; ++i) waiting.push_back(multiplexer.submit(stat));
   CHECK(multiplexer.inFlight() == 8);
@@ -392,8 +414,13 @@ void requestsHeld() {
   twice(rename, {exists, missing}, "", "from"); twice(rename, {exists, entry(false, 1)}, "drive_exists", "from");
   twice(make(Op::stat, "s"), {missing}, "drive_not_found");
   // Asked again as well: the app of the next channel may be another one, which cannot say.
-  calls.deletable(true); twice(make(Op::deletable, "open"), {"\"ok\":false,\"error\":\"drive_busy\""}, "drive_busy");
-  { auto future = calls.submit(make(Op::deletable, "open")); calls.park(); calls.deletable(false); const auto count = texts.size(); CHECK(calls.resume() == 1 && texts.size() == count && future.get().error == "drive_unsupported" && calls.inFlight() == 0); }
+  auto marks = make(Op::touch, "t"); marks.attributes = 2; auto writable = make(Op::stat, "open"); writable.write = true;
+  calls.revision(2); twice(make(Op::deletable, "open"), {"\"ok\":false,\"error\":\"drive_busy\""}, "drive_busy"); twice(marks, {entry(false, 3)}, ""); twice(writable, {"\"ok\":false,\"error\":\"drive_busy\""}, "drive_busy");
+  for (const auto& call : {make(Op::deletable, "open"), marks, writable}) { calls.revision(2); auto future = calls.submit(call); calls.park(); calls.revision(1); const auto count = texts.size(); CHECK(calls.resume() == 1 && texts.size() == count && future.get().error == "drive_unsupported" && calls.inFlight() == 0); }
+  // Of an app or a server that knows no revision that one question may be known all the same, and nothing else is.
+  calls.revision(1, true); twice(make(Op::deletable, "open"), {"\"ok\":false,\"error\":\"drive_busy\""}, "drive_busy");
+  for (const auto& call : {marks, writable}) { const auto count = texts.size(); CHECK(calls.submit(call).get().error == "drive_unsupported" && texts.size() == count); }
+  { auto future = calls.submit(make(Op::deletable, "open")); calls.park(); calls.revision(1); const auto count = texts.size(); CHECK(calls.resume() == 1 && texts.size() == count && future.get().error == "drive_unsupported"); }
   // Asked once and answered: the same codes mean what they say.
   auto once = calls.submit(make(Op::remove, "gone")); CHECK(answer(id(texts.back()), missing) && once.get().error == "drive_not_found");
   once = calls.submit(rename); CHECK(answer(id(texts.back()), missing) && once.get().error == "drive_not_found");

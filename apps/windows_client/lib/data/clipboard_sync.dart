@@ -32,6 +32,7 @@ class ClipboardSync {
     required this.policy,
     required this.sendLocal,
     this.sendLocalByUser,
+    this.picturesStay = false,
     required this.receiveRemote,
     required this.watchRemote,
     required this.waitIdle,
@@ -268,6 +269,10 @@ class ClipboardSync {
   /// sent even where automatic sharing skips it, a copy a password manager
   /// marked for no monitoring ([protectedCopyEnd]). Absent: it stays here.
   final Future<void> Function()? sendLocalByUser;
+
+  /// A phone: its pictures and files never go by a paste, and many phones put
+  /// every screenshot on the clipboard, which nobody meant to copy.
+  final bool picturesStay;
 
   /// How an automatic send ended when the copy was marked for no monitoring
   /// (the session's name for clipboard_policy_denied with the detail
@@ -785,14 +790,25 @@ class ClipboardSync {
   /// is still the desktop's own: there was nothing here to send, or the
   /// desktop copied something itself after the copy was refused for good.
   /// Holding the key back would only swallow it.
+  ///
+  /// Two kinds of refused copies hold one paste back, which is told, and not
+  /// every paste from then on. Where the desktop's copies may not come here,
+  /// none is announced: nothing ever tells that it copied something. And a
+  /// picture on a phone's clipboard ([picturesStay]) may be a screenshot, taken
+  /// after the copy that the person wants to paste.
   bool _pastesDesktopsOwn(int sequence) {
     final end = _sentLocalEnd;
-    return sequence == _sentLocal &&
-        end != null &&
-        (end == 'clipboard_empty' ||
-            (_finalSendEnds.contains(end) &&
-                _remoteAnnounced != _sentLocalAnnounced));
+    if (sequence != _sentLocal || end == null) return false;
+    if (end == 'clipboard_empty') return true;
+    if (!_finalSendEnds.contains(end)) return false;
+    final once = !policy.toLocal ||
+        (picturesStay && end == 'unsupported_clipboard_format');
+    return _remoteAnnounced != _sentLocalAnnounced ||
+        (once && _heldBack == sequence);
   }
+
+  /// The refused copy a paste was held back for last.
+  int? _heldBack;
 
   /// Paste must follow the approved copy's completion, including file commit.
   /// Callers bound the wait and discard input when focus/session ownership ends.
@@ -837,7 +853,10 @@ class ClipboardSync {
         }
         // A send that ended for a passing reason (busy, cancelled, the
         // network) goes once more for this paste; a refusal stays withheld.
-        if (_finalSendEnds.contains(end) || resent) return false;
+        if (_finalSendEnds.contains(end) || resent) {
+          _heldBack = sequence;
+          return false;
+        }
         resent = true;
         _sentLocal = null;
         _sentLocalEnd = null;

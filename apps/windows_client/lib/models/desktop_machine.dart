@@ -734,6 +734,7 @@ class DesktopMachine {
       if (!cleanupStalled) return l10n.checkingPreviousConnectionEndedScreen;
       return l10n.connectingBlockedBecauseScreenRestore;
     }
+    if (consoleInUse) return l10n.useConsole;
     if (display.busy) return l10n.settingUpVirtualDisplayYou;
     if (isReady) return l10n.cantStartConnectionRightNow;
     if (status == MachineStatus.poweredOff) return l10n.desktopOff;
