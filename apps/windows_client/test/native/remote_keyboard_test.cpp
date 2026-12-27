@@ -23,10 +23,19 @@ struct RemoteInputTestPeer {
     Deliver(input);
     return taken;
   }
+  // Windows' own keys: it hears of what is not taken.
+  inline static KeysDown windows{};
+  static bool WindowsHas(UINT vk) { return windows[vk]; }
+  static void StandInForWindows() {
+    RemoteInput::windows_has_ = &WindowsHas;
+    windows.fill(false);
+  }
   // As on the hook's thread: the window thread has not come to it yet.
   static bool Take(RemoteInput& input, WPARAM message, const KBDLLHOOKSTRUCT& key, bool foreground = true) {
     RemoteInput::Lock lock;
-    return input.HandleKey(message, key, foreground);
+    const bool taken = input.HandleKey(message, key, foreground);
+    if (!taken && key.vkCode < windows.size()) windows[key.vkCode] = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    return taken;
   }
   static bool Late(RemoteInput& input, UINT vk, UINT scan, bool down) {
     KBDLLHOOKSTRUCT key{};
@@ -47,11 +56,13 @@ struct RemoteInputTestPeer {
   // A capture without a hook: what Windows has down is given.
   static void Begin(RemoteInput& input, const KeysDown& outside = {}, const KeysDown& carried = {}) {
     RemoteInput::Lock lock;
+    windows = outside;
     input.Begin(outside, carried);
   }
   // come-back-keys-v1: the window is in front again, and had the keyboard.
   static void ComeBack(RemoteInput& input, const KeysDown& outside = {}) {
     RemoteInput::Lock lock;
+    windows = outside;
     input.came_back_ = true;
     input.Begin(outside, {});
     input.came_back_ = false;
@@ -66,7 +77,10 @@ struct RemoteInputTestPeer {
   }
   static bool Held(const RemoteInput& input, UINT vk) { return input.pressed_[vk]; }
   // What Capture(true) reads from Windows: the key went down before capture.
-  static void DownBeforeCapture(RemoteInput& input, UINT vk) { input.outside_[vk] = true; }
+  static void DownBeforeCapture(RemoteInput& input, UINT vk) {
+    windows[vk] = input.outside_[vk] = true;
+    input.seen_[vk] = false;
+  }
   static bool Installed(const RemoteInput& input) { return input.captured(); }
   static WPARAM ToggleGeneration(const RemoteInput& input) {
     return input.relative_toggle_generation_;
@@ -491,9 +505,10 @@ void KeysDownBeforeCapture() {
   Peer::Dispatch(input, VK_LMENU, 0x38, false, 0, true, true);
   Peer::Dispatch(input, VK_LCONTROL, 0x1d, false);
 
-  // Capture ends: what was down before it is forgotten.
+  // Capture ends, and the key comes up elsewhere: it is forgotten.
   Peer::DownBeforeCapture(input, VK_LCONTROL);
   input.Capture(nullptr, false); // No installed hook: state-only reset.
+  Peer::windows[VK_LCONTROL] = false;
   events.clear();
   Check(Peer::Dispatch(input, 'V', 0x2f, true) && events.size() == 1, "A key down before capture outlived it");
   Check(Peer::Dispatch(input, VK_LCONTROL, 0x1d, false), "A release after capture ended was passed on");
@@ -807,6 +822,95 @@ void NextDesktopKeys() {
   input.Capture(nullptr, false);
 }
 
+// A key on its way as the capture began: Windows counted it only afterwards.
+void KeysOnTheirWay() {
+  std::vector<Event> events;
+  RemoteInput input([&](auto event) { events.push_back(std::move(event)); });
+  struct Side { UINT vk, scan; bool extended; };
+  constexpr Side sides[]{{VK_LSHIFT, 0x2a, false}, {VK_RSHIFT, 0x36, false}, {VK_LCONTROL, 0x1d, false},
+                         {VK_RCONTROL, 0x1d, true}, {VK_LMENU, 0x38, false}, {VK_RMENU, 0x38, true}};
+  const auto mark = [](const Side& side) { return side.extended ? DWORD(LLKHF_EXTENDED) : DWORD(0); };
+  for (const bool came_back : {false, true}) for (const auto& side : sides) {
+    const bool alt = side.vk == VK_LMENU || side.vk == VK_RMENU;
+    const auto begin = [&](bool stale) {
+      input.Capture(nullptr, false);
+      events.clear();
+      const auto down = stale ? Keys({static_cast<int>(side.vk)}) : multitap::KeysDown{};
+      came_back ? Peer::ComeBack(input, down) : Peer::Begin(input, down);
+      Peer::windows[side.vk] = !stale;
+    };
+    // Let go of: it still read as down, and no release of it comes any more.
+    begin(true);
+    Check(Peer::Dispatch(input, 'A', 0x1e, true) && Peer::Dispatch(input, 'A', 0x1e, false) && events.size() == 2 && !Peer::Held(input, side.vk),
+          "A key let go of as the capture began went down on the desktop");
+    WireKey(events[0], 'A', 0x1e, true, false);
+    // Pressed anew it is an ordinary key; Alt in a window that came back is Windows' first.
+    begin(true);
+    const bool first = came_back && alt;
+    Check(Peer::Dispatch(input, side.vk, side.scan, true, mark(side)) != first && events.size() == (first ? 0u : 1u), "Its next press was taken for a repeat");
+    Peer::Dispatch(input, 'F', 0x21, true);
+    Check(events.size() == 2 && Number(events[0], "vk") == static_cast<int>(side.vk) && Number(events[1], "vk") == 'F', "Its next press did not go with the key after it");
+    Peer::Dispatch(input, 'F', 0x21, false);
+    Check(Peer::Dispatch(input, side.vk, side.scan, false, mark(side)) != first && events.size() == 4 && !Peer::Held(input, side.vk) && !Peer::windows[side.vk],
+          "Its next release was lost on one of the two sides");
+    // Pressed: it read as up. The desktop hears of it with the next key, and both of its release.
+    begin(false);
+    Check(Peer::Dispatch(input, 'V', 0x2f, true) && events.size() == 2, "A key pressed as the capture began did not count for the next one");
+    WireKey(events[0], side.vk, side.scan, true, side.extended);
+    Peer::Dispatch(input, 'V', 0x2f, false);
+    Check(!Peer::Dispatch(input, side.vk, side.scan, false, mark(side)) && events.size() == 4 && !Peer::Held(input, side.vk) && !Peer::windows[side.vk],
+          "A key pressed as the capture began stayed down");
+    // Alone it stays Windows'; only Alt in a window that came back is told, as a press and a release.
+    begin(false);
+    Check(!Peer::Dispatch(input, side.vk, side.scan, false, mark(side)) && !Peer::windows[side.vk] && !Peer::Held(input, side.vk), "Its release was kept from Windows");
+    Check(events.size() == (first ? 2u : 1u) && !Down(events.back()), "Alone it went down on the desktop");
+    // Told to the desktop, then let go of unseen: the next key brings its release.
+    begin(false);
+    Peer::Dispatch(input, 'V', 0x2f, true);
+    Peer::Dispatch(input, 'V', 0x2f, false);
+    Peer::windows[side.vk] = false;
+    Check(Peer::Dispatch(input, 'X', 0x2d, true) && events.size() == 5 && !Peer::Held(input, side.vk), "A release that nobody saw left the key down");
+    WireKey(events[3], side.vk, side.scan, false, side.extended);
+    WireKey(events[4], 'X', 0x2d, true, false);
+    Peer::Dispatch(input, 'X', 0x2d, false);
+    // Pressed here, it is this capture's alone, whatever Windows says.
+    begin(true);
+    Peer::Dispatch(input, 'X', 0x2d, true);
+    Peer::Dispatch(input, 'X', 0x2d, false);
+    events.clear();
+    Check(Peer::Dispatch(input, side.vk, side.scan, true, mark(side)) && Peer::Dispatch(input, 'C', 0x2e, true) && events.size() == 2 && Peer::Held(input, side.vk),
+          "A key pressed here was let go of because Windows does not have it");
+    Peer::Dispatch(input, 'C', 0x2e, false);
+    Peer::Dispatch(input, side.vk, side.scan, false, mark(side));
+  }
+  // Alt pressed as a window came back: Alt+Tab leads away with it.
+  Peer::ComeBack(input);
+  Peer::windows[VK_LMENU] = true;
+  events.clear();
+  Check(!Peer::Dispatch(input, VK_TAB, 0x0f, true, 0, true, true) && !Peer::Dispatch(input, VK_TAB, 0x0f, false, 0, true, true) &&
+        !Peer::Dispatch(input, VK_LMENU, 0x38, false, 0, true, true) && events.empty(), "Alt+Tab with an Alt on its way went to the desktop");
+  // Another key than those: Windows had its press, so it gets the release.
+  input.Capture(nullptr, false);
+  Peer::Begin(input);
+  Peer::windows['A'] = true;
+  Check(!Peer::Dispatch(input, 'A', 0x1e, false) && !Peer::windows['A'], "A letter pressed as the capture began stayed down for Windows");
+  // An Alt that is up is no part of the shortcut.
+  input.Capture(nullptr, false);
+  Switches();
+  Peer::Begin(input, Keys({VK_LMENU}));
+  Peer::windows[VK_LMENU] = false;
+  Peer::Dispatch(input, VK_LCONTROL, 0x1d, true);
+  Peer::Dispatch(input, VK_LSHIFT, 0x2a, true);
+  Check(Peer::Dispatch(input, VK_TAB, 0x0f, true) && Switches() == 0 && input.captured(), "Ctrl+Shift+Tab went to the next desktop");
+  // What a program of lower rights does to Windows' keys is not told.
+  input.Capture(nullptr, false);
+  Peer::Begin(input);
+  events.clear();
+  Check(!Peer::Dispatch(input, VK_LCONTROL, 0x1d, true, LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) && Peer::windows[VK_LCONTROL], "A key of a program with lower rights was taken");
+  Check(Peer::Dispatch(input, 'V', 0x2f, true) && events.size() == 1, "A key of a program with lower rights was told to the desktop");
+  input.Capture(nullptr, false);
+}
+
 void KeysBetweenWindows() {
   using multitap::CarriedKeys;
   using Take = CarriedKeys::Take;
@@ -858,18 +962,12 @@ void NextInOrder() {
 
 int main() {
   try {
-    DedicatedLanguageKeys();
-    KeysTheLayoutMarks();
-    ExistingKeysAndGuards();
-    RelativeToggle();
-    RelativeToggleQueueOwnership();
-    ReentrantCaptureReturn();
-    KeysDownBeforeCapture();
-    KeysThatWait();
-    KeysAfterComingBack();
-    NextDesktopKeys();
-    KeysBetweenWindows();
-    NextInOrder();
+    for (const auto test : {DedicatedLanguageKeys, KeysTheLayoutMarks, ExistingKeysAndGuards, RelativeToggle, RelativeToggleQueueOwnership,
+                            ReentrantCaptureReturn, KeysDownBeforeCapture, KeysThatWait, KeysAfterComingBack, NextDesktopKeys, KeysOnTheirWay,
+                            KeysBetweenWindows, NextInOrder}) {
+      Peer::StandInForWindows();
+      test();
+    }
     std::cout << "{\"kind\":\"substituted-keyboard-dispatch\",\"checks\":" << checks
               << ",\"osHookInstalled\":false,\"osInputInjected\":false,"
                  "\"physicalKeyboardVerified\":false,\"guestImeVerified\":false}\n";

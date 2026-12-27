@@ -26,6 +26,12 @@ class ReturningKeys {
     led_ = alt_ != 0;
   }
   void End() { Begin(false); }
+  // It is up already: its release went by before the capture was in.
+  void Up(UINT vk) {
+    if (vk != alt_) return;
+    alt_ = 0;
+    led_ = false;
+  }
   // Alt is VK_LMENU or VK_RMENU, as the keyboard hook reports it.
   Take Key(UINT vk, bool down) {
     if (!open_) return Take::kNone;

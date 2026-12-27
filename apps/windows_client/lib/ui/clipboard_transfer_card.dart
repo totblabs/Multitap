@@ -436,6 +436,7 @@ class ClipboardTransferController extends ChangeNotifier {
     _everWaited = clipboard.userWaiting;
     // A newer copy replaces what the older one left (옮겼어요, a failure).
     if (_view.phase != TransferPhase.hidden) _hideNow();
+    _noteFormat();
     _watchPaste(clipboard.progress);
     _showTimer?.cancel();
     _showTimer = Timer(showAfter, _maybeShow);
@@ -695,7 +696,12 @@ class ClipboardTransferController extends ChangeNotifier {
       // asking about an existing name, writing the destination, or cancelling.
       // Neither a transport ACK nor a recently created path proves that paste
       // succeeded. Let Explorer own the final result in both directions.
-      if (_format == 'files' || _format == 'tree') {
+      // What was never seen on its way was not moved either, nor what its
+      // program gave up halfway.
+      if (_format == 'files' ||
+          _format == 'tree' ||
+          _last == null ||
+          !clipboard.endedWhole) {
         _hideNow();
         return;
       }

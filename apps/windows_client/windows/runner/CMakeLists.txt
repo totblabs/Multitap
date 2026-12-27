@@ -581,6 +581,15 @@ target_compile_options(multitap_remote_keyboard_test PRIVATE /W4 /WX /permissive
 target_link_libraries(multitap_remote_keyboard_test PRIVATE "user32.lib")
 set_target_properties(multitap_remote_keyboard_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
+# The real hook and real keys, only with "live" and on a machine made for tests: without that it presses nothing.
+add_executable(multitap_keyboard_handover_test EXCLUDE_FROM_ALL "../../test/native/remote_input_handover_test.cpp" "remote_input.cpp")
+target_include_directories(multitap_keyboard_handover_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${FLUTTER_MANAGED_DIR}/ephemeral" "${FLUTTER_MANAGED_DIR}/ephemeral/cpp_client_wrapper/include")
+target_compile_definitions(multitap_keyboard_handover_test PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_features(multitap_keyboard_handover_test PRIVATE cxx_std_17)
+target_compile_options(multitap_keyboard_handover_test PRIVATE /W4 /WX /permissive- /EHsc)
+target_link_libraries(multitap_keyboard_handover_test PRIVATE "user32.lib")
+set_target_properties(multitap_keyboard_handover_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
 target_link_libraries(${BINARY_NAME} PRIVATE "uuid.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "gdi32.lib" "comctl32.lib" "d2d1.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "ws2_32.lib" "iphlpapi.lib")

@@ -76,6 +76,10 @@ class RemoteInput {
   bool TakeKey(WPARAM message, const KBDLLHOOKSTRUCT& key);
   bool HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool foreground);
   bool HandleTextPacket(const KBDLLHOOKSTRUCT& key, bool down);
+  // The Shift, Ctrl and Alt that this capture has not seen a press or release
+  // of: is each still down for Windows here, as it was when the capture began?
+  void AskAgain();
+  static bool WindowsHas(UINT vk) { return (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0; }
   // Put in by a program of lower rights, or by the integrity check.
   static bool NotTheUsers(const KBDLLHOOKSTRUCT& key);
   void EmitText(uint32_t scalar);
@@ -104,6 +108,9 @@ class RemoteInput {
   // Down for Windows here when capture began: the press went to Windows, so
   // the first release goes there too, or Windows keeps the key down.
   std::array<bool, 256> outside_{};
+  // A press or a release came here since: what the key is, its events say.
+  KeysDown seen_{};
+  inline static bool (*windows_has_)(UINT) = &WindowsHas;  // the tests stand in for Windows
   // Of those, the ones whose press another window's capture kept from Windows
   // (desktop-switch-v1): their release does not go there either.
   KeysDown carried_{};

@@ -8,6 +8,15 @@ namespace {
 constexpr UINT kSync = WM_APP + 1, kMail = WM_APP + 2;
 // As Windows itself counts a window that does not answer.
 constexpr DWORD kStuckMs = 5000;
+struct Modifier { UINT vk; int32_t scan; bool extended; };
+constexpr Modifier kModifiers[] = {
+    {VK_LSHIFT, 0x2a, false}, {VK_RSHIFT, 0x36, false},
+    {VK_LCONTROL, 0x1d, false}, {VK_RCONTROL, 0x1d, true},
+    {VK_LMENU, 0x38, false}, {VK_RMENU, 0x38, true}};
+flutter::EncodableMap KeyEvent(UINT vk, int32_t scan, bool down, bool extended) {
+  return {{V("type"), V("input")}, {V("event"), V("key")}, {V("vk"), V(static_cast<int32_t>(vk))},
+          {V("scan"), V(scan)}, {V("down"), V(down)}, {V("extended"), V(extended)}};
+}
 }  // namespace
 
 // The hook and its thread, kept for the life of the process: the thread takes
@@ -109,7 +118,8 @@ class KeyboardHook {
     std::array<bool, 256> outside{};
     if (begins) {
       // Read once the hook is in: from here every key event waits for this
-      // thread, so what Windows has down now is exactly what went down before.
+      // thread, so this is what went down before; all but a key on its way
+      // just now, which Windows has not counted yet (AskAgain).
       if (hook_) for (size_t vk = 1; vk < outside.size(); ++vk) {
         outside[vk] = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
       }
@@ -242,6 +252,7 @@ void RemoteInput::Begin(const std::array<bool, 256>& outside, const KeysDown& ca
   pressed_.fill(false);
   outside_ = outside;
   carried_ = carried;
+  seen_.fill(false);
   for (size_t vk = 0; vk < carried.size(); ++vk) outside_[vk] = outside_[vk] || carried[vk];
   toggle_held_ = false;
   returning_.Begin(came_back_, outside_[VK_LMENU] ? VK_LMENU : outside_[VK_RMENU] ? VK_RMENU : 0);
@@ -252,6 +263,7 @@ void RemoteInput::Release(bool left) {
   pressed_.fill(false);
   outside_.fill(false);
   carried_.fill(false);
+  seen_.fill(false);
   toggle_held_ = false;
   text_input_enabled_ = false;
   text_high_surrogate_ = 0;
@@ -354,11 +366,35 @@ bool RemoteInput::NotTheUsers(const KBDLLHOOKSTRUCT& key) {
   return (key.flags & LLKHF_LOWER_IL_INJECTED) ||
       ((key.flags & LLKHF_INJECTED) && key.dwExtraInfo == ULONG_PTR(0x54425141));
 }
+// Windows counts a key only after every hook is through with it. The Alt that
+// was let go of as a capture began still read as down, and its release had
+// gone by: the next key told the desktop that Alt is down, and nothing ever
+// told it that it is up (Ctrl+Alt+Shift+Tab from the list, 2026-12-27). So
+// what was pressed before is asked of Windows with each key.
+void RemoteInput::AskAgain() {
+  for (const auto& one : kModifiers) {
+    if (seen_[one.vk] || carried_[one.vk]) continue;
+    const bool down = windows_has_(one.vk);
+    if (down == outside_[one.vk]) continue;
+    outside_[one.vk] = down;
+    const bool alt = one.vk == VK_LMENU || one.vk == VK_RMENU;
+    if (down) {
+      if (alt) returning_.Key(one.vk, true);
+      continue;
+    }
+    if (alt) returning_.Up(one.vk);
+    if (std::exchange(pressed_[one.vk], false)) Emit(KeyEvent(one.vk, one.scan, false, one.extended));
+  }
+}
 bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool foreground) {
   // A foreground nested client receives legitimate outer Host SendInput.
   // Keep lower-integrity and explicitly marked integrity-QA input excluded.
   // The QA marker is not provenance for unmarked same-PC network feedback.
-  if (NotTheUsers(key)) return false;
+  if (NotTheUsers(key)) {
+    // What it does to a key here is nothing for the desktop.
+    if (key.vkCode < seen_.size()) seen_[key.vkCode] = true;
+    return false;
+  }
   if (message != WM_KEYDOWN && message != WM_SYSKEYDOWN &&
       message != WM_KEYUP && message != WM_SYSKEYUP) return false;
   if (!foreground) { Release(true); return false; }
@@ -367,13 +403,15 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   // Alt+Tab and Ctrl+Shift+Esc work. A key the desktop has down comes up there.
   if (!waiting_.empty() && waiting_.front().time && key_time_ - waiting_.front().time >= kStuckMs &&
       (key.vkCode >= pressed_.size() || !pressed_[key.vkCode])) {
-    if (key.vkCode < outside_.size()) { outside_[key.vkCode] = down; carried_[key.vkCode] = false; }
+    if (key.vkCode < outside_.size()) { outside_[key.vkCode] = down; carried_[key.vkCode] = false; seen_[key.vkCode] = true; }
     return false;
   }
   if (key.vkCode == VK_PACKET) { returning_.End(); return HandleTextPacket(key, down); }
   // Ordinary editing/modifier keys interrupt a partial Unicode scalar.
   text_high_surrogate_ = 0;
   if (key.vkCode == 0 || key.vkCode >= pressed_.size()) return false;
+  AskAgain();
+  seen_[key.vkCode] = true;
   if (SwitchDesktop(key.vkCode, down)) return true;
   // Dedicated Korean language keys can arrive as a break-only F2/F1 event.
   // Sending that release alone cannot perform the Host's semantic IME action.
@@ -398,27 +436,19 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   // Shift, Ctrl and Alt down before capture went to Windows, not the desktop.
   // A key pressed with them tells the desktop first: Ctrl held in a PC
   // program, then V here, pastes there. Alone they are never pressed there.
-  if (down || alone) {
-    struct Held { UINT vk; int32_t scan; bool extended; };
-    static constexpr Held kHeld[] = {
-        {VK_LSHIFT, 0x2a, false}, {VK_RSHIFT, 0x36, false},
-        {VK_LCONTROL, 0x1d, false}, {VK_RCONTROL, 0x1d, true},
-        {VK_LMENU, 0x38, false}, {VK_RMENU, 0x38, true}};
-    for (const auto& held : kHeld) {
-      if ((held.vk == key.vkCode) != alone || !outside_[held.vk] || pressed_[held.vk]) continue;
-      pressed_[held.vk] = true;
-      Emit({
-          {V("type"), V("input")}, {V("event"), V("key")}, {V("vk"), V(static_cast<int32_t>(held.vk))},
-          {V("scan"), V(held.scan)}, {V("down"), V(true)}, {V("extended"), V(held.extended)}});
-    }
+  if (down || alone) for (const auto& held : kModifiers) {
+    if ((held.vk == key.vkCode) != alone || !outside_[held.vk] || pressed_[held.vk]) continue;
+    pressed_[held.vk] = true;
+    Emit(KeyEvent(held.vk, held.scan, true, held.extended));
   }
   // WH_KEYBOARD_LL runs before Windows updates GetAsyncKeyState. Track the
   // captured stream itself, including left/right modifier release and repeats.
   const bool was_down = pressed_[key.vkCode];
   pressed_[key.vkCode] = down;
   if (down && key.vkCode == VK_ESCAPE && drags_under_way) drag_escaped = true;
-  // Pressed before capture: the release is sent and also passed on.
-  const bool to_windows = !down && outside_[key.vkCode] && !carried_[key.vkCode];
+  // Pressed before capture: the release is sent and also passed on. A press
+  // that was on its way as the capture began is known to Windows alone.
+  const bool to_windows = !down && !carried_[key.vkCode] && (outside_[key.vkCode] || windows_has_(key.vkCode));
   if (!down) outside_[key.vkCode] = carried_[key.vkCode] = false;
   const bool ctrl = pressed_[VK_CONTROL] || pressed_[VK_LCONTROL] || pressed_[VK_RCONTROL];
   const bool alt = pressed_[VK_MENU] || pressed_[VK_LMENU] || pressed_[VK_RMENU];
@@ -465,10 +495,7 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   // A repeat while the press itself still waits is not told: what a held key did
   // during a pause must not come down all at once after it.
   const bool piled = down && was_down && !waiting_.empty() && waiting_.back().held == key.vkCode;
-  if (!piled) Emit({
-      {V("type"), V("input")}, {V("event"), V("key")}, {V("vk"), V(static_cast<int32_t>(key.vkCode))},
-      {V("scan"), V(scan)}, {V("down"), V(down)},
-      {V("extended"), V(extended)}}, down ? key.vkCode : 0);
+  if (!piled) Emit(KeyEvent(key.vkCode, scan, down, extended), down ? key.vkCode : 0);
   return key.vkCode != VK_NUMLOCK && !to_windows;
 }
 bool RemoteInput::HandleTextPacket(const KBDLLHOOKSTRUCT& key, bool down) {

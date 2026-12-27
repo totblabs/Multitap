@@ -2268,6 +2268,13 @@ A copy is silent: no file byte crosses the relay until a consumer pastes.
   a held Ctrl+V keeps later input in its order. If the user
   cancels a PC-to-VM paste between file ranges, the client withdraws that
   offer, so a later paste needs a new copy.
+- The client's card follows what is read, not what was announced or listed.
+  After the list Explorer may ask about names that exist at the destination, for
+  as long as the user takes: nothing is under way then, so nothing is shown
+  unless the Host says that a program waits. When files have been read the card
+  goes without a word, because Explorer has the last one. "Transferred" is said
+  only of a large text or picture that was read to its end; one that its program
+  gave up halfway ends without a word too.
 
 ### Deferred manifest (manifest-on-paste-v1)
 

@@ -1150,6 +1150,11 @@ class ClipboardSession extends ChangeNotifier {
 
   /// What the transfer notice follows: a transfer or a pull in progress.
   bool get transferring => busy || pulling;
+
+  /// What ended last was there as a whole. A large text or picture that the pasting program gave up halfway ends without an [error]:
+  /// nothing failed, but nothing is "transferred" either.
+  bool get endedWhole => _endedWhole;
+  bool _endedWhole = false;
   ClipboardPulls? _pulls;
   bool get closed => _closed;
   bool _reconnectable = false;
@@ -2411,6 +2416,7 @@ class ClipboardSession extends ChangeNotifier {
             },
             failedServing: (code, {required offerId, required record}) =>
                 _pullFailed(code, sending: true, record: record, offerId: offerId),
+            settled: (whole) => _endedWhole = whole,
             mayServe: (format) => format == 'text' || format == 'richtext'
                 ? _allowed.textToRemote
                 : _allowed.filesToRemote,
@@ -3783,6 +3789,7 @@ class ClipboardSession extends ChangeNotifier {
       }
       if (transfer.sending) _sync?.confirmedLocal(transfer.sourceSequence);
       transferredBytes = totalBytes;
+      _endedWhole = true;
       if (!transfer.done.isCompleted) transfer.done.complete();
     } else {
       // A paste in the VM decides from this whether to send again, to let

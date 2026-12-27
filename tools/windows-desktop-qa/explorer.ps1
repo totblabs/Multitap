@@ -65,7 +65,45 @@ public static class ProbeMouse {
   public static string[] Lines() { lock (lines) { var all = lines.ToArray(); lines.Clear(); return all; } }
 }
 '@
+# What the app's notice of a transfer says from now on, with the milliseconds since: it is a window of its own that the app draws, and its
+# words are the window's name.
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Diagnostics; using System.Runtime.InteropServices; using System.Text; using System.Text.RegularExpressions; using System.Threading;
+public static class ProbeNotice {
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string kind, string name);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, StringBuilder text, int size);
+  public static IntPtr[] Open(params string[] kinds) {
+    var found = new List<IntPtr>();
+    foreach (var kind in kinds) { var window = IntPtr.Zero; while ((window = FindWindowExW(IntPtr.Zero, window, kind, null)) != IntPtr.Zero) if (IsWindowVisible(window)) found.Add(window); }
+    return found.ToArray();
+  }
+  public static string Now() {
+    var now = new List<string>(); foreach (var window in Open("MultitapTransferNotice")) { var text = new StringBuilder(512); GetWindowTextW(window, text, 512); now.Add(text.ToString()); }
+    return string.Join(" and ", now);
+  }
+  // Looked at every 20 ms on a thread of its own: it may stand for a third of a second only.
+  static readonly List<string> lines = new List<string>(); static Thread watcher; static volatile bool over;
+  public static void Begin() {
+    lines.Clear(); over = false; var clock = Stopwatch.StartNew(); var last = "";
+    watcher = new Thread(() => { while (!over) { var now = Regex.Replace(Now(), "\\s+", " "); if (now != last) { lines.Add(clock.ElapsedMilliseconds + " ms: " + (now == "" ? "(nothing)" : now)); last = now; } Thread.Sleep(20); } });
+    watcher.IsBackground = true; watcher.Start();
+  }
+  public static string[] End() { over = true; watcher.Join(); return lines.ToArray(); }
+}
+'@
 $shell = New-Object -ComObject Shell.Application
+# What the app says about a copy during some seconds: its notice beside the window, and the card over the picture, which takes the notice's place
+# while the window is in front.
+function Watch-Said([int]$seconds) {
+  [ProbeNotice]::Begin(); $clock = [Diagnostics.Stopwatch]::StartNew(); $last = ''; $cards = @()
+  while ($clock.Elapsed.TotalSeconds -lt $seconds) {
+    $card = "$(try { (Find-Words $apps 'Transferr(ed|ing)').Current.Name } catch { })" -replace '\s+', ' '
+    if ($card -ne $last) { $cards += "$($clock.ElapsedMilliseconds) ms over the picture: $(if ($card) { $card } else { '(nothing)' })"; $last = $card }
+    Start-Sleep -Milliseconds 100
+  }
+  [ProbeNotice]::End(); $cards
+}
 # An Explorer window of a folder at a place of the screen; the one that is open already is used again.
 function Open-Folder([string]$path, [int]$x, [int]$y, [int]$w, [int]$h) {
   $of = { @($shell.Windows()) | Where-Object { try { $_.Document.Folder.Self.Path -eq $path } catch { $false } } | Select-Object -First 1 }

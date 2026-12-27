@@ -17,6 +17,8 @@ class _Clipboard extends ClipboardSession {
   ClipboardProgress? current;
   bool running = false, isClosed = false, waiting = true;
   @override
+  bool endedWhole = true;
+  @override
   bool get userWaiting => waiting;
   int cancels = 0;
   @override

@@ -222,7 +222,7 @@ function Need-Same($drop, [string]$root, [string[]]$tops) {
 function Next-Drop([int]$had, [int]$seconds) { Wait-For 'the files at the other desktop' $seconds { $d = @((Second-Says).drops); if ($d.Count -gt $had -and ($d[-1].error -or $null -ne $d[-1].ms)) { $d[-1] } } }
 # desktop-switch-v1: Ctrl+Alt+Shift+Tab goes to the other desktop's window and the keyboard goes along; the keys held through it
 # are up everywhere afterwards. F24 shows where a key goes: nothing on either desktop does anything with it.
-$next = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.102'
+$next = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.102'; $back = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.103'
 function Front-Desktop([string]$title, [string]$when) {
   In-Second { param($title, $when) $at = Get-Date; $null = Wait-For "$title in front ($when)" 5 { $w = [ProbeView]::GetForegroundWindow(); foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Key -eq $w -and $v.Value -like "$title*") { $true } } } }; [int]((Get-Date) - $at).TotalMilliseconds } @($title, $when)
 }
@@ -245,11 +245,13 @@ if ($next) { Drag-Step 'nextList' {
   $null = Chord-There; $said.toDesktopMs = Front-Desktop 'Probe desktop' 'from the list'; Need-Keyboard -when 'from the list'; Need-KeysUp 'from the list'
   $null = Chord-There; $said.toListMs = Front-Desktop 'Multitap' 'to the list'; $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $onOne = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; if ($onOne) { throw 'a key at the list went to the desktop' }; Need-KeysUp 'at the list'
   $null = Chord-There; $said.backMs = Front-Desktop 'Probe desktop' 'back from the list'; Need-Keyboard -when 'back from the list'; Need-KeysUp 'back from the list'
+  # And again and again with a key right after it: the window comes while the three are still on their way up, and once in a while Alt stayed
+  # down on the desktop (up to app 1.1.102).
+  if ($back) { foreach ($i in 1..15) { $null = Chord-There; $null = Front-Desktop 'Multitap' "to the list, round $i"; $null = Chord-There; $null = Front-Desktop 'Probe desktop' "back, round $i"; $null = In-Second { [Probe.Keys]::Press(135, 0) }; Need-KeysUp "back, round $i" }; $said.rounds = 15 }
   $null = In-Second { foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 7) } } } }; $said
 } }
 # come-back-keys-v1: back from another program of the PC the desktop has the keyboard it was left with, without a click, however its window
 # came back. Until something is typed there Alt+Tab is still the PC's and leads away as it led there; then it is the desktop's.
-$back = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.103'
 function Alt-Tab { $null = In-Second { [Probe.Keys]::Hold(18, $true); Start-Sleep -Milliseconds 80; [Probe.Keys]::Hold(9, $true); Start-Sleep -Milliseconds 80; [Probe.Keys]::Hold(9, $false); Start-Sleep -Milliseconds 500; [Probe.Keys]::Hold(18, $false); Start-Sleep -Milliseconds 800 } }
 function Front-App { [bool](In-Second { $w = [ProbeView]::GetForegroundWindow(); foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Key -eq $w) { 'yes' } } } }) }
 function Key-Here { $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $down = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; Start-Sleep -Milliseconds 300; $down }
@@ -275,7 +277,11 @@ if ($back) { Drag-Step 'comeBack' {
   $null = Chord-There; $null = Front-Desktop 'Multitap' 'to the list for the card'
   $said.card = In-Second { param($card) Start-Sleep 1; $null = Click-Words $apps $card 15; $asked = try { Wait-For 'the question' 3 { Find-Words $apps '^Connect to Probe desktop' } } catch { $null }; if ($asked) { $null = Click-Words $apps '^Connect$' 10; 'asked' } else { 'at once' } } @($card)
   $said.cardMs = Front-Desktop 'Probe desktop' 'from its card'; Start-Sleep -Milliseconds 500; Need-Keyboard -when 'from its card'; Need-KeysUp 'from its card'
-  $null = In-Second { foreach ($f in @($shell.Windows())) { $f.Quit() }; foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 7) } } } }; $said
+  $null = In-Second { foreach ($f in @($shell.Windows())) { $f.Quit() }; foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 7) } } } }
+  # Minimized and restored, the window has the size it had before it filled the screen, and lies over where the second desktop's comes:
+  # back to the size and the place that the next drags count on.
+  $null = In-Second { $v = Session-Window; [void][ProbeView]::ShowWindow($v, 9); [void][ProbeView]::SetWindowPos($v, [IntPtr]::Zero, 0, 0, 1000, 760, 0x44); Start-Sleep 1 }
+  $null = Wait-For 'the desktop in the first size again' 30 { [ProbeDrag]::Width -lt 1010 }; Start-Sleep 3; $null = In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }; $said.map = Read-Map; $said
 } }
 if ($drags) { Drag-Step 'dragSecondOpen' {
   $null = Invoke-RestMethod -Method Post "$control/second"; $null = Wait-For 'the second desktop at the server' 10 { (Second-Says).connected }
@@ -313,6 +319,37 @@ if ($drags) { Drag-Step 'dragFromSecond' {
   Need-Both; $to = At-Pc (Free-Place $script:source); $script:let = Get-Date; $null = In-Second { param($x, $y) Click 1280 760; Start-Sleep -Milliseconds 400; [ProbeDrag]::Take(1200, 700, $x, $y); Start-Sleep -Milliseconds 500 } $to; Save-Screen 'drag-from-second'; In-Second { [ProbeDrag]::Release() }
   $said = [ordered]@{ files = 0 }; foreach ($file in (Second-Says).files) { $at = Join-Path $desk $file.path.Replace('/', '\'); $null = Wait-For "$at from the other desktop" 60 { (Test-Path -LiteralPath $at) -and (Get-Item -LiteralPath $at).Length -eq $file.size -and [ProbeFiles]::Hash($at) -eq (Short-Hash $file.sha256) }; $said.files++ }
   $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds; Need-Free; $said.ends = (Second-Says).ends -join ' '; if ((Second-Says).ends[-1] -ne 'dropped') { throw "the drag ended as $($said.ends)" }; $said
+} }
+# The same names once more, where they are by now: Windows asks what to do with them. As long as it asks nothing is on its way, and
+# the app says nothing of the kind. (Until app 1.1.102 it said "copying" for a moment, and then, when nothing had been copied before,
+# that it was done, over the question.) Answered, the files come.
+$answers = '^(Yes|Copy and Replace|Replace the files? in the destination)'
+# Windows asks with one of several windows, by its version and by what exists there; and where it asks for each name, one after another.
+function Question {
+  # (Its window belongs to the folder's one: among the children of the whole screen it is not found.)
+  foreach ($handle in [ProbeNotice]::Open('#32770', 'OperationStatusWindow')) {
+    $w = [Windows.Automation.AutomationElement]::FromHandle($handle); $yes = $w.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match $answers -and -not $_.Current.BoundingRectangle.IsEmpty } | Select-Object -First 1
+    if ($yes) { return [pscustomobject]@{ window = $handle; yes = $yes; words = "$($w.Current.Name): $($yes.Current.Name)" } }
+  }
+}
+if ($back) { Drag-Step 'dragAgainFromSecond' {
+  Need-Both; $files = (Second-Says).files; $at = { param($file) Join-Path $desk $file.path.Replace('/', '\') }
+  foreach ($file in $files) { $place = & $at $file; $null = New-Item -ItemType Directory -Force (Split-Path $place); [IO.File]::WriteAllText($place, 'what was there before') }
+  # (Higher than before: with what the last step brought, a new Explorer's rows leave no free place in it.)
+  $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.75)); Refresh-Folder $script:source; Start-Sleep 1; $free = Free-Place $script:source; Need-Top $script:source $free; $had = @((Second-Says).ends).Count; $to = At-Pc $free; $script:let = Get-Date
+  $said = [ordered]@{ notice = @(In-Second { param($x, $y) Click 1280 760; Start-Sleep -Milliseconds 400; [ProbeDrag]::Take(1200, 700, $x, $y); Start-Sleep -Milliseconds 500; [ProbeDrag]::Release(); Watch-Said 10 } $to | Where-Object { $_ }); questions = @() }
+  Save-Screen 'drag-again-asked'; if (-not (Question)) { throw "Windows does not ask about the names that exist ($($said | ConvertTo-Json -Compress))" }
+  foreach ($file in $files) { if ((Get-Item -LiteralPath (& $at $file)).Length -ne 21) { throw "$($file.path) changed before the question was answered" } }
+  # (The folder's window stays on top of everything here, also of the question.)
+  $script:let = Get-Date; $there = { param($file) $place = & $at $file; (Get-Item -LiteralPath $place).Length -eq $file.size -and [ProbeFiles]::Hash($place) -eq (Short-Hash $file.sha256) }
+  while ($left = @($files | Where-Object { -not (& $there $_) })) {
+    if (((Get-Date) - $script:let).TotalSeconds -gt 60) { throw "$(@($left | ForEach-Object path) -join ', ') did not come after the answers ($($said | ConvertTo-Json -Compress))" }
+    $q = Question; if (-not $q) { Start-Sleep -Milliseconds 300; continue }
+    $said.questions += $q.words; [void][ProbeView]::SetWindowPos($q.window, [IntPtr](-1), 0, 0, 0, 0, 0x43); Start-Sleep -Milliseconds 500
+    $r = $q.yes.Current.BoundingRectangle; Click ([int]($r.X + [Math]::Min(60, $r.Width / 2))) ([int]($r.Y + $r.Height / 2)); Start-Sleep 1
+  }
+  $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds; Need-Free; $said.ends = @((Second-Says).ends | Select-Object -Skip $had) -join ' '
+  if (@($said.notice)) { throw "the app spoke of a transfer while Windows asked ($($said | ConvertTo-Json -Compress))" }; $said
 } }
 if ($next) { Drag-Step 'nextDesktop' {
   Need-Both; $null = In-Second { Click 1280 760; Start-Sleep -Milliseconds 600 }; $said = [ordered]@{}

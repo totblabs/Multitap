@@ -187,6 +187,7 @@ class ClipboardPulls {
     required this.failed,
     this.failedRelayed,
     this.failedServing,
+    this.settled,
     required this.mayServe,
     this.linger = const Duration(milliseconds: 800),
     this.betweenFiles = const Duration(seconds: 5),
@@ -253,6 +254,10 @@ class ClipboardPulls {
   /// the ranges that fail together with it are one failed transfer.
   /// [offerId] is the copy or the drop it was a part of.
   final void Function(String code, {required String offerId, required bool record})? failedServing;
+
+  /// What was read last, here or by the peer, has ended: [whole] is false for what its reader gave up halfway (nothing failed then) and
+  /// for a list.
+  final void Function(bool whole)? settled;
 
   void _servingFailed(int observation, String offerId, String reason) {
     final record = _sendingObservation.claimFailureReport(observation);
@@ -1086,15 +1091,18 @@ class ClipboardPulls {
     });
   }
 
-  /// [ended]: the offer one of whose files just ended normally (received here, or served to the peer).
-  void _settled({_Received? ended, bool served = false}) {
+  /// [ended]: the offer one of whose files just ended normally (received here, or served to the peer). [served]: this side gave the peer
+  /// something of [offer]: a whole file, one that was broken off, or only the list.
+  void _settled({_Received? ended, bool served = false, _Received? offer}) {
     _between = null;
+    settled?.call(ended != null);
     if (_active != null || _queue.isNotEmpty) return;
-    final offer = ended ?? _offers[_current ?? ''];
+    // (What the peer reads is never the copy last received here.)
+    offer ??= ended ?? (served ? null : _offers[_current ?? '']);
     // After the last file nothing more is expected. Otherwise the notice waits:
     // [betweenFiles] when a file just ended and the paste's next one is coming,
-    // [linger] after anything else (a cancel, a failure).
-    final complete = offer != null && offer.finished >= offer.pulledFiles;
+    // [linger] after anything else (a cancel, a failure, a list).
+    final complete = offer == null ? served : offer.finished >= offer.pulledFiles;
     if (complete || linger == Duration.zero) {
       _lingering = false;
       _lingerTimer?.cancel();
@@ -1106,7 +1114,10 @@ class ClipboardPulls {
           ended.finished < ended.pulledFiles &&
           ended.pulled < ended.total &&
           betweenFiles > linger;
-      if (between) _between = (offer: ended, served: served);
+      // After a list the peer's Explorer may first ask about a name that exists there, and a file may have been skipped in it: what the
+      // notice waits for is still that copy, and nobody waits for it here unless the Host says so ([userWaiting]). Without its name the
+      // wait counted as somebody's, and its end as a transfer that was done.
+      if (offer != null && (between || served)) _between = (offer: offer, served: served);
       _lingerTimer = Timer(between ? betweenFiles : linger, () {
         _lingering = false;
         if (!_closed) changed();
@@ -1520,7 +1531,7 @@ class ClipboardPulls {
       if (identical(_manifestServe, walking)) {
         _manifestServe = null;
         _serving = false;
-        _settled();
+        _settled(served: true, offer: _offers[offerId]);
         changed();
       }
     }
@@ -1754,7 +1765,7 @@ class ClipboardPulls {
     final servedId = _lastServedOfferId;
     if (servedId != null) _servedEndedAt[servedId] = DateTime.now();
     _servedOffer = null;
-    _settled(ended: fileEnded ? offer : null, served: true);
+    _settled(ended: fileEnded ? offer : null, served: true, offer: offer);
     changed();
     // A pull queue: the Host's next pull, which waited for this one.
     if (_serveQueue.isNotEmpty && !_closed) {
