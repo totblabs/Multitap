@@ -4,7 +4,8 @@
 // this (movement, the cursor drawn into the picture), on the same desktop, for the times.
 //   node hold.mjs <origin> <control> <out folder> <port of hold.ps1>
 // On Windows Server the Host brings no USB mouse (its driver is for workstation Windows): the same places, clicks and movement arrive
-// by injection there, and the Host says so. LOCK_USB=yes: this Host has to bring it (a trial Host that takes the driver there too).
+// by injection there, and the Host says so. LOCK_USB=yes: this Host has to bring it (a trial Host that takes the driver there too). Only then
+// the games that take nothing but a mouse are played ('game own', 'game drops').
 import { writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
@@ -79,10 +80,13 @@ async function movement(count) {
 const good = (value, ...tests) => { if (!tests.every(Boolean)) throw Error(JSON.stringify(value)); return value; };
 
 await step('signIn', signIn); await step('oneDisplay', oneDisplay);
+const front = [];
 if (await step('connect', async () => {
   stream = await connect(1600, 900, { audio: false, pointer: 'hold' }); if (stream.answer.pointerHoldProtocol !== 'pointer-hold-v1') throw Error('not granted: ' + JSON.stringify(Object.keys(stream.answer))); W = stream.info.sourceWidth; H = stream.info.sourceHeight;
-  await until('the program over the whole screen', 10_000, async () => { const v = await ask('at'); frequency = v.frequency; return v.width === W && v.height === H; }, 200); const before = now(), there = ms((await ask('at')).now), after = now();
-  if (there < before - 1 || there > after + 1) throw Error(`two clocks: ${before} ${there} ${after}`); button(true, [W / 2, H / 2]); button(false, [W / 2, H / 2]); await sleep(500); return { source: [W, H], firstPictureMs: stream.firstPictureMs };
+  // Another window over it would get the clicks and hide the cursor's look: that is no fault of the Host. The program's window is then brought
+  // to the front, once a second at most, and the step says how it stood before (`front`); one that stays covered fails it with the other's name.
+  let over = '', asked = 0; await until('the program over the whole screen', 10_000, async () => { const v = await ask('at'), whole = v.width === W && v.height === H; frequency = v.frequency; over = v.over; if (whole && over && performance.now() - asked > 1000) { asked = performance.now(); front.push(await ask('front')); } return whole && !over; }, 200).catch(error => { throw over ? Error(`another window lies over the test's: ${over} ${JSON.stringify(front)}`) : error; }); const before = now(), there = ms((await ask('at')).now), after = now();
+  if (there < before - 1 || there > after + 1) throw Error(`two clocks: ${before} ${there} ${after}`); button(true, [W / 2, H / 2]); button(false, [W / 2, H / 2]); await sleep(500); return { source: [W, H], firstPictureMs: stream.firstPictureMs, ...(front.length ? { front } : {}) };
 })) {
   // The first time the mouse is held: the Host starts its helper and plugs its USB mouse in, and the picture has to go on meanwhile. So has
   // the pointer, because the hand does (a place every 8 ms), and a click where it stands, in the moment the USB mouse is there, is one click.
@@ -114,7 +118,9 @@ if (await step('connect', async () => {
   });
   await step('drag', async () => {
     await take(); const from = [draw(W), draw(H)], to = [draw(W), draw(H)]; move(...from); button(true, from); let due = now(); for (let n = 1; n <= 60; n++) { await at(due += 4); move(Math.round(from[0] + (to[0] - from[0]) * n / 60), Math.round(from[1] + (to[1] - from[1]) * n / 60)); } button(false, to); await sleep(150);
-    const { events, own, mice } = await take(), by = plugged ? own : mice.injected, down = events.find(e => e.what === 'left down'), up = events.find(e => e.what === 'left up'); return good({ from, to, down: [down?.x, down?.y], up: [up?.x, up?.y], by }, down?.x === from[0], down?.y === from[1], up?.x === to[0], up?.y === to[1], by?.down === 1, by?.up === 1);
+    // Each at its place, or a pixel beside it where a report was late (clicks, above).
+    const { events, own, mice } = await take(), by = plugged ? own : mice.injected, down = events.find(e => e.what === 'left down'), up = events.find(e => e.what === 'left up'), beside = [[down, from], [up, to]].map(([e, at]) => Math.max(Math.abs(e?.x - at[0]), Math.abs(e?.y - at[1])));
+    return good({ from, to, down: [down?.x, down?.y], up: [up?.x, up?.y], beside, by }, beside.every(n => n <= (plugged ? 1 : 0)), by?.down === 1, by?.up === 1);
   });
   for (const every of [4, 2]) await step(`curve ${every} ms`, async () => { const v = times[`curve${every}`] = await curve(4, every); return good(v, v.end); });
   // What games do with the pointer. Each time the Host says so, movement arrives whole, and places come back with the cursor.
@@ -126,10 +132,36 @@ if (await step('connect', async () => {
     return good(v, v.sound, v.after.exact === 20);
   });
   await step('game room', async () => { await ask('mode room'); await sleep(200); move(W / 2, H / 2); const told = await word('the room', 5000, w => !w.movement && w.right - w.left < 0.9); const { left, top, right, bottom } = told.value; await ask('mode places'); await word('the whole picture', 5000, w => w.right - w.left > 0.99); return { ms: told.ms, room: [left * (W - 1), top * (H - 1), right * (W - 1), bottom * (H - 1)].map(Math.round) }; });
+  // A game with a pointer of its own, which it moves by what the mouse says at its own speed, and puts Windows' there at every frame. Nobody tells
+  // the Host: it sees by the pointer that no place can be kept there. Then movement goes on, count for count, through strokes and rests, until the
+  // program lets the pointer be and some strokes in a row end where Windows takes them: three, and twelve where that was so a moment ago.
+  if (plugged) for (const speed of [0.3, 1.7]) await step(`game own ${speed}`, async () => {
+    move(W / 2, H / 2); await sleep(100); const from = now(); await ask('mode own ' + speed); let more = true; const hand = (async () => { let due = now(); for (let n = 0; more; n++) { await at(due += 4); const t = n * 0.004; move(Math.round(W / 2 + W * 0.3 * Math.sin(2 * Math.PI * t / 1.9)), Math.round(H / 2 + H * 0.3 * Math.sin(2 * Math.PI * t / 1.3))); } })();
+    const told = await word('movement', 5000, w => w.movement).finally(() => { more = false; }); await hand; await sleep(100); const v = { toldMs: Math.round(told.value.at - from), ...await movement(300) }, words = stream.words.length;
+    const stroke = async (dx, dy) => { let due = now(); for (let n = 0; n < 40; n++) { await at(due += 4); input({ event: 'moveRelative', dx, dy }); } await sleep(70); };
+    for (let n = 0; n < 24; n++) await stroke(n % 2 ? 9 : -9, n % 4 < 2 ? 5 : -5); v.changes = stream.words.length - words;
+    const back = now(); await ask('mode places'); v.strokes = 0; for (; v.strokes < 40 && stream.words.at(-1).movement; v.strokes++) await stroke(v.strokes % 2 ? 7 : -7, v.strokes % 2 ? 3 : -3); const again = await word('places again', 3000, w => !w.movement); v.backMs = Math.round(again.value.at - back); v.after = await places(20, 40);
+    return good(v, v.sound, v.toldMs < 1500, v.changes === 0, v.after.exact === 20);
+  });
+  // A game that drops what a program injects of the mouse, without a word. The lock begins in it, and all of it comes by the USB mouse.
+  if (plugged) await step('game drops', async () => {
+    stream.send({ type: 'pointer.hold', on: false }); await sleep(100); await ask('mode drop'); const was = stream.words.length; stream.send({ type: 'pointer.hold', on: true }); await until('the word', 5000, () => stream.words.length > was && stream.words.at(-1).device, 2);
+    const v = { places: await places(100, 40), clicks: await clicks(40), dropped: (await ask('mode places')).dropped }; return good(v, v.places.exact === 100, v.clicks.exact + v.clicks.beside === 40, v.dropped === 0);
+  });
+  // A program that lets no movement through to the pointer. Nobody tells the Host why the pointer does not follow the hand: after half a second
+  // movement goes on instead of places, and places come back once the pointer goes with the strokes again.
+  if (plugged) await step('game keeps', async () => {
+    stream.send({ type: 'pointer.hold', on: false }); await sleep(100); const was = stream.words.length; stream.send({ type: 'pointer.hold', on: true }); await until('the word', 5000, () => stream.words.length > was && stream.words.at(-1).device, 2);
+    move(W / 2, H / 2); await sleep(100); await ask('mode keep'); const from = now(); let more = true; const hand = (async () => { let due = now(); for (let n = 0; more; n++) { await at(due += 4); const t = n * 0.004; move(Math.round(W / 2 + W * 0.3 * Math.sin(2 * Math.PI * t / 1.9)), Math.round(H / 2 + H * 0.3 * Math.sin(2 * Math.PI * t / 1.3))); } })();
+    const told = await word('movement', 5000, w => w.movement).finally(() => { more = false; }); await hand; await sleep(100); const stood = await ask('at'), v = { toldMs: Math.round(told.value.at - from), stood: [stood.x, stood.y], ...await movement(300) };
+    const stroke = async (dx, dy) => { let due = now(); for (let n = 0; n < 40; n++) { await at(due += 4); input({ event: 'moveRelative', dx, dy }); } await sleep(70); };
+    v.kept = (await ask('mode places')).dropped; v.strokes = 0; for (; v.strokes < 20 && stream.words.at(-1).movement; v.strokes++) await stroke(v.strokes % 2 ? 7 : -7, v.strokes % 2 ? 3 : -3); await word('places again', 3000, w => !w.movement); v.after = await places(20, 40);
+    return good(v, v.toldMs < 1200, stood.x === W / 2, stood.y === H / 2, v.strokes <= 6, v.after.exact === 20);
+  });
   // The viewer goes away with the button down: the desktop lets go of it, and the lock goes on after the viewer has said so again.
   await step('cut', async () => {
     await ask('moving on'); move(300, 300); button(true, [300, 300]); await sleep(150); await take(); await stream.cut(400); await sleep(300); const { events } = await take(); await ask('moving off'); const from = stream.words.length; stream.send({ type: 'pointer.hold', on: true }); await until('the word after the cut', 5000, () => stream.words.length > from && stream.words.at(-1).device === plugged);
-    const up = events.some(e => e.what === 'left up'); return good({ up, after: await places(20, 40) }, up);
+    const v = { up: events.some(e => e.what === 'left up'), after: await places(20, 40) }; return good(v, v.up, v.after.exact === 20);
   });
   // The user ends the lock in the middle of a drag: it goes on, and the button comes up once, where the user lets go of it.
   await step('end in a drag', async () => {
@@ -138,7 +170,7 @@ if (await step('connect', async () => {
   });
   // Without the lock: places are injected as ever.
   await step('without', async () => { stream.send({ type: 'pointer.hold', on: false }); await sleep(300); const v = times.without = await places(100, 40), c = times.withoutClicks = await clicks(40, false); return good({ places: v, clicks: c }, v.exact === v.count, c.exact === c.count); });
-  await step('second hold', async () => { const from = now(), was = stream.words.length; stream.send({ type: 'pointer.hold', on: true }); await until('the word', 5000, () => stream.words.length > was && stream.words.at(-1).device === plugged, 2); return { wordMs: Math.round(now() - from), ...await places(20, 40) }; });
+  await step('second hold', async () => { const from = now(), was = stream.words.length; stream.send({ type: 'pointer.hold', on: true }); await until('the word', 5000, () => stream.words.length > was && stream.words.at(-1).device === plugged, 2); const v = { wordMs: Math.round(now() - from), ...await places(20, 40) }; return good(v, v.exact === v.count); });
   await step('end', async () => { button(true, [200, 200]); await sleep(100); await take(); const closed = await stream.stop(); await sleep(1500); const { events } = await take(); return good({ closed, up: events.some(e => e.what === 'left up') }, events.some(e => e.what === 'left up')); });
   // The lock as it was: movement, and the desktop's cursor in the picture. When does the pointer move, and when is the first picture with it here?
   if (await step('before: connect', async () => { await oneDisplay(); stream = await connect(1600, 900, { audio: false, pointer: 'lock' }); if (stream.answer.pointerHoldProtocol) throw Error('granted without being asked for'); await until('the same screen', 10_000, async () => (await ask('at')).width === W, 200); button(true, [W / 2, H / 2]); button(false, [W / 2, H / 2]); await sleep(300); stream.send({ type: 'cursor.compose', on: true }); await sleep(700); return stream.firstPictureMs; })) {

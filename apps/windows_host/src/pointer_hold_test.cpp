@@ -99,6 +99,10 @@ void messages() {
   expect(record && record->kind == Record::Kind::standing && record->standing.movement && !record->standing.device && record->standing.x == 0.25 && record->standing.bottom == 1, "so does how the pointer stands");
   record = unpacked(packed(Counts{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}).data());
   expect(record && record->kind == Record::Kind::counts && record->counts.reports == 1 && record->counts.slowestUs == 5 && record->counts.switches == 7 && record->counts.lateUs == 8 && record->counts.lagUs == 9 && record->counts.told == 10, "and the counts");
+  Stay stay; stay.window = 5; stay.full = true; stay.speed = 42; stay.why = Stay::taken | Stay::still; for (size_t i = 0; i < Stay::numbers; ++i) stay.of[i] = double(i) + 1.75;
+  stay.of[Stay::pixels] = 1e12;
+  record = unpacked(packed(stay).data());
+  expect(record && record->kind == Record::Kind::stay && record->stay.full && !record->stay.window && record->stay.speed == 42 && record->stay.why == 5 && record->stay.of[Stay::front] == 1 && record->stay.of[Stay::strays] == 9 && record->stay.of[Stay::ago] == 12 && record->stay.of[Stay::pixels] == 0xffffff, "and a window in front, in whole numbers, and no more than a record holds");
   auto odd = packed(report); odd[0] = 9;
   expect(!unpacked(odd.data()), "an unknown record is none");
   expect(!unpacked(packed(Standing{false, false, 1.5}).data()), "nor is a share outside the picture");
@@ -122,6 +126,7 @@ struct World {
   std::vector<bool> whole, alone;
   std::vector<Standing> standings;                    // to the client
   std::vector<std::pair<uint32_t, uint32_t>> records;
+  std::vector<WindowRow> windows;
   std::atomic<int> asks{0}, starts{0}, releases{0};
   std::atomic<bool> mouse{false};
   PointerHold hold{PointerHold::Env{
@@ -130,7 +135,8 @@ struct World {
       [this] { ++releases; }, [this] { ++starts; },
       [this](const std::string& message) { std::lock_guard guard(lock); told.push_back(message); },
       [this](const Standing& at) { std::lock_guard guard(lock); standings.push_back(at); },
-      [this](uint32_t kind, uint32_t value) { std::lock_guard guard(lock); records.emplace_back(kind, value); }}};
+      [this](uint32_t kind, uint32_t value) { std::lock_guard guard(lock); records.emplace_back(kind, value); },
+      [this](const WindowRow& row) { std::lock_guard guard(lock); windows.push_back(row); }}};
   std::string last() { std::lock_guard guard(lock); return told.empty() ? std::string() : told.back(); }
   size_t seen() { std::lock_guard guard(lock); return reports.size(); }
   uint32_t recorded(uint32_t kind) { std::lock_guard guard(lock); for (const auto& [k, v] : records) if (k == kind) return v; return 0xffffffffu; }
@@ -223,6 +229,9 @@ void service() {
     secure::entry::RecordWriter writer(first.write.value);
     const auto bytes = packed(Counts{100, 50, 7, 1, 900, 2, 3, 400, 5000, 90});
     (void)writer.write(bytes.data(), uint32_t(bytes.size()));
+    Stay game; game.full = true; game.speed = 42; game.why = Stay::putBack | Stay::still; game.of = {264, 1, 3, 250, 6, 2, 900, 880, 41, 5200, 3100, 7};
+    const auto stay = packed(game);
+    (void)writer.write(stay.data(), uint32_t(stay.size()));
   }
   first.write = WinHandle();
   expect(soon([&] { return w.starts == 2; }) && w.releases == 1, "an injector that ended holds no button, and another one is asked for");
@@ -232,6 +241,8 @@ void service() {
     secure::entry::RecordWriter writer(second.write.value);
     const auto bytes = packed(Counts{11, 5, 1, 0, 1500, 0, 1, 300, 6000, 10});
     (void)writer.write(bytes.data(), uint32_t(bytes.size()));
+    // More windows than a stream may record.
+    for (int i = 0; i < 20; ++i) { Stay each; each.of[Stay::front] = 2e6 + i; each.of[Stay::sent] = i; const auto stay = packed(each); (void)writer.write(stay.data(), uint32_t(stay.size())); }
   }
   // A record that is none: this injector's word counts no more.
   {
@@ -249,10 +260,17 @@ void service() {
   expect(w.recorded(record246Holds) == (3u | 1u << 20) && w.recorded(record246HeldReports) == 111 && w.recorded(record246HeldPlaces) == 55 && w.recorded(record246HeldSecond) == 8 &&
          w.recorded(record246HeldMissed) == 1 && w.recorded(record246HeldSlowest) == 1500 && w.recorded(record246HeldSilent) == 2 && w.recorded(record246HeldSwitches) == 4 &&
          w.recorded(record246HeldLate) == 400 && w.recorded(record246HeldLag) == 6000 && w.recorded(record246HeldTold) == 100, "the counts of all its injectors are recorded");
+  {
+    std::lock_guard guard(w.lock);
+    WindowRow game; game.value = 264u | 1u << 20; game.expected = 900; game.items = 880; game.width = 5200; game.height = 3100; game.missing = 6; game.missingOwned = 250; game.dropped = 1; game.kib = 3; game.fallback = 2; game.cause = 41; game.format = 42 | 6 << 6; game.stale = 7;
+    std::vector<WindowRow> wanted{game};
+    for (uint32_t i = 0; i + 1 < PointerHold::staysMost; ++i) { WindowRow each; each.value = 0xfffffu; each.expected = i; wanted.push_back(each); }
+    expect(w.windows == wanted, "each window in front has one row, with all its numbers, and a stream no more than it may");
+  }
   size_t records = 0;
-  { std::lock_guard guard(w.lock); records = w.records.size(); }
+  { std::lock_guard guard(w.lock); records = w.records.size() + w.windows.size(); }
   w.hold.close();
-  { std::lock_guard guard(w.lock); expect(w.records.size() == records, "once"); }
+  { std::lock_guard guard(w.lock); expect(w.records.size() + w.windows.size() == records, "once"); }
   w.hold.want(true);
   expect(!w.hold.on() && w.starts == 3, "after its end nothing is held");
   auto late = pipe();
@@ -265,7 +283,7 @@ void service() {
 
 void limits() {
   // A stream that never held the mouse records nothing.
-  { World w; w.hold.want(false); w.hold.close(); expect(w.records.empty(), "never held: nothing recorded"); }
+  { World w; w.hold.want(false); w.hold.close(); expect(w.records.empty() && w.windows.empty(), "never held: nothing recorded"); }
   // Injectors that end at once are not started without end.
   World w;
   w.hold.want(true);

@@ -382,6 +382,16 @@ export function consoleParkDetail(v) {
   const refusal = v.error === 1 && v.changed ? t('timeline.173') : hostConsoleParkRefusalText[v.error] ?? (v.error ? valueText('error', v.error) : null);
   return [t(v.stage === 3 ? 'timeline.277' : 'timeline.174'), refusal, why];
 }
+// One window that was in front while the client held the mouse (pointer_hold.hpp WindowRow): how long, why its movement was not that of
+// places, and how far the mouse and the pointer went. Times are in tenths of a second. What program it is stays unsaid.
+function heldWindowDetail(v, value) {
+  const seconds = (key, tenths) => tenths ? t(key, { value: fixed(tenths / 10, 1) }) : null, count = (key, number) => number ? t(key, { integer: integer(number) }) : null;
+  const both = (key, one, other) => one || other ? t(key, { integer: integer(one ?? 0), integer2: integer(other ?? 0) }) : null, speed = v.format ?? 0;
+  const why = ['timeline.299', 'timeline.300', 'timeline.301'].filter((_, i) => speed >> 6 + i & 1).map(key => t(key));
+  return [t('timeline.30', { value: fixed((value & 0xfffff) / 10, 1) }), value >> 20 & 1 ? t('timeline.287') : null, ...why, seconds('timeline.293', v.missingOwned), both('timeline.288', v.expected, v.items), both('timeline.289', v.width, v.height),
+    seconds('timeline.292', v.missing), seconds('timeline.294', v.dropped), seconds('timeline.295', v.kib), count('timeline.296', v.fallback), count('timeline.297', v.cause),
+    count('timeline.298', speed & 31), speed >> 5 & 1 ? t('timeline.291') : null, seconds('timeline.290', v.stale)];
+}
 // Input counts and levels (hostAction 200 stage 246, labels.js hostInputKindText): never an input itself.
 export function inputRecordObservation(v) {
   if (!v || v.action !== 200 || v.stage !== 246 || !Number.isInteger(v.error) || v.error < 0) return null;
@@ -394,6 +404,7 @@ export function inputRecordObservation(v) {
     : [30, 34, 35].includes(kind) ? [label, ms(value)]
     : kind === 33 ? [label, t('usage.108', { integer: integer(value & 0xfffff) }), t(value >> 20 & 1 ? 'timeline.285' : 'timeline.286')]
     : kind === 32 ? [label, t('usage.108', { integer: integer(value) })]
+    : kind === 37 ? [label, ...heldWindowDetail(v, value)]
     : [label, t('timeline.179', { integer: integer(value) })];
   return { title: t('timeline.180'), detail: detail.filter(Boolean), failure: false };
 }

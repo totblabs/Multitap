@@ -33,6 +33,21 @@ if (-not $names.Count) { throw 'no test target found' }
 $product = Get-ChildItem -LiteralPath (Join-Path $tree 'runner') -Filter 'Multitap.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
 $before = if ($product) { (Get-FileHash -LiteralPath $product.FullName).Hash } else { '' }
 
+# The Host settings app is built from the same source folder and leaves its own version file there; CMake then refuses this
+# tree ("CMake variant differs from generated resource identity"). Flutter's own step writes this build's version again.
+if (-not $PathTools) {
+  $label = [regex]::Match((Select-String -LiteralPath (Join-Path $tree 'build.ninja') -Pattern '-DFLUTTER_VERSION=' | Select-Object -First 1).Line, '-DFLUTTER_VERSION=\\"([0-9.]+)\+([0-9]+)\\"')
+  $shared = Join-Path $root 'apps\windows_client\windows\flutter\ephemeral\generated_config.cmake'
+  if (-not $label.Success) { throw 'the build tree names no version' }
+  $line = "set(FLUTTER_VERSION `"$($label.Groups[1].Value)+$($label.Groups[2].Value)`" PARENT_SCOPE)"
+  if (-not [IO.File]::ReadAllText($shared).Contains($line)) {
+    $path = $env:PATH; . (Join-Path $root '.tools\flutter\env.ps1'); Push-Location (Join-Path $root 'apps\windows_client')
+    try { & (Join-Path $root '.tools\flutter\bin\flutter.bat') build windows --release --no-pub --config-only "--build-name=$($label.Groups[1].Value)" "--build-number=$($label.Groups[2].Value)" 2>&1 | Out-Null } finally { Pop-Location; $env:PATH = $path }
+    if (-not [IO.File]::ReadAllText($shared).Contains($line)) { throw 'Flutter did not write the version of this build' }
+    "version file: $($label.Groups[1].Value)+$($label.Groups[2].Value) again (another program's build had left its own)"
+  }
+}
+
 # One build for all of them; a target that does not compile does not stop the others.
 $buildLog = & $ninja -C $tree -j $Parallel -k 0 @names 2>&1 | Out-String
 $buildCode = $LASTEXITCODE
@@ -66,7 +81,8 @@ if ($PathTools) { $arguments.multitap_lossless_engine_smoke = @('--without-card'
 $env:MULTITAP_UI_LANGUAGE = 'ko'
 # A normal user has no right to a window station of its own; the parts on the real clipboard are run by hand.
 $env:MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY = '1'
-$ok = 0; $failed = @()
+# Without a build the programs of an earlier one would run and could all pass: that is not a pass of this source.
+$ok = 0; $failed = @(); if ($buildCode) { $failed += 'the build' }
 foreach ($name in $names) {
   $exe = & $find $name
   if (-not $exe) { $failed += $name; '{0,-42} {1}' -f $name, 'not built'; continue }

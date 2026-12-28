@@ -98,7 +98,7 @@ client -> broker -> service -> the injector's pipe -> HeldPointer (held_pointer.
    -> records of 64 bytes on a second pipe -> service (pointer_hold.hpp)
         a report     -> the Host's USB mouse -> Windows
         a standing   -> pointer.held -> broker -> client
-        counts, once -> the records below
+        counts, once -> the records below, also for each window that was in front
 ```
 
 * The second pipe is made like the first one: unnamed for others (one instance,
@@ -273,6 +273,23 @@ client -> tunnel -> service: keeps the client's event, numbers it
 | 34 | 〃 | the longest a report took until Windows had it, in microseconds |
 | 35 | 〃 | the longest the pointer lagged behind that, in microseconds: programs that watch the mouse hold each movement up as long as they take (up to 2,000 is the injector's own pace) |
 | 36 | 〃 | reports whose coming Windows' history of the pointer told of (none: it goes by the pointer's place alone) |
+| 37 | service, at the end of a stream whose client held the mouse, one row for each of up to four windows that were in front meanwhile (three seconds or more; those that filled the screen first, then the longest) | how long the window was in front, in tenths of a second, and bit 20 when it filled its screen. The rest is in the row's other numbers (below). What program it was is not recorded |
+
+The other numbers of a row of kind 37, times in tenths of a second:
+
+| field | value |
+|---|---|
+| `expected` | reports with movement |
+| `items` | movements in Windows' history of the pointer, those of other programs too (far fewer than `expected`: it stands still there) |
+| `width`, `height` | how far the mouse went, in counts, and how far the pointer went, in pixels |
+| `missing` | how long the pointer stood still although the client's mouse moved, away from where the hand was (not counted while the cursor was hidden or kept there) |
+| `missingOwned` | how long movement was on because the program had a pointer of its own, or its pointer did not follow (`format` says which) |
+| `dropped` | how long the cursor was hidden there |
+| `kib` | how long it was kept on a spot, or put back there |
+| `fallback` | inputs that went in without the USB mouse |
+| `cause` | how often something else moved the pointer |
+| `format` | Windows' pointer speed (1 to 20); bit 5 when pointer precision is on; why movement was told there: bit 6, the pointer kept leaving the places it was brought to, bit 7, it was put back on a spot again, bit 8, it did not follow the hand for half a second |
+| `stale` | how long before the end of the helper that counted (the stream's, or an earlier one of it) the client last held the mouse in that window (a window is not seen while nobody does) |
 
 The secure-desktop records stay `stage: 244` (1 notice without a helper,
 2 desktop returned, 3 ended locked, 4 ended at the limit, 5 helper streamed the

@@ -5,7 +5,7 @@
 //   client -> service     {"type":"pointer.hold","on":bool}
 //   service -> injector   {"type":"system.hold","on":bool,"device":bool}, on the injector's input pipe
 //   injector -> service   records of 64 bytes, on a pipe of their own: a report for the Host's USB mouse (only the service
-//                         has that device), how the pointer stands, and at the end counts
+//                         has that device), how the pointer stands, and at the end counts, also of each window in front
 //   service -> client     {"type":"pointer.held", ...}: how the pointer stands, in shares of the picture
 //
 // The client's input itself goes the way it always goes (system_input.hpp). The stream's worker, a process of the user's,
@@ -128,14 +128,17 @@ inline std::string pointerHeldJson(const std::string& session, const Standing& v
 inline constexpr size_t recordBytes = 64;
 using RecordBytes = std::array<uint8_t, recordBytes>;
 struct Record {
-  enum class Kind : uint8_t { report = 1, standing = 2, counts = 3 };
+  enum class Kind : uint8_t { report = 1, standing = 2, counts = 3, stay = 4 };
   Kind kind = Kind::report;
   std::array<uint8_t, 7> report{};
   bool whole = false, alone = false;  // the report's
   Standing standing;
   Counts counts;
+  Stay stay;                          // all but its window, and whole numbers
 };
-static_assert(sizeof(double) * 6 + 16 == recordBytes && sizeof(Counts) == 10 * sizeof(uint32_t) && sizeof(Counts) <= 48);
+inline constexpr uint32_t recordMost = 0xffffff;  // what the service can record of a number (24 bits)
+using StayNumbers = std::array<uint32_t, Stay::numbers>;
+static_assert(sizeof(double) * 6 + 16 == recordBytes && sizeof(Counts) == 10 * sizeof(uint32_t) && sizeof(Counts) <= 48 && sizeof(StayNumbers) == 48);
 inline RecordBytes packed(const Report& report) {
   RecordBytes out{};
   out[0] = uint8_t(Record::Kind::report);
@@ -157,12 +160,26 @@ inline RecordBytes packed(const Counts& counts) {
   std::memcpy(out.data() + 16, &counts, sizeof(counts));
   return out;
 }
+inline RecordBytes packed(const Stay& stay) {
+  RecordBytes out{};
+  out[0] = uint8_t(Record::Kind::stay); out[1] = stay.full; out[2] = stay.speed; out[3] = stay.why;
+  StayNumbers numbers{};
+  for (size_t i = 0; i < numbers.size(); ++i) numbers[i] = uint32_t(std::clamp(stay.of[i], 0.0, double(recordMost)));
+  std::memcpy(out.data() + 16, numbers.data(), sizeof(numbers));
+  return out;
+}
 inline std::optional<Record> unpacked(const uint8_t* bytes) {
   Record out;
-  if (bytes[0] < 1 || bytes[0] > 3) return std::nullopt;
+  if (bytes[0] < 1 || bytes[0] > 4) return std::nullopt;
   out.kind = Record::Kind(bytes[0]);
   if (out.kind == Record::Kind::report) { std::copy(bytes + 1, bytes + 8, out.report.begin()); out.whole = (bytes[8] & 1) != 0; out.alone = (bytes[8] & 2) != 0; }
   else if (out.kind == Record::Kind::counts) std::memcpy(&out.counts, bytes + 16, sizeof(out.counts));
+  else if (out.kind == Record::Kind::stay) {
+    StayNumbers numbers;
+    std::memcpy(numbers.data(), bytes + 16, sizeof(numbers));
+    out.stay.full = bytes[1] != 0; out.stay.speed = bytes[2]; out.stay.why = bytes[3];
+    std::copy(numbers.begin(), numbers.end(), out.stay.of.begin());
+  }
   else {
     double shares[6];
     std::memcpy(shares, bytes + 16, sizeof(shares));

@@ -1533,6 +1533,8 @@ class ServiceBridge final : public AgentBridge {
           env.injector=[systemInput](const std::string& message){systemInput->hold(message);};
           env.tell=[send=send_,session=id_](const host::held::Standing& standing){const auto message=host::held::pointerHeldJson(session,standing);send(true,{message.begin(),message.end()});};
           env.record=inputRecord;
+          env.window=[](const host::held::WindowRow& row){recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",true},{"stage",uint32_t(200)+secure::inputRecordStage},{"error",secure::input246(host::held::record246HeldWindow,row.value)},
+            {"expected",row.expected},{"items",row.items},{"width",row.width},{"height",row.height},{"missing",row.missing},{"missingOwned",row.missingOwned},{"dropped",row.dropped},{"kib",row.kib},{"fallback",row.fallback},{"cause",row.cause},{"format",row.format},{"stale",row.stale}});};
           pointerHold=std::make_shared<host::held::PointerHold>(std::move(env));}
         struct PointerHoldEnd{std::atomic<std::shared_ptr<host::held::PointerHold>>& slot;std::shared_ptr<host::held::PointerHold> hold;~PointerHoldEnd(){slot.store({});if(hold)try{hold->close();}catch(...){ }}} pointerHoldEnd{pointerHold_,pointerHold};
         pointerHold_.store(pointerHold);

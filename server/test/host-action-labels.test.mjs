@@ -73,7 +73,7 @@ test('Every documented input-count kind has a label, and every label is a docume
   const document = read('../../docs/system-input.md');
   const table = document.slice(document.indexOf('| kind | written by | value |'));
   const kinds = [...table.matchAll(/^\| (\d+) \|/gm)].map(match => Number(match[1]));
-  assert.deepEqual(kinds, Array.from({ length: 36 }, (_, index) => index + 1), 'docs/system-input.md documents kinds 1 to 36');
+  assert.deepEqual(kinds, Array.from({ length: 37 }, (_, index) => index + 1), 'docs/system-input.md documents kinds 1 to 37');
   assert.deepEqual(Object.keys(labels.hostInputKindText).map(Number), kinds);
   // The Host's own constants are the same numbers.
   const helper = read('../../apps/windows_host/src/secure_desktop_scope.hpp'), injector = read('../../apps/windows_host/src/system_input.hpp') + read('../../apps/windows_host/src/pointer_hold.hpp');
@@ -103,6 +103,14 @@ test('Input counts are shown with their meaning, and stay observations', () => {
   assert.equal(at(32, 6).text, '마우스 잠금: 위치와 움직임 사이를 오간 횟수 | 6회');
   assert.equal(at(33, 2 | 1 << 20).text, '마우스 잠금을 켠 횟수 | 2회 | Host의 USB 마우스로 전달');
   assert.equal(at(33, 1).text, '마우스 잠금을 켠 횟수 | 1회 | USB 마우스가 없어 입력을 직접 넣음');
+  // A window that was in front meanwhile, all of it in one row: what program it is stays unsaid.
+  const front = (value, more = {}) => shown({ action: 200, stage: 246, ok: true, error: 37 | value << 8, expected: 0, items: 0, width: 0, height: 0, missing: 0, missingOwned: 0, dropped: 0, kib: 0, fallback: 0, cause: 0, format: 0, stale: 0, ...more });
+  assert.equal(front(50).text, '마우스 잠금: 앞에 있던 창 | 5.0초');
+  assert.equal(front(264 | 1 << 20, { expected: 9100, items: 9080, width: 52000, height: 31000, format: 10 | 1 << 5 }).text,
+    '마우스 잠금: 앞에 있던 창 | 26.4초 | 화면을 가득 채움 | 보낸 이동 9,100번, Windows 기록 9,080번 | 마우스 52,000칸, 커서 31,000픽셀 | 포인터 속도 10 | 포인터 정확도 향상 켬');
+  assert.equal(front(12345 | 1 << 20, { expected: 7, missing: 12, missingOwned: 250, dropped: 31, kib: 4, fallback: 2, cause: 41, format: 6 | 5 << 6, stale: 7 }).text,
+    '마우스 잠금: 앞에 있던 창 | 1,234.5초 | 화면을 가득 채움 | 커서가 놓은 자리에서 자꾸 벗어나 이동으로 바꿈 | 커서가 0.5초 동안 따라오지 않아 이동으로 바꿈 | 이동으로 바꾼 시간 25.0초 | 보낸 이동 7번, Windows 기록 0번 | 마우스는 움직이는데 커서가 멈춘 시간 1.2초 | 커서를 숨긴 시간 3.1초 | 커서를 한자리에 둔 시간 0.4초 | USB 마우스 없이 넣은 입력 2개 | 다른 것이 커서를 옮김 41번 | 포인터 속도 6 | 끝나기 0.7초 전까지');
+  assert.equal(front(50, { format: 10 | 2 << 6 }).text, '마우스 잠금: 앞에 있던 창 | 5.0초 | 커서가 한자리로 자꾸 되돌려져 이동으로 바꿈 | 포인터 속도 10');
   // The largest value the Host writes (24 bits) keeps its sign.
   assert.equal(shown({ action: 200, stage: 246, ok: true, error: 0xffffff00 + 12 }).text, 'Windows가 받아들인 입력 | 16,777,215개');
   assert.equal(at(77, 3).text, '종류 77 | 3개');
@@ -167,6 +175,7 @@ test('The broker keeps the fields these records use', () => {
     display: { observed: false, observationAgeMs: null, installed: true, deviceReady: true, owned: true, activeDisplay: true, configurationPending: false, recoveryRequired: false, rebootRequired: false, remoteSession: false, monitorCount: 1, width: 1920, height: 1080, reason: '' },
     native: { available: false }, events });
   for (const values of [{ action: 215, stage: 1, ok: false, cause: 2, error: 1, changed: true }, { action: 200, ok: true, stage: 246, error: 11 | 1423 << 8 },
+    { action: 200, ok: true, stage: 246, error: 37 | (264 | 1 << 20) << 8, expected: 9100, items: 9080, width: 52000, height: 0xffffff, missing: 12, missingOwned: 250, dropped: 31, kib: 4, fallback: 2, cause: 41, format: 42, stale: 7 },
     { action: 276, stage: 1, ok: true, error: 0, installed: true, started: true, reboot: false, changed: true, restartAttempted: false, running: true, recovery: false },
     { action: 276, stage: 2, ok: true, error: 2, installed: false, reboot: false },
     { action: 285, stage: 1, ok: true, error: 0, items: 1, missing: 0, pending: false, dropped: 1, expected: 0, changed: true, cause: 0, owned: true },

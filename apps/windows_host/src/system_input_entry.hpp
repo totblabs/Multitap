@@ -230,7 +230,10 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
       };
       exit = runSystemInput(config, io);
       pointer->hold(false, false);
-      if (parsed->reports) (void)record(pointer->counts());
+      if (parsed->reports) {
+        (void)record(pointer->counts());
+        for (const held::Stay& stay : pointer->stays()) (void)record(stay);
+      }
     }
     publish();
     return exit == InjectorExit::transportClosed ? 0 : 64 + int(exit);

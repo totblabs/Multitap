@@ -166,8 +166,14 @@ try {
     } }
     # The mouse lock (a Host from 1.1.111 on): hold.ps1 is a program at the desktop that treats the pointer as games do.
     if (-not $Devices -and -not $From -and ($hostVersion -ge [version]'1.1.111' -or (Invoke-RestMethod "$control/state").host.capabilities.pointerHoldProtocol)) { $null = Step 'mouseLock' {
+      # The first window of the test goes away meanwhile: both cover the screen above all others, and once the first one stayed over
+      # hold.ps1's and got every click (GitHub 52314046404, windows-2022).
+      Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)
       $holder = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\hold.ps1`"", '-Port', '8184' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'hold-errors.txt'))
-      try { & node (Join-Path $here 'hold.mjs') $origin $control $Out 8184 | Write-Host; if ($LASTEXITCODE) { throw "hold exit $LASTEXITCODE" }; 'see hold.json' } finally { if (-not $holder.WaitForExit(3000)) { Stop-Process -Id $holder.Id -Force } }
+      try { & node (Join-Path $here 'hold.mjs') $origin $control $Out 8184 | Write-Host; if ($LASTEXITCODE) { throw "hold exit $LASTEXITCODE" }; 'see hold.json' } finally {
+        if (-not $holder.WaitForExit(3000)) { Stop-Process -Id $holder.Id -Force }
+        $script:screen = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt'))
+      }
     } }
     # The update while somebody watches: the stream may stop for a moment and must come back by itself.
     if ($From) {

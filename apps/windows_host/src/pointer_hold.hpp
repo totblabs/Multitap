@@ -16,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "held_input.hpp"
 
@@ -29,8 +30,27 @@ namespace host::held {
 //  34 the longest a report took until Windows had it (microseconds)
 //  35 the longest the pointer lagged behind that, held up by programs that watch the mouse (microseconds)
 //  36 reports whose coming Windows' history of the pointer told of
+//  37 one window that was in front meanwhile (held::Stay); value = how long, in tenths of a second | (1 << 20 when it filled the
+//     screen). One row for each window, for at most four of an injector and eight of a stream. The row's other numbers (WindowRow):
+//       expected  reports with movement                    items   movements in Windows' history
+//       width     how far the mouse went, in counts        height  how far the pointer went, in pixels
+//       missing   the pointer stood still although the hand moved   missingOwned  the program had a pointer of its own
+//       dropped   the cursor was hidden                    kib     it was kept on a spot   (these four in tenths of a second)
+//       fallback  inputs without the USB mouse             cause   times something else moved the pointer
+//       format    Windows' pointer speed (1..20) | (1 << 5 with pointer precision) | what the pointer of its own was known by << 6
+//                 (Stay::why: 1 taken from its places, 2 put back on a spot again, 4 it did not follow the hand)
+//       stale     how long before the end the client last held the mouse there, in tenths of a second
 inline constexpr uint32_t record246HeldReports = 26, record246HeldPlaces = 27, record246HeldSecond = 28, record246HeldMissed = 29,
-    record246HeldSlowest = 30, record246HeldSilent = 31, record246HeldSwitches = 32, record246Holds = 33, record246HeldLate = 34, record246HeldLag = 35, record246HeldTold = 36;
+    record246HeldSlowest = 30, record246HeldSilent = 31, record246HeldSwitches = 32, record246Holds = 33, record246HeldLate = 34, record246HeldLag = 35, record246HeldTold = 36, record246HeldWindow = 37;
+struct WindowRow {
+  uint32_t value = 0, expected = 0, items = 0, width = 0, height = 0, missing = 0, missingOwned = 0, dropped = 0, kib = 0, fallback = 0, cause = 0, format = 0, stale = 0;
+  friend bool operator==(const WindowRow&, const WindowRow&) = default;
+};
+inline WindowRow windowRow(const Stay& stay) {
+  const auto of = [&stay](Stay::Of which) { return uint32_t(std::clamp(stay.of[which], 0.0, double(recordMost))); };
+  return {std::min<uint32_t>(of(Stay::front), 0xfffff) | (stay.full ? 1u << 20 : 0), of(Stay::sent), of(Stay::told), of(Stay::counts), of(Stay::pixels), of(Stay::stood), of(Stay::own), of(Stay::hidden), of(Stay::bound),
+          of(Stay::injected), of(Stay::strays), uint32_t(stay.speed | stay.why << 6), of(Stay::ago)};
+}
 
 class PointerHold {
  public:
@@ -44,9 +64,11 @@ class PointerHold {
     std::function<void(const std::string&)> injector;                    // a message for the injector, also for a later one
     std::function<void(const Standing&)> tell;                           // to the client
     std::function<void(uint32_t kind, uint32_t value)> record;           // counts, at the end
+    std::function<void(const WindowRow&)> window;                        // one window that was in front, then too
   };
   static constexpr DWORD lookMs = 50;      // how often the USB mouse is looked at while the client holds
   static constexpr uint32_t startLimit = 8;  // injectors asked for by one stream
+  static constexpr size_t staysMost = 8;     // windows recorded for one stream
 
   explicit PointerHold(Env env) : env_(std::move(env)) {}
   ~PointerHold() { close(); if (stop_) CloseHandle(stop_); }
@@ -94,6 +116,7 @@ class PointerHold {
         {record246HeldMissed, counts_.missed}, {record246HeldSlowest, counts_.slowestUs}, {record246HeldSilent, counts_.silent}, {record246HeldSwitches, counts_.switches},
         {record246HeldLate, counts_.lateUs}, {record246HeldLag, counts_.lagUs}, {record246HeldTold, counts_.told}};
     for (const auto& [kind, value] : all) if (value) env_.record(kind, value);
+    if (env_.window) for (const Stay& stay : stays_) env_.window(windowRow(stay));
   }
 
  private:
@@ -141,6 +164,7 @@ class PointerHold {
   void take(const Record& record) {
     if (record.kind == Record::Kind::report) { env_.report(record.report, record.whole, record.alone); return; }
     if (record.kind == Record::Kind::standing) { env_.tell(record.standing); return; }
+    if (record.kind == Record::Kind::stay) { if (stays_.size() < staysMost) stays_.push_back(record.stay); return; }
     // Counts of the injector so far (one per injector: they add up).
     counts_.reports += record.counts.reports; counts_.places += record.counts.places; counts_.second += record.counts.second; counts_.missed += record.counts.missed;
     counts_.slowestUs = std::max(counts_.slowestUs, record.counts.slowestUs); counts_.silent += record.counts.silent; counts_.switches += record.counts.switches;
@@ -167,6 +191,7 @@ class PointerHold {
   uint32_t holds_ = 0, starts_ = 0;
   uint64_t lookedAt_ = 0;   // the reader's thread
   Counts counts_;           // the reader's thread, then close()
+  std::vector<Stay> stays_; // the same
 };
 
 }  // namespace host::held

@@ -261,7 +261,7 @@ Every new connection starts with mouse lock off.
 
 - While locked you still use your PC's own cursor, so it is never later than your hand. It stays inside the desktop's screen.
 - Games that hide the cursor, such as first-person games, get the mouse's movement. This changes by itself, and goes back when the cursor returns.
-- With **All monitors**, the desktop draws the cursor and it appears slightly late.
+- With **All monitors**, and in games that move the cursor themselves, the desktop draws the cursor and it appears slightly late.
 
 The desktop gets the mouse as the Host's USB mouse, so it also moves in games that ignore input from other programs.
 If the cursor moves but a game does not take the mouse, ask your administrator to check the Host's USB status.

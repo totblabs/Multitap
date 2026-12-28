@@ -275,7 +275,7 @@ export const hostInputKindText = { 1: t('labels.hostInputKindText.1'), 2: t('lab
   20: t('labels.hostInputKindText.20'), 21: t('labels.hostInputKindText.21'), 22: t('labels.hostInputKindText.22'), 23: t('labels.hostInputKindText.23'), 24: t('labels.hostInputKindText.24'),
   25: t('labels.hostInputKindText.25'), 26: t('labels.hostInputKindText.26'), 27: t('labels.hostInputKindText.27'), 28: t('labels.hostInputKindText.28'), 29: t('labels.hostInputKindText.29'),
   30: t('labels.hostInputKindText.30'), 31: t('labels.hostInputKindText.31'), 32: t('labels.hostInputKindText.32'), 33: t('labels.hostInputKindText.33'), 34: t('labels.hostInputKindText.34'),
-  35: t('labels.hostInputKindText.35'), 36: t('labels.hostInputKindText.36') };
+  35: t('labels.hostInputKindText.35'), 36: t('labels.hostInputKindText.36'), 37: t('labels.hostInputKindText.37') };
 export const hostInputLevelText = { 2: t('labels.hostInputLevelText.2'), 3: t('labels.hostInputLevelText.3'), 4: t('labels.hostInputLevelText.4'), 15: t('labels.hostInputLevelText.15') };
 export const hostInputInjectorReasonText = { 1: t('labels.hostInputInjectorReasonText.1'), 2: t('labels.hostInputInjectorReasonText.2'), 3: t('labels.hostInputInjectorReasonText.3'), 4: t('labels.hostInputInjectorReasonText.4') };
 // hostAction 276 (apps/windows_host/src/settings_rpc.hpp): Host settings' finish of an install, one record per step.

@@ -1,7 +1,7 @@
 #pragma once
 // What HeldPointer (held_pointer.hpp) asks of Windows: where the pointer is and what has moved it, the room an application
-// gives it, whether it shows, and the user's pointer options. Everything is read, nothing is changed. The process is per-monitor DPI
-// aware, so every position is a pixel of the desktop.
+// gives it, whether it shows, the window in front, and the user's pointer options. Everything is read, nothing is changed. The process
+// is per-monitor DPI aware, so every position is a pixel of the desktop.
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
@@ -66,6 +66,32 @@ class WindowsShown {
   bool blank_ = false;
 };
 
+// The window in front, and whether it fills its screen, as a game does; the desktop itself is none that does. Windows knows both: nothing
+// is asked of the window's program, nor who that is.
+class WindowsFront {
+ public:
+  Front operator()() {
+    const HWND window = GetForegroundWindow();
+    const uint64_t now = GetTickCount64();
+    if (window != window_ || now - atMs_ >= againMs) { window_ = window; atMs_ = now; full_ = window && fills(window); }
+    return {uint64_t(uintptr_t(window)), full_};
+  }
+
+ private:
+  static constexpr uint64_t againMs = 500;  // it may come to fill it later
+  static bool fills(HWND window) {
+    RECT r{};
+    MONITORINFO screen{sizeof(screen)};
+    wchar_t name[32]{};
+    if (!GetWindowRect(window, &r) || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &screen) || !GetClassNameW(window, name, int(std::size(name)))) return false;
+    const RECT& all = screen.rcMonitor;
+    return r.left <= all.left && r.top <= all.top && r.right >= all.right && r.bottom >= all.bottom && std::wcscmp(name, L"Progman") && std::wcscmp(name, L"WorkerW");
+  }
+  HWND window_ = nullptr;
+  uint64_t atMs_ = 0;
+  bool full_ = false;
+};
+
 // SmoothMouseXCurve, SmoothMouseYCurve: five numbers of 16.16 in eight bytes each.
 inline std::optional<std::array<double, 5>> mouseCurve(HKEY root, const std::wstring& key, const wchar_t* name) {
   int64_t raw[5]{};
@@ -126,6 +152,7 @@ inline HeldPointer::Os windowsOs(const std::wstring& sid = {}) {
   os.trail = [trail = Trail(windowsTrail)](const Spot& at, std::vector<Spot>& told, size_t& on) mutable { return trail.look(at, told, on); };
   os.room = windowsRoom;
   os.shown = WindowsShown{};
+  os.front = WindowsFront{};
   os.settings = WindowsSettings{sid};
   os.nowUs = [] {
     static const int64_t frequency = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart; }();

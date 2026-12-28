@@ -1257,7 +1257,7 @@ left, top, right, bottom}`; the client gets it without `sessionId`. Every
 | Field | Meaning |
 |---|---|
 | `device` | the Host's USB mouse carries the pointer; false: places are injected, which some games ignore |
-| `movement` | the application takes movement and no place: it hides the cursor, keeps it on a spot (a room narrower than 48 pixels), or puts it back after every movement |
+| `movement` | the application takes movement and no place: it hides the cursor, keeps it on a spot (a room narrower than 48 pixels), puts it back after every movement, or has a pointer of its own (below) |
 | `x`, `y` | where the desktop's pointer is |
 | `left`, `top`, `right`, `bottom` | the room the application leaves it |
 
@@ -1282,18 +1282,50 @@ No click and no turn of the wheel is left out, however long the processor is tak
 they come late then, in their order. Only what still waits at the mouse when another
 lock begins, or when the mouse is given up (below), is forgotten. A game's movement is
 left out once it is 0.3 s old. A wheel's fine steps (a touchpad's) are smaller than the
-USB mouse can say: they are injected where it has brought the pointer.
+USB mouse can say: they are injected where it has brought the pointer, and added up to
+whole ones while movement travels.
 
 The USB mouse is asked first, with a movement of a few counts once Windows lists it
 among its own mice (what it says before that is thrown away). It is used, and
-`device:true` told, when Windows' history has that movement. Places are injected
-until then, and again when nothing at all has come from the mouse for three seconds
-in which this PC was running. What still waits at the mouse is forgotten then, so
-that no old click is pressed later, and the mouse is asked anew each second. (On a
-PC whose history says nothing the pointer's place alone has to tell: a report is
-given up after 60 ms, and places are injected for 0.1 s, each further time twice as
-long, at most 32 s.) A report that comes after all moves the pointer, and that is
-brought back.
+`device:true` told, when Windows' history has that movement. From then on it carries
+the whole pointer. Some games drop injected input without a word, so injection is no way
+out where only the history fails: when the pointer goes where a report was to bring it
+and nothing of that is in the history, the pointer's place tells instead, until
+something new is in there.
+
+Places are injected until the mouse has answered, and again when nothing at all has come
+from it for three seconds in which this PC was running. What still waits at the mouse is
+forgotten then, so that no old click is pressed later, and the mouse is asked anew each
+second; in its first three seconds sooner, after 60 ms and then twice as long each time,
+where something else has moved the pointer since it was asked and may have hidden the
+answer. (On a PC whose history says nothing the pointer's place alone has to tell: a
+mouse that has moved the pointer is given up after 1 s, one that has not yet after 30 ms,
+and places are injected for 0.1 s, each further time twice as long, at most 32 s.) A
+report that comes after all moves the pointer, and that is brought back. Where the history
+has nothing of an injected place a moment later, a program has dropped it, and the reports
+on their way are counted from where the pointer still is. While movement travels it goes to
+the mouse alone as long as that is there, answered or not.
+
+**A pointer of the application's own.** Some games move a pointer by what the mouse
+says, at a speed of their own, and put Windows' pointer there at every frame. No place
+can be kept there. It is known by what happens to the pointer and not by the game's
+name: it is taken from the place the mouse has just brought it to six times, without
+having obeyed for 0.1 s in between; or it is put back on a spot again right after that
+had ended; or, whatever holds it, it stands still more than 4 pixels from the hand's place
+for half a second while the hand moves and no report is on its way (a hand that rests
+trembles by a pixel, which one count of the mouse may not be able to say). While a button is down only this last sign counts: many a program
+moves the pointer then to turn its view. `movement:true` is told then, and holds while that
+window is in front, until three strokes of the hand in a row (200 pixels or more, from one
+rest to the next) end where Windows takes the pointer by those counts. One that an edge of
+the screen would cut does not count. If the pointer leaves its places again within a minute
+after that, four times as many strokes have to say so the next time, 192 at most. A new
+lock begins afresh, with places: the application is known again as before.
+
+**Two hands on one pointer.** A program can put the pointer elsewhere at the very moment a
+report moves it. Windows' history may then end otherwise than the pointer does, and a report
+may never be found in it. Such a report is waited for no longer than 30 ms after it was
+sent, and the next place goes to the mouse all the same. Nothing is learned then of how far
+a report goes on this PC.
 
 A hidden cursor is told after 30 ms, a cursor that is shown again after 6 ms. A
 button that is down when the lock ends stays down until the client lets go of it.

@@ -8,16 +8,21 @@
 // 0.4 ms a report through the usbip-win2 controller, measured 2026-12-28 on Windows Server 2022 and 2025). A button
 // goes down when the pointer has come to its place. Where the mouse is not there, or Windows has not taken it up yet (it drops
 // what such a mouse says), a place is injected as in any other session. So it is until the mouse has answered: it is asked with
-// a few counts first, and nothing of the client's goes to it before.
+// a few counts first, and nothing of the client's goes to it before. From then on it carries everything: some games drop what a
+// program injects without a word, so that is no way out as long as the mouse is there and has moved the pointer.
 //
 // A report can be late: the controller's driver takes it on a thread of ordinary priority, so on a PC whose processor is
 // busy with other programs that takes a time slice or several (15 to 200 ms, measured the same day). It still comes, in its
 // order, so nothing is ever sent twice, and whether it has come is not guessed: Windows keeps a history of the pointer, and
 // every report with movement is in there (Trail). A button does not wait for such a turn: it goes right behind the movement,
-// with what is still missing in its own report. As long as any of them come, however late, all of them are waited for.
+// with what is still missing in its own report. As long as any of them come, however late, all of them are waited for. Where that
+// history says nothing, or nothing new although the pointer goes where it was sent, the pointer's place tells instead.
 //
 // Where an application hides the cursor, keeps it on a spot or puts it back after every movement, there is no place to
-// go to: movement stays movement, and the client is told (Told) so that it sends what its mouse does instead.
+// go to: movement stays movement, and the client is told (Told) so that it sends what its mouse does instead. The same where it
+// has a pointer of its own, which it moves by what the mouse says and at its own speed, and puts Windows' pointer there: that is
+// seen by the pointer leaving its places again and again, and lasts as long as this window is in front, or until the pointer
+// goes just as far as Windows moves it. And the same where the pointer does not follow the hand for half a second, whatever holds it.
 //
 // Standard C++ only; Windows is handed in (HeldPointer::Os), so the tests run all of it against a model of Windows'
 // pointer (held_pointer_test.cpp).
@@ -80,7 +85,7 @@ class Ballistics {
   // false: they are the ones it goes by.
   bool use(const Settings& settings) {
     if (asked_ && settings == *asked_) return false;
-    asked_ = settings_ = settings; correction_ = 1; line_ = 0; times_ = 0;
+    asked_ = settings_ = settings; correction_ = kept_ = 1; line_ = 0; times_ = 0;
     plain_ = !settings.enhanced;
     // A curve that does not rise is none.
     for (size_t i = 1; i < settings.curveX.size(); ++i) if (!(settings.curveX[i] > settings.curveX[i - 1]) || !(settings.curveY[i] >= settings.curveY[i - 1])) { settings_.curveX = Settings{}.curveX; settings_.curveY = Settings{}.curveY; break; }
@@ -131,6 +136,11 @@ class Ballistics {
     correction_ = std::clamp(correction_ * (low_ + high_) / 2, 0.05, 20.0);
     times_ = 0;
   }
+  // Something else moves the pointer too: the reports before that prove nothing.
+  void doubt() { times_ = 0; }
+  // This PC's pointer goes like that beyond doubt; and back to what was beyond doubt.
+  void keep() { kept_ = correction_; }
+  void forget() { correction_ = kept_; times_ = 0; }
 
  private:
   static constexpr std::array<double, 20> plainSpeeds{1.0 / 32, 1.0 / 16, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1,
@@ -143,7 +153,7 @@ class Ballistics {
   }
   Settings settings_;
   std::optional<Settings> asked_;
-  double correction_ = 1, low_ = 0, high_ = 0;  // low_, high_: where the correction must lie, by the last reports
+  double correction_ = 1, kept_ = 1, low_ = 0, high_ = 0;  // low_, high_: where the correction must lie, by the last reports
   int times_ = 0;                               // how many of them in a row
   size_t line_ = 0;      // the line of the last report; 0: none known
   bool plain_ = false;
@@ -243,6 +253,31 @@ struct Counts {
   uint32_t lagUs = 0;      // the longest the pointer lagged behind that: programs that watch the mouse
   uint32_t told = 0;       // reports whose coming Windows' history told of
 };
+// The window in front. window: 0 for none. full: it fills its screen, as a game does.
+struct Front { uint64_t window = 0; bool full = false; };
+// One window that was in front while the client held the mouse. For the records only: a game that only its player can try tells by it
+// why movement was on there, and whether the pointer went as the mouse said. What program it is stays unsaid.
+struct Stay {
+  enum Of : size_t {
+    front,             // how long, like all times here in tenths of a second
+    hidden,            // the cursor was hidden, or a picture without a pixel
+    bound,             // it was kept on a spot, or put back there
+    own,               // the program has a pointer of its own
+    stood,             // the hand moved and the pointer did not
+    injected,          // inputs that went in without the USB mouse
+    sent, told,        // reports with movement, and movements in Windows' history
+    strays,            // times something else moved the pointer
+    counts, pixels,    // how far the mouse went, and the pointer
+    ago,               // how long since it was in front, as far as the client held the mouse
+    numbers
+  };
+  uint64_t window = 0, atUs = 0;  // atUs: when it was in front the last time
+  bool full = false;
+  uint8_t speed = 0;              // Windows' pointer speed (1..20), and 32 more with pointer precision
+  uint8_t why = 0;                // what the program's own pointer was known by (HeldPointer::own)
+  static constexpr uint8_t taken = 1, putBack = 2, still = 4;  // taken from its places; put back on a spot again; it did not follow the hand
+  std::array<double, numbers> of{};
+};
 
 class HeldPointer {
  public:
@@ -251,6 +286,7 @@ class HeldPointer {
     std::function<bool(const Spot&, std::vector<Spot>&, size_t&)> trail;  // Trail::look
     std::function<Room()> room;                  // GetClipCursor, on the desktop
     std::function<bool()> shown;                 // no application hides the cursor
+    std::function<Front()> front;                // not given: always the same one
     std::function<Settings()> settings;
     std::function<uint64_t()> nowUs;
     std::function<void(uint32_t)> pause;         // about so many microseconds
@@ -264,17 +300,26 @@ class HeldPointer {
   // How long nothing has come from the mouse while a report is on its way (0.6 s was measured where every processor has two
   // programs that want all of it). After that the mouse is given up, places are injected, and it is asked until it answers.
   static constexpr uint64_t lostUs = 3000000, askUs = 1000000;
+  // While the first answer may still come (answerUntilUs_) sooner, where something else has moved the pointer since: that may have come over the
+  // answer. Then less and less often.
+  static constexpr uint64_t askFirstUs = 60000;
   // The same where Windows' history says nothing: from a mouse that has moved the pointer, and from one that has not yet. Then
   // it is let be for a while.
   static constexpr uint64_t stoodUs = 200000;     // this has not looked for so long: it did not run
-  static constexpr uint64_t blindUs = 60000, strangeUs = 30000;
+  static constexpr uint64_t blindUs = 1000000, strangeUs = 30000;
+  static constexpr uint64_t forgetUs = 100000;    // it has said nothing for so long: whether the mouse is there is not asked of it any more
+  static constexpr int32_t askRoom = 12;          // pixels: the answer to a question stays within them
   static constexpr uint64_t greetUs = 2000;       // its first answer is waited for so long before the client is told
   // A movement is counted, and found by the place it goes to, 0.05 to 0.55 ms before the pointer moves. Between the two Windows
   // asks the programs that watch the mouse (WH_MOUSE_LL), one movement after the other: as long as they take, up to a second
   // (measured 2026-12-28; one may also keep a movement from the pointer).
   static constexpr uint64_t comesUs = 1500, foundUs = 400, watchedUs = 1100000;
+  // Not so long where the history does not say that it was ours: something else may have moved the pointer.
+  static constexpr uint64_t unsureUs = 100000;
   static constexpr uint64_t untoldUs = 3000;      // where the history says nothing: a report that may move nothing has come by then
-  static constexpr uint64_t beforeUs = 30000;     // one sent before the history began to tell, or while something else moved the pointer
+  // One sent before the history began to tell, or while something else moved the pointer; and an injected place that the history has and the
+  // pointer does not go to, for a program may have dropped it.
+  static constexpr uint64_t beforeUs = 30000;
   // How long a button waits for the pointer at its place: for a report that is late (0.6 ms is much; for two of them it is twice
   // as long), and where it is not known yet how far a report goes. After that it goes right behind the report, and may be a pixel
   // beside.
@@ -286,6 +331,27 @@ class HeldPointer {
   static constexpr int32_t tiny = 48;             // a room narrower than this keeps the pointer on a spot
   static constexpr int pullsUntil = 3;            // the same spot so often: an application puts the pointer back
   static constexpr uint64_t freeAfterUs = 300000; // so long away from that spot: it does no more
+  // An application's own pointer. So often something else took the pointer from where the mouse had just brought it (soonUs), and it
+  // never obeyed for a while in between (obeyUs); or it was put back on a spot, that ended, and it was put back again before it had
+  // obeyed for even a few frames (relapseUs). Not while a button is down: many a program moves the pointer then, to turn its view or to go
+  // on beyond an edge.
+  static constexpr int straysUntil = 6;
+  static constexpr uint64_t soonUs = 50000, obeyUs = 100000, relapseUs = 60000;
+  // Under movement the strokes of the hand, each from one rest to the next, tell whether the pointer is Windows' again: it has gone so
+  // many pixels, to where Windows takes it by those reports. The rest is longer than a frame of a game. An application's pointer that goes
+  // nearly as far as Windows' looks like it now and then: so many strokes in a row have to say so, and if it was the application's all the
+  // same, a short time after that, so many times more the next time.
+  static constexpr double strokeLeast = 200, strokePart = 0.05;
+  static constexpr uint64_t strokeEndUs = 40000, relapsedUs = 60000000;
+  static constexpr int strokesFirst = 3, strokesMore = 4, strokesMost = 192;
+  static constexpr double stayLeast = 30;         // a window in front so long gets a record (tenths of a second)
+  // The pointer stands still: the client's mouse has gone so far since the pointer last moved (pixels, or counts), and moved so lately.
+  // After so long movement goes on instead of places, for that always gets through. Not for a mouse whose report has not come yet, on a PC
+  // that is busy (a program that watches the mouse is let go by Windows after 0.3 s, unless it was told otherwise).
+  static constexpr double handFrom = 40;
+  static constexpr int32_t withHand = 4;
+  static constexpr uint64_t handUs = 50000, standsUs = 500000;
+  static constexpr size_t staysTold = 4, staysKept = 32;
   static constexpr uint64_t hiddenUs = 30000, shownUs = 6000, roomUs = 30000;  // how long a change lasts before it is told
   static constexpr uint64_t settingsUs = 50000;
   static constexpr uint64_t restUs = 3000;        // an injected position has reached the pointer by then
@@ -298,9 +364,17 @@ class HeldPointer {
   explicit HeldPointer(Os os) : os_(std::move(os)) {}
 
   bool on() const { return on_; }
-  bool device() const { return device_ && (alive_ || !works_); }
+  bool device() const { return device_ && (movement_ || alive_ || !works_); }
   bool movement() const { return movement_; }
   const Counts& counts() const { return counts_; }
+  // The windows worth a record: a few seconds in front, those that filled the screen first, then the longest.
+  std::vector<Stay> stays() const {
+    std::vector<Stay> out;
+    for (const Stay& stay : stays_) if (stay.of[Stay::front] >= stayLeast) { out.push_back(stay); out.back().of[Stay::ago] = double(os_.nowUs() - stay.atUs) / 100000; }
+    std::sort(out.begin(), out.end(), worthier);
+    if (out.size() > staysTold) out.resize(staysTold);
+    return out;
+  }
 
   // The client holds the mouse, or no longer does; `device`: the USB mouse takes reports. Each `on` is answered (tell).
   // A button that is down when the hold ends stays down until its own release comes (event). Where the mouse is gone by
@@ -314,11 +388,12 @@ class HeldPointer {
     const bool had = device_;
     asked_ = on && device;
     // What was on its way to a mouse that has gone does not come.
-    if (asked_ && !had) { muteUntilUs_ = askAtUs_ = 0; mutedUs_ = muteUs; alive_ = false; forget(); }
+    if (asked_ && !had) { muteUntilUs_ = 0; mutedUs_ = muteUs; alive_ = false; answerUntilUs_ = os_.nowUs() + lostUs; forget(); }
     device_ = asked_ && (had || listed());
     if (on != on_) {
       on_ = on; want_.reset(); rest_.reset(); anchor_.reset(); told_.reset(); seen_.reset(); forget();
-      settled_ = true; movement_ = pulled_ = exact_ = false; pulls_ = 0; settingsRead_ = false;
+      settled_ = true; movement_ = pulled_ = exact_ = raced_ = false; pulls_ = strays_ = 0; settingsRead_ = false;
+      hidden_ = kept_ = false; fine_ = {}; stood_.reset(); handWay_ = 0; standsUs_ = 0; obeyedMostUs_ = relapseUs; ownIn_ = ownEndedAtUs_ = 0; strokes_ = 0; strokesAsked_ = strokesFirst;
       if (on) works_ = false;  // the history may say nothing where the pointer is kept on one pixel, as it is the first time
     } else if (had && !device_ && !settled_) {
       inject();  // the mouse has gone in the middle of a way
@@ -336,7 +411,7 @@ class HeldPointer {
   void letGo() {
     const uint8_t held = std::exchange(buttons_, uint8_t(0)), orphans = std::exchange(orphans_, uint8_t(0));
     if (held && send({})) pressedAtUs_ = os_.nowUs();
-    if (const uint8_t left = silent() ? uint8_t(orphans | held) : orphans) lift(left);
+    if (const uint8_t left = usable() || !silent() ? orphans : uint8_t(orphans | held)) lift(left);
   }
   bool holdsButtons() const { return buttons_ != 0; }
   // Something is injected next (a key, text, a place): it goes in behind the mouse's buttons and wheel, also where all of it
@@ -347,6 +422,26 @@ class HeldPointer {
   }
 
   Do event(const Event& e) {
+    const bool held = on_;
+    const Do what = take(e);
+    if (held && (what == Do::plain || what == Do::bare)) ++here().of[Stay::injected];
+    return what;
+  }
+
+  // While nothing comes: what is still missing to the last place, and what the application does with the cursor.
+  // Answers how many microseconds may pass until the next call.
+  uint32_t tick() {
+    if (!on_) return 100000;
+    look();
+    if (!settled_ && !movement_ && device_) (void)step();
+    // A report needs about a quarter of a millisecond to the pointer.
+    const Flight* flight = awaited();
+    const uint64_t since = os_.nowUs() - (flight ? flight->atUs : behindAtUs_);
+    return settled_ ? air_.empty() && !lags() ? 8000 : 2000 : (flight || lags()) && since < 1500 ? 300 : 1000;
+  }
+
+ private:
+  Do take(const Event& e) {
     if (!on_) {
       // Pressed by the USB mouse while the client held it: it comes up the same way.
       if (e.kind == Event::Kind::button) orphans_ = uint8_t(orphans_ & ~e.button);
@@ -361,9 +456,10 @@ class HeldPointer {
       case Event::Kind::move:
         if (!e.place) return Do::refused;
         ++counts_.places;
+        if (want_) hand(double(e.place->x) - want_->x, double(e.place->y) - want_->y);
         return go(*e.place);
       case Event::Kind::relative:
-        settled_ = true;
+        settled_ = true; hand(e.dx, e.dy);
         return usable() && moved(e.dx, e.dy) ? Do::done : Do::plain;
       case Event::Kind::button: {
         const uint8_t held = buttons_;
@@ -387,6 +483,19 @@ class HeldPointer {
         return e.place && !movement_ ? Do::plain : Do::bare;
       }
       case Event::Kind::wheel: {
+        if (movement_ && device_) {
+          // A game gets the mouse's: a fine wheel's steps are added up to whole ones, and what is left waits for the next.
+          if (e.place) { ++counts_.places; (void)go(*e.place); }
+          int32_t& left = fine_[e.horizontal];
+          if ((left < 0) != (e.delta < 0)) left = 0;
+          left += e.delta;
+          const int32_t whole = std::clamp(left / 120, -reportWheel, reportWheel);
+          left -= whole * 120;
+          if (!whole) return Do::done;
+          if (!send({buttons_, 0, 0, e.horizontal ? 0 : whole, e.horizontal ? whole : 0})) return Do::bare;
+          pressedAtUs_ = os_.nowUs();
+          return Do::done;
+        }
         const int32_t notches = e.delta / 120;
         // A fine wheel's steps are smaller than this mouse can say.
         if (!usable() || !notches || e.delta % 120 || std::abs(notches) > reportWheel) return without(e.place);
@@ -399,19 +508,6 @@ class HeldPointer {
     return Do::refused;
   }
 
-  // While nothing comes: what is still missing to the last place, and what the application does with the cursor.
-  // Answers how many microseconds may pass until the next call.
-  uint32_t tick() {
-    if (!on_) return 100000;
-    look();
-    if (!settled_ && !movement_ && device_) (void)step();
-    // A report needs about a quarter of a millisecond to the pointer.
-    const Flight* flight = awaited();
-    const uint64_t since = os_.nowUs() - (flight ? flight->atUs : behindAtUs_);
-    return settled_ ? air_.empty() && !lags() ? 8000 : 2000 : (flight || lags()) && since < 1500 ? 300 : 1000;
-  }
-
- private:
   // What Windows has kept of a pixel on one axis: somewhere from lo to hi. What a report really does narrows it down.
   struct Kept {
     double lo = -1, hi = 1;
@@ -464,7 +560,7 @@ class HeldPointer {
     return device_ ? Do::done : Do::plain;
   }
   // Injected at a place: Windows brings the pointer there in a moment (restUs).
-  void left(const Spot& spot) { rest_ = inside(spot); restAtUs_ = os_.nowUs() + restUs; restTold_ = false; onwards(*rest_); }
+  void left(const Spot& spot) { rest_ = inside(spot); restAtUs_ = os_.nowUs(); restTold_ = restGone_ = false; onwards(*rest_); }
   // The pointer is here now: the reports in the air go on from there.
   void onwards(Spot from) {
     for (Flight& flight : air_) {
@@ -479,13 +575,16 @@ class HeldPointer {
     if (!before || *before == spot) return;
     const int32_t dx = spot.x - before->x, dy = spot.y - before->y;
     if (usable() && moved(dx, dy)) return;
-    if (os_.nudge) os_.nudge(dx, dy);
+    if (os_.nudge) { ++here().of[Stay::injected]; os_.nudge(dx, dy); }
   }
   // Movement as it came. Where it leaves the pointer nobody asks.
   bool moved(int32_t dx, int32_t dy) {
     rest_.reset(); forget(); keptX_ = keptY_ = {}; looseAtUs_ = os_.nowUs();
     if (!send({buttons_, dx, dy, 0, 0}, true)) return false;
-    (void)ballistics_.sent(Ballistics::length(dx, dy));
+    const double length = Ballistics::length(dx, dy); strokeOn_ = true;
+    if (length > 0) { const double factor = ballistics_.pixels(length) / length; meantX_ += dx * factor; meantY_ += dy * factor; }
+    if (const Spot to{strokeFrom_.x + int32_t(meantX_), strokeFrom_.y + int32_t(meantY_)}; !(inside(to) == to)) strokeCut_ = true;
+    (void)ballistics_.sent(length);
     return true;
   }
   // A button of this mouse goes up (it is no longer in buttons_).
@@ -498,17 +597,20 @@ class HeldPointer {
   }
   void lift(uint8_t buttons) { if (os_.lift) os_.lift(buttons); }
   bool send(Report report, bool loose = false) {
-    report.whole = !loose; report.alone = works_ && !alive_;
+    report.whole = !loose; report.alone = !movement_ && works_ && !alive_;
     if (!os_.report || !os_.report(report)) return false;
     ++counts_.reports;
+    if (on_ && (report.dx || report.dy)) { ++here().of[Stay::sent]; here().of[Stay::counts] += std::hypot(double(report.dx), double(report.dy)); }
     return true;
   }
   static bool nearTo(const Spot& a, const Spot& b) { return std::abs(a.x - b.x) <= same && std::abs(a.y - b.y) <= same; }
 
   Spot inside(const Spot& spot) const { return room_.valid() ? room_.inside(spot) : spot; }
-  // The first report in the air that is waited for.
-  const Flight* awaited() const { for (const Flight& flight : air_) if (!flight.lost && !flight.over) return &flight; return nullptr; }
-  void forget() { air_.clear(); late_ = false; }
+  // Does the next report wait for this one? Not for a question once one has been answered.
+  bool waited(const Flight& flight) const { return !flight.lost && !flight.over && !(flight.asks && alive_); }
+  const Flight* awaited() const { for (const Flight& flight : air_) if (waited(flight)) return &flight; return nullptr; }
+  // The mouse is asked anew at once where a question was among them.
+  void forget() { air_.clear(); late_ = false; askAtUs_ = 0; questions_ = 0; }
   // A movement has come and is not explained yet (see).
   bool comes() const { return coming_ || movedAtUs_; }
   // Programs do not see the pointer yet where Windows has it.
@@ -549,17 +651,19 @@ class HeldPointer {
     air_.push_back({from, inside(goal), goal, x - int32_t(x), y - int32_t(y), next.wx, next.wy, std::max(std::abs(next.wx), std::abs(next.wy)) * 0.7 >= 2, ballistics_.sent(next.length) && off, exact_, os_.nowUs()});
     return true;
   }
-  // Is it there? A few counts up and to the left: Windows never keeps an injected place there. They may be lost, and one that
-  // comes late does no harm.
+  // Is it there? A few counts, up and to the left or away from an edge that would cut them: Windows keeps an injected place a pixel
+  // beside at most, so that is not taken for their answer. They may be lost, and one that comes late does no harm. Not while other
+  // movement comes: where the history says nothing the two would look like one.
   void ask(const Spot& at) {
     const uint64_t now = os_.nowUs();
-    if (!device_ || !exact_ || alive_ || !air_.empty() || now < askAtUs_) return;
-    const Plan few = plan(-3, -3, 0, 0);
+    if (!device_ || movement_ || !exact_ || alive_ || now < askAtUs_ || comes()) return;
+    const auto away = [](int32_t from) { return from < askRoom ? 3 : -3; };
+    const Plan few = plan(room_.valid() ? away(at.x - room_.left) : -3, room_.valid() ? away(at.y - room_.top) : -3, 0, 0);
     if (!send({buttons_, few.cx, few.cy}, true)) { asked_ = device_ = false; return; }
     const Spot goal{at.x + int32_t(few.wx), at.y + int32_t(few.wy)};
     air_.push_back({at, inside(goal), goal, 0, 0, few.wx, few.wy, true, false, true, now, true});
     (void)ballistics_.sent(few.length);
-    askAtUs_ = now + askUs;
+    askAtUs_ = now + askUs; ++questions_;
   }
   // The report of a button or the wheel. `rest`: what is missing to its place once the last one in the air has come.
   // Windows moves the pointer first.
@@ -597,18 +701,23 @@ class HeldPointer {
     if (!at) return at;
     if (!seen_) seen_ = *at;
     size_t on = 0;
-    const bool told = os_.trail && os_.trail(*at, trail_, on);
+    const bool told = heardOf(*at, on) && !mum_;
     const uint64_t now = os_.nowUs();
-    std::erase_if(air_, [&](const Flight& flight) { return ((flight.lost || flight.over) && now - flight.atUs > 2 * lostUs) || (flight.asks && (!told || now - flight.atUs > askUs)); });
+    if (told) toldAtUs_ = now; else if (now - toldAtUs_ >= forgetUs) works_ = false;
+    std::erase_if(air_, [&](const Flight& flight) { return ((flight.lost || flight.over) && now - flight.atUs > 2 * lostUs) || (flight.asks && (!works_ || now - flight.atUs > askUs)); });
     if (!told || !exact_) {
       // The history says nothing, or begins to: the pointer's place alone tells what has come until now. Where it said something
       // until now, much has come: that is no silent mouse.
       if (exact_) cameAtUs_ = now;
-      exact_ = told; works_ = works_ || told; pending_ = on; coming_ = 0; movedAtUs_ = 0; behind_.clear();
+      if (told) tellsAtUs_ = now;
+      exact_ = told; works_ = works_ || told; pending_ = on; coming_ = 0; movedAtUs_ = 0; behind_.clear(); raced_ = false;
       for (Flight& flight : air_) flight.told = false;
       if (*at == *seen_) still(now); else { (void)came(*seen_, *at, now); seen_ = *at; }
       return at;
     }
+    // An injected place is in the history at once. Where nothing at all has come, a program has dropped it: the pointer is where it was, and
+    // one of ours that was to go to the same place is not taken for it.
+    if (rest_ && restAtUs_ && !restTold_ && !restGone_ && newsAtUs_ < restAtUs_ && now - restAtUs_ >= foundUs) { restGone_ = true; onwards(*seen_); }
     bool heard = hear(now);
     size_t coming = on - std::min(on, pending_);
     // More have come than the pointer shows: those of ours are found where they were to go, at once or a moment later.
@@ -618,7 +727,7 @@ class HeldPointer {
         if (flight.lost || flight.over) continue;
         bool found = false;
         for (const Spot& beside : around) {
-          if (!os_.trail({flight.beyond.x + beside.x, flight.beyond.y + beside.y}, trail_, on)) { exact_ = false; cameAtUs_ = now; return at; }
+          if (!heardOf({flight.beyond.x + beside.x, flight.beyond.y + beside.y}, on)) { exact_ = false; cameAtUs_ = now; return at; }
           if ((found = hear(now))) break;
         }
         if (found) { heard = true; coming = on - std::min(on, pending_); break; }
@@ -629,16 +738,31 @@ class HeldPointer {
     follow(*at, now);
     const bool moved = !(*at == *seen_) && !lags();
     if (!moved) movedAtUs_ = 0; else if (!movedAtUs_) movedAtUs_ = now;
-    if (!coming && !moved) { still(now); return at; }
+    if (!coming && !moved) { raced_ = raced_ && lags(); still(now); return at; }
     // The history does not find it: an edge has held the pointer back, or a place was injected. Or the pointer has moved
     // without a movement: its room has changed. One of ours that is to move the pointer and has not yet: a program holds it up.
-    const Flight* flight = awaited();
-    if (moved ? now - movedAtUs_ >= foundUs : !lags() && now - comingAtUs_ >= (flight && !flight->asks && !(flight->goal == *seen_) ? watchedUs : comesUs)) {
+    const Flight* flight = awaited(); const bool held = !moved && flight && !flight->asks && !flight->passed && !raced_ && !(flight->goal == *seen_);
+    if (moved ? now - movedAtUs_ >= foundUs : !lags() && now - comingAtUs_ >= (held ? unsureUs : comesUs)) {
       for (size_t i = 1; i < coming && !air_.empty() && !air_[0].asks; ++i) (void)take(0);
-      if (coming) (void)came(*seen_, *at, now); else keptX_ = keptY_ = {};
+      if (coming) (void)came(*seen_, *at, now);
+      else if (flight && fits(*flight, *seen_, *at)) {
+        // Just where the mouse was to bring it, and the history has nothing of that. Nothing at all since: it stands still, and the
+        // pointer's place tells alone until something new is in it.
+        if (flight->atUs > newsAtUs_) { mum_ = true; exact_ = false; }
+        (void)came(*seen_, *at, now);
+      } else keptX_ = keptY_ = {};
       seen_ = *at; movedAtUs_ = 0; pending_ += coming; coming_ = 0; behind_.clear();
     }
     return at;
+  }
+  // Asks the history (Trail::look, into trail_). What has come since the last time counts for the window in front, found or not; not
+  // what came before the history began to tell, or before the lock.
+  bool heardOf(const Spot& at, size_t& on) {
+    if (!os_.trail || !os_.trail(at, trail_, on)) return false;
+    const double more = double(trail_.size() + on) - double(std::exchange(onTop_, on));  // those found now that were on top before are not new
+    if (exact_) here().of[Stay::told] += more;
+    if (more != 0) { newsAtUs_ = os_.nowUs(); mum_ = false; }
+    return true;
   }
   // What the history has told of (trail_). Those that the pointer's place has told of already come first.
   bool hear(uint64_t now) {
@@ -663,8 +787,10 @@ class HeldPointer {
     while (i > 0 && !(behind_[i - 1] == at)) --i;
     if (!i) { behind_.clear(); return; }  // elsewhere: something has moved it without a movement
     if (i > 1) { behind_.erase(behind_.begin(), behind_.begin() + ptrdiff_t(i - 1)); behindAtUs_ = now; }
-    // A program has kept the movement from the pointer.
-    if (now - behindAtUs_ >= watchedUs) { behind_.clear(); seen_ = at; }
+    // A program has kept the movement from the pointer. Or another movement went over one that programs did not see yet; or one has come
+    // after it, and brought the pointer back to where it was before: Windows takes none before the one in front of it is through.
+    const bool over = raced_ || (coming_ && now - comingAtUs_ >= comesUs), injected = rest_ && restAtUs_;
+    if (now - behindAtUs_ >= (over ? comesUs : injected ? beforeUs : watchedUs)) { behind_.clear(); seen_ = at; }
   }
   // One movement of the pointer: a report in the air, a place that was injected, or somebody else. Answers where that leaves the
   // pointer.
@@ -672,23 +798,56 @@ class HeldPointer {
     const Spot to = inside(left);
     if (pulled_ && nearTo(to, *anchor_)) pulledAtUs_ = now;
     if (itself(to)) { restTold_ = true; return put(); }
-    const bool injected = rest_ && !awaited() && now < restAtUs_, ours = !injected && landed(from, left);
+    const bool injected = rest_ && !awaited() && now < restAtUs_ + restUs, ours = !injected && landed(from, left);
     if (!ours) keptX_ = keptY_ = {};  // what Windows keeps of a pixel is not known then
     if (!ours && !injected) strange(from, to, now);
     onwards(to);
     return to;
   }
   // The injected place that has not come yet: Windows keeps it as it is, or a pixel beside.
-  bool itself(const Spot& to) const { return rest_ && restAtUs_ && !restTold_ && !(((to.x - rest_->x) | (to.y - rest_->y)) & ~1); }
+  bool itself(const Spot& to) const { return rest_ && restAtUs_ && !restTold_ && !restGone_ && !(((to.x - rest_->x) | (to.y - rest_->y)) & ~1); }
   Spot put() { keptX_ = keptY_ = {}; return *rest_; }
   // Something else has moved the pointer.
   void strange(const Spot& from, const Spot& to, uint64_t now) {
-    for (Flight& flight : air_) flight.passed = true;
-    if (!movement_ && !nearTo(from, to) && !(rest_ && restAtUs_) && now - looseAtUs_ >= looseUs) pull(to);
+    for (Flight& flight : air_) {
+      if (flight.asks && !flight.passed && now < answerUntilUs_) askAtUs_ = std::min(askAtUs_, flight.atUs + std::min(askFirstUs << std::clamp(questions_ - 1, 0, 5), askUs));
+      flight.passed = true;
+    }
+    raced_ = true; ballistics_.doubt();
+    if (nearTo(from, to)) return;
+    if (movement_ || (rest_ && restAtUs_) || now - looseAtUs_ < looseUs) return;
+    ++here().of[Stay::strays];
+    pull(to);
+    // From where the mouse has just brought it, and to another spot than the last time: the same again and again is that spot (pulled_).
+    if (now >= cameAtUs_ + soonUs || buttons_) return;  // cameAtUs_ may be a moment later than this look
+    obeyedUs_ = 0;
+    if ((strays_ += pulls_ == 1) >= straysUntil && !pulled_) own(Stay::taken);
+  }
+  // The application in front has a pointer of its own, or holds Windows'.
+  void own(uint8_t why) {
+    here().why |= why;
+    strokesAsked_ = ownEndedAtUs_ && os_.nowUs() - ownEndedAtUs_ < relapsedUs ? std::min(strokesAsked_ * strokesMore, strokesMost) : strokesFirst;
+    ownIn_ = front_; strokes_ = 0; strays_ = 0; pulled_ = false; pulls_ = 0; anchor_.reset(); unlearn();
+  }
+  // How far reports went under a program's hand is no rule for anything else: what was learned from it would throw the pointer from edge to
+  // edge later.
+  void unlearn() { trust_ = 0; ballistics_.forget(); }
+  // A report has brought the pointer to its place, and nothing has taken it from there since the last one.
+  void obeyed(uint64_t now) {
+    if (now - looseAtUs_ < looseUs) return;  // what takes it away is not seen yet (strange)
+    if (now - obeyedAtUs_ < soonUs) obeyedUs_ += now - obeyedAtUs_;
+    obeyedAtUs_ = now; obeyedMostUs_ = std::max(obeyedMostUs_, obeyedUs_);
+    if (obeyedUs_ >= obeyUs) { strays_ = 0; ballistics_.keep(); }
   }
   // Was that the first report in the air it can have been? Those before it are lost then: Windows takes them in their order.
+  // One that nobody waits for any more has most likely come already, and one that something else has moved the pointer beside may never
+  // come: the others come first, for that one taken for it would leave them waited for in vain. Where a game drops an injected place
+  // that the history has all the same, the question goes on from where the pointer stood.
   bool landed(const Spot& from, const Spot& left) {
-    for (size_t i = 0; i < air_.size(); ++i) if (fits(air_[i], from, left)) { land(i, from, left); return true; }
+    for (const int turn : {0, 1, 2}) for (size_t i = 0; i < air_.size(); ++i) {
+      if (turn != (waited(air_[i]) ? int(air_[i].passed) : 2)) continue;
+      for (const Spot& start : {from, air_[i].asks && stood_ ? *stood_ : from}) if (fits(air_[i], start, left)) { land(i, start, left); return true; }
+    }
     return false;
   }
   // Can a report have moved the pointer like this? How far it goes is not always known, but it goes its own way: from half as
@@ -697,14 +856,14 @@ class HeldPointer {
     const double mx = double(to.x) - from.x, my = double(to.y) - from.y, way = std::hypot(flight.wx, flight.wy), most = trust_ > 0 ? 2 : 4;
     if (flight.asks) {
       const double scale = std::clamp((mx * flight.wx + my * flight.wy) / (way * way), 1.0 / 3, 3.0);
-      return mx < 0 && my < 0 && std::abs(mx - flight.wx * scale) <= 1.2 && std::abs(my - flight.wy * scale) <= 1.2;
+      return mx * flight.wx > 0 && my * flight.wy > 0 && std::abs(mx - flight.wx * scale) <= 1.2 && std::abs(my - flight.wy * scale) <= 1.2;
     }
     if (flight.sure && !mx && !my) return false;
     const bool edgeX = atEdge(to.x, room_.left, room_.right), edgeY = atEdge(to.y, room_.top, room_.bottom);
     if (way < 4 || edgeX || edgeY) {
       const auto may = [most](double moved, double w, bool edge) {
         const double least = edge || std::abs(w) < 4 ? 0 : w / most;
-        return moved >= std::min(least, w * most) - 1.5 && moved <= std::max(least, w * most) + 1.5;
+        return moved * w >= 0 && moved >= std::min(least, w * most) - 1.5 && moved <= std::max(least, w * most) + 1.5;
       };
       return may(mx, flight.wx, edgeX) && may(my, flight.wy, edgeY);
     }
@@ -715,13 +874,14 @@ class HeldPointer {
   void land(size_t which, const Spot& from, const Spot& to) {
     const Flight flight = take(which);
     alive_ = alive_ || !flight.lost;  // one that was given up is no answer
+    if (!movement_ && !flight.asks) obeyed(cameAtUs_);
     muteUntilUs_ = 0; mutedUs_ = muteUs; counts_.told += exact_;
     learn(flight, from, to);
   }
   // It has come. Nobody waited for it any more: the pointer is brought back (look).
   Flight take(size_t which) {
     const Flight flight = air_[which];
-    for (size_t i = 0; i < which; ++i) counts_.silent += !air_[i].lost && !air_[i].over;
+    for (size_t i = 0; i < which; ++i) counts_.silent += waited(air_[i]) && !air_[i].asks;
     air_.erase(air_.begin(), air_.begin() + ptrdiff_t(which) + 1);
     cameAtUs_ = os_.nowUs();
     counts_.lateUs = std::max(counts_.lateUs, uint32_t(std::min<uint64_t>(cameAtUs_ - flight.atUs, UINT32_MAX)));
@@ -746,16 +906,16 @@ class HeldPointer {
   // and was not before. One that something else has moved the pointer beside is waited for no longer.
   void still(uint64_t now) {
     size_t first = 0;
-    while (first < air_.size() && (air_[first].lost || air_[first].over)) ++first;
+    while (first < air_.size() && !waited(air_[first])) ++first;
     if (first == air_.size() || air_[first].asks) return;
     const Flight flight = air_[first];
-    if (flight.passed && now - flight.atUs >= beforeUs) { air_[first].over = true; keptX_ = keptY_ = {}; return; }
+    if (flight.passed && now - flight.atUs >= beforeUs) { air_[first].over = true; keptX_ = keptY_ = {}; unlearn(); return; }
     if (flight.told) return;
     const uint64_t longest = exact_ ? beforeUs : untoldUs;
     const bool nothing = !flight.sure && now - flight.atUs >= longest;
     size_t last = nothing ? first : air_.size();
     for (size_t i = first; i < air_.size() && !air_[i].told; ++i) if (air_[i].sure && now - air_[i].atUs >= longest && nearTo(*seen_, air_[i].goal) && !nearTo(air_[i].from, air_[i].goal)) last = i;
-    if (last == air_.size()) return;
+    if (last == air_.size()) { if (exact_ && now - std::max(flight.atUs, tellsAtUs_) >= beforeUs) { air_[first].over = true; keptX_ = keptY_ = {}; } return; }
     (void)take(last);
     if (last > first || !nothing || !keptX_.after(flight.wx, 0, ballistics_.exact()) || !keptY_.after(flight.wy, 0, ballistics_.exact())) keptX_ = keptY_ = {};
   }
@@ -771,7 +931,7 @@ class HeldPointer {
       if (step == Step::there) break;
       if (step == Step::stuck) {
         // The mouse answers, and still the pointer does not come there: something else moves it. The button is this mouse's.
-        if (tries_ >= tries && !movement_ && usable()) { ++counts_.missed; inject(); }
+        if (tries_ >= tries && !movement_ && usable()) ++counts_.missed;
         break;
       }
       const bool late = step == Step::waits && alive_ && (waited >= 2 * behindLateUs || os_.nowUs() - awaited()->atUs >= behindLateUs);
@@ -793,11 +953,14 @@ class HeldPointer {
   bool listed() const { return !os_.listed || os_.listed(); }
   // Not before it has answered, and not again before it has answered anew where it was given up: it is asked once all of what
   // was on its way has come or never will (ask). Each that comes late is told, and the pointer brought back.
-  bool usable() const { return device_ && !silent(); }
+  // A game gets the mouse's movement and nothing else, whether it has answered or not: nobody there waits for that, and an
+  // injected one may be dropped.
+  bool usable() const { return device_ && (movement_ || !silent()); }
   bool silent() const { return works_ ? !alive_ : os_.nowUs() < muteUntilUs_; }
   // The mouse does not answer: the place is injected, and so is what comes for a while.
   void mute() {
-    for (Flight& flight : air_) if (!std::exchange(flight.lost, true)) ++counts_.silent;
+    // Where the history says nothing and the mouse has not answered yet, one that comes after all is its answer.
+    for (Flight& flight : air_) if (!std::exchange(works_ || alive_ ? flight.lost : flight.over, true)) ++counts_.silent;
     alive_ = false;
     muteUntilUs_ = os_.nowUs() + mutedUs_;
     mutedUs_ = std::min(mutedUs_ * 2, muteMostUs);
@@ -808,7 +971,7 @@ class HeldPointer {
   void inject() {
     settled_ = true;
     if (movement_ || !want_ || !os_.put) return;
-    os_.put(inside(*want_)); left(*want_);
+    ++here().of[Stay::injected]; os_.put(inside(*want_)); left(*want_);
   }
 
   // The pointer is on a spot nothing of ours brought it to.
@@ -817,73 +980,160 @@ class HeldPointer {
     if (anchor_ && nearTo(at, *anchor_) && now - pulledAtUs_ <= freeAfterUs) ++pulls_;
     else { anchor_ = at; pulls_ = 1; }
     pulledAtUs_ = now;
-    if (pulls_ >= pullsUntil) { pulled_ = true; muteUntilUs_ = 0; }  // that is why the mouse seemed not to answer
+    if (pulls_ < pullsUntil || pulled_) return;
+    pulled_ = true; muteUntilUs_ = 0;  // that is why the mouse seemed not to answer
+    if (obeyedMostUs_ < relapseUs && !buttons_) own(Stay::putBack);
   }
   // false: the client is not told yet, for the mouse may answer until then.
   bool look(uint64_t until = 0) {
     uint64_t now = os_.nowUs();
+    const uint64_t passed = now - std::exchange(lookedAtUs_, now);
     // The whole PC stood still, and the mouse with it: that is no reason to give it up.
-    if (now - std::exchange(lookedAtUs_, now) > stoodUs) cameAtUs_ = now;
+    if (passed > stoodUs) cameAtUs_ = now; else spend(passed);
     if (!settingsRead_ || now - settingsAtUs_ >= settingsUs) { settingsRead_ = true; settingsAtUs_ = now; if (os_.settings && ballistics_.use(os_.settings())) { trust_ = 0; keptX_ = keptY_ = {}; } }
+    // Between two windows there is none for a moment.
+    if (const Front front = os_.front ? os_.front() : Front{1}; front.window) enter(front, now);
     if (asked_ && !device_ && now - listedAtUs_ >= listedUs) { listedAtUs_ = now; device_ = listed(); }
     if (const Room room = os_.room ? os_.room() : Room{}; !(room == room_)) { room_ = room; roomAtUs_ = now; }
     const auto at = see();
     if (!at) return true;
+    const bool went = stood_ && !(*at == *stood_);
+    if (went) { here().of[Stay::pixels] += std::hypot(double(at->x) - stood_->x, double(at->y) - stood_->y); wentAtUs_ = now; }
+    if (went || with(*at)) { handWay_ = 0; standsUs_ = 0; }
+    else if (handWay_ >= handFrom && now - handAtUs_ < handUs) {
+      if (!hidden_ && !kept_ && !pulled_) here().of[Stay::stood] += double(passed) / 100000;
+      if (device_ && !movement_ && !awaited() && (standsUs_ += passed) >= standsUs) { standsUs_ = 0; own(Stay::still); }
+    }
+    stood_ = *at;
     ask(*at);
     now = os_.nowUs();  // what has been seen is not later than this
     if (pulled_) {
       // Movement goes on; the spot is left for good once the application no longer brings the pointer back.
       if (anchor_ && nearTo(*at, *anchor_)) pulledAtUs_ = now;
-      else if (now - pulledAtUs_ > freeAfterUs) { pulled_ = false; pulls_ = 0; anchor_.reset(); rest_.reset(); }
-    } else if (rest_ && settled_ && now >= restAtUs_ && !comes() && !lags()) {
+      else if (now - pulledAtUs_ > freeAfterUs) { pulled_ = false; pulls_ = 0; obeyedUs_ = obeyedMostUs_ = 0; anchor_.reset(); rest_.reset(); }
+    } else if (rest_ && settled_ && now >= restAtUs_ + restUs && !comes() && !lags()) {
       const bool ours = std::exchange(late_, false) || (want_ && now - looseAtUs_ < looseUs);
       if (*at == *rest_) {
       } else if (ours) {
         // Back to the place after a report nobody waited for any more.
         if (usable()) settled_ = false; else inject();
       } else if (!nearTo(*at, *rest_)) {
-        // Something else takes the pointer away. From where the mouse brought it, see() has seen that.
-        if (restAtUs_) pull(*at);
+        // Something else takes the pointer away. From where the mouse brought it, see() has seen that. An injected place may never
+        // have been there, for some games drop those: that says nothing while the mouse may still give its first answer, nor where
+        // there is no mouse yet and Windows' history has nothing of the place.
+        if (restAtUs_ && !(device_ ? works_ && !alive_ && now < answerUntilUs_ : restGone_)) pull(*at);
         rest_ = *at;
       }
     }
-    const bool kept = room_.valid() && (room_.right - room_.left < tiny || room_.bottom - room_.top < tiny);
-    const bool movement = !(os_.shown ? os_.shown() : true) || kept || pulled_;
+    hidden_ = !(os_.shown ? os_.shown() : true);
+    kept_ = room_.valid() && (room_.right - room_.left < tiny || room_.bottom - room_.top < tiny);
+    // Reports may be late: a stroke is over once the pointer rests, too. One that has not begun begins where the pointer is then.
+    if (movement_ && !strokeOn_) stroke(*at);
+    else if (movement_ && now - std::max(looseAtUs_, wentAtUs_) >= strokeEndUs) {
+      // One that an edge would have cut says nothing.
+      if (const double way = std::hypot(meantX_, meantY_); owned() && way >= strokeLeast && !strokeCut_) {
+        strokes_ = std::hypot(at->x - strokeFrom_.x - meantX_, at->y - strokeFrom_.y - meantY_) <= 2 + way * strokePart ? strokes_ + 1 : 0;
+        if (strokes_ >= strokesAsked_) { ownIn_ = 0; ownEndedAtUs_ = now; }
+      }
+      stroke(*at);
+    }
+    const bool movement = hidden_ || kept_ || pulled_ || owned();
     if (movement != movement_) {
-      movement_ = movement; movementAtUs_ = now; settled_ = true; rest_.reset(); late_ = false;
+      movement_ = movement; movementAtUs_ = now; answerUntilUs_ = now + lostUs; settled_ = true; rest_.reset(); late_ = false; fine_ = {}; stroke(*at);
       std::erase_if(air_, [](const Flight& flight) { return !flight.asks; });
       ++counts_.switches;
     }
     if (!os_.tell) return true;
     if (device_ && !alive_ && now < until) return false;
     const Told next{movement_, *at, room_, device()};
-    const bool turned = !told_ || told_->device != next.device || (told_->movement != movement_ && now - movementAtUs_ >= (movement_ ? hiddenUs : shownUs));
+    const bool turned = !told_ || (told_->movement != movement_ ? now - movementAtUs_ >= (movement_ ? hiddenUs : shownUs) : told_->device != next.device);
     const bool roomed = told_ && !movement_ && !told_->movement && !(told_->room == room_) && now - roomAtUs_ >= roomUs;
     if (say_ || turned || roomed) { say_ = false; told_ = next; os_.tell(next); }
     return true;
   }
 
+  void stroke(const Spot& from) { meantX_ = meantY_ = 0; strokeFrom_ = from; strokeOn_ = strokeCut_ = false; }
+  // The application in front has shown a pointer of its own.
+  bool owned() const { return ownIn_ && front_ == ownIn_; }
+  // The record of the window in front.
+  Stay& here() { if (stays_.empty()) stays_.push_back({}); return stays_.back(); }
+  void enter(const Front& front, uint64_t now) {
+    front_ = front.window;
+    if (here().window != front.window) {
+      const auto known = std::find_if(stays_.begin(), stays_.end(), [&](const Stay& stay) { return stay.window == front.window; });
+      if (known != stays_.end()) std::rotate(known, known + 1, stays_.end());
+      else {
+        if (stays_.size() >= staysKept) stays_.erase(std::max_element(stays_.begin(), stays_.end(), worthier));
+        stays_.push_back({front.window});
+      }
+    }
+    Stay& stay = here();
+    stay.atUs = now; stay.full = stay.full || front.full;
+    stay.speed = uint8_t(std::clamp(ballistics_.settings().speed, 0, 31) + (ballistics_.settings().enhanced ? 32 : 0));
+  }
+  static bool worthier(const Stay& a, const Stay& b) { return a.full != b.full ? a.full : a.of[Stay::front] > b.of[Stay::front]; }
+  // The pointer is where the hand is, as near as a mouse can bring it: one count may be some pixels, and a hand that rests still trembles
+  // by one.
+  bool with(const Spot& at) const { const Spot to = want_ ? inside(*want_) : at; return !movement_ && std::max(std::abs(at.x - to.x), std::abs(at.y - to.y)) <= withHand; }
+  // The client's mouse has moved.
+  void hand(double x, double y) { if (const double way = std::hypot(x, y); way > 0) { handWay_ += way; handAtUs_ = os_.nowUs(); } }
+  // So long it was as the last look found it.
+  void spend(uint64_t us) {
+    if (!on_) return;
+    const double tenths = double(us) / 100000;
+    Stay& stay = here();
+    stay.of[Stay::front] += tenths;
+    if (hidden_) stay.of[Stay::hidden] += tenths;
+    if (kept_ || pulled_) stay.of[Stay::bound] += tenths;
+    if (owned()) stay.of[Stay::own] += tenths;
+  }
+
   Os os_;
   Ballistics ballistics_;
   Counts counts_;
+  std::vector<Stay> stays_;  // the window in front is the last one
+  // How far the client's mouse has gone since the pointer last moved or was with it, and when; for how long the pointer has stood still
+  // then; and when it moved last.
+  double handWay_ = 0;
+  uint64_t handAtUs_ = 0, standsUs_ = 0, wentAtUs_ = 0;
   // asked_: the service has the USB mouse; device_: Windows has it too.
   // alive_: the mouse has moved the pointer; exact_: Windows' history says what has come, works_: it has ever done so; late_: a
   // report has come that nobody waited for any more.
   bool on_ = false, asked_ = false, device_ = false, alive_ = false, exact_ = false, works_ = false, late_ = false, movement_ = false, pulled_ = false, settled_ = true, settingsRead_ = false, say_ = false;
-  bool restTold_ = false;  // the history has told of the place in rest_
+  bool restTold_ = false, restGone_ = false;  // the history has told of the place injected in rest_, or shows that a program has dropped it
+  // Something else has moved the pointer and the history is not explained since: where the two came at once, it may end otherwise than the
+  // pointer does (put in the middle of a movement: measured 2026-12-28), and nothing more comes.
+  bool raced_ = false;
+  bool hidden_ = false, kept_ = false;  // by the last look
+  // The history stands still although the pointer goes; how many were on top in it when it was asked last; when it said something new,
+  // when it said anything, and since when it tells.
+  bool mum_ = false;
+  size_t onTop_ = 0;
+  uint64_t newsAtUs_ = 0, toldAtUs_ = 0, tellsAtUs_ = 0;
+  // An application's own pointer: the window that has shown one (0: none), and what speaks for it. The stroke under way (strokeOn_): where the
+  // pointer was as it began, how far Windows takes it from there, and whether that is beyond an edge. strokes_: those that say in a row that the pointer
+  // is Windows' again; strokesAsked_: how many have to.
+  uint64_t front_ = 1, ownIn_ = 0, ownEndedAtUs_ = 0, obeyedUs_ = 0, obeyedAtUs_ = 0, obeyedMostUs_ = relapseUs;
+  int strays_ = 0, strokes_ = 0, strokesAsked_ = strokesFirst;
+  bool strokeOn_ = false, strokeCut_ = false;
+  double meantX_ = 0, meantY_ = 0;
+  Spot strokeFrom_;
+  std::optional<Spot> stood_;  // the pointer at the last look
+  std::array<int32_t, 2> fine_{};  // of a fine wheel's steps, not a whole one yet: up and down, sideways
   // Pressed by the mouse; pressed by it and still down when it went; let go by it lately.
   uint8_t buttons_ = 0, orphans_ = 0, raised_ = 0;
   Kept keptX_, keptY_;
   int tries_ = 0, pulls_ = 0;
+  int questions_ = 0;  // since the mouse was last taken for gone, or movement for places
   double trust_ = 0;  // the longest way of a report that did what was expected to a fraction of a pixel; 0: none, or the last did not
   // Movements that are on top in Windows' history and not found there: those the pointer's place has told of, and the others.
   size_t pending_ = 0, coming_ = 0;
   // movedAtUs_: since when the pointer is where the history does not have it; 0: it is not. behindAtUs_: since when it lags.
-  // cameAtUs_: when the last report came.
+  // cameAtUs_: when the last report came. answerUntilUs_: so long the mouse's first answer may still come.
   uint64_t comingAtUs_ = 0, movedAtUs_ = 0, behindAtUs_ = 0, cameAtUs_ = 0, lookedAtUs_ = 0, askAtUs_ = 0, looseAtUs_ = 0;
-  uint64_t raisedAtUs_ = 0, muteUntilUs_ = 0, mutedUs_ = muteUs, listedAtUs_ = 0, settingsAtUs_ = 0, movementAtUs_ = 0, roomAtUs_ = 0, pulledAtUs_ = 0, restAtUs_ = 0, pressedAtUs_ = 0;
+  uint64_t raisedAtUs_ = 0, answerUntilUs_ = 0, muteUntilUs_ = 0, mutedUs_ = muteUs, listedAtUs_ = 0, settingsAtUs_ = 0, movementAtUs_ = 0, roomAtUs_ = 0, pulledAtUs_ = 0, restAtUs_ = 0, pressedAtUs_ = 0;
   Room room_;
-  // The client's last place; where the pointer was left (restAtUs_: when an injected place has reached it; 0: the mouse brought
+  // The client's last place; where the pointer was left (restAtUs_: when a place was injected; 0: the mouse brought
   // it there); where an application puts it back; where Windows has it, by the last look, and where programs may still see it.
   std::optional<Spot> want_, rest_, anchor_, seen_;
   std::vector<Spot> behind_;

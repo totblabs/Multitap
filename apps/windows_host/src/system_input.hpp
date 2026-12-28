@@ -68,7 +68,7 @@ namespace host::sysinput {
 //     event, or never answered. Dropped, never guessed.
 //  24 independent outputs: inputs the service asked the worker to place
 //  25 independent outputs under a secure desktop: placed inputs the service wrote to a secure-desktop helper
-//  26 to 34 a stream whose client held the mouse (pointer_hold.hpp)
+//  26 to 37 a stream whose client held the mouse (pointer_hold.hpp)
 inline constexpr uint32_t record246SecureRouted = 25;
 inline constexpr uint32_t record246Received = 11, record246Injected = 12, record246Dropped = 13, record246Refused = 14,
     record246SendFailed = 15, record246LastError = 16, record246OffDesktop = 17, record246Started = 18,
