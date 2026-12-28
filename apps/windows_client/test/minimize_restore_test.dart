@@ -379,7 +379,8 @@ void main() {
         };
         expect(
           socket.sent.where((e) => '${e['type']}'.startsWith('input')).toList(),
-          [wheel('0', .25, .25), wheel('1', .5, .25)],
+          // Outputs of 640x360 and 1280x720 side by side, each from its first pixel (0) to its last (1).
+          [wheel('0', 160 / 639, 90 / 359), wheel('1', 640 / 1279, 180 / 719)],
         );
         expect(session.captured, isFalse);
       });

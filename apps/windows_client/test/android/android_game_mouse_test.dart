@@ -87,6 +87,10 @@ class _Capture implements MousePresenceNative {
   }
 
   @override
+  Future<bool> hold(Rect picture) async => false;
+  @override
+  Future<bool> stand(Rect picture, PointerStanding word) async => false;
+  @override
   Future<void> release() async => calls.add('release');
   @override
   Future<void> armKey(bool armed) async => calls.add('key:$armed');

@@ -95,6 +95,7 @@
 #include "print_redirection.hpp"
 #include "usb_redirection.hpp"
 #include "pointer_device.hpp"
+#include "pointer_hold.hpp"
 #include "gamepad_device.hpp"
 #include "desktop_name.hpp"
 #include "ime_state_native.hpp"
@@ -813,7 +814,7 @@ class ServiceBridge final : public AgentBridge {
     // rdpSupported and rdpEnabled are always false: the Host has no RDP, and the
     // broker requires both booleans in every capability report.
     // keyframe-v1: stream.keyframe reaches the worker as an IDR request (keyFrame()).
-    const auto original="{\"observabilityProtocol\":\"stream-observability-v1\",\"streamSizeProtocol\":\"stream-size-v1\",\"streamSizeProtocols\":[\"stream-size-v1\",\"stream-size-v2\"],\"sessionStopProtocol\":\"stop-v1\",\"keyFrameProtocol\":\"" + std::string(keyFrameProtocol) + "\",\"hostResumeProtocol\":\"" + std::string(hostResumeProtocol) + "\",\"hostChannelResumeProtocol\":\"" + std::string(channelResumeProtocol) + "\",\"udpMediaProtocol\":\"" + std::string(udpMediaProtocol) + "\",\"udpDirectHostProtocol\":\"udp-direct-v1\",\"udpTracksHostProtocol\":\"udp-tracks-v1\",\"audioCodecProtocol\":\"" + std::string(audioOpusProtocol) + "\",\"audioCodecTracksProtocol\":\"" + std::string(audioOpusTracksProtocol) + "\",\"trackResumeProtocol\":\"" + std::string(trackResumeProtocol) + "\",\"bitrateProtocol\":\"" + std::string(bitrateAdaptiveProtocol) + "\",\"maxBitrate\":" + std::to_string(adaptiveMaximumBitrate) + ",\"bitrateTracksHostProtocol\":\"" + std::string(bitrateTracksProtocol) + "\",\"inputLatencyProtocol\":\"" + std::string(inputLatencyProtocol) + "\",\"cursorProtocol\":\"" + std::string(cursor::protocol) + "\",\"cursorTracksProtocol\":\"" + std::string(cursor::tracksProtocol) + "\",\"cursorEchoProtocol\":\"" + std::string(cursor::echoProtocol) + "\",\"cursorComposeProtocol\":\"" + std::string(cursor::composeProtocol) + "\",\"backgroundVideoProtocol\":\"" + std::string(backgroundVideoProtocol) + "\",\"textInputProtocol\":\"" + std::string(textInputProtocol) + "\",\"displayScaleProtocol\":\"" + std::string(displayScaleProtocolName) + "\",\"displayScaleOutputsProtocol\":\"" + std::string(displayScaleOutputsProtocolName) + "\",\"touchInputProtocol\":\"" + std::string(touchInputProtocol) + "\",\"horizontalWheelProtocol\":\"" + std::string(horizontalWheelProtocol) + "\",\"relativeMouseProtocol\":\"" + std::string(relativeMouseProtocol) + "\",\"relativeMouseTracksProtocol\":\"" + std::string(relativeMouseTracksProtocol) + "\",\"caretProtocol\":\"" + std::string(caretProtocol) + "\",\"speakerMuteProtocol\":\"" + std::string(speakerMuteProtocol) + "\"" + printCapabilityFields() + usbCapabilityFields() + gamepadCapabilityFields() + (interactive && driveCapable() ? ",\"driveProtocol\":\"" + std::string(drive::protocol) + "\"" + (driveFsCapable() ? ",\"driveFs\":true" : "") : std::string()) + (interactive && !driveCapable() ? ",\"driveUnavailableReason\":\"drive_webclient_unavailable\"" : std::string()) + ",\"diagnosticsSupported\":true,\"imeStateProtocol\":\"" + std::string(ime::protocol) + "\",\"service\":true,\"interactiveSession\":" + std::string(interactive ? "true" : "false") + ",\"streaming\":" + (!maintenance&&interactive && display.streamable() && captureAvailable ? "true" : "false") + ",\"rdpSupported\":false,\"rdpEnabled\":false,\"virtualDisplayReady\":" + (!maintenance&&display.streamable() ? "true" : "false") + ",\"clipboard\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"clipboardSync\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"virtualMonitorControl\":" + (!maintenance&&interactive && captureAvailable && console && display.streamable() && display.monitorControlSupported ? "true" : "false") + ",\"dynamicResolution\":"+(viewport?"true":"false")+",\"viewportProvisioning\":"+(viewport?"true":"false")+",\"viewportFailureReason\":"+jsonQuote(viewportReason)+(viewport?std::string(",\"resizeProtocol\":\"epoch-v1\",\"resizeAcceptProtocol\":\"")+resizeAcceptProtocol+'"':std::string())+consoleFields+thumbnailFields+",\"monitors\":"+monitors+'}';
+    const auto original="{\"observabilityProtocol\":\"stream-observability-v1\",\"streamSizeProtocol\":\"stream-size-v1\",\"streamSizeProtocols\":[\"stream-size-v1\",\"stream-size-v2\"],\"sessionStopProtocol\":\"stop-v1\",\"keyFrameProtocol\":\"" + std::string(keyFrameProtocol) + "\",\"hostResumeProtocol\":\"" + std::string(hostResumeProtocol) + "\",\"hostChannelResumeProtocol\":\"" + std::string(channelResumeProtocol) + "\",\"udpMediaProtocol\":\"" + std::string(udpMediaProtocol) + "\",\"udpDirectHostProtocol\":\"udp-direct-v1\",\"udpTracksHostProtocol\":\"udp-tracks-v1\",\"audioCodecProtocol\":\"" + std::string(audioOpusProtocol) + "\",\"audioCodecTracksProtocol\":\"" + std::string(audioOpusTracksProtocol) + "\",\"trackResumeProtocol\":\"" + std::string(trackResumeProtocol) + "\",\"bitrateProtocol\":\"" + std::string(bitrateAdaptiveProtocol) + "\",\"maxBitrate\":" + std::to_string(adaptiveMaximumBitrate) + ",\"bitrateTracksHostProtocol\":\"" + std::string(bitrateTracksProtocol) + "\",\"inputLatencyProtocol\":\"" + std::string(inputLatencyProtocol) + "\",\"cursorProtocol\":\"" + std::string(cursor::protocol) + "\",\"cursorTracksProtocol\":\"" + std::string(cursor::tracksProtocol) + "\",\"cursorEchoProtocol\":\"" + std::string(cursor::echoProtocol) + "\",\"cursorComposeProtocol\":\"" + std::string(cursor::composeProtocol) + "\",\"backgroundVideoProtocol\":\"" + std::string(backgroundVideoProtocol) + "\",\"textInputProtocol\":\"" + std::string(textInputProtocol) + "\",\"displayScaleProtocol\":\"" + std::string(displayScaleProtocolName) + "\",\"displayScaleOutputsProtocol\":\"" + std::string(displayScaleOutputsProtocolName) + "\",\"touchInputProtocol\":\"" + std::string(touchInputProtocol) + "\",\"horizontalWheelProtocol\":\"" + std::string(horizontalWheelProtocol) + "\",\"relativeMouseProtocol\":\"" + std::string(relativeMouseProtocol) + "\",\"relativeMouseTracksProtocol\":\"" + std::string(relativeMouseTracksProtocol) + "\",\"pointerHoldProtocol\":\"" + std::string(host::held::pointerHoldProtocol) + "\",\"caretProtocol\":\"" + std::string(caretProtocol) + "\",\"speakerMuteProtocol\":\"" + std::string(speakerMuteProtocol) + "\"" + printCapabilityFields() + usbCapabilityFields() + gamepadCapabilityFields() + (interactive && driveCapable() ? ",\"driveProtocol\":\"" + std::string(drive::protocol) + "\"" + (driveFsCapable() ? ",\"driveFs\":true" : "") : std::string()) + (interactive && !driveCapable() ? ",\"driveUnavailableReason\":\"drive_webclient_unavailable\"" : std::string()) + ",\"diagnosticsSupported\":true,\"imeStateProtocol\":\"" + std::string(ime::protocol) + "\",\"service\":true,\"interactiveSession\":" + std::string(interactive ? "true" : "false") + ",\"streaming\":" + (!maintenance&&interactive && display.streamable() && captureAvailable ? "true" : "false") + ",\"rdpSupported\":false,\"rdpEnabled\":false,\"virtualDisplayReady\":" + (!maintenance&&display.streamable() ? "true" : "false") + ",\"clipboard\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"clipboardSync\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"virtualMonitorControl\":" + (!maintenance&&interactive && captureAvailable && console && display.streamable() && display.monitorControlSupported ? "true" : "false") + ",\"dynamicResolution\":"+(viewport?"true":"false")+",\"viewportProvisioning\":"+(viewport?"true":"false")+",\"viewportFailureReason\":"+jsonQuote(viewportReason)+(viewport?std::string(",\"resizeProtocol\":\"epoch-v1\",\"resizeAcceptProtocol\":\"")+resizeAcceptProtocol+'"':std::string())+consoleFields+thumbnailFields+",\"monitors\":"+monitors+'}';
     return original;
   }
   // thumbnail-capture-v1 (thumbnail_capture.hpp). The privacy ticket is taken
@@ -1247,7 +1248,7 @@ class ServiceBridge final : public AgentBridge {
       try{const auto snapshot=nativeDisplayLeaseSnapshot();profileSnapshot=snapshot;profileLease=nativeDisplayLeaseKey(snapshot);nativeReady=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(interactiveSession())+":"+profileLease);}catch(...){nativeReady=false;}
     }
     refreshProbe_.yieldToStream();
-    {std::lock_guard lock(ownEndMutex_);ownEndSession_.clear();ownEnd_.clear();}videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;commandRefused_=false;commands_.store(nullptr);pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;pendingTilesHold_=false;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
+    {std::lock_guard lock(ownEndMutex_);ownEndSession_.clear();ownEnd_.clear();}videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingInjector_=false;pendingKeyFrame_=false;commandRefused_=false;commands_.store(nullptr);pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;pendingTilesHold_=false;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
     sessionActivity_=std::move(activity);
     try{pendingEncoderLimits_.reset();encoderLimits_=viewportEncoderLimits(request);if(encoderLimits_&&!hasInitialViewport(request))throw std::runtime_error("initial_viewport_invalid");}catch(...){unavailable("virtual_display_required");return;}
     if(!nativeReady){unavailable("virtual_display_required");return;}
@@ -1520,6 +1521,21 @@ class ServiceBridge final : public AgentBridge {
         // the worker's own injection (their coordinates are the worker's track plan). The injector ends with
         // this relay on every way out, and by itself on a lock, a sign-out or a session change.
         const auto systemInput=std::make_shared<sysinput::ServiceSystemInput>();
+        // pointer-hold-v1 (pointer_hold.hpp): this stream's client may hold the mouse. Its end stands before the injector's
+        // below, so it comes after it: the injector's last records are still read.
+        std::shared_ptr<host::held::PointerHold> pointerHold;
+        if(!trackSession&&host::held::pointerHoldSessionRequested(command)){host::held::PointerHold::Env env;
+          env.ask=[]{if(auto* pointer=usb::servicePointerDevice().load())pointer->ask();};
+          env.ready=[]{auto* pointer=usb::servicePointerDevice().load();return pointer&&pointer->ready();};
+          env.report=[](const std::array<uint8_t,7>& report,bool whole,bool alone){if(auto* pointer=usb::servicePointerDevice().load())(void)pointer->report({report.begin(),report.end()},whole,alone);};
+          env.release=[]{if(auto* pointer=usb::servicePointerDevice().load())pointer->release();};
+          env.start=[this]{pendingInjector_=true;SetEvent(relayWake_.value);};
+          env.injector=[systemInput](const std::string& message){systemInput->hold(message);};
+          env.tell=[send=send_,session=id_](const host::held::Standing& standing){const auto message=host::held::pointerHeldJson(session,standing);send(true,{message.begin(),message.end()});};
+          env.record=inputRecord;
+          pointerHold=std::make_shared<host::held::PointerHold>(std::move(env));}
+        struct PointerHoldEnd{std::atomic<std::shared_ptr<host::held::PointerHold>>& slot;std::shared_ptr<host::held::PointerHold> hold;~PointerHoldEnd(){slot.store({});if(hold)try{hold->close();}catch(...){ }}} pointerHoldEnd{pointerHold_,pointerHold};
+        pointerHold_.store(pointerHold);
         std::function<secure::ipc::InputCounts()> systemInputCounts;
         struct SystemInputEnd{std::atomic<std::shared_ptr<sysinput::ServiceSystemInput>>& slot;std::shared_ptr<sysinput::ServiceSystemInput> input;std::function<secure::ipc::InputCounts()>& counts;std::function<void(uint32_t,uint32_t)> record;
           ~SystemInputEnd(){slot.store({});const bool had=input->held(),counted=input->counted();const auto service=input->close();
@@ -1539,22 +1555,39 @@ class ServiceBridge final : public AgentBridge {
           [secureTracks](const std::string& message,int32_t x,int32_t y,bool positional){return secureTracks->send(message,x,y,positional);},
           [secureTracks](const std::string& message){return secureTracks->reset(message);}});
         systemInput_.store(systemInput);
-        // For the rest of this stream. why: record 246/18.
-        const auto startSystemInput=[&](uint32_t workerLevel,uint32_t why){
-          if(stopped_||stopping_||!sameInteractiveConsole(session_)||!sessionUnlocked(session_))return;
+        // For the rest of this stream. The launch itself, for any thread, or none where nobody may be there to be injected for.
+        const auto injectorLaunch=[&]()->std::function<std::optional<secure::SystemInputLaunch>()>{
+          if(stopped_||stopping_||!sameInteractiveConsole(session_)||!sessionUnlocked(session_))return {};
           // Independent outputs take keys, positions, buttons and wheel, and 게임 마우스 by their own grant; text
           // and touch are not part of their input (track_input.hpp), so the track plan refuses them.
-          const uint32_t grants=trackSession?(relativeMouseTrackSessionRequested(command)?1u:0u):(relativeMouseSessionRequested(command)?1u:0u)|(textInputSessionRequested(command)?2u:0u)|(touchInputSessionRequested(command)?4u:0u);
-          const auto sid=secure::processUserSid(child.process.value);
-          auto launch=sid?secure::launchSystemInput(executablePath(),session_,child.process.value,*sid,grants):std::nullopt;
+          const uint32_t grants=trackSession?(relativeMouseTrackSessionRequested(command)?1u:0u):(relativeMouseSessionRequested(command)?1u:0u)|(textInputSessionRequested(command)?2u:0u)|(touchInputSessionRequested(command)?4u:0u)|(pointerHold?8u:0u);
+          return [image=executablePath(),console=session_.load(),worker=child.process.value,sid=secure::processUserSid(child.process.value),grants]{return sid?secure::launchSystemInput(image,console,worker,*sid,grants):std::nullopt;};
+        };
+        // why: record 246/18.
+        const auto injectorLaunched=[&](std::optional<secure::SystemInputLaunch> launch,uint32_t workerLevel,uint32_t why){
           const uint32_t detail=(workerLevel&15u)|(why<<4);
-          if(launch){systemInputCounts=launch->counts;systemInput->attach(launch->helper);inputRecord(sysinput::record246Started,detail);}
-          else inputRecord(sysinput::record246StartFailed,detail);
+          if(launch){systemInputCounts=launch->counts;systemInput->attach(launch->helper);if(pointerHold)pointerHold->attach(std::exchange(launch->reports.value,nullptr));inputRecord(sysinput::record246Started,detail);}
+          else{inputRecord(sysinput::record246StartFailed,detail);if(pointerHold)pointerHold->failed();}
+        };
+        const auto startSystemInput=[&](uint32_t workerLevel,uint32_t why){if(const auto launch=injectorLaunch())injectorLaunched(launch(),workerLevel,why);};
+        // A client that takes the mouse sees no pause for it: that injector is launched beside this thread, which goes on
+        // handing over pictures, and gets the input once it takes it. Until then the worker injects as before.
+        struct HeldLaunch{std::thread thread;std::optional<secure::SystemInputLaunch> launch;std::atomic<bool> done{false};~HeldLaunch(){if(thread.joinable())thread.join();}} heldLaunch;
+        const auto holdInjector=[&](uint32_t workerLevel){
+          if(pendingInjector_.exchange(false)&&pointerHold&&!pointerHold->served()&&!heldLaunch.thread.joinable())try{
+            if(auto launch=injectorLaunch())heldLaunch.thread=std::thread([this,&held=heldLaunch,launch=std::move(launch)]{try{held.launch=launch();if(held.launch)held.launch->settle([this]{return stopping_||stopped_;});}catch(...){ }held.done=true;SetEvent(relayWake_.value);});
+            else pointerHold->failed();
+          }catch(...){pointerHold->failed();}
+          if(!heldLaunch.done.exchange(false))return;
+          heldLaunch.thread.join();
+          // Another one has come meanwhile (the worker met a window it cannot reach): this one is let go of.
+          if(auto launch=std::exchange(heldLaunch.launch,std::nullopt);!launch||!pointerHold->served())try{injectorLaunched(std::move(launch),workerLevel,4);}catch(...){ }
         };
         // A worker that met a window it cannot reach (input_reach.hpp): an administrator's, and a window Windows shows.
         const auto systemInputAsked=[&]{const auto ask=systemInput->takeAsk();if(!ask)return;try{inputRecord(secure::input246Unreachable,(ask->worker&15u)|((ask->window&15u)<<4));startSystemInput(ask->worker,3);}catch(...){ }};
+        uint32_t workerLevel=secure::integrityUnknown;
         try{
-          uint32_t workerLevel=secure::integrityUnknown;{HANDLE raw=nullptr;if(OpenProcessToken(child.process.value,TOKEN_QUERY,&raw)){WinHandle token(raw);workerLevel=secure::worker::tokenLevel(token.value);}}
+          {HANDLE raw=nullptr;if(OpenProcessToken(child.process.value,TOKEN_QUERY,&raw)){WinHandle token(raw);workerLevel=secure::worker::tokenLevel(token.value);}}
           const auto policy=[](const wchar_t* name,DWORD fallback){DWORD value=fallback,size=sizeof(value);return RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",name,RRF_RT_REG_DWORD,nullptr,&value,&size)==ERROR_SUCCESS?value:fallback;};
           const auto need=sysinput::systemInputNeed(workerLevel,policy(L"PromptOnSecureDesktop",1)!=0,policy(L"ConsentPromptBehaviorAdmin",5));
           if(need!=sysinput::Need::none)startSystemInput(workerLevel,need==sysinput::Need::workerNotElevated?1:2);
@@ -1566,6 +1599,8 @@ class ServiceBridge final : public AgentBridge {
         const auto deliverPending=[&]{
           // A command the worker's pipe refused (the stream's queue, trackControl): the relay ends, and its end says why.
           if(commandRefused_.load()){relayFacts.ended(WorkerRelayCause::commandWriteFailed);return false;}
+          // The client holds the mouse, and this stream has no injector (pointer_hold.hpp).
+          holdInjector(workerLevel);
           // Independent outputs take only a display-scale-outputs-v1 request,
           // once no track transaction reads the pipe.
           if(trackSession&&!terminal&&pendingScale_.load()){
@@ -1727,10 +1762,12 @@ class ServiceBridge final : public AgentBridge {
   // channel-resume-v1: the same for the client's absence (session.channels), and for all four channels. They
   // wait while either side is away and start again when both are there (ChannelPresence).
   // gamepad-v1: while either side is away nothing holds the pads (neutral), and once back each pad's rumble goes again.
-  void clipboardAway() override { if(presence_.host(true))channelsAway(); gamepadsNeutral(); }
+  // pointer-hold-v1: nor does anybody hold the mouse; the client says so again once it is back.
+  void clipboardAway() override { if(presence_.host(true))channelsAway(); gamepadsNeutral(); pointerAway(); }
   void clipboardResumed() override { if(presence_.host(false))channelsBack(); gamepadRumbleAgain(); }
-  void peerAway() override { if(presence_.peer(true))channelsAway(); gamepadsNeutral(); }
+  void peerAway() override { if(presence_.peer(true))channelsAway(); gamepadsNeutral(); pointerAway(); }
   void peerBack() override { if(presence_.peer(false))channelsBack(); gamepadRumbleAgain(); }
+  void pointerAway(){if(const auto hold=pointerHold_.load())hold->away();}
   void channelsAway(){clipboard_.away();printRedial_.away();driveRedial_.away();usbRedial_.away();}
   void channelsBack(){clipboard_.resumed();printRedial_.resumed();driveRedial_.resumed();usbRedial_.resumed();}
   // A new session: nobody is away, and its print, drive and USB channels are dialled again after a transient
@@ -1825,6 +1862,8 @@ class ServiceBridge final : public AgentBridge {
     if(type=="stream.background"){if(const auto on=backgroundRequest(value);on&&streaming_&&value.get("sessionId").string()==id_){pendingBackground_.store(*on?1:2);SetEvent(relayWake_.value);}return;}
     // gamepad-v1: the pads are this service's own devices; nothing reaches the worker.
     if(type=="gamepad.state"||type=="gamepad.remove"){gamepadControl(value);return;}
+    // pointer-hold-v1: the client holds the mouse, or no longer does (pointer_hold.hpp); nothing reaches the worker.
+    if(type==host::held::clientHold){if(const auto on=host::held::pointerHoldRequest(value);on&&streaming_&&value.get("sessionId").string()==id_)if(const auto hold=pointerHold_.load())hold->want(*on);return;}
     // stream.lossless: the client's tiles-v1 opt-in (see Agent ping), for the worker.
     if(type!="stream.resize"&&type!="input"&&type!="input.reset"&&type!="stream.lossless")return;
     if(type=="stream.resize") {
@@ -2232,6 +2271,8 @@ class ServiceBridge final : public AgentBridge {
   // file-drag-v1: which files the console session drags, read by the session user's helper.
   dragfiles::Files dragFiles_{{[this]()->std::optional<DWORD>{const DWORD session=session_;if(!sameInteractiveConsole(session)||!sessionUnlocked(session))return std::nullopt;return session;},dragfiles::startChannel}};
   std::atomic<std::shared_ptr<sysinput::ServiceSystemInput>> systemInput_;  // the running relay's system input (system_input.hpp)
+  std::atomic<std::shared_ptr<host::held::PointerHold>> pointerHold_;  // pointer-hold-v1 of the running stream, or none (pointer_hold.hpp)
+  std::atomic<bool> pendingInjector_{false};  // it needs this stream's injector
   std::atomic<uint64_t> pendingRecover_{0};  // udp-media-v1 LOSS for the worker: last good PTS + 1 (0 = none)
   std::atomic<bool> pendingTilesHold_{false};  // tiles-hold-v1
   std::atomic<uint32_t> pendingTilesLost_{0};  // tiles-keep-v1, with it: the first tile sequence the client did not take (0 = not known)

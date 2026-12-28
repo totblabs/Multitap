@@ -55,7 +55,7 @@ const pad = buttons => ({ type: 'gamepad.state', pad: 2, buttons, lt: 0, rt: 0, 
 
 test('A stream goes on over a restart: the client and the Host come back to it, and it is the same connection', async t => {
   const f = await fixture(t, { heartbeatMs: 100 }), first = await f.host(), s = await streaming(f, first), before = f.server.relay.sessions.get(s.id);
-  for (const name of ['channelResume', 'resume', 'print', 'driveEnabled', 'driveFs', 'usb', 'gamepad', 'textInput', 'touchInput', 'relativeMouse', 'caret', 'cursor', 'cursorEcho', 'cursorCompose', 'backgroundVideo', 'horizontalWheel', 'displayScaleControl', 'observability', 'inputLatency', 'udpMedia', 'audioOpus', 'clipboardEnabled', 'clipboardSync', 'epochMedia', 'bitrateAdaptive', 'streamSize'])
+  for (const name of ['channelResume', 'resume', 'print', 'driveEnabled', 'driveFs', 'usb', 'gamepad', 'pointerHold', 'textInput', 'touchInput', 'relativeMouse', 'caret', 'cursor', 'cursorEcho', 'cursorCompose', 'backgroundVideo', 'horizontalWheel', 'displayScaleControl', 'observability', 'inputLatency', 'udpMedia', 'audioOpus', 'clipboardEnabled', 'clipboardSync', 'epochMedia', 'bitrateAdaptive', 'streamSize'])
     assert.ok(before[name], name + ' is part of this test');
   s.client.json(pad(1)); await first.take(type('gamepad.state')); await delay(250); // two heartbeats
   assert.deepEqual(unknownFields(before), [], 'every field of a session is either carried or known to begin anew');

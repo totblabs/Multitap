@@ -27,9 +27,11 @@ constexpr double kConfinementMarginLogical = 2;
 // Physical screen rectangle for |rect| in a client area at |origin| (screen
 // pixels) of |client| size. Rounds inward so the hot spot never reaches the
 // letterbox beside the picture, never extends past the client area, and keeps
-// a small margin inside each edge.
+// |marginLogical| free inside each edge. Without a margin (pointer-hold-v1) it
+// is the picture itself: a game scrolls where the pointer is at its last pixel.
 inline std::optional<RECT> ConfinementRect(const LogicalRect& rect, UINT dpi,
-                                           POINT origin, SIZE client) {
+                                           POINT origin, SIZE client,
+                                           double marginLogical = kConfinementMarginLogical) {
   constexpr double limit = 65536;
   if (!std::isfinite(rect.left) || !std::isfinite(rect.top) ||
       !std::isfinite(rect.width) || !std::isfinite(rect.height) ||
@@ -50,14 +52,29 @@ inline std::optional<RECT> ConfinementRect(const LogicalRect& rect, UINT dpi,
   int64_t right = std::clamp<int64_t>(inward((rect.left + rect.width) * scale, false), 0, client.cx);
   int64_t bottom = std::clamp<int64_t>(inward((rect.top + rect.height) * scale, false), 0, client.cy);
   if (right - left < 1 || bottom - top < 1) return std::nullopt;
-  const int64_t margin = (std::max<int64_t>)(1, int64_t(std::lround(kConfinementMarginLogical * scale)));
-  if (right - left > 4 * margin && bottom - top > 4 * margin) {
+  const int64_t margin = marginLogical > 0 ? (std::max<int64_t>)(1, int64_t(std::lround(marginLogical * scale))) : 0;
+  if (margin && right - left > 4 * margin && bottom - top > 4 * margin) {
     left += margin; top += margin; right -= margin; bottom -= margin;
   }
   const int64_t low = (std::numeric_limits<LONG>::min)(), high = (std::numeric_limits<LONG>::max)();
   const int64_t x = origin.x, y = origin.y;
   if (x + left < low || y + top < low || x + right > high || y + bottom > high) return std::nullopt;
   return RECT{LONG(x + left), LONG(y + top), LONG(x + right), LONG(y + bottom)};
+}
+
+// pointer-hold-v1: a place of the picture as the Host names it, a share of the
+// way from its first pixel to its last. |picture|: ConfinementRect without a margin.
+inline POINT PictureSpot(const RECT& picture, double x, double y) {
+  const auto at = [](LONG low, LONG high, double share) {
+    return LONG(low + std::lround((std::clamp)(share, 0.0, 1.0) * double(high - 1 - low)));
+  };
+  return POINT{at(picture.left, picture.right, x), at(picture.top, picture.bottom, y)};
+}
+// The part of the picture an application leaves the pointer, named by its first
+// and its last pixel in the same shares.
+inline RECT PictureRoom(const RECT& picture, double left, double top, double right, double bottom) {
+  const POINT first = PictureSpot(picture, left, top), last = PictureSpot(picture, right, bottom);
+  return RECT{first.x, first.y, (std::max)(first.x, last.x) + 1, (std::max)(first.y, last.y) + 1};
 }
 
 // Process-wide count of windows that currently hold the clip, read by the

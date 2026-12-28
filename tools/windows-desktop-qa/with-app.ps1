@@ -60,11 +60,33 @@ function App-Words {
 $room = [ProbeView]::LargestScreen(); Start-Sleep 2; Write-Host "       the screen: $room"
 # On a small screen the Host's settings would lie over the app's setup and take its clicks.
 foreach ($p in Get-Process MultitapHostSettings -ErrorAction SilentlyContinue) { foreach ($w in [ProbeView]::Windows($p.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Clear-View
+# front.txt: which window had the keyboard, a line for every change. A key of the test that went elsewhere is found there.
+Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Runtime.InteropServices; using System.Text; using System.Threading;
+public static class ProbeFrontLog {
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, StringBuilder text, int size);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder text, int size);
+  static string Say(IntPtr window) {
+    if (window == IntPtr.Zero) return "no window"; uint of; GetWindowThreadProcessId(window, out of); var name = "?"; try { name = System.Diagnostics.Process.GetProcessById((int)of).ProcessName; } catch (Exception) { }
+    var kind = new StringBuilder(100); GetClassNameW(window, kind, 100); var title = new StringBuilder(100); GetWindowTextW(window, title, 100); return name + " (" + of + ") " + kind + " \"" + title + "\"";
+  }
+  public static void Watch(string file) {
+    var thread = new Thread(() => { var last = new IntPtr(-1); while (true) { var now = GetForegroundWindow(); if (now != last) { last = now; try { File.AppendAllText(file, DateTime.UtcNow.ToString("HH:mm:ss.fff") + " " + Say(now) + "\r\n"); } catch (Exception) { } } Thread.Sleep(15); } });
+    thread.IsBackground = true; thread.Start();
+  }
+}
+'@
+[ProbeFrontLog]::Watch((Join-Path $Out 'front.txt'))
 App-Step 'appInstall' { Run-Setup $appInstaller } -Needed
 First-Use
 # The Enter comes once the question is there: while a picture has just begun it takes longer than a second, and a key before it goes to the desktop.
+# The app and its desktop share one screen here. A window of the desktop's that was open over the app and closed gives the keyboard to the window that
+# lies above all others, the small test picture, and not to the app (after folderShown on Windows 2025: 52137655033, 52144281533). A person clicks then.
 function Close-Desktop([string]$picture) {
-  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $null = Wait-For 'the question' 15 { Find-Words $apps '^Disconnect\?' }; Start-Sleep 1; if ($picture) { Save-Screen $picture }; [Probe.Keys]::Press(13, 0)
+  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $null = Wait-For 'the question' 15 { Find-Words $apps '^Disconnect\?' }; Start-Sleep 1; if ($picture) { Save-Screen $picture }
+  $front = Front; if ([int]($front -replace '^.*\((\d+)\)$', '$1') -in @(App-Ids)) { [Probe.Keys]::Press(13, 0) } else { Write-Host "       the keyboard was with $front and not with the app: its button is clicked"; $null = Click-Words $apps '^Disconnect$' 10; Rest-Mouse }
   $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps $card }
 }
 function End-App { $script:stopped = $null; App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' } }

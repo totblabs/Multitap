@@ -161,6 +161,18 @@ void injectorLoop() {
     (void)runSystemInput(w.config, w.io());
     expect(w.injected.empty() && w.offDesktop == 1 && w.releases == 0, "without the input desktop nothing is injected and nothing released");
   }
+  // It says once that it takes input: at its first look, before anything was sent to it, and not before it is on the user's desktop.
+  {
+    World w; int ready = 0;
+    auto io = w.io(); io.ready = [&] { ++ready; };
+    expect(runSystemInput(w.config, io) == InjectorExit::transportClosed && ready == 1 && w.waits == 1 && w.attaches == 1, "an injector that was sent nothing says at once that it takes input");
+    World late; int told = 0, at = 0; late.attachWorks = false;
+    for (int i = 0; i < 8; ++i) late.inbox.push_back(input("move", ",\"x\":0.5,\"y\":0.5"));
+    late.onWait = [](World& world) { if (world.waits == 3) world.attachWorks = true; if (world.waits == 5) world.self.inputDefault = false; if (world.waits == 7) world.self.inputDefault = true; };
+    auto other = late.io(); other.ready = [&] { ++told; at = late.waits; };
+    (void)runSystemInput(late.config, other);
+    expect(told == 1 && at == 3 && late.attaches == 4 && late.offDesktop == 4, "it waits for the user's desktop with that, and another desktop in between does not say it again");
+  }
   // Lock, sign-out, another user, another session, not SYSTEM, not WinSta0: the injector ends, injecting nothing more.
   for (int variant = 0; variant < 7; ++variant) {
     World w;
@@ -189,6 +201,42 @@ void injectorLoop() {
     expect(exit == InjectorExit::scopeLost && int(w.injected.size()) >= 19 && int(w.injected.size()) <= 19 + int(consoleCacheMs), "a lock ends the injector within the cache time");
     expect(w.consoleReads < w.selfReads && w.selfReads >= int(w.injected.size()), "the input desktop is looked at for every input; the console facts at most every 50 ms");
   }
+  // The client holds the mouse (held_input.hpp): the held pointer's own work goes on between two inputs, as often as it
+  // wants; the service's word about it is no input; and nothing of it goes on under another desktop.
+  {
+    World w; int holds = 0, ticks = 0, aways = 0, atAway = 0; std::vector<uint32_t> waits; uint32_t wants = 700;
+    w.inbox = {JsonParser::parse(R"({"type":"system.hold","on":true,"device":true})"), input("move", ",\"x\":0.1,\"y\":0.1")};
+    int idle = 0;
+    auto io = w.io();
+    io.next = [&](uint32_t wait) -> std::optional<Json> {
+      waits.push_back(wait);
+      if (!w.inbox.empty()) { auto value = w.inbox.front(); w.inbox.pop_front(); return value; }
+      if (++idle == 10) { w.self.inputDefault = false; w.inbox = {JsonParser::parse(R"({"type":"system.hold","on":true,"device":false})")}; }
+      if (idle == 14) w.self.inputDefault = true;
+      if (idle == 16) wants = 5000000;
+      if (idle >= 18) w.stop = true;
+      return {};
+    };
+    io.hold = [&](const Json& message) { ++holds; return held::parseHold(message).has_value(); };
+    io.tick = [&] { ++ticks; if (!w.self.inputDefault) ++atAway; return wants; };
+    io.away = [&] { ++aways; };
+    expect(runSystemInput(w.config, io) == InjectorExit::transportClosed && holds == 2 && w.received == 1 && w.done == 1 && w.offDesktop == 0, "the service's word is taken on both desktops and is no input");
+    expect(waits.size() > 8 && waits[0] == 0 && waits[1] == 700 && waits[2] == 700, "the held pointer says when it wants to go on, from the moment the thread is on the user's desktop");
+    expect(aways == 1 && atAway <= 1 && w.releases == 2, "another desktop takes the input: said once, and no work for the pointer meanwhile");
+    expect(waits.back() == idleWaitUs && ticks >= 10, "however long it wants to rest, the scope is looked at as often as ever");
+  }
+  // The held pointer's wakes do not make this thread ask for the input desktop every time.
+  {
+    World w; int turns = 0;
+    auto io = w.io();
+    uint64_t now = 1000;
+    io.nowMs = [&] { return now; };
+    io.console = [&] { ++w.consoleReads; auto view = w.console; view.observedAt = now; return view; };
+    io.next = [&](uint32_t) -> std::optional<Json> { if (++turns > 1000) w.stop = true; if (turns % 4 == 0) ++now; if (turns == 1) return input("move", ",\"x\":0.1,\"y\":0.1"); return std::nullopt; };
+    io.tick = [] { return uint32_t(300); };
+    (void)runSystemInput(w.config, io);
+    expect(w.selfReads >= 40 && w.selfReads <= 60 && w.consoleReads <= 8, "a thousand wakes in a quarter of a second look at the desktop every 5 ms");
+  }
   // Configuration.
   {
     World w; auto io = w.io(); io.inject = nullptr;
@@ -203,10 +251,11 @@ void injectorLoop() {
 }
 
 struct FakeHelper final : secure::ServiceHelper {
-  bool running = true, accepts = true, closed = false;
+  bool running = true, accepts = true, closed = false, ended = false;
   std::vector<std::string> sent;
   bool alive() override { return running && !closed; }
   bool send(const std::string& json) override { if (!accepts) return false; sent.push_back(json); return true; }
+  void end() override { ended = true; }
   void close() override { closed = true; }
 };
 bool marked(const Json& command) { const auto* flag = std::get_if<bool>(&command.get(workerMarker).value); return flag && *flag; }
@@ -287,13 +336,29 @@ void serviceRouting() {
     (void)service.consume(JsonParser::parse(R"({"type":"worker.input.hold","sessionId":"s1","on":false})"), "s1");
     auto after = JsonParser::parse(move); expect(service.routeTrack(after) && marked(after), "and through the injector again afterwards");
   }
+  // Whether the client holds the mouse is said to the injector there is, and to every later one after the picture's rectangle.
+  {
+    ServiceSystemInput service; const auto on = held::holdJson({true, true});
+    service.hold(on);
+    (void)service.consume(JsonParser::parse(R"({"type":"worker.input.area","sessionId":"s1","left":0,"top":0,"right":1920,"bottom":1080})"), "s1");
+    auto helper = std::make_shared<FakeHelper>(); service.attach(helper);
+    expect(helper->sent.size() == 2 && helper->sent[0].find(injectorArea) != std::string::npos && helper->sent[1] == on, "an injector that comes later hears of it");
+    service.hold(held::holdJson({false, false}));
+    expect(helper->sent.size() == 3 && !held::parseHold(JsonParser::parse(helper->sent[2]))->on, "the injector there is hears at once");
+    auto next = std::make_shared<FakeHelper>(); service.attach(next);
+    expect(next->sent.size() == 2 && next->sent[1] == helper->sent[2] && helper->closed, "the next one hears the last word");
+    next->accepts = false; service.hold(on);
+    auto command = JsonParser::parse(key);
+    expect(!service.routing() && !service.route(command) && next->ended && !next->closed, "an injector that does not take it is broken, as with an input, and is told to end");
+    (void)service.close();
+  }
   // A write that fails: no more input for that injector, the worker takes over.
   {
     ServiceSystemInput service; auto helper = std::make_shared<FakeHelper>();
     service.attach(helper);
     helper->accepts = false;
     auto command = JsonParser::parse(key);
-    expect(!service.route(command) && !hasMarker(command), "a failed write leaves the input with the worker");
+    expect(!service.route(command) && !hasMarker(command) && helper->ended && !helper->closed, "a failed write leaves the input with the worker, and that injector lets go of what it holds");
     helper->accepts = true;
     auto next = JsonParser::parse(key);
     expect(!service.route(next) && helper->sent.empty(), "a broken injector gets nothing more");
@@ -332,9 +397,10 @@ void geometry() {
   const auto plan = [](double x, double y, RECT area, RECT desktop) {
     return planRemotePointerInput(JsonParser::parse("{\"type\":\"input\",\"event\":\"move\",\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) + "}"), area, [desktop] { return desktop; });
   };
-  const auto pixelX = [](const RemotePointerInput& p, RECT desktop) { return desktop.left + double(p.input.mi.dx) * double(desktop.right - desktop.left - 1) / 65535.0; };
-  const auto pixelY = [](const RemotePointerInput& p, RECT desktop) { return desktop.top + double(p.input.mi.dy) * double(desktop.bottom - desktop.top - 1) / 65535.0; };
-  const auto about = [](double a, double b) { return a - b < 1.01 && b - a < 1.01; };
+  // What Windows makes of an absolute position.
+  const auto pixelX = [](const RemotePointerInput& p, RECT desktop) { return desktop.left + ((int64_t(p.input.mi.dx) * (desktop.right - desktop.left)) >> 16); };
+  const auto pixelY = [](const RemotePointerInput& p, RECT desktop) { return desktop.top + ((int64_t(p.input.mi.dy) * (desktop.bottom - desktop.top)) >> 16); };
+  const auto about = [](int64_t a, double b) { return a == std::llround(b); };
   // One output (the stream's): a scaled client window sends the same fractions as a full-size one.
   {
     const RECT output{0, 0, 1266, 800};
@@ -342,7 +408,7 @@ void geometry() {
     expect(centre && (centre->input.mi.dwFlags & (MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE)) == (MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE), "a position is an absolute move on the virtual desktop");
     expect(centre && about(pixelX(*centre, output), 632.5) && about(pixelY(*centre, output), 399.5), "the centre of the picture is the centre of the output");
     const auto corner = plan(1.0, 1.0, output, output), origin = plan(0.0, 0.0, output, output);
-    expect(corner && origin && about(pixelX(*corner, output), 1265) && about(pixelY(*corner, output), 799) && origin->input.mi.dx == 0 && origin->input.mi.dy == 0, "the corners are the output's corners");
+    expect(corner && origin && about(pixelX(*corner, output), 1265) && about(pixelY(*corner, output), 799) && pixelX(*origin, output) == 0 && pixelY(*origin, output) == 0, "the corners are the output's corners");
     expect(!plan(1.2, 0.5, output, output) && !plan(-0.1, 0.5, output, output), "a position outside the picture is refused");
   }
   // Two outputs, the stream's is the right one; then a left one at negative coordinates.
@@ -431,7 +497,15 @@ void reach() {
   const auto ok = parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"5", L"--input", L"400", L"--worker", L"404", L"--status", L"408"});
   expect(ok && ok->session == 2 && ok->sid == kUser && ok->grants == 5 && ok->input == reinterpret_cast<HANDLE>(uintptr_t(400)) && ok->status == reinterpret_cast<HANDLE>(uintptr_t(408)), "the service's command line parses");
   expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"0", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"0", L"--input", L"400", L"--worker", L"404", L"--status", L"408"}), "session 0 is refused");
-  expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"9", L"--input", L"400", L"--worker", L"404", L"--status", L"408"}), "unknown grants are refused");
+  expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"16", L"--input", L"400", L"--worker", L"404", L"--status", L"408"}), "unknown grants are refused");
+  const auto holds = parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"13", L"--input", L"400", L"--worker", L"404", L"--status", L"408", L"--reports", L"412"});
+  expect(holds && holds->grants == 13 && holds->reports == reinterpret_cast<HANDLE>(uintptr_t(412)) && ok && !ok->reports, "the held pointer's grant comes with its pipe");
+  const auto tells = parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"5", L"--input", L"400", L"--worker", L"404", L"--status", L"408", L"--ready", L"416"});
+  expect(tells && tells->ready == reinterpret_cast<HANDLE>(uintptr_t(416)) && ok && !ok->ready, "the event that says when it takes input");
+  expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"5", L"--input", L"400", L"--worker", L"404", L"--status", L"408", L"--ready", L"x"}), "an event that is no handle is refused");
+  expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"9", L"--input", L"400", L"--worker", L"404", L"--status", L"408"}), "the grant without the pipe is refused");
+  expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"5", L"--input", L"400", L"--worker", L"404", L"--status", L"408", L"--reports", L"412"}), "and the pipe without the grant");
+  expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"9", L"--input", L"400", L"--worker", L"404", L"--status", L"408", L"--reports", L"0"}), "a pipe that is no handle is refused");
   expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"0", L"--input", L"400", L"--worker", L"404"}), "a missing handle is refused");
   expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"0", L"--input", L"400", L"--worker", L"404", L"--status", L"408", L"--pipe", L"x"}), "an unknown argument is refused");
   // This process's own level reads as a level; the window in front reads as a level or as unreadable.
@@ -523,7 +597,7 @@ void throughput() {
     io.console = [&] { ConsoleView v{1, !lock.load(), false, kUser, 0}; v.observedAt = GetTickCount64(); return v; };
     io.self = [] { return InjectorView{true, 1, true, true}; };
     io.nowMs = [] { return uint64_t(GetTickCount64()); };
-    io.next = [&](uint32_t milliseconds) { return reader.wait(milliseconds); };
+    io.next = [&](uint32_t microseconds) { return reader.wait(microseconds); };
     io.attach = [] { return true; };
     io.inject = [&](const Json&) { injectedAt = ticks(); ++injectedCount; return true; };
     io.text = [](const Json&) { return true; };
@@ -628,7 +702,7 @@ void serviceStop() {
         io.console = [] { ConsoleView v{1, true, false, kUser, 0}; v.observedAt = GetTickCount64(); return v; };
         io.self = [] { return InjectorView{true, 1, true, true}; };
         io.nowMs = [] { return uint64_t(GetTickCount64()); };
-        io.next = [&](uint32_t milliseconds) { return reader.wait(milliseconds); };
+        io.next = [&](uint32_t microseconds) { return reader.wait(microseconds); };
         io.attach = [] { return true; };
         io.inject = [&](const Json& message) { held += message.get("down").boolean() ? 1 : -1; return true; };
         io.text = [](const Json&) { return true; };

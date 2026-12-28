@@ -286,7 +286,7 @@ int run(bool gpu){
         else if(input.type==INPUT_MOUSE){
           if(input.mi.dwFlags&MOUSEEVENTF_LEFTDOWN){
             observations.pointerPressed++;
-            const auto expectedX=LONG((-1600+.25*639+1920)*65535/3839),expectedY=LONG((300+.75*359+200)*65535/1279);
+            const auto expectedX=LONG(((std::llround(-1600+.25*639)+1920)*65536+32768)/3840),expectedY=LONG(((std::llround(300+.75*359)+200)*65536+32768)/1280);
             if((input.mi.dwFlags&(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK))!=(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK)||std::abs(input.mi.dx-expectedX)>1||std::abs(input.mi.dy-expectedY)>1)observations.pointerMismatch++;
           }
           if(input.mi.dwFlags&MOUSEEVENTF_LEFTUP){observations.pointerReleased++;if(input.mi.dwFlags&MOUSEEVENTF_MOVE)observations.pointerMismatch++;}

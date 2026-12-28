@@ -8,8 +8,6 @@
 #include <windows.h>
 
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -95,13 +93,13 @@ class InputReader {
           // A stalled helper drops pointer moves first; presses, releases and resets are kept.
           const bool move = value.get("type").string() == "input" && value.get("event").string() == "move";
           if (queue_.size() < (move ? softLimit : hardLimit)) queue_.push_back(std::move(value));
-          ready_.notify_one();
         } catch (...) {
           break;
         }
+        SetEvent(arrived_.value);
       }
       closed_ = true;
-      ready_.notify_all();
+      SetEvent(arrived_.value);
     });
   }
   ~InputReader() {
@@ -118,15 +116,17 @@ class InputReader {
     queue_.pop_front();
     return value;
   }
-  // One message, waiting up to milliseconds for it (the system injector's loop; the
-  // secure-desktop helper polls with pop() between captures).
-  std::optional<Json> wait(uint32_t milliseconds) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    ready_.wait_for(lock, std::chrono::milliseconds(milliseconds), [this] { return !queue_.empty() || closed_.load(); });
-    if (queue_.empty()) return {};
-    auto value = std::move(queue_.front());
-    queue_.pop_front();
-    return value;
+  // One message, waiting up to so many microseconds for it, as finely as Windows' timers go: half a millisecond
+  // (the system injector's loop; the secure-desktop helper polls with pop() between captures).
+  std::optional<Json> wait(uint32_t microseconds) {
+    if (auto value = pop()) return value;
+    if (closed_ || !microseconds) return {};
+    const HANDLE events[] = {arrived_.value, timer_.value};
+    LARGE_INTEGER due{};
+    due.QuadPart = -int64_t(microseconds) * 10;
+    if (timer_.value && SetWaitableTimer(timer_.value, &due, 0, nullptr, nullptr, FALSE)) WaitForMultipleObjects(2, events, FALSE, INFINITE);
+    else WaitForSingleObject(arrived_.value, (microseconds + 999) / 1000);
+    return pop();
   }
   bool closed() const { return closed_; }
 
@@ -135,21 +135,54 @@ class InputReader {
   HANDLE pipe_;
   std::atomic<bool> stop_{false}, closed_{false};
   std::mutex mutex_;
-  std::condition_variable ready_;
+  struct Object { HANDLE value; ~Object() { if (value) CloseHandle(value); } };
+  Object arrived_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};  // a message, or the end of the pipe
+  Object timer_{CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS)};
   std::deque<Json> queue_;
   std::thread thread_;
 };
 
+// The injector's records for the service (held_input.hpp): each is written whole, or the pipe is not used again. The
+// service reads all the time, so a write completes at once.
+class RecordWriter {
+ public:
+  explicit RecordWriter(HANDLE pipe) : pipe_(pipe) {}
+  ~RecordWriter() { if (done_) CloseHandle(done_); }
+  RecordWriter(const RecordWriter&) = delete;
+  RecordWriter& operator=(const RecordWriter&) = delete;
+  bool write(const void* bytes, uint32_t size) {
+    if (!pipe_ || !done_ || broken_) return false;
+    ResetEvent(done_);
+    OVERLAPPED operation{};
+    operation.hEvent = done_;
+    DWORD written = 0;
+    BOOL ok = WriteFile(pipe_, bytes, size, &written, &operation);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+      if (WaitForSingleObject(done_, 150) != WAIT_OBJECT_0) CancelIoEx(pipe_, &operation);
+      ok = GetOverlappedResult(pipe_, &operation, &written, TRUE);
+    }
+    if (!ok || written != size) broken_ = true;
+    return !broken_;
+  }
+  bool broken() const { return broken_; }
+
+ private:
+  HANDLE pipe_;
+  HANDLE done_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  bool broken_ = false;
+};
+
 // ---- system injector (system_input.hpp) ---------------------------------------
-// MultitapHost.exe --system-input-v1 --session N --sid S --grants B --input H --worker H --status H
-// grants: bit 0 relative mouse, bit 1 text-input-v1, bit 2 touch-input-v1 (the
-// session's own grants, as the worker applies them). The three handles are
+// MultitapHost.exe --system-input-v1 --session N --sid S --grants B --input H --worker H --status H [--ready H] [--reports H]
+// grants: bit 0 relative mouse, bit 1 text-input-v1, bit 2 touch-input-v1, bit 3 pointer-hold-v1 (the
+// session's own grants, as the worker applies them). The handles are
 // inherited: the read end of the service's input pipe, a wait handle of the
-// stream's user worker, and a 64-byte section for the counts.
+// stream's user worker, a 64-byte section for the counts, an event it sets once it takes input, and with bit 3 the write
+// end of the pipe for the records of held_input.hpp.
 struct InjectorCommand {
   uint32_t session = 0, grants = 0;
   std::string sid;
-  HANDLE input = nullptr, worker = nullptr, status = nullptr;
+  HANDLE input = nullptr, worker = nullptr, status = nullptr, ready = nullptr, reports = nullptr;
 };
 inline std::optional<InjectorCommand> parseInjectorCommand(int argc, const wchar_t* const* argv) {
   InjectorCommand c;
@@ -177,17 +210,21 @@ inline std::optional<InjectorCommand> parseInjectorCommand(int argc, const wchar
     } else if (key == L"--grants") {
       wchar_t* end = nullptr;
       const unsigned long number = wcstoul(value, &end, 10);
-      if (!end || *end || end == value || number > 7) return {};
+      if (!end || *end || end == value || number > 15) return {};
       c.grants = uint32_t(number);
       haveGrants = true;
     } else if (key == L"--input") { c.input = handle(value);
     } else if (key == L"--worker") { c.worker = handle(value);
     } else if (key == L"--status") { c.status = handle(value);
+    } else if (key == L"--ready") { c.ready = handle(value);
+      if (!c.ready) return {};
+    } else if (key == L"--reports") { c.reports = handle(value);
+      if (!c.reports) return {};
     } else {
       return {};
     }
   }
-  if (!haveSession || !haveSid || !haveGrants || !c.input || !c.worker || !c.status) return {};
+  if (!haveSession || !haveSid || !haveGrants || !c.input || !c.worker || !c.status || ((c.grants & 8u) != 0) != (c.reports != nullptr)) return {};
   return c;
 }
 

@@ -44,6 +44,10 @@ class _Native implements RelativeMouseNative {
   }
 
   @override
+  Future<bool> hold(Rect picture) async => false;
+  @override
+  Future<bool> stand(Rect picture, PointerStanding word) async => false;
+  @override
   Future<void> release() async {}
   @override
   Future<void> armKey(bool armed) async {}

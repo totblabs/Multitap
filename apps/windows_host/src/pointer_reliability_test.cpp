@@ -42,6 +42,19 @@ void unboundAreaCannotUseConsole(){
  input.apply(JsonParser::parse(R"({"event":"move","x":0.5,"y":0.5})"));
  require(calls==0,"Unbound streaming input fell back to the primary/console display");
 }
+// The pixel Windows makes of an absolute position on the virtual desktop.
+int64_t windowsPixel(LONG value,LONG from,LONG to){return from+((int64_t(value)*(int64_t(to)-from))>>16);}
+// Every pixel of a picture is that pixel of the desktop, the first ones and the last ones too.
+void everyPixel(){
+ for(const LONG size:{640,801,1024,1280,1366,1600,1920,2048,2560,3440,3840,5120,7680,11520})for(const LONG from:{0,-1920,2560}){
+  const RECT bounds{std::min<LONG>(0,from),0,std::max<LONG>(from+size,size),1080},source{from,0,from+size,1080};
+  for(LONG at=0;at<size;++at){
+   auto message=JsonParser::parse(R"({"event":"move","x":0,"y":0})");pointerField(message,"x",double(at)/double(size-1));pointerField(message,"y",double(at%1080)/1079);
+   const auto plan=planRemotePointerInput(message,source,[&]{return bounds;});
+   require(plan&&windowsPixel(plan->input.mi.dx,bounds.left,bounds.right)==from+at&&windowsPixel(plan->input.mi.dy,0,1080)==at%1080,"A pixel of the picture is another one on the desktop");
+  }
+ }
+}
 void geometryAndActionCases(){
  const RECT layouts[]={{0,0,1920,1080},{-1920,-200,2560,1440},{-1200,-1600,1600,900},{-16384,-16384,16384,16384}};
  const std::pair<double,double> points[]={{0,0},{1,1},{.25,.75},{.999,.001}};
@@ -56,8 +69,7 @@ void geometryAndActionCases(){
   const auto& value=calls[0].mi;
   require((value.dwFlags&(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK))==(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK),"Absolute virtual desktop flags were lost");
   const double px=source.left+x*double(int64_t(source.right)-source.left-1),py=source.top+y*double(int64_t(source.bottom)-source.top-1);
-  const double normalizedX=(px-bounds.left)*65535/double(int64_t(bounds.right)-bounds.left-1),normalizedY=(py-bounds.top)*65535/double(int64_t(bounds.bottom)-bounds.top-1);
-  require(std::abs(value.dx-normalizedX)<1&&std::abs(value.dy-normalizedY)<1,"Negative-origin/unequal-size source coordinate mapping changed");
+  require(windowsPixel(value.dx,bounds.left,bounds.right)==std::llround(px)&&windowsPixel(value.dy,bounds.top,bounds.bottom)==std::llround(py),"Negative-origin/unequal-size source coordinate mapping changed");
   if(std::string(kind)=="button")require((value.dwFlags&MOUSEEVENTF_RIGHTDOWN)&&input.pending()==1,"Positioned right press was not tracked");
   if(std::string(kind)=="wheel")require((value.dwFlags&MOUSEEVENTF_WHEEL)&&LONG(value.mouseData)==-240,"Positioned wheel lost signed delta");
   if(std::string(kind)=="wheel"){
@@ -173,7 +185,7 @@ void heldPointerForADrop(){
 }
 }
 int main(){
- const struct{const char* name;void(*run)();}cases[]={{"held-pointer",heldPointerForADrop},{"rejected-move",rejectedMoveCannotClick},{"single-input",positionedButtonIsOneInput},{"malformed-pointer",malformedPointerCannotMove},{"unbound-area",unboundAreaCannotUseConsole},{"geometry-actions",geometryAndActionCases},{"invalid-types-geometry",invalidGeometryAndTypes},{"topology-loss-release",releaseAfterTopologyLoss},{"legacy-results",bareLegacyAndFailureResults},{"side-buttons",sideButtons}};
+ const struct{const char* name;void(*run)();}cases[]={{"held-pointer",heldPointerForADrop},{"rejected-move",rejectedMoveCannotClick},{"single-input",positionedButtonIsOneInput},{"malformed-pointer",malformedPointerCannotMove},{"unbound-area",unboundAreaCannotUseConsole},{"every-pixel",everyPixel},{"geometry-actions",geometryAndActionCases},{"invalid-types-geometry",invalidGeometryAndTypes},{"topology-loss-release",releaseAfterTopologyLoss},{"legacy-results",bareLegacyAndFailureResults},{"side-buttons",sideButtons}};
  unsigned passed=0,failed=0;
  for(const auto& value:cases)try{value.run();++passed;}catch(const std::exception& error){++failed;std::cerr<<value.name<<": "<<error.what()<<'\n';}
  std::cout<<"{\"kind\":\"positioned-pointer-reliability\",\"passed\":"<<passed<<",\"failed\":"<<failed<<",\"checks\":"<<checks<<",\"productionRemoteInput\":true,\"injector\":\"substituted\",\"osInputEmitted\":false}\n";return failed?1:0;

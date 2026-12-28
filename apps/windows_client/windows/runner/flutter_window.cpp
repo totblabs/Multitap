@@ -2235,7 +2235,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     // Here first: the release key must work even if Dart does not answer.
     if (relative_mouse_.engaged()) {
       relative_mouse_.Release();
-      if (cursor_presenter_) cursor_presenter_->MoveToRemote();
+      PointerBack();
     }
     if (relative_channel_) relative_channel_->InvokeMethod("toggle", nullptr);
     return 0;
@@ -2763,7 +2763,15 @@ void FlutterWindow::RestorePresentation() {
   if (window_sink_) window_sink_->Success(flutter::EncodableValue(false));
 }
 
+void FlutterWindow::PointerBack() {
+  if (!cursor_presenter_) return;
+  if (relative_mouse_.stays()) cursor_presenter_->Refresh();
+  else cursor_presenter_->MoveToRemote();
+}
+
 // "engage": capture now, or false when this window cannot be sure of it.
+// "hold", "stand" (pointer-hold-v1): the pointer held in the picture as it is,
+// and movement while the desktop's application takes nothing else.
 // "release": Dart ended it. "armKey" {bool}: Ctrl+Alt+Shift+Z stays local.
 // Native "released" {reason}: capture ended here. Native "toggle": the key.
 void FlutterWindow::ConfigureRelativeMouse() {
@@ -2780,7 +2788,7 @@ void FlutterWindow::ConfigureRelativeMouse() {
             {V("dx"), V(dx)}, {V("dy"), V(dy)}, {V("lease"), V(lease)}}));
       },
       [this](const char* reason) {
-        if (cursor_presenter_) cursor_presenter_->MoveToRemote();
+        PointerBack();
         if (relative_channel_) relative_channel_->InvokeMethod("released", std::make_unique<V>(reason));
       });
   relative_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
@@ -2788,7 +2796,7 @@ void FlutterWindow::ConfigureRelativeMouse() {
     if (call.method_name() == "release") {
       if (relative_mouse_.engaged()) {
         relative_mouse_.Release();
-        if (cursor_presenter_) cursor_presenter_->MoveToRemote();
+        PointerBack();
       }
       result->Success();
       return;
@@ -2798,6 +2806,56 @@ void FlutterWindow::ConfigureRelativeMouse() {
       if (!armed) { result->Error("invalid_arguments", "Expected a boolean."); return; }
       if (remote_input_) remote_input_->SetRelativeToggle(*armed);
       result->Success();
+      return;
+    }
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    const auto flag = [args](const char* key) {
+      if (!args) return false;
+      const auto found = args->find(V(key));
+      const auto* value = found == args->end() ? nullptr : std::get_if<bool>(&found->second);
+      return value && *value;
+    };
+    const auto number = [args](const char* key, double& out) {
+      if (!args) return false;
+      const auto found = args->find(V(key));
+      if (found == args->end()) return false;
+      if (const auto* value = std::get_if<double>(&found->second)) { out = *value; return true; }
+      if (const auto* value = std::get_if<int32_t>(&found->second)) { out = *value; return true; }
+      return false;
+    };
+    // The picture of the arguments {left, top, width, height}, logical pixels of
+    // this window's client area, on the screen.
+    const auto picture = [&](double margin) -> std::optional<RECT> {
+      multitap::LogicalRect rect;
+      RECT client{};
+      POINT origin{};
+      if (!number("left", rect.left) || !number("top", rect.top) || !number("width", rect.width) || !number("height", rect.height) ||
+          !GetHandle() || !GetClientRect(GetHandle(), &client) || !ClientToScreen(GetHandle(), &origin)) return std::nullopt;
+      return multitap::ConfinementRect(rect, GetDpiForWindow(GetHandle()), origin, SIZE{client.right - client.left, client.bottom - client.top}, margin);
+    };
+    const bool ready = session_owner_ && GetHandle() && remote_input_ && remote_input_->captured() &&
+        remote_media_ && remote_media_->Lease() > 0 && !multitap::RemoteDesktopSession();
+    if (call.method_name() == "hold") {
+      // The whole picture, to its last pixel: a game scrolls there.
+      const auto area = picture(0);
+      result->Success(V(ready && area && relative_mouse_.Hold(GetHandle(), flutter_controller_->view()->GetNativeWindow(), *area)));
+      return;
+    }
+    if (call.method_name() == "stand") {
+      // "movement": true: the desktop's application takes movement. false: places again, from {x, y}. The room it
+      // leaves the pointer, {roomLeft, roomTop, roomRight, roomBottom}, may change meanwhile. All of these are shares
+      // of the picture as the Host names them.
+      const auto area = picture(0);
+      double x = 0, y = 0, left = 0, top = 0, right = 1, bottom = 1;
+      number("roomLeft", left); number("roomTop", top); number("roomRight", right); number("roomBottom", bottom);
+      const bool placed = number("x", x) && number("y", y);
+      bool stands = false;
+      if (area && relative_mouse_.holds()) {
+        const POINT at = multitap::PictureSpot(*area, x, y);
+        stands = relative_mouse_.Stand(flag("movement"), multitap::PictureRoom(*area, left, top, right, bottom), placed ? &at : nullptr);
+        if (stands && cursor_presenter_) cursor_presenter_->Refresh();
+      }
+      result->Success(V(stands));
       return;
     }
     if (call.method_name() != "engage") { result->NotImplemented(); return; }
@@ -2810,32 +2868,9 @@ void FlutterWindow::ConfigureRelativeMouse() {
     // "conceal": true (cursor-compose-v1 granted, preferred): parked and shown
     // as nothing; the Host draws the VM's cursor into the video.
     int32_t path = 0;
-    if (session_owner_ && GetHandle() && remote_input_ && remote_input_->captured() &&
-        remote_media_ && remote_media_->Lease() > 0 &&
-        !multitap::RemoteDesktopSession()) {
-      std::optional<RECT> area;
-      bool pin = false, conceal = false;
-      if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
-        if (const auto found = args->find(V("pin")); found != args->end())
-          if (const auto* value = std::get_if<bool>(&found->second)) pin = *value;
-        if (const auto found = args->find(V("conceal")); found != args->end())
-          if (const auto* value = std::get_if<bool>(&found->second)) conceal = *value;
-        const auto number = [args](const char* key, double& out) {
-          const auto found = args->find(V(key));
-          if (found == args->end()) return false;
-          if (const auto* value = std::get_if<double>(&found->second)) { out = *value; return true; }
-          if (const auto* value = std::get_if<int32_t>(&found->second)) { out = *value; return true; }
-          return false;
-        };
-        multitap::LogicalRect rect;
-        RECT client{};
-        POINT origin{};
-        if (number("left", rect.left) && number("top", rect.top) && number("width", rect.width) &&
-            number("height", rect.height) && GetClientRect(GetHandle(), &client) && ClientToScreen(GetHandle(), &origin)) {
-          area = multitap::ConfinementRect(rect, GetDpiForWindow(GetHandle()), origin,
-                                          SIZE{client.right - client.left, client.bottom - client.top});
-        }
-      }
+    if (ready) {
+      const auto area = picture(multitap::kConfinementMarginLogical);
+      const bool pin = flag("pin"), conceal = flag("conceal");
       if (!relative_mouse_.engaged() && game_mouse_usb_) {
         if (auto sink = game_mouse_usb_->Engage()) relative_mouse_.Route(std::move(*sink));
       }

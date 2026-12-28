@@ -372,6 +372,7 @@ request and the grant. Sections below give the details.
 | `background-video-v1` | `backgroundVideoProtocol` | `backgroundVideoProtocol` | [one picture a second](#background-video-background-video-v1) while the client's view is hidden |
 | `gamepad-v1` | `gamepadProtocol` | `gamepadProtocol` | [the client's gamepads](#gamepads-gamepad-v1) as virtual Xbox 360 controllers |
 | `relative-mouse-v1`, `relative-mouse-tracks-v1` | `relativeMouseProtocol`, `relativeMouseTracksProtocol` | `relativeMouseProtocol` | [relative mouse](#relative-mouse-relative-mouse-v1) for 마우스 잠금 |
+| `pointer-hold-v1` | `pointerHoldProtocol` | `pointerHoldProtocol` | [held pointer](#held-pointer-pointer-hold-v1): 마우스 잠금 with the client's own pointer |
 | `text-input-v1` | `textInputProtocol` | `textInputProtocol` | [committed Unicode text](#text-input-text-input-v1) |
 | `touch-input-v1` | `touchInputProtocol` | `touchInputProtocol` | [Windows touch contacts](#touch-input-touch-input-v1) |
 | `caret-v1` | `caretProtocol` | `caretProtocol` | [text caret position](#caret-follow-caret-v1) |
@@ -1203,7 +1204,9 @@ quiescent, and the barrier stayed until the Host's channel was replaced
 
 For 마우스 잠금 (called "game mouse" in code and diagnostics): while the client
 holds the mouse it sends movement instead of positions, so the VM's own
-pointer speed and acceleration apply.
+pointer speed and acceleration apply. Where
+[pointer-hold-v1](#held-pointer-pointer-hold-v1) is granted this is only the
+part for applications that take movement; the rest of the time positions go on.
 
 - Host capability and connect field `relativeMouseProtocol:'relative-mouse-v1'`;
   a malformed value is 400 `invalid_relative_mouse_protocol`.
@@ -1221,6 +1224,96 @@ pointer speed and acceleration apply.
 - The Windows client can instead lend a virtual USB HID mouse through the USB
   channel when that permission is granted
   ([usb-redirection.md](usb-redirection.md)).
+
+## Held pointer (pointer-hold-v1)
+
+For 마우스 잠금 on a single output. With movement alone (above) the desktop's
+cursor has to be shown by the desktop, so it is as late as the picture, and it
+goes at the desktop's speed. With this grant the client keeps its own pointer,
+which is never late, and only holds it inside the picture. The Host brings the
+desktop's pointer to the place the client names with a USB mouse of its own
+([usb-redirection.md](usb-redirection.md)), which games take where they ignore
+injected input. Movement travels only while the application takes nothing else.
+
+**Negotiation.** Host capability and connect field
+`pointerHoldProtocol:'pointer-hold-v1'` (stream; malformed: 400
+`invalid_pointer_hold_protocol`). Granted only together with cursor-v1 and
+relative-mouse-v1, never for tracks. The Windows client asks for it only with
+cursor-compose-v1 as well, which it uses while movement travels. Missing on any
+side, 마우스 잠금 works by relative-mouse-v1 alone, as before.
+
+**Request.** Client -> broker `{"type":"pointer.hold","on":true|false}`, exactly
+these fields; forwarded as `{type:'pointer.hold', sessionId, on}` in a granted
+session (otherwise the session ends with `invalid_input`). While it is on the
+client goes on sending `move`, `button` and `wheel` with their places as
+without the lock. It says so again after `session.resumed` and when the Host is
+back: neither the broker nor the Host keeps it over a break, and a break lets go
+of every button.
+
+**The Host's word.** `{type:'pointer.held', sessionId, device, movement, x, y,
+left, top, right, bottom}`; the client gets it without `sessionId`. Every
+`on:true` is answered with one, and each change is told once.
+
+| Field | Meaning |
+|---|---|
+| `device` | the Host's USB mouse carries the pointer; false: places are injected, which some games ignore |
+| `movement` | the application takes movement and no place: it hides the cursor, keeps it on a spot (a room narrower than 48 pixels), or puts it back after every movement |
+| `x`, `y` | where the desktop's pointer is |
+| `left`, `top`, `right`, `bottom` | the room the application leaves it |
+
+All six numbers are shares of the picture from 0 (its first pixel) to 1 (its
+last one), `left < right` and `top < bottom`. A malformed word, or one in a
+session without the grant, drops the Host channel (`invalid_control`).
+
+**Host.** One pointer, moved by one relative mouse. For each place the SYSTEM
+injector ([system-input.md](system-input.md)) works out the counts that bring the
+pointer there under the user's own pointer options (the curve of "Enhance pointer
+precision", or the plain factor of the speed), sends them as one report, looks
+where Windows really put the pointer and sends what is missing as the next one.
+Whether a report has come is counted, not guessed: Windows' own history of the
+pointer (`GetMouseMovePointsEx`) has every one with movement, also where it moves
+no pixel, so nothing is sent twice. A button or the wheel waits until the pointer
+is at its place. Only a report that is late is not waited for (more than 8 ms:
+other programs use up the processor and the controller's driver waits for its
+turn). The button then goes right behind it, with the movement that is still
+missing in its own report, and is pressed at its place or a pixel beside it (two
+after a long way with pointer precision on, which one report cannot say exactly).
+No click and no turn of the wheel is left out, however long the processor is taken:
+they come late then, in their order. Only what still waits at the mouse when another
+lock begins, or when the mouse is given up (below), is forgotten. A game's movement is
+left out once it is 0.3 s old. A wheel's fine steps (a touchpad's) are smaller than the
+USB mouse can say: they are injected where it has brought the pointer.
+
+The USB mouse is asked first, with a movement of a few counts once Windows lists it
+among its own mice (what it says before that is thrown away). It is used, and
+`device:true` told, when Windows' history has that movement. Places are injected
+until then, and again when nothing at all has come from the mouse for three seconds
+in which this PC was running. What still waits at the mouse is forgotten then, so
+that no old click is pressed later, and the mouse is asked anew each second. (On a
+PC whose history says nothing the pointer's place alone has to tell: a report is
+given up after 60 ms, and places are injected for 0.1 s, each further time twice as
+long, at most 32 s.) A report that comes after all moves the pointer, and that is
+brought back.
+
+A hidden cursor is told after 30 ms, a cursor that is shown again after 6 ms. A
+button that is down when the lock ends stays down until the client lets go of it.
+Where no injector can be started the answer is `device:false, movement:true`: the
+lock then works as relative-mouse-v1 alone does.
+
+**Client.** On the lock's key the pointer stays where it is, shown with the
+desktop's cursor shape as ever, and `ClipCursor` holds it in exactly the
+picture, so that the outermost pixels, where games scroll, can be reached.
+`movement:true` turns to the capture of relative-mouse-v1 (raw input, parked,
+hidden, cursor-compose-v1 on), `movement:false` back to places from where the
+desktop's pointer is. A desktop that shows no cursor and takes places (a PC
+without a mouse) gets the client's arrow after 100 ms. The lock ends as it always
+does (the key, another window in front, a pen or a finger, the end of the
+session), and then the pointer stays where it is. That a game may get nothing
+(`device:false` for 6 s) is told to the user once in a session.
+
+**Places.** Over a picture of the desktop's own size every pixel of the picture
+is that pixel of the desktop: the client sends `p / (size - 1)` and the Host
+takes `round(share * (size - 1))`, with and without the lock.
 
 ## Text input (text-input-v1)
 

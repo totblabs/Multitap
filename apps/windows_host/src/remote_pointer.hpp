@@ -96,8 +96,11 @@ inline std::optional<RemotePointerInput> planRemotePointerInput(
   const int64_t width=int64_t(desktop.right)-desktop.left,height=int64_t(desktop.bottom)-desktop.top;
   const int64_t sourceWidth=int64_t(source.right)-source.left,sourceHeight=int64_t(source.bottom)-source.top;
   if(width<=1||height<=1||sourceWidth<=1||sourceHeight<=1||source.left<desktop.left||source.top<desktop.top||source.right>desktop.right||source.bottom>desktop.bottom)return {};
-  result.input.mi.dx=LONG((source.left+*x*double(sourceWidth-1)-desktop.left)*65535/double(width-1));
-  result.input.mi.dy=LONG((source.top+*y*double(sourceHeight-1)-desktop.top)*65535/double(height-1));
+  // Windows takes the whole part of dx * width / 65536 as the pixel (measured on Windows Server 2022 and 2025), so the middle
+  // of a pixel's share ends on that very pixel. By dx = pixel * 65535 / (width - 1) the first ones came out one short.
+  const auto share=[](double pixel,int64_t size){return LONG((int64_t(std::llround(pixel))*65536+32768)/size);};
+  result.input.mi.dx=share(source.left+*x*double(sourceWidth-1)-desktop.left,width);
+  result.input.mi.dy=share(source.top+*y*double(sourceHeight-1)-desktop.top,height);
   result.input.mi.dwFlags|=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
   return result;
 }

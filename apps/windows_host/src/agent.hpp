@@ -2230,6 +2230,8 @@ class Agent {
     // picture after it is an IDR (the client may have dropped its decoder's surface meanwhile).
     // gamepad-v1: the service's own virtual controllers (gamepad_device.hpp); a worker has nothing to do with them.
     else if (type == "gamepad.state" || type == "gamepad.remove") { if (bridge_) bridge_->control(message); }
+    // pointer-hold-v1: likewise the service's own (pointer_hold.hpp).
+    else if (type == "pointer.hold") { if (bridge_) bridge_->control(message); }
     else if (type == "stream.background") {
       if (bridge_) bridge_->control(message);
       else if (backgroundGranted_ && (message.get("sessionId").string().empty() || message.get("sessionId").string() == sessionId_))

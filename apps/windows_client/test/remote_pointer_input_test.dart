@@ -119,6 +119,16 @@ class PointerFixture {
     return rect.topLeft + Offset(rect.width * x, rect.height * y);
   }
 
+  /// What goes out for [point]: the share of the way from the picture's first
+  /// pixel to its last one (one pixel per logical pixel).
+  ({double x, double y}) share(WidgetTester tester, double x, double y) {
+    final size = bounds(tester).size;
+    return (
+      x: (size.width * x).round() / (size.width - 1),
+      y: (size.height * y).round() / (size.height - 1),
+    );
+  }
+
   Future<void> mount(WidgetTester tester, {
     String key = 'pointer-view',
     bool claim = true,
@@ -219,9 +229,10 @@ void main() {
         final wheels = fixture.inputs.where((e) => e['event'] == 'wheel').toList();
         expect(wheels, isNotEmpty);
         expect(wheels.fold<int>(0, (sum, e) => sum + (e['delta'] as int)), -120);
+        final place = fixture.share(tester, .7, .5);
         for (final event in wheels) {
-          expect(event['x'], closeTo(.7, 1e-6));
-          expect(event['y'], closeTo(.5, 1e-6));
+          expect(event['x'], closeTo(place.x, 1e-9));
+          expect(event['y'], closeTo(place.y, 1e-9));
           expect(event.containsKey('horizontal'), isFalse);
           expect(event['delta'], inInclusiveRange(-5, -1));
         }
@@ -325,7 +336,7 @@ void main() {
             await tester.pump();
             final buttons = fixture.inputs.where((e) => e['event'] == 'button');
             expect(buttons.map((e) => e['down']), [true, false]);
-            expect(buttons.last['x'], closeTo(.8, 1e-6));
+            expect(buttons.last['x'], closeTo(fixture.share(tester, .8, .5).x, 1e-9));
           }
           await tester.sendEventToBinding(
             PointerScrollEvent(device: 4, position: point, scrollDelta: const Offset(0, -20)),
@@ -665,8 +676,9 @@ void main() {
           if (fixture.horizontalWheel) ('wheel', 120, true),
           ('wheel', 120, null),
         ]);
+        final place = fixture.share(tester, .7, .4);
         for (final event in sent) {
-          expect([event['x'], event['y']], [closeTo(.7, 1e-6), closeTo(.4, 1e-6)]);
+          expect([event['x'], event['y']], [closeTo(place.x, 1e-9), closeTo(place.y, 1e-9)]);
         }
         expect(fixture.media.captures, asked, reason: 'nothing is claimed, and nothing let go');
         expect(fixture.session.captured, isFalse);
@@ -1236,13 +1248,19 @@ void main() {
         await fixture.queue(tester);
         expect(fixture.inputs, isEmpty);
         await fixture.advance(tester, 16);
-        expect(fixture.inputs.single['x'], closeTo(.7, 1e-9));
+        expect(
+          fixture.inputs.single['x'],
+          closeTo(fixture.share(tester, .7, .6).x, 1e-9),
+        );
         await fixture.mouse.down(fixture.point(tester, .7, .6));
         await tester.pump();
         await fixture.mouse.moveTo(fixture.point(tester, .8, .6));
         await fixture.mouse.moveTo(fixture.point(tester, .9, .6));
         await fixture.advance(tester, 16);
-        expect(fixture.inputs.last['x'], closeTo(.9, 1e-9));
+        expect(
+          fixture.inputs.last['x'],
+          closeTo(fixture.share(tester, .9, .6).x, 1e-9),
+        );
         expect(fixture.inputs.last['event'], 'move');
         await fixture.mouse.up();
         await tester.pump();
@@ -1253,7 +1271,10 @@ void main() {
           [true, false],
         );
         expect(fixture.inputs.last['event'], 'button');
-        expect(fixture.inputs.last['x'], closeTo(.9, 1e-9));
+        expect(
+          fixture.inputs.last['x'],
+          closeTo(fixture.share(tester, .9, .6).x, 1e-9),
+        );
       } finally {
         await fixture.close(tester);
       }
@@ -1270,7 +1291,7 @@ void main() {
         fixture.inputs.where((e) => e['event'] == 'button').toList();
     double y(WidgetTester tester, PointerFixture fixture, Offset at) {
       final rect = fixture.bounds(tester);
-      return ((at.dy - rect.top) / rect.height).clamp(0.0, 1.0);
+      return ((at.dy - rect.top).round() / (rect.height - 1)).clamp(0.0, 1.0);
     }
 
     testWidgets(
@@ -1279,7 +1300,12 @@ void main() {
         final fixture = PointerFixture();
         await fixture.mount(tester);
         try {
-          final over = tester.getCenter(find.byKey(handle));
+          // A mouse stands on whole pixels.
+          final centre = tester.getCenter(find.byKey(handle));
+          final over = Offset(
+            centre.dx.floorToDouble(),
+            centre.dy.floorToDouble(),
+          );
           await fixture.mouse.down(fixture.point(tester, .5, .5));
           await tester.pump();
           await tester.pump();
@@ -1450,7 +1476,10 @@ void main() {
         });
         await tester.pump();
         expect(fixture.inputs.map((e) => e['event']), ['move', 'key', 'key']);
-        expect(fixture.inputs.first['x'], closeTo(.7, 1e-9));
+        expect(
+          fixture.inputs.first['x'],
+          closeTo(fixture.share(tester, .7, .6).x, 1e-9),
+        );
         expect(fixture.inputs.skip(1).map((e) => e['down']), [true, false]);
         await fixture.advance(tester, 32);
         expect(fixture.inputs, hasLength(3));
@@ -1470,7 +1499,10 @@ void main() {
         await fixture.mouse.down(fixture.point(tester, .8, .6));
         await tester.pump();
         expect(fixture.inputs.map((e) => e['event']), ['move', 'button']);
-        expect(fixture.inputs.first['x'], closeTo(.8, 1e-9));
+        expect(
+          fixture.inputs.first['x'],
+          closeTo(fixture.share(tester, .8, .6).x, 1e-9),
+        );
         await fixture.mouse.up();
         await tester.pump();
         fixture.socket.sent.clear();
@@ -1483,7 +1515,10 @@ void main() {
           ),
         );
         expect(fixture.inputs.map((e) => e['event']), ['move', 'wheel']);
-        expect(fixture.inputs.first['x'], closeTo(.9, 1e-9));
+        expect(
+          fixture.inputs.first['x'],
+          closeTo(fixture.share(tester, .9, .6).x, 1e-9),
+        );
         await fixture.advance(tester, 32);
         expect(fixture.inputs, hasLength(2));
       } finally {

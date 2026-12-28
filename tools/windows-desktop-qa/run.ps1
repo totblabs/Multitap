@@ -164,6 +164,11 @@ try {
       # The Host keeps its last rows only: what it wrote up to a failure is taken now, not after the steps that follow.
       if ($LASTEXITCODE) { $exit = $LASTEXITCODE; try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log-stream.json') -Encoding UTF8 } catch { "no Host log: $_" }; throw "client exit $exit" }; 'see client.json'
     } }
+    # The mouse lock (a Host from 1.1.111 on): hold.ps1 is a program at the desktop that treats the pointer as games do.
+    if (-not $Devices -and -not $From -and ($hostVersion -ge [version]'1.1.111' -or (Invoke-RestMethod "$control/state").host.capabilities.pointerHoldProtocol)) { $null = Step 'mouseLock' {
+      $holder = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\hold.ps1`"", '-Port', '8184' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'hold-errors.txt'))
+      try { & node (Join-Path $here 'hold.mjs') $origin $control $Out 8184 | Write-Host; if ($LASTEXITCODE) { throw "hold exit $LASTEXITCODE" }; 'see hold.json' } finally { if (-not $holder.WaitForExit(3000)) { Stop-Process -Id $holder.Id -Force } }
+    } }
     # The update while somebody watches: the stream may stop for a moment and must come back by itself.
     if ($From) {
       # From 1.1.110 on an update asked for at the server leaves the desktop's icon as its user left it: deleted here, or under another

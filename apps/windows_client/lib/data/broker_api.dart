@@ -32,7 +32,11 @@ import 'display_scale.dart';
 import 'touch_input.dart';
 import 'caret_follow.dart';
 import 'relative_mouse.dart'
-    show relativeMouseAdvertised, relativeMouseProtocol;
+    show
+        relativeMouseAdvertised,
+        relativeMouseProtocol,
+        pointerHoldAdvertised,
+        pointerHoldProtocol;
 import 'udp_probe.dart'
     show
         udpMediaAdvertised,
@@ -737,6 +741,7 @@ class BrokerDesktop {
     this.relativeMouse = false,
     this.cursorEcho = false,
     this.cursorCompose = false,
+    this.pointerHold = false,
     this.backgroundVideo = false,
     this.gamepad = false,
     this.sessionResume = false,
@@ -887,6 +892,10 @@ class BrokerDesktop {
   /// The host advertises cursor-compose-v1 (the VM's real cursor inside the
   /// video while 게임 마우스 holds the mouse) with cursor-v1; the same rule.
   final bool cursorCompose;
+
+  /// The host advertises pointer-hold-v1 (마우스 잠금 with this PC's own
+  /// cursor) with cursor-v1 and relative-mouse-v1; the same rule.
+  final bool pointerHold;
 
   /// The host advertises background-video-v1 (one picture a second while the
   /// remote view is hidden); a released broker strips it (and rejects the
@@ -1139,6 +1148,7 @@ class BrokerDesktop {
     cursorCompose: cursorComposeAdvertised(
       (data['host'] as Map?)?['capabilities'],
     ),
+    pointerHold: pointerHoldAdvertised((data['host'] as Map?)?['capabilities']),
     backgroundVideo: backgroundVideoAdvertised(
       (data['host'] as Map?)?['capabilities'],
     ),
@@ -1263,6 +1273,7 @@ class BrokerConnection {
     this.relativeMouse = false,
     this.cursorEcho = false,
     this.cursorCompose = false,
+    this.pointerHold = false,
     this.backgroundVideo = false,
     this.gamepad = false,
     this.sessionResume = false,
@@ -1302,6 +1313,7 @@ class BrokerConnection {
     bool requestedRelativeMouse = false,
     bool requestedCursorEcho = false,
     bool requestedCursorCompose = false,
+    bool requestedPointerHold = false,
     bool requestedBackgroundVideo = false,
     bool requestedGamepad = false,
     bool requestedSessionResume = false,
@@ -1460,6 +1472,15 @@ class BrokerConnection {
                 mode != 'stream' ||
                 (trackMedia &&
                     data['cursorTracksProtocol'] != cursorTracksProtocol))) ||
+        // pointer-hold-v1: only on request, only with the cursor and movement
+        // it stands on, for an ordinary stream session.
+        (data['pointerHoldProtocol'] != null &&
+            (data['pointerHoldProtocol'] != pointerHoldProtocol ||
+                !requestedPointerHold ||
+                data['cursorProtocol'] != cursorProtocol ||
+                data['relativeMouseProtocol'] != relativeMouseProtocol ||
+                mode != 'stream' ||
+                trackMedia)) ||
         // background-video-v1: only on request, for an ordinary stream session.
         (data['backgroundVideoProtocol'] != null &&
             (data['backgroundVideoProtocol'] != backgroundVideoProtocol ||
@@ -1724,6 +1745,7 @@ class BrokerConnection {
       relativeMouse: data['relativeMouseProtocol'] == relativeMouseProtocol,
       cursorEcho: data['cursorEchoProtocol'] == cursorEchoProtocol,
       cursorCompose: data['cursorComposeProtocol'] == cursorComposeProtocol,
+      pointerHold: data['pointerHoldProtocol'] == pointerHoldProtocol,
       backgroundVideo:
           data['backgroundVideoProtocol'] == backgroundVideoProtocol,
       gamepad: data['gamepadProtocol'] == gamepadProtocol,
@@ -1857,6 +1879,11 @@ class BrokerConnection {
   /// The broker granted cursor-compose-v1: "cursor.compose" may be sent, and
   /// while it is on the Host draws the cursor into the video.
   final bool cursorCompose;
+
+  /// The broker granted pointer-hold-v1: "pointer.hold" may be sent, and while
+  /// it is on the Host brings the desktop's pointer to the places sent and
+  /// says how it stands.
+  final bool pointerHold;
 
   /// The broker granted background-video-v1: "stream.background" may be
   /// sent, and while it is on the Host sends one picture a second.
@@ -2924,6 +2951,8 @@ class HttpBrokerApi
       _inventoryToken == token && _cursorEchoDesktops.contains(desktopId);
   // cursor-compose-v1: the same rule.
   Set<String> _cursorComposeDesktops = {};
+  // pointer-hold-v1: the same rule.
+  Set<String> _pointerHoldDesktops = {};
   // background-video-v1: the same rule.
   Set<String> _backgroundVideoDesktops = {};
   bool _backgroundVideoAdvertised(String token, String desktopId) =>
@@ -4442,6 +4471,10 @@ class HttpBrokerApi
         for (final desktop in desktops)
           if (desktop.cursorCompose) desktop.id,
       };
+      _pointerHoldDesktops = {
+        for (final desktop in desktops)
+          if (desktop.pointerHold) desktop.id,
+      };
       _backgroundVideoDesktops = {
         for (final desktop in desktops)
           if (desktop.backgroundVideo) desktop.id,
@@ -4563,6 +4596,7 @@ class HttpBrokerApi
       _relativeMouseDesktops = {};
       _cursorEchoDesktops = {};
       _cursorComposeDesktops = {};
+      _pointerHoldDesktops = {};
       _backgroundVideoDesktops = {};
       _gamepadDesktops = {};
       _previewDesktops = {};
@@ -4752,6 +4786,11 @@ class HttpBrokerApi
     // cursor-compose-v1 likewise (preferred over the echo where granted).
     var cursorCompose =
         cursor && relativeMouse && _cursorComposeAdvertised(token, desktopId);
+    // pointer-hold-v1 likewise, on top of both.
+    var pointerHold =
+        cursorCompose &&
+        _inventoryToken == token &&
+        _pointerHoldDesktops.contains(desktopId);
     // background-video-v1 likewise (one picture a second while hidden).
     var background =
         mode == 'stream' && _backgroundVideoAdvertised(token, desktopId);
@@ -4786,6 +4825,7 @@ class HttpBrokerApi
       if (relativeMouse) 'relativeMouseProtocol': relativeMouseProtocol,
       if (cursorEcho) 'cursorEchoProtocol': cursorEchoProtocol,
       if (cursorCompose) 'cursorComposeProtocol': cursorComposeProtocol,
+      if (pointerHold) 'pointerHoldProtocol': pointerHoldProtocol,
       if (background) 'backgroundVideoProtocol': backgroundVideoProtocol,
       if (gamepad) 'gamepadProtocol': gamepadProtocol,
       if (resume) 'sessionResumeProtocol': sessionResumeProtocol,
@@ -4836,6 +4876,7 @@ class HttpBrokerApi
           requestedRelativeMouse: relativeMouse,
           requestedCursorEcho: cursorEcho,
           requestedCursorCompose: cursorCompose,
+          requestedPointerHold: pointerHold,
           requestedBackgroundVideo: background,
           requestedGamepad: gamepad,
           requestedSessionResume: resume,
@@ -4887,6 +4928,7 @@ class HttpBrokerApi
           requestedRelativeMouse: relativeMouse,
           requestedCursorEcho: cursorEcho,
           requestedCursorCompose: cursorCompose,
+          requestedPointerHold: pointerHold,
           requestedBackgroundVideo: background,
           requestedGamepad: gamepad,
           requestedSessionResume: resume,
@@ -4927,6 +4969,7 @@ class HttpBrokerApi
       input.remove('relativeMouseProtocol');
       input.remove('cursorEchoProtocol');
       input.remove('cursorComposeProtocol');
+      input.remove('pointerHoldProtocol');
       input.remove('backgroundVideoProtocol');
       background = false;
       input.remove('gamepadProtocol');
@@ -4949,6 +4992,7 @@ class HttpBrokerApi
       relativeMouse = false;
       cursorEcho = false;
       cursorCompose = false;
+      pointerHold = false;
       print = false;
       drive = false;
       data = await request();
@@ -5085,6 +5129,7 @@ class HttpBrokerApi
     _relativeMouseDesktops = {};
     _cursorEchoDesktops = {};
     _cursorComposeDesktops = {};
+    _pointerHoldDesktops = {};
     _backgroundVideoDesktops = {};
     _gamepadDesktops = {};
     _previewDesktops = {};

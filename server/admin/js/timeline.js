@@ -390,6 +390,10 @@ export function inputRecordObservation(v) {
   const detail = [6, 16].includes(kind) ? [label, t('common.126', { value })]
     : kind === 10 ? [label, t('timeline.177', { level: level(value & 15), level2: level((value >> 4) & 15) })]
     : [18, 19].includes(kind) ? [label, hostInputInjectorReasonText[(value >> 4) & 15] ?? null, t('timeline.178', { level: level(value & 15) })]
+    // The mouse a client holds (pointer_hold.hpp): times in microseconds, and how often with whether the Host's USB mouse was there.
+    : [30, 34, 35].includes(kind) ? [label, ms(value)]
+    : kind === 33 ? [label, t('usage.108', { integer: integer(value & 0xfffff) }), t(value >> 20 & 1 ? 'timeline.285' : 'timeline.286')]
+    : kind === 32 ? [label, t('usage.108', { integer: integer(value) })]
     : [label, t('timeline.179', { integer: integer(value) })];
   return { title: t('timeline.180'), detail: detail.filter(Boolean), failure: false };
 }

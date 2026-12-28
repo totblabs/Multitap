@@ -3,6 +3,7 @@
 // input and the foreground replaced by recorded fakes.
 #include "relative_mouse.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -100,6 +101,13 @@ BOOL WINAPI FakeClip(const RECT* rect) {
 }
 BOOL WINAPI FakeClipped(LPRECT rect) { *rect = os_clip; return TRUE; }
 BOOL WINAPI FakeCursor(LPPOINT point) { *point = os_cursor; return TRUE; }
+// Windows leaves the pointer inside the clip.
+std::vector<POINT> move_calls;
+BOOL WINAPI FakeMove(int x, int y) {
+  move_calls.push_back(POINT{x, y});
+  os_cursor = POINT{(std::clamp)(LONG(x), os_clip.left, os_clip.right - 1), (std::clamp)(LONG(y), os_clip.top, os_clip.bottom - 1)};
+  return TRUE;
+}
 HWND WINAPI FakeForeground() { return os_foreground; }
 HWND WINAPI FakeWindow(POINT) { return os_under; }
 BOOL WINAPI FakeDevices(PCRAWINPUTDEVICE devices, UINT count, UINT) {
@@ -120,6 +128,7 @@ multitap::RelativeMouseOs fakes() {
   os.clip = FakeClip;
   os.clipped = FakeClipped;
   os.cursor = FakeCursor;
+  os.move = FakeMove;
   os.foreground = FakeForeground;
   os.window = FakeWindow;
   os.devices = FakeDevices;
@@ -147,6 +156,7 @@ struct Fixture {
     ended.clear();
     device_calls.clear();
     clip_calls.clear();
+    move_calls.clear();
     clip_allowed = devices_allowed = true;
     os_foreground = root;
     os_under = view;
@@ -395,6 +405,106 @@ void concealed(Fixture& f) {
   require(mouse.Engage(f.root, f.view, &picture) && !mouse.concealed(), "An ordinary engage was concealed");
   mouse.Release();
 }
+// pointer-hold-v1: the pointer is only held inside the picture, to its last
+// pixel, and nothing of it is raw, parked or hidden. While the desktop's
+// application takes movement the same hold parks, conceals and sends deltas,
+// then it goes on at the place the desktop's pointer is at.
+void holding(Fixture& f) {
+  f.Reset();
+  RelativeMouse mouse(fakes());
+  f.Bind(mouse);
+  const RECT picture{200, 150, 1100, 850}, empty{200, 150, 200, 850};
+  os_foreground = f.other;
+  require(!mouse.Hold(f.root, f.view, picture), "A background window held the pointer");
+  os_foreground = f.root;
+  os_under = f.other;
+  require(!mouse.Hold(f.root, f.view, picture), "A pointer beside the picture was held");
+  os_under = f.view;
+  require(!mouse.Hold(f.root, f.view, empty) && !mouse.Hold(nullptr, f.view, picture) && !mouse.Hold(f.root, nullptr, picture), "A hold without a picture or a window began");
+  clip_allowed = false;
+  require(!mouse.Hold(f.root, f.view, picture) && !mouse.engaged() && multitap::ClippedPointerWindows().load() == 0, "A refused clip held the pointer");
+  clip_allowed = true;
+  require(!mouse.Stand(true, picture) && !mouse.Stand(false, picture) && clip_calls.empty(), "A turn without a hold touched the pointer");
+  require(mouse.Hold(f.root, f.view, picture) && mouse.engaged() && mouse.holds() && !mouse.concealed() && !mouse.pinned(), "A valid hold failed");
+  require(EqualRect(&clip_calls.back().second, &picture) != FALSE && clip_calls.size() == 1, "The pointer was not held in the whole picture");
+  require(device_calls.empty() && move_calls.empty(), "Holding a pointer took raw input or moved it");
+  require(multitap::ClippedPointerWindows().load() == 1, "The crash release does not know about this hold");
+  require(mouse.Hold(f.root, f.view, picture) && clip_calls.size() == 1, "A repeated hold clipped again");
+  require(!mouse.Engage(f.root, f.view, &picture) && !mouse.Pin(POINT{700, 420}), "A hold became another capture");
+  require(mouse.HandleMessage(f.root, WM_TIMER, RelativeMouse::kTimer, 0) && mouse.engaged() && f.ended.empty(), "A hold was taken as lost");
+  input(mouse, f.root, report(4, 4));
+  require(f.moves.empty(), "Movement was sent although places travel");
+  // The application leaves the pointer less room, then the whole picture again.
+  const RECT room{400, 300, 800, 600};
+  require(mouse.Stand(false, room) && EqualRect(&os_clip, &room) != FALSE && move_calls.empty(), "The room of an application was not kept");
+  require(mouse.HandleMessage(f.root, WM_TIMER, RelativeMouse::kTimer, 0) && mouse.engaged(), "The changed room was taken as lost");
+  require(mouse.Stand(false, picture) && EqualRect(&os_clip, &picture) != FALSE, "The whole picture was not given back");
+  // It takes movement.
+  os_cursor = POINT{500, 400};
+  require(mouse.Stand(true, picture) && mouse.concealed() && mouse.holds(), "Movement was refused");
+  const RECT parked{500, 400, 501, 401};
+  require(EqualRect(&os_clip, &parked) != FALSE && device_calls.size() == 1 && device_calls[0].hwndTarget == f.root && device_calls[0].dwFlags == 0, "The pointer was not parked for movement");
+  input(mouse, f.root, report(7, -3));
+  require(f.moves.size() == 1 && f.moves[0] == std::pair{7, -3}, "Movement did not travel");
+  const auto calls = clip_calls.size();
+  require(mouse.Stand(true, picture) && clip_calls.size() == calls && device_calls.size() == 1, "The same turn was made twice");
+  require(mouse.HandleMessage(f.root, WM_TIMER, RelativeMouse::kTimer, 0) && mouse.engaged() && f.ended.empty(), "Movement was taken as lost");
+  // Places again, from where the desktop's pointer is. What the queue still has is no movement.
+  os_now = 1000;
+  input(mouse, f.root, report(5, 5));
+  const POINT at{640, 480};
+  require(mouse.Stand(false, picture, &at) && !mouse.concealed() && mouse.holds(), "Places were refused");
+  require(EqualRect(&os_clip, &picture) != FALSE && os_cursor.x == 640 && os_cursor.y == 480 && move_calls.size() == 1, "The pointer did not go on at the desktop's place");
+  require((device_calls.back().dwFlags & RIDEV_REMOVE) != 0, "Raw input stayed on for places");
+  os_now = 100000;
+  input(mouse, f.root, report(9, 9));
+  mouse.HandleMessage(f.root, WM_TIMER, RelativeMouse::kTimer, 0);
+  require(f.moves.size() == 1, "Movement was sent after the turn to places");
+  // The release leaves the pointer where the user has it.
+  const auto devices = device_calls.size();
+  mouse.Release();
+  require(!mouse.engaged() && !mouse.holds() && mouse.stays() && unclipped() && multitap::ClippedPointerWindows().load() == 0, "The hold did not end");
+  require(device_calls.size() == devices && f.ended.empty(), "The end of places took raw input away or was reported");
+  // From movement it belongs where the desktop's is, as for every parked pointer.
+  require(mouse.Hold(f.root, f.view, picture) && mouse.Stand(true, picture), "Hold for the release");
+  mouse.Release();
+  f.Released(mouse, "Release left a hold at movement clipped");
+  require(!mouse.stays() && !mouse.concealed(), "A parked pointer was said to stay");
+  require(mouse.Engage(f.root, f.view) && !mouse.holds(), "An ordinary capture after a hold was one");
+  mouse.Release();
+  require(!mouse.stays(), "An ordinary capture was said to stay");
+  // Every end of the others ends it too.
+  const struct { UINT message; WPARAM wparam; const char* reason; } cases[] = {
+      {WM_ACTIVATE, WA_INACTIVE, "focus"}, {WM_ACTIVATEAPP, FALSE, "focus"}, {WM_ENTERSIZEMOVE, 0, "focus"},
+      {WM_SIZE, SIZE_MINIMIZED, "focus"}, {WM_DISPLAYCHANGE, 0, "lost"}, {WM_DPICHANGED, 0, "lost"}};
+  for (const auto& item : cases) {
+    f.Reset();
+    RelativeMouse other(fakes());
+    f.Bind(other);
+    require(other.Hold(f.root, f.view, picture), "Hold failed");
+    other.HandleMessage(f.root, item.message, item.wparam, 0);
+    require(!other.engaged() && unclipped() && f.ended == std::vector<std::string>{item.reason}, "An ending left the pointer held");
+  }
+  // The clip is gone (the secure desktop), or Windows refuses a turn.
+  f.Reset();
+  require(mouse.Hold(f.root, f.view, picture), "Hold failed");
+  os_clip = screen();
+  mouse.HandleMessage(f.root, WM_TIMER, RelativeMouse::kTimer, 0);
+  require(!mouse.engaged() && f.ended == std::vector<std::string>{"lost"}, "A dropped clip was trusted");
+  for (const bool clip : {true, false}) {
+    f.Reset();
+    require(mouse.Hold(f.root, f.view, picture), "Hold failed");
+    (clip ? clip_allowed : devices_allowed) = false;
+    require(!mouse.Stand(true, picture) && !mouse.engaged() && unclipped() && f.ended == std::vector<std::string>{"lost"}, "A refused turn kept the pointer");
+  }
+  // One pointer: another window's capture ends this one.
+  f.Reset();
+  RelativeMouse second(fakes());
+  f.Bind(second);
+  require(mouse.Hold(f.root, f.view, picture) && second.Hold(f.root, f.view, picture) && !mouse.engaged(), "Two windows held the pointer");
+  require(f.ended == std::vector<std::string>{"focus"} && multitap::ClippedPointerWindows().load() == 1, "The replaced hold was not told");
+  second.Release();
+}
 void destructor(Fixture& f) {
   f.Reset();
   {
@@ -435,6 +545,7 @@ void machine() {
   pictureClip(f);
   pinned(f);
   concealed(f);
+  holding(f);
   destructor(f);
   oneCapture(f);
   DestroyWindow(f.other);

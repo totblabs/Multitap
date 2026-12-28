@@ -16,6 +16,8 @@ import 'input_latency.dart';
 import 'remote_cursor.dart';
 import 'background_video.dart';
 import 'gamepad.dart';
+import 'relative_mouse.dart'
+    show PointerStanding, pointerHoldMessage;
 import 'relay_inbox.dart';
 import 'notices.dart' show noticeLiveFeature;
 import 'relay_socket.dart';
@@ -1921,6 +1923,29 @@ class RemoteSession extends ChangeNotifier {
     return true;
   }
 
+  /// pointer-hold-v1 was granted (one output; the composed cursor is there for
+  /// an application that keeps the pointer on a spot): while 마우스 잠금 is on
+  /// the Host brings the desktop's pointer to the places this PC's is at.
+  bool get pointerHold =>
+      connection.pointerHold && cursorCompose && _tracks == null;
+  bool _pointerHolding = false;
+  bool get pointerHolding => _pointerHolding;
+
+  /// Every word of the Host on how the desktop's pointer stands meanwhile,
+  /// also the same again.
+  void Function(PointerStanding word)? onPointerStanding;
+
+  /// The user holds the mouse, or let go of it. False, with nothing sent, when
+  /// not granted or not connected; a repeated value sends nothing.
+  bool holdPointer(bool on) {
+    if (!pointerHold || _closed || _socket == null) return false;
+    if (on == _pointerHolding) return true;
+    _pointerHolding = on;
+    _pointerHoldUsed = true;
+    _send(pointerHoldMessage(on));
+    return true;
+  }
+
   /// background-video-v1 was granted: [setBackground] tells the Host that the
   /// remote view is hidden (one picture a second) or shown again (every
   /// frame, starting with an IDR).
@@ -1999,8 +2024,10 @@ class RemoteSession extends ChangeNotifier {
   /// otherwise, and a change made while the socket was replaced or the Host
   /// was away never reached it: once back, each one this session ever
   /// changed goes again as it stands now (a repeat changes nothing there).
+  /// A held pointer it lets go of meanwhile, and answers when it has it again.
   bool _cursorComposeUsed = false,
       _cursorEchoUsed = false,
+      _pointerHoldUsed = false,
       _caretWatchUsed = false;
   void _cursorAfterResume() {
     if (_closed) return;
@@ -2009,6 +2036,9 @@ class RemoteSession extends ChangeNotifier {
     }
     if (cursorEcho && _cursorEchoUsed) {
       _send(cursorEchoMessage(_cursorEchoing));
+    }
+    if (pointerHold && _pointerHoldUsed) {
+      _send(pointerHoldMessage(_pointerHolding));
     }
     if (caretSupported && _caretWatchUsed) {
       _send(caretWatchMessage(_caretWatching));
@@ -3814,6 +3844,12 @@ class RemoteSession extends ChangeNotifier {
         if (rumble == null) throw const FormatException();
         _gamepadTally.rumble();
         if (!_gamepadRumble.isClosed) _gamepadRumble.add(rumble);
+      // pointer-hold-v1 (only relayed for a granted connection).
+      case 'pointer.held':
+        if (!pointerHold) return;
+        final standing = PointerStanding.parse(event);
+        if (standing == null) throw const FormatException();
+        if (_pointerHolding) onPointerStanding?.call(standing);
       // caret-v1 (only relayed for a granted connection).
       case 'caret':
         if (!caretSupported || event['sessionId'] != connection.sessionId) {

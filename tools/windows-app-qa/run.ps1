@@ -1,12 +1,13 @@
 # The Windows app on a Windows that never had it (a machine made for this, thrown away afterwards), used as a person
 # uses it: the installer, the server address, the sign-in, a desktop, its window in other sizes, a connection that is
 # cut, an app that is killed, and the removal. It looks at what is really on the screen.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <Multitap-x.y.z.exe> -Out <folder> [-From <an earlier Multitap-x.y.z.exe>] [-Person <account name>] [-ClockAhead <hours>]
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <Multitap-x.y.z.exe> -Out <folder> [-From <an earlier Multitap-x.y.z.exe>] [-Person <account name>] [-ClockAhead <hours>] [-Behind <rest|list|pointer|play|others|second|full|screen>]
 # -Person: an ordinary account of that name uses the app, and another administrator account installs and removes it.
 # -ClockAhead: the app's PC has a clock that many hours ahead of the server's (the server's is put behind).
+# -Behind: after the first connection only this, whether the main window stays behind the desktop's (behind.ps1), and none of the rest.
 # The server is this repository's code with a stand-in Host that streams a test picture (tools/android-device-qa/host.mjs).
 # Writes <Out>\result.json (one row for each step) and a picture of the screen after each; nothing is tried again to pass.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Person = '', [int]$ClockAhead = 0)
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Person = '', [int]$ClockAhead = 0, [ValidateSet('', 'rest', 'list', 'pointer', 'play', 'others', 'second', 'full', 'screen')][string]$Behind = '')
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -48,7 +49,7 @@ function Connect([string]$Button = '^Stream$') {
   [ordered]@{ startMs = $started; picture = $p; source = $s.source; encoded = $s.encoded; note = [bool]$note }
 }
 
-$env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-Path $Out 'clips'; New-Item -ItemType Directory -Force $clips | Out-Null; $env:SERVER_CLOCK_BEHIND = $ClockAhead
+$env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-Path $Out 'clips'; New-Item -ItemType Directory -Force $clips | Out-Null; $env:SERVER_CLOCK_BEHIND = $ClockAhead; $env:PROBE_POINTER = 'yes'
 $broker = Start-Process node -ArgumentList '--import', ([Uri]"$(Resolve-Path (Join-Path $here '..\android-device-qa\clock.mjs'))").AbsoluteUri, "`"$(Resolve-Path (Join-Path $here '..\android-device-qa\host.mjs'))`"", "`"$clips`"", $origin, '8080', '8081', '8082' -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 $load = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $here 'load.ps1')`"", '-Out', "`"$Out`"" -WindowStyle Hidden -PassThru
@@ -63,6 +64,7 @@ try {
   if (-not $Person) { App-Step 'firstScreen' { $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; Measure-Starts } }
   First-Use
   App-Step 'connect' { Connect } -Needed
+  if ($Behind) { . (Join-Path $here 'behind.ps1'); if (-not $stopped) { $script:stopped = 'not asked for' } }
   App-Step 'click' {
     $p = Wait-For 'the picture' 5 { Picture }; $before = State; Click ([int]($p.x + $p.width * 3 / 4)) ([int]($p.y + $p.height / 4))
     $null = Wait-For 'a click at the Host' 5 { (State).inputs.button -gt [int]$before.inputs.button }; (State).taps | Where-Object event -eq button | Select-Object -Last 2
@@ -105,6 +107,8 @@ try {
     if ($bad) { throw "$($bad -join '; ') $($all | ConvertTo-Json -Compress)" }; $all
   } }
   App-Step 'udp' { $at = Get-Date; $null = Wait-For 'video on UDP' 15 { $s = State; $s.path -eq 'udp' -and $s.udp.feedbacks -gt 5 }; [ordered]@{ ms = [int]((Get-Date) - $at).TotalMilliseconds; picture = Moving 'on UDP' 5; udp = (State).udp } }
+  # The mouse lock, on a desktop with a mouse of its own (lock.ps1).
+  if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.107' -or (State).pointer.negotiated) { . (Join-Path $here 'lock.ps1') }
   App-Step 'sizes' {
     $window = Session-Window; if (-not $window) { throw 'no window of the desktop' }; $room = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     foreach ($part in 0.6, 0.85, 0.7) {
@@ -229,4 +233,4 @@ try {
   $logs = Join-Path (App-Data) 'Logs'; if (Test-Path $logs) { Copy-Item -Recurse $logs (Join-Path $Out 'logs') }
   Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = 1, 2; StartTime = $began } -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $Out 'windows-errors.json') -Encoding UTF8
 }
-exit [int]([bool]($failed -or $stopped))
+exit [int]([bool]($failed -or ($stopped -and $stopped -ne 'not asked for')))

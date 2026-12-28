@@ -1,5 +1,5 @@
 // The Host's own pointer device (pointer_device.hpp): the kernel's side of the device (import, control
-// answers under its own identity, waiting reads, cancels, malformed requests), the loopback USB/IP server
+// answers under its own identity, waiting reads, cancels, malformed requests, the reports of a held mouse), the loopback USB/IP server
 // over real sockets with a fake kernel, and the service's owner with a substituted controller: plugged in once
 // per need, never swept, plugged in again after Windows let go of it, unplugged at stop, a stop during the
 // plug-in. Nothing is installed, attached or changed on this machine.
@@ -70,6 +70,89 @@ void core() {
   core.kernelClosed(1); core.kernelClosed(1);
   require(gone == 1 && !core.imported() && core.waitingReads() == 0, "The end of the connection was not seen once");
   require(core.importDevice("1-1", toKernel).has_value(), "The device could not be imported again");
+}
+
+// The mouse of a client that holds its own: reports answer Windows' reads in order, wait for one when none waits, and no button stays down.
+usb::Bytes said(uint8_t buttons, int x, int y, int wheel = 0) { return {buttons, uint8_t(x), uint8_t(x >> 8), uint8_t(y), uint8_t(y >> 8), uint8_t(wheel), 0}; }
+void reports() {
+  usb::PointerDeviceCore core; std::vector<usb::Bytes> writes; bool alive = true;
+  const auto toKernel = [&](const usb::Bytes& bytes) { writes.push_back(bytes); return alive; };
+  const auto answers = [&](size_t index, uint32_t seq, const usb::Bytes& report) {
+    return index < writes.size() && usb::get32(&writes[index][0]) == usb::retSubmit && usb::get32(&writes[index][4]) == seq && status(writes[index]) == 0 && usb::Bytes(writes[index].begin() + 48, writes[index].end()) == report; };
+  require(!core.report(said(0, 1, 1)) && !core.read(), "A report was taken without a device");
+  require(core.importDevice("1-1", toKernel).has_value() && !core.read(), "A mouse Windows has not started counts as read");
+  require(core.submit(1, submitUrb(1, 1, 1, 7), {}) && core.submit(1, submitUrb(2, 1, 1, 7), {}) && core.read() && writes.empty(), "Windows' reads did not wait");
+  require(core.report(said(1, 5, -6)) && core.report(said(0, -300, 200, -1)), "A report was refused");
+  require(writes.size() == 2 && answers(0, 1, said(1, 5, -6)) && answers(1, 2, said(0, -300, 200, -1)) && core.waitingReads() == 0 && core.reports() == 2, "The reports did not answer the reads in order");
+  // No read waits: movement adds up. A button change stands for itself, also before the movement behind it: Windows moves the
+  // pointer first and then presses what is in the same report.
+  require(core.report(said(0, 10, 1)) && core.report(said(0, 20, 2)) && core.report(said(2, 0, 0)) && core.report(said(2, 7, 7)) && core.report(said(2, 1, 1)) && core.report(said(0, 0, 0)) && writes.size() == 2, "A report went out without a read");
+  for (uint32_t seq = 3; seq < 7; ++seq) require(core.submit(1, submitUrb(seq, 1, 1, 7), {}), "read");
+  require(writes.size() == 6 && answers(2, 3, said(0, 30, 3)) && answers(3, 4, said(2, 0, 0)) && answers(4, 5, said(2, 8, 8)) && answers(5, 6, said(0, 0, 0)) && core.waitingReads() == 0, "The waiting reports did not come joined and in order");
+  // So does a turn of the wheel; two that wait in a row are one of two notches.
+  writes.clear();
+  require(core.report(said(0, 5, 0)) && core.report(said(0, 0, 0, 1)) && core.report(said(0, 0, 0, 1)) && core.report(said(0, 3, 0)) && core.report(said(0, 4, 0)) && writes.empty(), "report");
+  for (uint32_t seq = 30; seq < 33; ++seq) require(core.submit(1, submitUrb(seq, 1, 1, 7), {}), "read");
+  require(writes.size() == 3 && answers(0, 30, said(0, 5, 0)) && answers(1, 31, said(0, 0, 0, 2)) && answers(2, 32, said(0, 7, 0)), "A turn of the wheel was mixed with a movement");
+  writes.resize(5); require(core.submit(1, submitUrb(6, 1, 1, 7), {}) && core.waitingReads() == 1, "read");
+  // A button that is down goes up, once; the state Windows asks for has no movement in it.
+  require(core.report(said(4, 9, 9)) && answers(5, 6, said(4, 9, 9)), "The press did not go out");
+  require(core.submit(1, submitUrb(7, 1, 0, 7, {0xA1, 1, 0, 1, 0, 0, 7, 0}), {}) && answers(6, 7, said(4, 0, 0)), "GET_REPORT does not say what is held");
+  require(core.submit(1, submitUrb(8, 1, 1, 7), {}), "read");
+  core.release(); core.release();
+  require(writes.size() == 8 && answers(7, 8, said(0, 0, 0)), "A held button did not go up once");
+  // Too old to move anything: what is left of it are the buttons.
+  require(core.report(said(1, 50, 50)), "report"); Sleep(usbdefaults::mouseStaleMs + 60);
+  require(core.submit(1, submitUrb(9, 1, 1, 7), {}) && answers(8, 9, said(1, 0, 0)), "An old movement was made");
+  // Where the pointer's place is counted on a report it goes out as it is, however old, each on its own and in its order.
+  writes.clear();
+  require(core.report(said(0, 9, 9)) && core.report(said(0, 1, 2), true) && core.report(said(0, 3, 4), true) && core.report(said(1, 5, 6), true) && core.report(said(0, 7, 8), true) && core.report(said(0, 1, 1)) && core.report(said(0, 1, 1)), "report"); Sleep(usbdefaults::mouseStaleMs + 60);
+  for (uint32_t seq = 40; seq < 45; ++seq) require(core.submit(1, submitUrb(seq, 1, 1, 7), {}), "read");
+  require(writes.size() == 5 && answers(0, 40, said(0, 1, 2)) && answers(1, 41, said(0, 3, 4)) && answers(2, 42, said(1, 5, 6)) && answers(3, 43, said(0, 7, 8)) && answers(4, 44, said(0, 0, 0)), "A report that is counted on was joined, left out or cut");
+  writes.resize(9);
+  require(!core.report(usb::Bytes(6, 0)) && !core.report({}), "A report of another length was taken");
+  // Without a reader nothing grows without end; the newest are kept.
+  for (int i = 0; i < 2000; ++i) require(core.report(said(uint8_t(i & 1), i, 0)), "report");
+  require(core.submit(1, submitUrb(10, 1, 1, 7), {}) && answers(9, 10, said(0, 976, 0)), "The oldest reports were kept instead of the newest");
+  // The connection ends: nothing of the old session comes to the next one.
+  alive = false; require(core.submit(1, submitUrb(11, 1, 1, 7), {}) == false, "A dead connection took an answer");
+  core.kernelClosed(1); require(!core.report(said(0, 1, 1)) && !core.read(), "A gone device took a report");
+  alive = true; writes.clear(); require(core.importDevice("1-1", toKernel).has_value() && !core.read(), "import");
+  require(core.submit(1, submitUrb(12, 1, 1, 7), {}) && writes.empty() && core.waitingReads() == 1, "A report of the last connection came to this one");
+  core.release(); require(writes.empty(), "A button of the last connection went up in this one");
+}
+
+// A PC whose processor is full takes a report now and then: every click comes, however late, and in its order; old movement is
+// left out, and turns of the wheel add up. Once the mouse has been given up nothing of before happens any more.
+void late() {
+  usb::PointerDeviceCore core; std::vector<usb::Bytes> writes; auto now = std::chrono::steady_clock::now(); core.clock = [&] { return now; };
+  const auto pass = [&](int milliseconds) { now += std::chrono::milliseconds(milliseconds); };
+  uint32_t seq = 0; const auto read = [&] { require(core.submit(1, submitUrb(++seq, 1, 1, 7), {}), "read"); };
+  const auto last = [&] { return writes.empty() ? usb::Bytes{} : usb::Bytes(writes.back().begin() + 48, writes.back().end()); };
+  require(core.importDevice("1-1", [&](const usb::Bytes& bytes) { writes.push_back(bytes); return true; }).has_value(), "import");
+  read(); read(); pass(60000);
+  // Twenty clicks in two seconds, each with its movement, and one report every 300 ms. The first two went into the reads that
+  // waited for a minute.
+  std::vector<usb::Bytes> given, came;
+  for (int i = 0; i < 20; ++i) for (const uint8_t button : {uint8_t(1), uint8_t(0)}) { given.push_back(said(button, i * 3 + 1, -i)); require(core.report(given.back(), true), "report"); pass(50); if (i % 3 == 2 && button) read(); }
+  for (int i = 0; i < 60 && writes.size() < 40; ++i) { pass(300); read(); }
+  for (const auto& write : writes) came.emplace_back(write.begin() + 48, write.end());
+  require(came == given, "A click was lost or came in another order on a full PC");
+  // A game's movement of that time is left out, its clicks are not.
+  writes.clear();
+  require(core.report(said(0, 40, 0)) && core.report(said(1, 0, 0), true) && core.report(said(1, 50, 0)) && core.report(said(0, 0, 0), true) && core.report(said(0, 60, 0)) && writes.empty(), "report");
+  pass(400); read(); require(last() == said(1, 0, 0), "Old movement came before a click"); pass(300); read(); require(last() == said(0, 0, 0), "A click was left out"); read(); require(last() == said(0, 0, 0) && writes.size() == 3, "Old movement was made");
+  // The wheel, also where each turn is counted on.
+  writes.clear();
+  for (int i = 0; i < 200; ++i) require(core.report(said(0, 0, 0, 1), true), "report");
+  require(core.report(said(0, 0, 0, -1), true) && core.report(said(0, 2, 0), true) && core.report(said(0, 0, 0, 1), true) && core.report(said(2, 0, 0), true) && core.report(said(2, 0, 0, 1), true) && writes.empty(), "report");
+  int turned = 0; std::vector<usb::Bytes> rest; for (int i = 0; i < 6; ++i) { pass(300); read(); if (i < 2) turned += int8_t(last()[5]); else rest.push_back(last()); }
+  require(turned == 199 && rest == std::vector<usb::Bytes>{said(0, 2, 0), said(0, 0, 0, 1), said(2, 0, 0), said(2, 0, 0, 1)} && writes.size() == 6 && core.waitingReads() == 0, "Turns of the wheel did not add up, or went past a movement or a button");
+  // Windows stood still for longer than anyone waits: clicks of that time do not happen later. What is held now is held.
+  writes.clear();
+  require(core.report(said(0, 7, 7), true) && core.report(said(1, 0, 0), true) && core.report(said(0, 0, 0), true) && core.report(said(4, 0, 0), true, true) && writes.empty(), "report");
+  read(); require(last() == said(4, 0, 0) && writes.size() == 1, "Something old happened after the mouse had been given up"); read(); require(writes.size() == 1 && core.waitingReads() == 1, "Something was left of before");
+  require(core.report(said(0, 0, 0), true, true) && writes.size() == 2 && last() == said(0, 0, 0), "A report on its own did not answer the read that waited");
 }
 
 SOCKET connectLoopback(uint16_t port) {
@@ -162,6 +245,13 @@ void device() {
   pointer.ask();
   require(waitFor([&] { return pointer.plugged(); }), "The pointer was not plugged in");
   require(pointer.port() == 7 && usb::keptPorts().contains(7) && fake.attaches == 1, "The plugged port is not kept");
+  // Ready once Windows reads it; its reports go out over the same connection, and its buttons up with it.
+  require(!pointer.ready(), "A mouse Windows does not read yet is ready");
+  { SOCKET kernel; { std::lock_guard g(fake.lock); kernel = fake.kernel; } usb::Bytes reply;
+    require(sendAll(kernel, submitBytes(1, 1, 1, 7)) && sendAll(kernel, submitBytes(2, 1, 1, 7)) && waitFor([&] { return pointer.ready() && pointer.core().waitingReads() == 2; }), "A mouse Windows reads is not ready");
+    require(pointer.report(said(1, 3, -4)) && readAll(kernel, reply, 48 + 7) && usb::get32(&reply[4]) == 1 && usb::Bytes(reply.begin() + 48, reply.end()) == said(1, 3, -4), "A report did not reach the kernel");
+    pointer.release();
+    require(readAll(kernel, reply, 48 + 7) && usb::get32(&reply[4]) == 2 && usb::Bytes(reply.begin() + 48, reply.end()) == said(0, 0, 0), "The button did not go up over the socket"); }
   require(fake.has("protect") && fake.has("proven") && !fake.has("detachAll"), "The pointer's preparation swept the session's ports");
   pointer.ask(); pointer.ask(); Sleep(100);
   require(fake.attaches == 1 && fake.prepares == 1, "A plugged pointer was plugged in again");
@@ -207,7 +297,7 @@ void failures() {
 int main() {
   try {
     WSADATA wsa{}; if (WSAStartup(MAKEWORD(2, 2), &wsa)) throw std::runtime_error("Winsock");
-    const std::pair<const char*, void (*)()> steps[] = {{"core", core}, {"server", server}, {"device", device}, {"failures", failures}};
+    const std::pair<const char*, void (*)()> steps[] = {{"core", core}, {"reports", reports}, {"late", late}, {"server", server}, {"device", device}, {"failures", failures}};
     for (const auto& [name, step] : steps) { std::cout << name << std::endl; step(); }
     WSACleanup();
     std::cout << "Multitap Host pointer device regression passed (" << checks << " checks)\n";

@@ -73,10 +73,10 @@ test('Every documented input-count kind has a label, and every label is a docume
   const document = read('../../docs/system-input.md');
   const table = document.slice(document.indexOf('| kind | written by | value |'));
   const kinds = [...table.matchAll(/^\| (\d+) \|/gm)].map(match => Number(match[1]));
-  assert.deepEqual(kinds, Array.from({ length: 25 }, (_, index) => index + 1), 'docs/system-input.md documents kinds 1 to 25');
+  assert.deepEqual(kinds, Array.from({ length: 36 }, (_, index) => index + 1), 'docs/system-input.md documents kinds 1 to 36');
   assert.deepEqual(Object.keys(labels.hostInputKindText).map(Number), kinds);
   // The Host's own constants are the same numbers.
-  const helper = read('../../apps/windows_host/src/secure_desktop_scope.hpp'), injector = read('../../apps/windows_host/src/system_input.hpp');
+  const helper = read('../../apps/windows_host/src/secure_desktop_scope.hpp'), injector = read('../../apps/windows_host/src/system_input.hpp') + read('../../apps/windows_host/src/pointer_hold.hpp');
   assert.match(helper, /inputRecordStage = 46;/);
   const constants = [...(helper + injector).matchAll(/(?:input246|record246)[A-Za-z]+ = (\d+)/g)].map(match => Number(match[1])).sort((a, b) => a - b);
   assert.deepEqual(constants, kinds);
@@ -95,6 +95,14 @@ test('Input counts are shown with their meaning, and stay observations', () => {
   assert.equal(at(18, 2 | 1 << 4).text, '시스템 입력 도우미를 시작함 | 작업 프로세스가 관리자 권한이 아님 | 작업 프로세스 권한 보통');
   assert.equal(at(19, 3 | 2 << 4).text, '시스템 입력 도우미를 시작하지 못함(작업 프로세스가 입력을 넣음) | 관리자 권한 작업 프로세스 · 확인 창이 사용자 바탕 화면에 뜸 | 작업 프로세스 권한 관리자');
   assert.equal(at(23, 7).text, '독립 모니터: 위치를 정하지 못해 넣지 않은 입력 | 7개');
+  // The mouse a client holds: counts, times in microseconds, and whether the Host's USB mouse was there.
+  assert.equal(at(18, 4 | 4 << 4).text, '시스템 입력 도우미를 시작함 | 앱이 마우스 잠금을 켬 | 작업 프로세스 권한 시스템');
+  assert.equal(at(26, 5714).text, '마우스 잠금: Host의 USB 마우스로 보낸 신호 | 5,714개');
+  assert.equal(at(30, 3555).text, '마우스 잠금: 버튼이 가장 오래 기다린 시간 | 3.6 ms');
+  assert.equal(at(35, 340).text, '마우스 잠금: 신호가 닿은 뒤 커서가 가장 늦게 움직인 시간 | 0.3 ms');
+  assert.equal(at(32, 6).text, '마우스 잠금: 위치와 움직임 사이를 오간 횟수 | 6회');
+  assert.equal(at(33, 2 | 1 << 20).text, '마우스 잠금을 켠 횟수 | 2회 | Host의 USB 마우스로 전달');
+  assert.equal(at(33, 1).text, '마우스 잠금을 켠 횟수 | 1회 | USB 마우스가 없어 입력을 직접 넣음');
   // The largest value the Host writes (24 bits) keeps its sign.
   assert.equal(shown({ action: 200, stage: 246, ok: true, error: 0xffffff00 + 12 }).text, 'Windows가 받아들인 입력 | 16,777,215개');
   assert.equal(at(77, 3).text, '종류 77 | 3개');

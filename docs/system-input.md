@@ -8,10 +8,10 @@ service in the stream's console session, and both end with the stream.
 |---|---|---|
 | Entry | `MultitapHost.exe --secure-desktop-helper-v1` | `MultitapHost.exe --system-input-v1` |
 | Desktop | `winsta0\Winlogon` | `winsta0\Default` |
-| Runs | only while a security prompt shows on the secure desktop (UAC with the secure desktop on) | for the whole stream, or from the first window its worker cannot reach (below) |
+| Runs | only while a security prompt shows on the secure desktop (UAC with the secure desktop on) | for the whole stream, or from the first window its worker cannot reach, or from the first time the client holds the mouse (below) |
 | Captures | the stream's one output, for the worker to encode | nothing |
 | Injects | on the secure desktop only | on the user's desktop only |
-| Code | `secure_desktop_*.hpp` | `system_input.hpp`, `system_input_entry.hpp` |
+| Code | `secure_desktop_*.hpp` | `system_input.hpp`, `system_input_entry.hpp`, `held_*.hpp` |
 
 ## Why the injector exists
 
@@ -41,6 +41,7 @@ When the stream's relay starts (`sysinput::systemInputNeed`):
 | High (administrator) | `PromptOnSecureDesktop = 0` and `ConsentPromptBehaviorAdmin != 0` | yes, all input of the stream |
 | High (administrator) | secure desktop on (Windows default), or prompts off | not yet: the worker injects until it meets a window it cannot reach |
 | any | independent outputs (모든 모니터) | decided by the two rows above, like one stream |
+| any | the client holds the mouse (pointer-hold-v1) | yes, from the first `pointer.hold` on, all input of the stream |
 
 A worker without an injector looks ten times a second at the window in front and
 at the one where the client last pointed (`input_reach.hpp`; Windows also drops a
@@ -83,6 +84,41 @@ text-input-v1 and touch-input-v1. Ctrl+Alt+Del stays refused by the same code
 (`worker.input.area`, sent at the start and after a mode change); positions are
 fractions of that rectangle and are refused when it is not inside the physical
 desktop (DXGI output rectangles, which are never DPI-virtualized).
+
+## The held pointer (pointer-hold-v1)
+
+While the client holds the mouse ([the messages](remote-session-protocol.md#held-pointer-pointer-hold-v1)),
+its places become the movement of the Host's own USB mouse
+([usb-redirection.md](usb-redirection.md)). The part that looks at the pointer
+after every report has to run in the user's session, and only the service has the
+mouse, so they share the work:
+
+```
+client -> broker -> service -> the injector's pipe -> HeldPointer (held_pointer.hpp)
+   -> records of 64 bytes on a second pipe -> service (pointer_hold.hpp)
+        a report     -> the Host's USB mouse -> Windows
+        a standing   -> pointer.held -> broker -> client
+        counts, once -> the records below
+```
+
+* The second pipe is made like the first one: unnamed for others (one instance,
+  a DACL that admits SYSTEM only), both ends opened by the service, one of them
+  inherited by the injector.
+* The service tells the injector `{"type":"system.hold", on, device}`: whether the
+  client holds the mouse, and whether Windows reads the USB mouse. A client's
+  message of that type is refused.
+* Keys, text and touch are injected as ever, in the client's order: a button that
+  waits for its place keeps the keys behind it waiting too, and what is injected
+  right behind a button waits until its report has reached Windows (2 ms), so a
+  Ctrl+click stays one.
+* A button that is down when the hold ends comes up by the client's own release.
+  Whatever else ends (the injector, the stream, the client's connection), the
+  service lets go of the mouse's buttons.
+* The injector for a client that takes the mouse is started beside the relay's
+  thread, so the pictures go on, and gets the input once it says that it takes
+  it (an event it inherits). Until then the worker injects. It ends when the service
+  no longer reads its records, and one that is gone while the client holds the mouse
+  is started again (at most eight in a stream).
 
 ## Independent outputs (모든 모니터)
 
@@ -218,7 +254,7 @@ client -> tunnel -> service: keeps the client's event, numbers it
 | 15 | 〃 | `SendInput` failures |
 | 16 | 〃 | last `SendInput` error |
 | 17 | 〃 | not injected because the input desktop was not the user's |
-| 18 | service, at the stream's start or after 10 | the injector was started: worker level \| reason << 4 (1 worker not elevated, 2 elevated worker with prompts on the user's desktop, 3 the worker met a window it cannot reach) |
+| 18 | service, at the stream's start or after 10 | the injector was started: worker level \| reason << 4 (1 worker not elevated, 2 elevated worker with prompts on the user's desktop, 3 the worker met a window it cannot reach, 4 the client holds the mouse) |
 | 19 | 〃 | the injector could not be started (same value); the worker injects as before |
 | 20 | service, when the injector ends | inputs written to the injector (written even when 0) |
 | 21 | 〃 | failed writes |
@@ -226,6 +262,17 @@ client -> tunnel -> service: keeps the client's event, numbers it
 | 23 | 〃 | independent outputs: inputs not injected because the worker did not place them (refused, no position, no answer) |
 | 24 | 〃 | independent outputs: inputs the service asked the worker to place |
 | 25 | 〃 | independent outputs under a secure desktop: placed inputs written to a secure-desktop helper. For a stream without an injector 23, 24 and 25 are written on their own |
+| 26 | service, at the end of a stream whose client held the mouse | reports sent to the USB mouse |
+| 27 | 〃 | places the client named |
+| 28 | 〃 | reports that corrected an earlier one |
+| 29 | 〃 | buttons and wheel steps that did not wait for a late report: they went right behind it, with the rest of the way in their own |
+| 30 | 〃 | the longest a button waited, in microseconds |
+| 31 | 〃 | reports given up: nothing had come from the mouse for three seconds, or a later one came without them |
+| 32 | 〃 | changes between places and movement |
+| 33 | 〃 | how often the client held the mouse, and bit 20 when the USB mouse was there (written even when nothing else is) |
+| 34 | 〃 | the longest a report took until Windows had it, in microseconds |
+| 35 | 〃 | the longest the pointer lagged behind that, in microseconds: programs that watch the mouse hold each movement up as long as they take (up to 2,000 is the injector's own pace) |
+| 36 | 〃 | reports whose coming Windows' history of the pointer told of (none: it goes by the pointer's place alone) |
 
 The secure-desktop records stay `stage: 244` (1 notice without a helper,
 2 desktop returned, 3 ended locked, 4 ended at the limit, 5 helper streamed the

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'remote_cursor.dart' show cursorProtocol;
 import 'session_activity.dart';
 
 import 'package:flutter/services.dart';
@@ -16,6 +17,77 @@ const relativeMouseProtocol = 'relative-mouse-v1';
 bool relativeMouseAdvertised(Object? capabilities) =>
     capabilities is Map &&
     capabilities['relativeMouseProtocol'] == relativeMouseProtocol;
+
+/// pointer-hold-v1 (docs/remote-session-protocol.md "Held pointer"): with
+/// 마우스 잠금 the pointer stays this PC's own, so it is never later than the
+/// hand. It is only kept inside the picture, and the places it is at travel as
+/// they do without the lock. The Host brings the desktop's pointer there with
+/// its own USB mouse, which games take where they take nothing a program
+/// injects, and says how it stands ([PointerStanding]).
+const pointerHoldProtocol = 'pointer-hold-v1';
+
+/// Released brokers reject this connect field and strip this capability.
+bool pointerHoldAdvertised(Object? capabilities) =>
+    capabilities is Map &&
+    capabilities['cursorProtocol'] == cursorProtocol &&
+    relativeMouseAdvertised(capabilities) &&
+    capabilities['pointerHoldProtocol'] == pointerHoldProtocol;
+
+/// The client holds the mouse (on) or let go of it.
+Map<String, Object?> pointerHoldMessage(bool on) => {
+  'type': 'pointer.hold',
+  'on': on,
+};
+
+/// The Host's word on how the desktop's pointer stands while the client holds
+/// the mouse. Places are shares of the picture: 0 its first pixel, 1 its last.
+class PointerStanding {
+  const PointerStanding({
+    required this.device,
+    required this.movement,
+    this.at = Offset.zero,
+    this.room = wholePicture,
+  });
+  static const wholePicture = Rect.fromLTRB(0, 0, 1, 1);
+
+  /// The Host's USB mouse carries the pointer. False: a place is injected,
+  /// which some games ignore.
+  final bool device;
+
+  /// The application takes movement and no place: it hides the cursor, keeps
+  /// it on a spot or puts it back after every movement.
+  final bool movement;
+
+  /// Where the desktop's pointer is, and the room the application leaves it.
+  final Offset at;
+  final Rect room;
+
+  /// Null: not such a word.
+  static PointerStanding? parse(Map<String, dynamic> message) {
+    final device = message['device'], movement = message['movement'];
+    final shares = [
+      for (final key in const ['x', 'y', 'left', 'top', 'right', 'bottom'])
+        message[key],
+    ];
+    if (message['type'] != 'pointer.held' ||
+        message.length != 9 ||
+        device is! bool ||
+        movement is! bool ||
+        shares.any((share) => share is! num || !(share >= 0 && share <= 1))) {
+      return null;
+    }
+    final [x, y, left, top, right, bottom] = [
+      for (final share in shares) (share as num).toDouble(),
+    ];
+    if (left >= right || top >= bottom) return null;
+    return PointerStanding(
+      device: device,
+      movement: movement,
+      at: Offset(x, y),
+      room: Rect.fromLTRB(left, top, right, bottom),
+    );
+  }
+}
 
 /// Where a capture's input goes: movement as moveRelative (injected on the
 /// Host), or the 마우스 잠금 virtual USB mouse (usb_game_mouse.dart), which then
@@ -36,6 +108,15 @@ abstract interface class RelativeMouseNative {
     bool pin = false,
     bool conceal = false,
   });
+
+  /// pointer-hold-v1: the pointer goes on as it was, shown by this PC, and is
+  /// only held inside [picture]. False: the runner is unsure, as for [engage].
+  Future<bool> hold(Rect picture);
+
+  /// The same hold as the Host's [word] has it: movement (parked and shown as
+  /// nothing), or places again from where the desktop's pointer is, in the room
+  /// that is left. False: the runner let go of the mouse.
+  Future<bool> stand(Rect picture, PointerStanding word);
   Future<void> release();
 
   /// Whether Ctrl+Alt+Shift+Z stays here instead of reaching the remote.
@@ -89,12 +170,7 @@ class ChannelRelativeMouse implements MousePresenceNative {
         picture == null && !pin && !conceal
             ? null
             : {
-                if (picture != null) ...{
-                  'left': picture.left,
-                  'top': picture.top,
-                  'width': picture.width,
-                  'height': picture.height,
-                },
+                if (picture != null) ..._rect(picture),
                 if (pin) 'pin': true,
                 if (conceal) 'conceal': true,
               },
@@ -111,6 +187,46 @@ class ChannelRelativeMouse implements MousePresenceNative {
       return null;
     } on PlatformException {
       return null;
+    }
+  }
+
+  @override
+  Future<bool> hold(Rect picture) => _held('hold', _rect(picture));
+
+  @override
+  Future<bool> stand(Rect picture, PointerStanding word) async {
+    final stands = await _held('stand', {
+      ..._rect(picture),
+      'movement': word.movement,
+      'x': word.at.dx,
+      'y': word.at.dy,
+      'roomLeft': word.room.left,
+      'roomTop': word.room.top,
+      'roomRight': word.room.right,
+      'roomBottom': word.room.bottom,
+    });
+    // Movement is the runner's: the pointer events that then come are none of
+    // the user's. Places are ordinary pointer events.
+    if (identical(_listener, this)) {
+      SessionHumanSource.relative(this, stands && word.movement);
+    }
+    return stands;
+  }
+
+  static Map<String, Object> _rect(Rect picture) => {
+    'left': picture.left,
+    'top': picture.top,
+    'width': picture.width,
+    'height': picture.height,
+  };
+
+  Future<bool> _held(String method, Map<String, Object> arguments) async {
+    try {
+      return await _channel.invokeMethod<bool>(method, arguments) == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 
@@ -169,12 +285,17 @@ class ChannelRelativeMouse implements MousePresenceNative {
 /// the session's end take it back; the next click (or the release key again)
 /// hands it over again. Native code releases by itself on focus loss, minimize
 /// and teardown; this decides the rest.
+///
+/// With pointer-hold-v1 ([held]) the same lock keeps the pointer as it is, only
+/// inside the picture, and movement travels just while the desktop's
+/// application takes nothing else ([standing]).
 class RelativeMouseControl {
   RelativeMouseControl({
     required this._native,
     this.picture,
     this.pinned,
     this.composed,
+    this.held,
     this.onChanged,
     this.onEngaged,
     this.onToggle,
@@ -203,9 +324,29 @@ class RelativeMouseControl {
   /// ToTB Link). Takes precedence over [pinned].
   final bool Function()? composed;
 
-  /// The current capture was engaged with the cursor in the video.
-  bool get composedEngaged => _engaged && _composed;
+  /// The Host draws the desktop's cursor into the video now: a capture engaged
+  /// that way, or a hold while the application takes movement.
+  bool get composedEngaged => _engaged && (_composed || (_holds && _movement));
   bool _composed = false;
+
+  /// pointer-hold-v1 is granted. Takes precedence over [composed] and [pinned].
+  final bool Function()? held;
+
+  /// The current capture (or attempt) is a hold; the application takes movement.
+  bool _holds = false, _movement = false;
+
+  /// The Host's last word in this hold, and what the runner was last told of it.
+  PointerStanding? _word;
+  bool _asked = false;
+  Rect _room = PointerStanding.wholePicture;
+  int _turn = 0;
+
+  /// The Host carries the pointer (pointer-hold-v1): from the moment the mouse
+  /// is taken until it is let go.
+  bool get holdsPointer => holding && _holds;
+
+  /// How the desktop's pointer stands; null until the Host has said so.
+  PointerStanding? get word => holdsPointer ? _word : null;
 
   /// Capture or the pointer the view must show changed.
   final void Function()? onChanged;
@@ -227,8 +368,11 @@ class RelativeMouseControl {
   bool _shortcutAvailable = false;
   int _attempt = 0;
 
+  /// The lock has the mouse, or is taking it.
+  bool get holding => _engaging || _engaged;
+
   /// Movement goes through native code; positions must not be sent.
-  bool get capturing => _engaging || _engaged;
+  bool get capturing => holding && (!_holds || _movement);
   bool get engaged => _engaged;
 
   /// The virtual USB mouse takes buttons and wheel too: only the releases of
@@ -237,8 +381,28 @@ class RelativeMouseControl {
   RelativeMousePath? _path;
 
   /// The remote cursor is hidden and the mouse is not handed over: show a
-  /// local pointer, or the user could not find the picture or the bar.
-  bool get localPointerNeeded => _available && _hidden && !capturing;
+  /// local pointer, or the user could not find the picture or the bar. In a
+  /// hold at places too, once it stays hidden: an application that hides the
+  /// cursor takes movement a moment later, so this is a desktop that has no
+  /// cursor of its own (a PC without a mouse).
+  bool get localPointerNeeded => _available && _hidden && (!holding || _bare);
+  static const _bareAfter = Duration(milliseconds: 100);
+  Timer? _bareTimer;
+  bool _bare = false;
+
+  void _watchCursor() {
+    if (!_engaged || !_holds || _movement || !_hidden) {
+      _bareTimer?.cancel();
+      _bareTimer = null;
+      _bare = false;
+    } else if (!_bare) {
+      _bareTimer ??= Timer(_bareAfter, () {
+        _bareTimer = null;
+        _bare = true;
+        onChanged?.call();
+      });
+    }
+  }
 
   /// [available]: the option is on, granted, no RDP around this client.
   /// [hidden]: an accepted explicit remote state said so. [owned]: this window
@@ -254,7 +418,7 @@ class RelativeMouseControl {
     if (_disposed) return;
     // [paused] (the stream is resizing): ownership goes for a moment. A capture
     // it ends comes back by itself when the resize is over.
-    if (paused && capturing) _resume = true;
+    if (paused && holding) _resume = true;
     if (!available) _resume = false;
     final before = localPointerNeeded;
     final lost = (_available && !available) || (_owned && !owned);
@@ -270,7 +434,7 @@ class RelativeMouseControl {
     if (lost || !available) {
       final resume = _resume;
       _wanted = _anywhere = false;
-      if (capturing) _end();
+      if (holding) _end();
       _resume = resume && available;
     }
     if (_resume && !paused && owned) {
@@ -280,13 +444,14 @@ class RelativeMouseControl {
       _resume = false;
     }
     _evaluate();
+    _watchCursor();
     if (localPointerNeeded != before) onChanged?.call();
   }
 
   /// A press on the picture: the mouse goes to the VM as soon as the window
   /// owns it (the press itself still reaches the remote as a click).
   void pressed() {
-    if (_disposed || !_available || capturing) return;
+    if (_disposed || !_available || holding) return;
     _wanted = true;
     _evaluate();
   }
@@ -296,19 +461,24 @@ class RelativeMouseControl {
   /// click into the picture. The capture holds it in the picture, pinned on
   /// the VM's cursor where cursor-echo-v1 is granted.
   void handOver() {
-    if (_disposed || !_available || capturing) return;
+    if (_disposed || !_available || holding) return;
     _wanted = _anywhere = true;
     _evaluate();
   }
 
   /// The clip is the picture as it was when the capture began. When the picture
   /// moves or changes size in the same window (a new remote resolution, the
-  /// letterbox), the capture is taken again on the new picture. Pinned and
-  /// composed captures do not use the picture.
+  /// letterbox), the capture is taken again on the new picture, and a hold gets
+  /// the new one. Pinned and composed captures do not use the picture.
   void pictureMoved() {
     if (_disposed || !_engaged || _pinned || _composed) return;
     final now = picture?.call();
     if (now == null || _held == null || now == _held) return;
+    if (_holds) {
+      _held = now;
+      if (!_movement) unawaited(_stand());
+      return;
+    }
     _attempt++;
     _engaged = false;
     unawaited(_native.release());
@@ -319,28 +489,89 @@ class RelativeMouseControl {
   /// Takes the mouse back now, as the release key does (Android's Back, a
   /// finger on the picture); the next click hands it over again.
   void release() {
-    if (!_disposed && capturing) _end();
+    if (!_disposed && holding) _end();
+  }
+
+  /// The Host's word (pointer-hold-v1). An application that takes movement gets
+  /// it, and positions stop at once; one that gives the pointer back has it go
+  /// on where the desktop's is.
+  void standing(PointerStanding word) {
+    if (_disposed || !holdsPointer) return;
+    final device = _word?.device;
+    _word = word;
+    // Before the runner has the mouse the word waits for that.
+    if (_engaged) _apply();
+    if (word.device != device) onChanged?.call();
+  }
+
+  void _apply() {
+    final word = _word;
+    if (word == null) return;
+    if (word.movement != _asked || (!word.movement && word.room != _room)) {
+      unawaited(_stand());
+    }
+  }
+
+  Future<void> _stand() async {
+    final area = _held;
+    if (area == null) return;
+    final word =
+        _word ?? const PointerStanding(device: false, movement: false);
+    final attempt = _attempt, turn = ++_turn;
+    _asked = word.movement;
+    if (!word.movement) _room = word.room;
+    if (word.movement && !_movement) {
+      _movement = true;
+      _watchCursor();
+      onChanged?.call();
+    }
+    var stands = false;
+    try {
+      stands = await _native.stand(area, word);
+    } catch (_) {
+      // Let go of below.
+    }
+    // Let go of meanwhile, or a newer word is on its way to the runner.
+    if (attempt != _attempt || turn != _turn) return;
+    if (!stands) {
+      _end();
+    } else if (!word.movement && _movement) {
+      _movement = false;
+      _watchCursor();
+      onChanged?.call();
+    }
   }
 
   void _evaluate() {
     final ready = _wanted && _available && _owned && (_over || _anywhere);
-    if (!_disposed && !capturing && ready) unawaited(_engage());
+    if (!_disposed && !holding && ready) unawaited(_engage());
   }
 
   Future<void> _engage() async {
     final attempt = ++_attempt;
+    final hold = held?.call() == true;
+    _holds = hold;
+    _movement = _asked = false;
+    _word = null;
+    _room = PointerStanding.wholePicture;
     _engaging = true;
     _anywhere = false;
     onChanged?.call();
     RelativeMousePath? path;
-    final compose = composed?.call() == true;
-    final pin = !compose && pinned?.call() == true;
+    final compose = !hold && composed?.call() == true;
+    final pin = !hold && !compose && pinned?.call() == true;
     try {
       final area = compose || pin ? null : picture?.call();
       _held = area;
-      path = compose
-          ? await _native.engage(null, conceal: true)
-          : await _native.engage(area, pin: pin);
+      if (hold) {
+        if (area != null && await _native.hold(area)) {
+          path = RelativeMousePath.injected;
+        }
+      } else {
+        path = compose
+            ? await _native.engage(null, conceal: true)
+            : await _native.engage(area, pin: pin);
+      }
     } catch (_) {
       // Stays absolute.
     }
@@ -354,14 +585,18 @@ class RelativeMouseControl {
     _engaged = accepted;
     // Refused: absolute until the next click, never a retry loop.
     if (!accepted) _wanted = false;
+    _watchCursor();
     onChanged?.call();
     if (accepted) onEngaged?.call();
+    // What the Host said meanwhile.
+    if (hold && _engaged && attempt == _attempt) _apply();
   }
 
   void _end() {
     _attempt++;
     _engaged = _engaging = false;
     _wanted = _anywhere = false;
+    _watchCursor();
     unawaited(_native.release());
     onChanged?.call();
   }
@@ -375,21 +610,22 @@ class RelativeMouseControl {
       } else if (_shortcutAvailable) {
         // Clear the Dart capture immediately too; the Windows runner already
         // released its native clip before delivering this method call.
-        if (capturing) _end();
+        if (holding) _end();
         toggle();
       }
-    } else if (capturing) {
+    } else if (holding) {
       // `focus`, `lost`, `device` (a pen or touch): the runner already let go.
       _attempt++;
       _engaged = _engaging = false;
       _wanted = _anywhere = false;
+      _watchCursor();
       onChanged?.call();
     }
   }
 
   // The release key: lets go, or hands the mouse over again as a click would.
   void _toggle() {
-    if (capturing) {
+    if (holding) {
       _end();
     } else if (_available && _owned) {
       _wanted = true;
@@ -401,8 +637,9 @@ class RelativeMouseControl {
     if (_disposed) return;
     _disposed = true;
     _attempt++;
-    if (capturing) unawaited(_native.release());
+    if (holding) unawaited(_native.release());
     _engaged = _engaging = false;
+    _bareTimer?.cancel();
     if (_keyArmed) unawaited(_native.armKey(false));
     _native.dispose();
   }

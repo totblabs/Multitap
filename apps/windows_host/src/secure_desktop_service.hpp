@@ -45,6 +45,7 @@ struct ServiceHelper {
   virtual ~ServiceHelper() = default;
   virtual bool alive() = 0;                         // the process has not exited
   virtual bool send(const std::string& json) = 0;   // one input message to the helper's private pipe
+  virtual void end() {}                             // no more input: the helper goes by itself. Waits for nothing
   virtual void close() = 0;                         // end the helper (orderly first, then its job)
 };
 // A launch: the helper, and the two handle values the service duplicated into

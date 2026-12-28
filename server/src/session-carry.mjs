@@ -33,7 +33,7 @@ const format = 1, maxAgeMs = 60000, lateMs = 2000, maxBytes = 4 * 1024 * 1024;
 // Plain values, taken as they are.
 const kept = ['id', 'desktopId', 'localPc', 'userId', 'tokenHash', 'createdAt', 'mode', 'observability', 'stopProtocol', 'options', 'maxStreamFps', 'epochMedia',
   'initialViewport', 'profileViewport', 'profileTracks', 'profilePreparing', 'profileDispatched', 'viewportEncoderLimits', 'clipboardEnabled', 'clipboardPolicy', 'clipboardProtocol', 'clipboardSync', 'clipboardWiden', 'clipboardLivePolicy',
-  'bitrateAdaptive', 'cursorTracks', 'cursorEcho', 'cursorCompose', 'backgroundVideo', 'gamepad', 'textInput', 'displayScaleControl', 'displayScale', 'displayScaleOutputs',
+  'bitrateAdaptive', 'cursorTracks', 'cursorEcho', 'cursorCompose', 'backgroundVideo', 'gamepad', 'pointerHold', 'textInput', 'displayScaleControl', 'displayScale', 'displayScaleOutputs',
   'touchInput', 'horizontalWheel', 'relativeMouse', 'caret', 'streamSize', 'streamSizeVersion', 'print', 'driveEnabled', 'driveFs', 'driveClosed', 'deviceReach', 'source', 'usb',
   'udpMedia', 'udpDirect', 'udpTracks', 'udpGranted', 'udpKeyed', 'audioOpus', 'resume', 'epoch', 'nextEpoch', 'streamReady', 'awaitingKeyFrame', 'clientOrigin', 'hostDispatched', 'notices', 'channelResume'];
 // Written in a form of their own below.

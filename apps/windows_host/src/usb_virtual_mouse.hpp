@@ -26,8 +26,8 @@ inline constexpr uint16_t vendor = 0x1209, product = 0x0001;
 inline constexpr uint8_t endpoint = 0x81;
 inline constexpr size_t reportLength = 7;
 // Which of Multitap's two virtual mice answers: the game mouse above (relayed from the client, usb_core.hpp)
-// or the Host's own pointer device (pointer_device.hpp), the same mouse that never moves, which a PC with no
-// mouse attached gets so that Windows shows its pointer. Only the product number and the strings differ, so
+// or the Host's own mouse (pointer_device.hpp), which a PC with no mouse attached gets so that Windows shows its
+// pointer, and which a client that holds the mouse moves (pointer_hold.hpp). Only the product number and the strings differ, so
 // Windows never takes one for the other (vmDeviceState looks a device up by vendor and product).
 struct Identity { uint16_t product; const char* name; const char* serial; };
 inline constexpr Identity gameMouse{product, "Multitap Game Mouse", "MULTITAP-GAME-MOUSE"};

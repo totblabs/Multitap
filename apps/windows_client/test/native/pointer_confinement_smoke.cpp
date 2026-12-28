@@ -4,6 +4,7 @@
 #include "pointer_confinement.h"
 
 #include <climits>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 
@@ -50,6 +51,31 @@ void rectangles() {
   require(!ConfinementRect({0, 0, 10, 10}, 9600, POINT{0, 0}, client), "Absurd DPI was accepted");
   require(!ConfinementRect({0, 0, 10, 10}, 96, POINT{LONG_MAX - 4, 0}, client), "Coordinate overflow was accepted");
 }
+// pointer-hold-v1: the whole picture, and the places of it the Host names.
+void places() {
+  const SIZE client{1920, 1080};
+  auto r = ConfinementRect({0, 0, 1280, 720}, 144, POINT{0, 0}, client, 0);
+  require(r && same(*r, RECT{0, 0, 1920, 1080}), "The picture lost its edge pixels");
+  r = ConfinementRect({0, 0, 1023.9999999, 639.99999999}, 120, POINT{100, 50}, SIZE{1280, 800}, 0);
+  require(r && same(*r, RECT{100, 50, 1380, 850}), "Float noise lost an edge pixel of the whole picture");
+  r = ConfinementRect({10.3, 20.6, 100.2, 50.1}, 96, POINT{0, 0}, client, 0);
+  require(r && same(*r, RECT{11, 21, 110, 70}), "The whole picture reached the letterbox");
+  // Every pixel of a picture of the desktop's own size is that pixel there and back.
+  for (const LONG side : {1L, 2L, 3L, 959L, 1080L, 2560L, 3839L}) {
+    const RECT picture{-300, 40, -300 + side, 40 + side};
+    for (LONG p = 0; p < side; ++p) {
+      const double share = side > 1 ? double(p) / double(side - 1) : 0;
+      require(std::lround(share * double(side - 1)) == p, "A share did not name its pixel");
+      const POINT at = multitap::PictureSpot(picture, share, share);
+      if (at.x != picture.left + p || at.y != picture.top + p) require(false, "A place came back as another pixel");
+    }
+  }
+  const RECT picture{100, 200, 1100, 700};
+  require(multitap::PictureSpot(picture, -1, 2).x == 100 && multitap::PictureSpot(picture, -1, 2).y == 699, "A place left the picture");
+  require(same(multitap::PictureRoom(picture, 0, 0, 1, 1), picture), "The whole room is not the picture");
+  require(same(multitap::PictureRoom(picture, 100.0 / 999, 0, 899.0 / 999, 249.0 / 499), RECT{200, 200, 1000, 450}), "A room lost its first or last pixel");
+  require(same(multitap::PictureRoom(picture, 0.5, 0.5, 0.5, 0.5), RECT{600, 450, 601, 451}), "A room of one pixel is none");
+}
 }  // namespace
 
 int main() {
@@ -58,6 +84,7 @@ int main() {
     RECT before{};
     GetClipCursor(&before);
     rectangles();
+    places();
     RECT after{};
     GetClipCursor(&after);
     require(EqualRect(&before, &after) != FALSE, "The real cursor clip changed during QA");

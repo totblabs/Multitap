@@ -93,10 +93,10 @@ std::optional<POINT> landed(const Json& injected, const RECT& desktop) {
   if (!placed) return {};
   const auto input = planRemotePointerInput(*placed, desktop, [desktop] { return desktop; });
   if (!input || !(input->input.mi.dwFlags & MOUSEEVENTF_ABSOLUTE)) return {};
-  return POINT{LONG(std::lround(desktop.left + double(input->input.mi.dx) * double(desktop.right - desktop.left - 1) / 65535.0)),
-               LONG(std::lround(desktop.top + double(input->input.mi.dy) * double(desktop.bottom - desktop.top - 1) / 65535.0))};
+  return POINT{LONG(desktop.left + ((int64_t(input->input.mi.dx) * (desktop.right - desktop.left)) >> 16)),
+               LONG(desktop.top + ((int64_t(input->input.mi.dy) * (desktop.bottom - desktop.top)) >> 16))};
 }
-bool lands(const std::optional<POINT>& point, LONG x, LONG y) { return point && std::abs(point->x - x) <= 1 && std::abs(point->y - y) <= 1; }
+bool lands(const std::optional<POINT>& point, LONG x, LONG y) { return point && point->x == x && point->y == y; }
 
 void twoOutputs() {
   // Different sizes, side by side.

@@ -100,6 +100,10 @@ class _Native implements RelativeMouseNative {
   }
 
   @override
+  Future<bool> hold(Rect picture) async => false;
+  @override
+  Future<bool> stand(Rect picture, PointerStanding word) async => false;
+  @override
   Future<void> release() async => calls.add('release');
   @override
   Future<void> armKey(bool armed) async => calls.add('key:$armed');
@@ -1237,6 +1241,7 @@ void main() {
       await rig.engage(tester);
       await tester.tap(
         find.byKey(const Key('expand-session-toolbar')),
+        kind: PointerDeviceKind.mouse,
         warnIfMissed: false,
       );
       await rig.settle(tester);

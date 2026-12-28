@@ -66,6 +66,8 @@ class Stream {
     if (value.type === 'session.resuming') this.resumings = (this.resumings ?? 0) + 1;
     if (value.type === 'session.resumed') this.resumed = (this.resumed ?? 0) + 1;
     if (value.type === 'stream.resize.failed') this.refused = { ...value, at: now() };
+    // How the desktop's pointer stands while the mouse is held (pointer-hold-v1); the time is hold.mjs's.
+    if (value.type === 'pointer.held') (this.words ??= []).push({ ...value, at: Number(process.hrtime.bigint()) / 1e6 });
     if (!['pong', 'input.ack', 'stream.host', 'stream.stats'].includes(value.type)) { this.messages.push({ at: Math.round(now()), type: value.type, ...(value.reason ? { reason: value.reason } : {}) }); if (this.messages.length > 500) this.messages.shift(); }
   }
   media(data) {
@@ -225,10 +227,13 @@ export async function connectBoth(sizes) {
     ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
   await stream.open(); await until('pictures of both monitors', 90_000, () => stream.live() && stream.readied); stream.firstPictureMs = Math.round(now() - began); return stream;
 }
-export async function connect(width, height, { audio = true, keep } = {}) {
+// `pointer`: the desktop's mouse as the Windows app asks for it. 'lock': its cursor apart from the picture, movement, and the cursor in the
+// picture while the mouse is locked; 'hold': the held pointer (pointer-hold-v1) as well.
+const mouse = pointer => pointer ? { cursorProtocol: 'cursor-v1', relativeMouseProtocol: 'relative-mouse-v1', cursorComposeProtocol: 'cursor-compose-v1', ...(pointer === 'hold' ? { pointerHoldProtocol: 'pointer-hold-v1' } : {}) } : {};
+export async function connect(width, height, { audio = true, keep, pointer } = {}) {
   const { id, host: { capabilities } } = await desktop(), monitor = capabilities.monitors[0].id, began = now();
   const stream = new Stream(await api(`/api/v1/desktops/${id}/connect`, { mode: 'stream', options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: 12_000_000, audio, monitor },
-    resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', initialViewport: viewport(width, height), viewportEncoderLimitsProtocol: 'separate-v1', ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
+    resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', initialViewport: viewport(width, height), viewportEncoderLimitsProtocol: 'separate-v1', ...mouse(pointer), ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
   if (keep) stream.keep(keep, width, height, 120);
   await stream.open(); await until('stream.info', 60_000, () => stream.live() && stream.info); await until('the first picture', 20_000, () => stream.live() && stream.frames);
   stream.firstPictureMs = Math.round(now() - began); return stream;

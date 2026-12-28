@@ -652,8 +652,10 @@ void stillPicture() {
   waitFor([&] { return session.engine.count() == 1; }, 2000, "The first key frame");
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   const int before = host.feedbacks.load();
+  const uint64_t since = nowUs();
   const auto rate = ThreadWakes::Of(others, 3000);
   const int feedbacks = host.feedbacks.load() - before;
+  const uint64_t passedMs = (nowUs() - since) / 1000;  // longer than asked for where the processor is taken: 32 were counted so (2026-12-28)
   // From the Host's thread to the engine, so that only the leg counts and not how soon this thread looks.
   std::vector<double> took;
   for (uint64_t n = 0; n < 40; ++n) {
@@ -665,9 +667,9 @@ void stillPicture() {
   }
   std::sort(took.begin(), took.end());
   timeEndPeriod(1);
-  stillSummary = "\"stillWakesPerSecond\":" + std::to_string(rate.wakes) + ",\"stillProcessorMsPerSecond\":" + std::to_string(rate.processorMs) + ",\"stillFeedbacksIn3s\":" + std::to_string(feedbacks) + ",\"frameAfterAPauseMs\":[" + std::to_string(took[20]) + "," + std::to_string(took[36]) + "],";
+  stillSummary = "\"stillWakesPerSecond\":" + std::to_string(rate.wakes) + ",\"stillProcessorMsPerSecond\":" + std::to_string(rate.processorMs) + ",\"stillFeedbacksIn3s\":" + std::to_string(feedbacks) + ",\"stillPassedMs\":" + std::to_string(passedMs) + ",\"frameAfterAPauseMs\":[" + std::to_string(took[20]) + "," + std::to_string(took[36]) + "],";
   // (30; on a PC with every processor busy 24 were seen, each timed wait ends later there. The Host waits for three.)
-  require(feedbacks >= 20 && feedbacks <= 31, "FEEDBACK did not keep its time: " + stillSummary);
+  require(feedbacks >= 20 && uint64_t(feedbacks) <= passedMs / 100 + 1, "FEEDBACK did not keep its time: " + stillSummary);
   require(took[20] < 4, "A frame after a quiet while waited: " + stillSummary);  // (0.1 on a busy PC too; without the event about 10)
   require(host.keyRequests.load() == 0, "A quiet while asked for a key frame");
   require(rate.wakes >= 0 && rate.wakes < 200, "The leg's thread does not rest: " + stillSummary);

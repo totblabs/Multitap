@@ -30,6 +30,7 @@
 //
 // Everything here is pure (no Windows calls): the decision, the injector's loop
 // and the service's routing are tested with fakes.
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -41,6 +42,7 @@
 #include <string>
 #include <utility>
 
+#include "held_input.hpp"  // held::injectorHold
 #include "json_object.hpp"
 #include "secure_desktop_ipc.hpp"
 #include "secure_desktop_scope.hpp"
@@ -57,7 +59,7 @@ namespace host::sysinput {
 //  17 not injected because the input desktop was not the user's (secure desktop)
 //  18 the injector was started; value = worker level | reason << 4
 //     (reason 1 the worker is not elevated, 2 an elevated worker and UAC prompts
-//      on the user's desktop, 3 a window came that the worker cannot reach)
+//      on the user's desktop, 3 a window came that the worker cannot reach, 4 the client holds the mouse)
 //  19 the injector could not be started (the worker injects as before)
 //  20 written to the injector by the service    21 the service's write failed
 //  22 input the service gave the worker because no injector was alive
@@ -66,6 +68,7 @@ namespace host::sysinput {
 //     event, or never answered. Dropped, never guessed.
 //  24 independent outputs: inputs the service asked the worker to place
 //  25 independent outputs under a secure desktop: placed inputs the service wrote to a secure-desktop helper
+//  26 to 34 a stream whose client held the mouse (pointer_hold.hpp)
 inline constexpr uint32_t record246SecureRouted = 25;
 inline constexpr uint32_t record246Received = 11, record246Injected = 12, record246Dropped = 13, record246Refused = 14,
     record246SendFailed = 15, record246LastError = 16, record246OffDesktop = 17, record246Started = 18,
@@ -205,33 +208,43 @@ struct InjectorIo {
   std::function<secure::ConsoleView()> console;  // fresh WTS observation of the session
   std::function<InjectorView()> self;            // fresh observation of this process and the input desktop
   std::function<uint64_t()> nowMs;
-  std::function<std::optional<Json>(uint32_t)> next;  // one message from the service, waiting up to N ms
+  std::function<std::optional<Json>(uint32_t)> next;  // one message from the service, waiting up to N microseconds
   std::function<bool()> attach;                  // this thread joins the user's desktop; false: it is not the input desktop
   std::function<bool(const Json&)> inject;       // key, move, moveRelative, button, wheel
   std::function<bool(const Json&)> text;         // text-input-v1
   std::function<bool(const Json&)> touch;        // touch-input-v1
   std::function<bool(const Json&)> area;         // the stream's rectangle changed
   std::function<void()> release;                 // let go of every key, button and contact this injector holds
+  std::function<void()> ready;                   // optional, once: this thread is on the user's desktop and takes input from now on
   std::function<bool()> stopped;                 // the service closed the pipe or the worker exited
   std::function<void(Note)> note;                // counts only
+  // The client holds the mouse (held_input.hpp). All optional: without them nothing is held.
+  std::function<bool(const Json&)> hold;         // system.hold
+  std::function<uint32_t()> tick;                // the held pointer's own work between two inputs; the microseconds until it wants the next
+  std::function<void()> away;                    // another desktop takes the input: nothing of the held pointer stays pressed
 };
 
 // The console facts are observed again at most every consoleCacheMs; the input
 // desktop is looked at for every event (it is the first thing that changes on a
 // lock or a prompt).
 inline constexpr uint64_t consoleCacheMs = 50;
-inline constexpr uint32_t idleWaitMs = 100;
+// A held pointer wakes the loop without an input, up to a few times in a millisecond: such a wake looks at the input
+// desktop again after this long only.
+inline constexpr uint64_t selfCacheMs = 5;
+inline constexpr uint32_t idleWaitUs = 100000;
 
 inline InjectorExit runSystemInput(const InjectorConfig& config, const InjectorIo& io) {
   if (!config.session || config.session == 0xffffffffu || config.userSid.empty() || !io.console || !io.self || !io.nowMs ||
       !io.next || !io.attach || !io.inject || !io.text || !io.touch || !io.area || !io.release || !io.stopped)
     return InjectorExit::badConfig;
   const auto note = [&](Note what) { if (io.note) io.note(what); };
-  bool consoleOk = false, observed = false, attached = false, away = false;
-  uint64_t observedAt = 0;
+  bool consoleOk = false, observed = false, attached = false, away = false, told = false;
+  uint64_t observedAt = 0, selfAt = 0;
+  std::optional<InjectorView> seen;
   for (;;) {
     if (io.stopped()) { if (attached && !away) io.release(); return InjectorExit::transportClosed; }
-    const auto message = io.next(idleWaitMs);
+    const uint32_t wait = !observed ? 0 : io.tick && attached && !away ? std::min(io.tick(), idleWaitUs) : idleWaitUs;
+    const auto message = io.next(wait);
     // Scope first, for every message and every idle wake.
     if (const uint64_t before = io.nowMs(); !observed || before < observedAt || before - observedAt >= consoleCacheMs) {
       const secure::ConsoleView console = io.console();
@@ -239,7 +252,8 @@ inline InjectorExit runSystemInput(const InjectorConfig& config, const InjectorI
       observed = true;
       consoleOk = secure::consoleAllowed(config.session, config.userSid, console, observedAt) == secure::Denial::none;
     }
-    const InjectorView self = io.self();
+    if (const uint64_t now = io.nowMs(); message || !seen || wait == idleWaitUs || now < selfAt || now - selfAt >= selfCacheMs) { seen = io.self(); selfAt = now; }
+    const InjectorView self = *seen;
     if (!consoleOk || !self.isSystem || self.session != config.session || !self.winSta0) {
       // Locked, signed out, another user, another session: nothing more is injected.
       if (attached && !away && self.inputDefault) io.release();
@@ -247,9 +261,13 @@ inline InjectorExit runSystemInput(const InjectorConfig& config, const InjectorI
     }
     if (!self.inputDefault) {
       // The secure desktop (or another one) takes input: not this injector's.
+      if (!away && attached && io.away) io.away();
       away = true;
-      if (message && message->get("type").string() != injectorArea) note(Note::offDesktop);
-      else if (message) (void)io.area(*message);
+      if (!message) continue;
+      const auto type = message->get("type").string();
+      if (type == injectorArea) (void)io.area(*message);
+      else if (type == held::injectorHold) { if (io.hold) (void)io.hold(*message); }
+      else note(Note::offDesktop);
       continue;
     }
     if (away || !attached) {
@@ -258,10 +276,12 @@ inline InjectorExit runSystemInput(const InjectorConfig& config, const InjectorI
       // (its release went to the other desktop, or never came).
       if (away) io.release();
       attached = true; away = false;
+      if (io.ready && !std::exchange(told, true)) io.ready();
     }
     if (!message) continue;
     const auto type = message->get("type").string();
     if (type == injectorArea) { (void)io.area(*message); continue; }
+    if (type == held::injectorHold) { if (io.hold) (void)io.hold(*message); continue; }
     note(Note::received);
     if (!secure::inputTypeAllowed(type)) { note(Note::dropped); continue; }
     if (type == "input.reset") { io.release(); continue; }
@@ -319,9 +339,16 @@ class ServiceSystemInput {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (closed_) { old = std::move(helper); }
-      else { old = std::move(helper_); helper_ = std::move(helper); broken_ = false; wanted_ = true; if (helper_ && !area_.empty()) (void)helper_->send(area_); }
+      else { old = std::move(helper_); helper_ = std::move(helper); broken_ = false; wanted_ = true; if (helper_ && !area_.empty()) (void)helper_->send(area_); if (helper_ && !hold_.empty()) (void)helper_->send(hold_); }
     }
     if (old) old->close();
+  }
+
+  // Any thread: whether the client holds the mouse (pointer_hold.hpp), for this injector and a later one.
+  void hold(const std::string& message) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    hold_ = message;
+    if (helper_ && !broken_ && !helper_->send(hold_)) gone();
   }
 
   // Relay thread. true: one of this feature's worker messages (consumed, never
@@ -354,7 +381,7 @@ class ServiceSystemInput {
                        ",\"right\":" + std::to_string(int(edge[2])) + ",\"bottom\":" + std::to_string(int(edge[3])) + '}';
     std::lock_guard<std::mutex> lock(mutex_);
     area_ = std::move(area);
-    if (helper_ && !broken_ && !helper_->send(area_)) broken_ = true;
+    if (helper_ && !broken_ && !helper_->send(area_)) gone();
     return true;
   }
 
@@ -378,7 +405,7 @@ class ServiceSystemInput {
     if (!helper_ || broken_ || !helper_->alive()) { ++counts_.fellBack; return false; }
     const auto text = jsonObject(command);
     if (text.size() > secure::ServiceSecure::inputLimit) { ++counts_.fellBack; return false; }
-    if (!helper_->send(text)) { broken_ = true; ++counts_.writeFailed; return false; }
+    if (!helper_->send(text)) { gone(); ++counts_.writeFailed; return false; }
     ++counts_.routed;
     Json marker; marker.value = true;
     (*fields)[workerMarker] = std::move(marker);
@@ -471,6 +498,8 @@ class ServiceSystemInput {
   }
   bool secureShown() const { return secure_.routing && secure_.send && secure_.routing(); }
   bool injects() const { return wanted_ && helper_ && !broken_ && helper_->alive(); }
+  // Its pipe takes nothing more: it lets go of what it holds and ends (a client that holds the mouse gets another one).
+  void gone() { broken_ = true; if (helper_) helper_->end(); }
   // Placements the worker never answered are not waited for.
   void expire(Clock::time_point now) { while (!pending_.empty() && now - pending_.front().at >= pendingAge) dropFront(); }
   void forget() { for (const auto& waits : pending_) if (!waits.reset) ++counts_.trackDropped; pending_.clear(); }
@@ -479,7 +508,7 @@ class ServiceSystemInput {
     buttons_.clear();
     if (secureShown() && secure_.reset && secure_.reset(reset)) ++counts_.secureRouted;
     if (!injects()) return false;
-    if (!helper_->send(reset)) { broken_ = true; ++counts_.writeFailed; return false; }
+    if (!helper_->send(reset)) { gone(); ++counts_.writeFailed; return false; }
     ++counts_.routed;
     return true;
   }
@@ -506,7 +535,7 @@ class ServiceSystemInput {
       return true;
     }
     if (!helper_ || broken_ || !helper_->alive()) return false;
-    if (!helper_->send(message)) { broken_ = true; ++counts_.writeFailed; return false; }
+    if (!helper_->send(message)) { gone(); ++counts_.writeFailed; return false; }
     ++counts_.routed;
     return true;
   }
@@ -536,7 +565,7 @@ class ServiceSystemInput {
 
   std::mutex mutex_;
   std::shared_ptr<secure::ServiceHelper> helper_;
-  std::string area_;
+  std::string area_, hold_;
   std::deque<Pending> pending_;
   SecureSink secure_;
   ServiceCounts counts_;

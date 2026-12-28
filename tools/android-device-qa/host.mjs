@@ -7,6 +7,8 @@
 // (hold: a desktop nothing moves on, whose picture comes when it is asked for and once a second; move: the clip again)
 // (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1).
 // With PROBE_DRIVES=yes folders may be shared, and GET /drive/<stat|list>/<path> asks the app about the first of them.
+// With PROBE_POINTER=yes the desktop has a mouse of its own (pointer-host.mjs); POST /do/<game|desktop>: a program hides the cursor and takes
+// movement, or shows it again at a quarter from the left and three quarters down.
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
 import { createServer } from 'node:http';
@@ -25,6 +27,7 @@ import { accessUnits } from './clip.mjs';
 import { UdpHost } from './udp-host.mjs';
 import { ClipboardHost } from './clipboard-host.mjs';
 import { DriveHost } from './drive-host.mjs';
+import { PointerHost, pointerCapabilities } from './pointer-host.mjs';
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 
 const [folder, publicOrigin, port = '8080', controlPort = '8081', udpPort = '8082'] = process.argv.slice(2);
@@ -82,7 +85,7 @@ say('broker', VERSION, 'ready on', publicOrigin);
 const capabilities = { service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true, virtualMonitorControl: true,
   dynamicResolution: true, viewportProvisioning: true, resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', viewportEncoderLimitsProtocol: 'separate-v1',
   streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
-  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1', ...(drives ? { driveProtocol: 'drive-v1', driveFs: true } : {}),
+  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1', ...(drives ? { driveProtocol: 'drive-v1', driveFs: true } : {}), ...(process.env.PROBE_POINTER === 'yes' ? pointerCapabilities : {}),
   monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
 const desks = [{ token: hostToken, uuid: machineUuid, on: true }, { token: secondToken, uuid: secondUuid, on: false }];
 let desk = desks[0]; // the one whose picture is (or was last) asked for
@@ -99,7 +102,7 @@ function dial(mine) {
 }
 setInterval(() => { for (const one of desks) tell(one, { type: 'host.heartbeat', capabilities }); }, 10_000);
 
-let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, drive = null, held = false, more = 0, sentAt = 0;
+let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, drive = null, pointer = null, held = false, more = 0, sentAt = 0;
 function picture() {
   // A decoder may show a picture only when a few more have come. A picture that stands still is sent again every second, as the Host
   // does: the app ends a stream it has heard nothing of for 15 s.
@@ -111,6 +114,7 @@ function picture() {
     const { data, key } = clip[at], b = Buffer.alloc(12 + data.length);
     b[0] = 1; b[1] = key ? 1 : 0; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(Math.round(sent * 1e6 / FPS)), 4); data.copy(b, 12);
     if (state.path === 'udp') udp.media(b); else if (desk.host.readyState === 1) desk.host.send(b);
+    if (key && state.path !== 'udp') pointer?.picture(epoch);
     at = (at + 1) % clip.length; sent++; sentAt = performance.now(); state.frames++; if (more) more--;
   }
 }
@@ -140,13 +144,14 @@ function sound(ms, level) {
     if (n >= last) clearInterval(sounding);
   }, 10);
 }
-function stop() { turn++; clearInterval(timer); clearInterval(sounding); timer = null; clipboard?.close(); clipboard = null; drive?.close(); drive = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
+function stop() { turn++; clearInterval(timer); clearInterval(sounding); timer = null; clipboard?.close(); clipboard = null; drive?.close(); drive = null; pointer = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
 function received(from, d, binary) {
   if (binary) return;
   const m = JSON.parse(d.toString());
   if (/\.ack$/.test(m.type)) return;
   // What the desktop that was left still hears is about its own stream, which is over.
   if (from !== desk && m.type !== 'session.start') { if (m.type === 'session.stop') state.stops++; say('HOST', desks.indexOf(from), 'GOT', m.type, 'after its stream'); return; }
+  if (pointer?.received(m)) return;
   if (m.type === 'input') {
     const e = m.event ?? 'none'; state.inputs[e] = (state.inputs[e] ?? 0) + 1; state.lastInputAt = Date.now();
     // The last 20 of each kind: a drag's moves must not push its press out.
@@ -163,6 +168,7 @@ function received(from, d, binary) {
     stop(); desk = from; state.desktop = desks.indexOf(from); state.starts++; state.streaming = true; sessionId = m.sessionId;
     const own = m.decoderLimits ?? {}; box = { ...own, maxWidth: Math.min(m.width, own.maxWidth ?? Infinity), maxHeight: Math.min(m.height, own.maxHeight ?? Infinity) };
     if (m.clipboardUrl) clipboard = new ClipboardHost(`ws://127.0.0.1:${port}${new URL(m.clipboardUrl).pathname}`, desk.token, say, state.drops, () => copied);
+    if (m.cursorProtocol) { state.pointer = { negotiated: m.pointerHoldProtocol === 'pointer-hold-v1' }; pointer = new PointerHost(sessionId, send, b => { if (desk.host.readyState === 1) desk.host.send(b); }, state.pointer); }
     if (m.driveUrl) drive = new DriveHost(`ws://127.0.0.1:${port}${new URL(m.driveUrl).pathname}`, desk.token, say);
     void show(m.initialViewport ?? { width: 1280, height: 720, fps: m.fps }, box);
   } else if (m.type === 'stream.resize') {
@@ -203,6 +209,7 @@ const acts = {
   refuse() { refuse = true; }, accept() { refuse = false; },
   udpoff() { udpOff = true; wantKey = true; }, udpon() { udpOff = false; wantKey = true; },
   hold() { held = true; }, move() { held = false; },
+  game() { pointer?.takes('movement'); }, desktop() { pointer?.takes('places', 0.25, 0.75); },
   tone() { sound(500, 8000); }, longtone() { sound(7000, 8000); }, silentsound() { sound(10_000, 0); },
   second() { if (!desks[1].on) { desks[1].on = true; dial(desks[1]); } }, secondaway() { desks[1].on = false; desks[1].host?.close(); },
   async restart(away = 3000) {

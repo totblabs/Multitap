@@ -209,14 +209,14 @@ For the sound device of a local PC, check Windows on that PC.
 | --- | --- |
 | The mouse is locked to the desktop screen | Press **Ctrl+Shift+Alt+Z** in the Windows client. |
 | The lock is off in a new connection | New connections always start with it off. Turn it on with the same shortcut or in **Settings** on the toolbar when you need it. |
-| The mouse does not move in a game | Ask the administrator to check USB sharing permission for that user and desktop. |
+| The mouse does not move in a game | Ask the administrator to check the Host's USB status. With **All monitors**, USB sharing permission for that user and desktop is needed too. |
 | Host USB status: **In use by another program** | See **Devices → Switch to Multitap** in Host settings. |
 | The cursor position is off | Update the server, Host and client to the latest version. |
 
 Switching the controller can affect other programs' USB connections.
 Read the confirmation window before you go ahead.
 
-The virtual USB mouse works only when USB sharing permission and the Host's USB connection feature are ready.
+Games get a USB mouse only when the Host's USB connection feature is ready.
 Turning on **Mouse lock** alone does not guarantee that every game works.
 
 ## Korean input and the Han/Eng (한/영) key

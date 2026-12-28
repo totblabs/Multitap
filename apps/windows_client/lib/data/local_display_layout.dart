@@ -226,8 +226,16 @@ class LocalDisplayLayout {
       if (surface.bounds.contains(physical)) {
         return (
           track: surface.id,
-          x: (physical.dx - surface.bounds.left) / surface.bounds.width,
-          y: (physical.dy - surface.bounds.top) / surface.bounds.height,
+          x: pictureShare(
+            physical.dx - surface.bounds.left,
+            surface.bounds.width,
+            1,
+          ),
+          y: pictureShare(
+            physical.dy - surface.bounds.top,
+            surface.bounds.height,
+            1,
+          ),
         );
       }
     }

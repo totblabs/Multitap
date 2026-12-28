@@ -278,8 +278,9 @@ void main() {
           moves.map((event) => event['track']),
           containsAllInOrder(['0', '1']),
         );
-        expect(moves.last['x'], closeTo(.5, 1e-8));
-        expect(moves.last['y'], closeTo(.5, 1e-8));
+        // Pixel 640 of 1280 and 360 of 720, from the first pixel (0) to the last (1).
+        expect(moves.last['x'], closeTo(640 / 1279, 1e-8));
+        expect(moves.last['y'], closeTo(360 / 719, 1e-8));
 
         // Flutter routes a held pointer to its original Listener even after it
         // crosses a sibling surface. The remote drag must follow the actual
@@ -306,8 +307,8 @@ void main() {
         );
         final crossed = drag.lastWhere((event) => event['event'] == 'move');
         expect(crossed['track'], '1');
-        expect(crossed['x'], closeTo(.5, 1e-8));
-        expect(crossed['y'], closeTo(.5, 1e-8));
+        expect(crossed['x'], closeTo(640 / 1279, 1e-8));
+        expect(crossed['y'], closeTo(360 / 719, 1e-8));
         expect(
           socket.sent.where((event) => event['type'] == 'input.reset'),
           isEmpty,
@@ -332,8 +333,8 @@ void main() {
         );
         expect(gapRelease['track'], '0');
         expect(gapRelease['down'], isFalse);
-        expect(gapRelease['x'], closeTo(.5, 1e-8));
-        expect(gapRelease['y'], closeTo(.5, 1e-8));
+        expect(gapRelease['x'], closeTo(320 / 639, 1e-8));
+        expect(gapRelease['y'], closeTo(180 / 359, 1e-8));
 
         // Focus loss cancels pending movement and resets held host input. Later
         // events on the original drag route cannot resurrect capture or a drag.

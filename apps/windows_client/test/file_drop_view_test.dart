@@ -299,7 +299,10 @@ void main() {
     expect(view.filesOver(const Offset(160, 270)).allowed, isTrue);
     view.filesDropped(const Offset(160, 270), 1);
     view.filesDropped(const Offset(1280, 180), 2);
-    expect(clipboard.drops, [(1, .25, .75, '0'), (2, .5, .25, '1')]);
+    expect(clipboard.drops, [
+      (1, 160 / 639, 270 / 359, '0'),
+      (2, 640 / 1279, 180 / 719, '1'),
+    ]);
     // Below the smaller monitor there is no picture.
     expect(view.filesOver(const Offset(160, 500)).allowed, isFalse);
     await t.pumpWidget(const SizedBox());

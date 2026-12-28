@@ -1,4 +1,5 @@
 #include "cursor_presenter.h"
+#include "pointer_confinement.h"
 #include "video_bounds.h"
 
 #include <commctrl.h>
@@ -384,13 +385,15 @@ bool CursorPresenter::Map(int32_t x, int32_t y, POINT& client, RECT& rect) const
   if (dpi < 24 || dpi > 2400) dpi = 96;
   const double s = double(dpi) / 96.0;
   const double left = picture.left * s, top = picture.top * s, width = picture.width * s, height = picture.height * s;
-  rect = RECT{LONG(std::ceil(left)), LONG(std::ceil(top)), LONG(std::floor(left + width)) - 1, LONG(std::floor(top + height)) - 1};
+  // (A tiny tolerance keeps an exact edge such as 1279.9999 from losing a pixel.)
+  const RECT area{LONG(std::ceil(left - 1e-6)), LONG(std::ceil(top - 1e-6)), LONG(std::floor(left + width + 1e-6)), LONG(std::floor(top + height + 1e-6))};
+  rect = RECT{area.left, area.top, area.right - 1, area.bottom - 1};
   if (rect.right < rect.left || rect.bottom < rect.top) return false;
-  // Inverse of the input mapping: x / (sourceWidth - 1) of the picture.
+  // Inverse of the input mapping (pictureShare): the first pixel of the picture is
+  // the source's first, its last pixel the source's last.
   const double nx = picture.sourceWidth > 1 ? double(x) / double(picture.sourceWidth - 1) : 0.0;
   const double ny = picture.sourceHeight > 1 ? double(y) / double(picture.sourceHeight - 1) : 0.0;
-  client = POINT{std::clamp(LONG(std::lround(left + nx * width)), rect.left, rect.right),
-                 std::clamp(LONG(std::lround(top + ny * height)), rect.top, rect.bottom)};
+  client = PictureSpot(area, nx, ny);
   return true;
 }
 

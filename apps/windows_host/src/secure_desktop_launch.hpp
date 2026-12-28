@@ -107,6 +107,11 @@ class HelperLink final : public ServiceHelper {
     return true;
   }
 
+  void end() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    input_ = WinHandle();
+  }
+
   // The write end closes first: the helper sees the end of its pipe, releases
   // what it holds on the Winlogon desktop and exits by itself. A helper that
   // does not is ended with its job.
@@ -157,7 +162,8 @@ inline WinHandle systemTokenForSession(DWORD consoleSession) {
 // The service keeps `write`; the child inherits `read`. The name is random and
 // is used only for this open.
 struct InputPipe { WinHandle write, read; };
-inline std::optional<InputPipe> createInputPipe() {
+// back: the other way, for the injector's records (held_input.hpp). The service keeps `read`; the child inherits `write`.
+inline std::optional<InputPipe> createInputPipe(bool back = false) {
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)", SDDL_REVISION_1, &descriptor, nullptr)) return {};
   struct FreeDescriptor { PSECURITY_DESCRIPTOR p; ~FreeDescriptor() { if (p) LocalFree(p); } } freeDescriptor{descriptor};
@@ -165,14 +171,16 @@ inline std::optional<InputPipe> createInputPipe() {
   SECURITY_ATTRIBUTES systemOnlyInherit{sizeof(SECURITY_ATTRIBUTES), descriptor, TRUE};
   const std::wstring pipeName = L"\\\\.\\pipe\\MultitapHost.SecureInput." + std::to_wstring(GetCurrentProcessId()) + L"." + randomName();
   InputPipe pipe;
-  pipe.write = WinHandle(CreateNamedPipeW(pipeName.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-                                           PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 0, 0, &systemOnly));
-  if (!pipe.write.value || pipe.write.value == INVALID_HANDLE_VALUE) { pipe.write.value = nullptr; return {}; }
-  pipe.read = WinHandle(CreateFileW(pipeName.c_str(), GENERIC_READ, 0, &systemOnlyInherit, OPEN_EXISTING,
-                                     FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
-  if (!pipe.read.value || pipe.read.value == INVALID_HANDLE_VALUE) { pipe.read.value = nullptr; return {}; }
+  WinHandle& kept = back ? pipe.read : pipe.write;
+  WinHandle& inherited = back ? pipe.write : pipe.read;
+  kept = WinHandle(CreateNamedPipeW(pipeName.c_str(), (back ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                                    PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, back ? 0 : 65536, back ? 65536 : 0, 0, &systemOnly));
+  if (!kept.value || kept.value == INVALID_HANDLE_VALUE) { kept.value = nullptr; return {}; }
+  inherited = WinHandle(CreateFileW(pipeName.c_str(), back ? GENERIC_WRITE : GENERIC_READ, 0, &systemOnlyInherit, OPEN_EXISTING,
+                                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+  if (!inherited.value || inherited.value == INVALID_HANDLE_VALUE) { inherited.value = nullptr; return {}; }
   ULONG client = 0;
-  if (!GetNamedPipeClientProcessId(pipe.write.value, &client) || client != GetCurrentProcessId()) return {};
+  if (!GetNamedPipeClientProcessId(kept.value, &client) || client != GetCurrentProcessId()) return {};
   return pipe;
 }
 
@@ -314,16 +322,25 @@ inline std::optional<HelperGrant> launchSecureDesktopHelper(const std::wstring& 
 }
 
 // The system injector of one stream (system_input.hpp): the same launch on
-// winsta0\Default with three inherited handles (the input pipe's read end, a
-// wait handle of the worker, a 64-byte section for its counts). The service keeps
+// winsta0\Default with four inherited handles (the input pipe's read end, a
+// wait handle of the worker, a 64-byte section for its counts, an event), and a fifth where the client may hold
+// the pointer (grant bit 3: the write end of the pipe for its records, held_input.hpp). The service keeps
 // a read-only view of that section. Nothing is handed to the worker.
 struct SystemInputLaunch {
   std::shared_ptr<ServiceHelper> helper;
   std::function<ipc::InputCounts()> counts;  // what the injector counted so far
+  WinHandle ready;                           // set once the injector takes input
+  WinHandle reports;                         // the service's end of the records' pipe, or none
+  // A program needs a moment to start (70 to 150 ms, measured 2026-12-28 on Windows Server), and what is written to it
+  // meanwhile waits that long. This waits until it takes input, has ended, `hurry` says so, or it seems not to come.
+  static constexpr ULONGLONG readyMs = 3000;
+  void settle(const std::function<bool()>& hurry) const {
+    for (const ULONGLONG from = GetTickCount64(); WaitForSingleObject(ready.value, 10) == WAIT_TIMEOUT && helper->alive() && !hurry() && GetTickCount64() - from < readyMs;) { }
+  }
 };
 inline std::optional<SystemInputLaunch> launchSystemInput(const std::wstring& image, DWORD consoleSession, HANDLE workerProcess,
                                                           const std::string& userSid, uint32_t grants) {
-  if (image.empty() || !consoleSession || consoleSession == 0xffffffffu || !workerProcess || userSid.rfind("S-1-", 0) != 0 || grants > 7) return {};
+  if (image.empty() || !consoleSession || consoleSession == 0xffffffffu || !workerProcess || userSid.rfind("S-1-", 0) != 0 || grants > 15) return {};
   try {
     if (WaitForSingleObject(workerProcess, 0) != WAIT_TIMEOUT) return {};
     SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -334,20 +351,29 @@ inline std::optional<SystemInputLaunch> launchSystemInput(const std::wstring& im
     const std::shared_ptr<const uint8_t> held(view, [](const uint8_t* p) { UnmapViewOfFile(p); });
     auto pipe = detail::createInputPipe();
     if (!pipe) return {};
+    std::optional<detail::InputPipe> back;
+    if (grants & 8u) { back = detail::createInputPipe(true); if (!back) return {}; }
     HANDLE workerWaitRaw = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), workerProcess, GetCurrentProcess(), &workerWaitRaw, SYNCHRONIZE, TRUE, 0)) return {};
     WinHandle workerWait(workerWaitRaw);
+    WinHandle ready(CreateEventW(&inherit, TRUE, FALSE, nullptr));
+    if (!ready.value) return {};
     const std::wstring userSidW(userSid.begin(), userSid.end());
     const std::wstring arguments = L"--system-input-v1 --session " + std::to_wstring(consoleSession) + L" --sid " + userSidW +
                                    L" --grants " + std::to_wstring(grants) + L" --input " + detail::handleText(pipe->read.value) +
-                                   L" --worker " + detail::handleText(workerWait.value) + L" --status " + detail::handleText(status.value);
-    auto spawned = detail::spawnSystemChild(image, consoleSession, L"winsta0\\Default", arguments,
-                                            {pipe->read.value, workerWait.value, status.value}, service_workers::Role::systemInput);
+                                   L" --worker " + detail::handleText(workerWait.value) + L" --status " + detail::handleText(status.value) +
+                                   L" --ready " + detail::handleText(ready.value) + (back ? L" --reports " + detail::handleText(back->write.value) : std::wstring());
+    std::vector<HANDLE> inherited{pipe->read.value, workerWait.value, status.value, ready.value};
+    if (back) inherited.push_back(back->write.value);
+    auto spawned = detail::spawnSystemChild(image, consoleSession, L"winsta0\\Default", arguments, std::move(inherited), service_workers::Role::systemInput);
     if (!spawned) return {};
     if (ResumeThread(spawned->thread.value) == DWORD(-1)) { detail::endSpawned(*spawned); return {}; }
     SystemInputLaunch launch;
     launch.helper = std::make_shared<HelperLink>(std::move(spawned->job), std::move(spawned->process), std::move(pipe->write));
     launch.counts = [held] { return ipc::Reader{held.get(), 0, 0, 0}.inputCounts(); };
+    launch.ready = std::move(ready);
+    // The service's own copy of the write end closes here: the pipe ends with the injector.
+    if (back) launch.reports = std::move(back->read);
     return launch;
   } catch (...) {
     return {};

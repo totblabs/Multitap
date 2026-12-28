@@ -19,8 +19,10 @@ solely for the virtual mouse below.
 ## 마우스 잠금: the virtual USB mouse
 
 The session toolbar's 마우스 잠금 option (game mouse in code and protocol
-names) hands the mouse to the VM for games. Where the session has the USB
-channel, the client lends the VM Multitap's own virtual USB HID mouse instead of
+names) hands the mouse to the VM for games. With
+[pointer-hold-v1](remote-session-protocol.md#held-pointer-pointer-hold-v1) the
+Host's own mouse carries it (next section) and nothing is lent. Otherwise, where
+the session has the USB channel, the client lends the VM Multitap's own virtual USB HID mouse instead of
 injecting input, so games that ignore injected input (for example anti-cheat
 protected ones) read an ordinary USB mouse:
 
@@ -45,7 +47,7 @@ protected ones) read an ordinary USB mouse:
   and leave no attach for the PC's own devices; a lock again also needs no wait
   for the VM. With no attach left, 마우스 잠금 uses injected movement at once.
 
-## The Host's own pointer device (a desktop with no mouse)
+## The Host's own pointer device (a desktop with no mouse, and the held pointer)
 
 Windows removes its pointer on a computer with no mouse attached
 (`SM_MOUSEPRESENT` 0): `GetCursorInfo` has no `CURSOR_SHOWING` and no cursor
@@ -65,8 +67,21 @@ own (`apps/windows_host/src/pointer_device.hpp`):
   by its own loopback USB/IP server (`BasicUsbIpServer<PointerDeviceCore>`, the
   same PID 4 rule). The device is the virtual mouse's descriptors under product
   1209:0002, "Multitap Pointer", serial `MULTITAP-POINTER`, full speed. It answers
-  every control request itself and sends no report: Windows' interrupt reads
-  wait until Windows cancels them.
+  every control request itself. On its own it sends no report: Windows' interrupt
+  reads wait until Windows cancels them.
+- It is also the mouse of the held pointer (pointer-hold-v1): the first time a
+  client holds the mouse in a stream it is plugged in, with or without another
+  mouse on the desktop, and each report the injector works out
+  ([system-input.md](system-input.md#the-held-pointer-pointer-hold-v1)) answers
+  one waiting read. Without one it waits, and movement is added to movement that
+  waits, a turn of the wheel to a turn of the wheel. A button stays a report of its
+  own, because Windows moves the pointer before it presses what is in the same
+  report. A game's movement that has waited longer than 0.3 s is left out; buttons,
+  turns of the wheel and reports that bring the pointer to a place never are: the
+  injector counts on each of them. Only when the injector has given the mouse up
+  (nothing has come for three seconds) is what waits forgotten, and Windows gets the
+  newest buttons alone. No permission is needed: it is the Host's own device, not
+  one of the PC's.
 - It stays while the service runs and is unplugged when the service stops. Its
   port is kept out of every sweep of ports left attached (`keptPort`); one
   controller preparation runs at a time (`controllerLock`), and the device holds

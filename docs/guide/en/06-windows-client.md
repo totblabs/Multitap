@@ -251,16 +251,20 @@ Ask your administrator to add an audio device to the VM in Proxmox. The app does
 
 ### Mouse lock
 
-Use it in programs that need relative mouse movement, such as games.
+Use it in programs where the mouse must not leave the desktop's screen, such as games.
 Keep it off for everyday use.
 
 1. Click **Mouse lock** in **Settings** on the toolbar, or press `Ctrl+Shift+Alt+Z`.
 2. To release it, press `Ctrl+Shift+Alt+Z` again.
 
 Every new connection starts with mouse lock off.
-While locked, a virtual USB mouse is connected when possible; otherwise it works with normal input.
-With normal input, some games may not receive the mouse.
-In that case, ask your administrator to check your USB sharing permission and the Host's USB status.
+
+- While locked you still use your PC's own cursor, so it is never later than your hand. It stays inside the desktop's screen.
+- Games that hide the cursor, such as first-person games, get the mouse's movement. This changes by itself, and goes back when the cursor returns.
+- With **All monitors**, the desktop draws the cursor and it appears slightly late.
+
+The desktop gets the mouse as the Host's USB mouse, so it also moves in games that ignore input from other programs.
+If the cursor moves but a game does not take the mouse, ask your administrator to check the Host's USB status.
 
 ## Copying and sharing devices
 

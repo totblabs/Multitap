@@ -288,6 +288,8 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   // gamepad-v1: this PC's XInput controllers (gamepad_input.h).
   std::unique_ptr<multitap::GamepadInput> gamepad_input_;
   void ConfigureRelativeMouse();
+  // The mouse lock has ended: the desktop's cursor shows again where it is.
+  void PointerBack();
   void RestorePresentation();
 };
 

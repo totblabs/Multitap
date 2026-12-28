@@ -10,6 +10,12 @@
 // so there is no ShowCursor counter here to restore. With cursor-echo-v1 the
 // engagement is pinned: the pointer is held on one pixel that the presenter
 // moves to each echoed VM position (Pin), so what is shown is the VM's cursor.
+//
+// pointer-hold-v1 (Hold): the pointer stays what it is without the lock, this
+// PC's own cursor in the desktop's shape, and is only held inside the picture;
+// the view sends the places it is at. While an application of the desktop
+// takes movement instead of places (it hides the cursor, or keeps it on a
+// spot), Stand turns the same hold to raw movement and back.
 #include <windows.h>
 
 #include <algorithm>
@@ -57,6 +63,7 @@ struct RelativeMouseOs {
   BOOL(WINAPI* clip)(const RECT*) = ::ClipCursor;
   BOOL(WINAPI* clipped)(LPRECT) = ::GetClipCursor;
   BOOL(WINAPI* cursor)(LPPOINT) = ::GetCursorPos;
+  BOOL(WINAPI* move)(int, int) = ::SetCursorPos;
   HWND(WINAPI* foreground)() = ::GetForegroundWindow;
   HWND(WINAPI* window)(POINT) = ::WindowFromPoint;
   BOOL(WINAPI* devices)(PCRAWINPUTDEVICE, UINT, UINT) = ::RegisterRawInputDevices;
@@ -112,47 +119,62 @@ class RelativeMouse {
   // cursor into the video. Raw Input keeps reporting this PC's motion.
   bool Engage(HWND root, HWND view, const RECT* area = nullptr, bool pinned = false, bool concealed = false) {
     if (concealed) pinned = false;
-    if (engaged_) return root == root_ && pinned == pinned_ && concealed == concealed_;
-    if (!root || !view || modal_ || IsIconic(root)) return false;
-    const HWND foreground = os_.foreground();
+    if (engaged_) return root == root_ && !holds_ && pinned == pinned_ && concealed == concealed_;
     POINT pointer{};
-    if (!foreground || GetAncestor(foreground, GA_ROOT) != root) return false;
-    if (!os_.cursor(&pointer) || os_.window(pointer) != view) return false;
-    // One raw input registration per process: never two captures at once.
-    if (Active() && Active() != this) Active()->End("focus");
-    const RAWINPUTDEVICE mouse{0x01, 0x02, 0, root};
-    if (!os_.devices(&mouse, 1, sizeof(mouse))) return false;
-    const RECT parked{pointer.x, pointer.y, pointer.x + 1, pointer.y + 1};
-    const RECT clip = !pinned && !concealed && area && PtInRect(area, pointer) ? *area : parked;
-    if (!os_.clip(&clip)) {
+    if (!Ready(root, view, pointer) || !Register(root)) return false;
+    const RECT clip = !pinned && !concealed && area && PtInRect(area, pointer) ? *area : Parked(pointer);
+    if (!Begin(root, clip)) {
       Unregister();
       return false;
     }
-    RECT now{};
-    held_ = os_.clipped(&now) ? now : clip;
-    frame_ = Frame(root);
-    InstallPointerCrashRelease();
-    ++ClippedPointerWindows();
-    engaged_ = true;
     pinned_ = pinned;
     concealed_ = concealed;
-    root_ = root;
-    Active() = this;
-    deltas_.Clear();
-    timer_ = SetTimer(root, kTimer, kTimerMs, nullptr) != 0;
     return true;
   }
+  // pointer-hold-v1. The same conditions, and then only the clip: the pointer
+  // is held inside |picture| (screen pixels, its first to its last pixel) and
+  // goes on as it was. Nothing is registered, parked or concealed.
+  bool Hold(HWND root, HWND view, const RECT& picture) {
+    if (engaged_) return root == root_ && holds_;
+    POINT pointer{};
+    if (picture.right <= picture.left || picture.bottom <= picture.top || !Ready(root, view, pointer) || !Begin(root, picture)) return false;
+    holds_ = true;
+    return true;
+  }
+  // The same hold while the desktop's application takes movement: the pointer
+  // is parked where it stands, concealed, and raw deltas travel. Back to places:
+  // it is held in |area| again and stands at |at|, where the desktop's is.
+  // Unchanged, only |area| may be another one (the room an application leaves,
+  // or the picture). False: the hold has ended, reported as "lost".
+  bool Stand(bool movement, const RECT& area, const POINT* at = nullptr) {
+    if (!engaged_ || !holds_) return false;
+    if (movement && concealed_) return true;
+    deltas_.Clear();
+    POINT pointer{};
+    const bool held = movement ? os_.cursor(&pointer) && Register(root_) && Clip(Parked(pointer))
+                               : (Unregister(), Clip(area));
+    if (!held) {
+      End("lost");
+      return false;
+    }
+    if (concealed_ && !movement && at) os_.move(at->x, at->y);
+    concealed_ = movement;
+    return true;
+  }
+  // pointer-hold-v1: the lock holds the pointer; concealed() says whether it is movement now.
+  bool holds() const { return engaged_ && holds_; }
+  // After the end: the pointer is where the user left it (a hold that was at
+  // places). Any other one stood parked and belongs where the desktop's is.
+  bool stays() const { return stays_; }
   // cursor-echo-v1, a pinned engagement only: the pointer stands on |point|
   // (screen pixels; the VM's cursor mapped into the picture) and this PC's own
   // motion cannot move it until the next one (Raw Input still reports it).
   // False when not pinned or Windows refused the clip.
   bool Pin(POINT point) {
     if (!engaged_ || !pinned_) return false;
-    const RECT clip{point.x, point.y, point.x + 1, point.y + 1};
+    const RECT clip = Parked(point);
     if (EqualRect(&clip, &held_)) return true;
-    if (!os_.clip(&clip)) return false;
-    RECT now{};
-    held_ = os_.clipped(&now) ? now : clip;
+    if (!Clip(clip)) return false;
     ++pins_;
     return true;
   }
@@ -165,9 +187,11 @@ class RelativeMouse {
     auto released = std::move(sink_.released);
     sink_ = {};
     if (!engaged_) return;
+    stays_ = holds_ && !concealed_;
     engaged_ = false;
     pinned_ = false;
     concealed_ = false;
+    holds_ = false;
     --ClippedPointerWindows();
     os_.clip(nullptr);
     if (timer_ && root_ && IsWindow(root_)) KillTimer(root_, kTimer);
@@ -238,11 +262,48 @@ class RelativeMouse {
     static RelativeMouse* active = nullptr;
     return active;
   }
+  static RECT Parked(POINT at) { return RECT{at.x, at.y, at.x + 1, at.y + 1}; }
+  // The foreground window with the pointer on its picture, and no other
+  // capture: one raw input registration per process.
+  bool Ready(HWND root, HWND view, POINT& pointer) {
+    if (!root || !view || modal_ || IsIconic(root)) return false;
+    const HWND foreground = os_.foreground();
+    if (!foreground || GetAncestor(foreground, GA_ROOT) != root) return false;
+    if (!os_.cursor(&pointer) || os_.window(pointer) != view) return false;
+    if (Active() && Active() != this) Active()->End("focus");
+    return true;
+  }
+  bool Begin(HWND root, const RECT& clip) {
+    if (!Clip(clip)) return false;
+    frame_ = Frame(root);
+    InstallPointerCrashRelease();
+    ++ClippedPointerWindows();
+    engaged_ = true;
+    root_ = root;
+    Active() = this;
+    deltas_.Clear();
+    timer_ = SetTimer(root, kTimer, kTimerMs, nullptr) != 0;
+    return true;
+  }
+  bool Clip(const RECT& clip) {
+    if (!os_.clip(&clip)) return false;
+    RECT now{};
+    held_ = os_.clipped(&now) ? now : clip;
+    return true;
+  }
+  bool Register(HWND root) {
+    const RAWINPUTDEVICE mouse{0x01, 0x02, 0, root};
+    return registered_ = os_.devices(&mouse, 1, sizeof(mouse)) != FALSE;
+  }
   void Unregister() {
+    if (!registered_) return;
+    registered_ = false;
     const RAWINPUTDEVICE mouse{0x01, 0x02, RIDEV_REMOVE, nullptr};
     os_.devices(&mouse, 1, sizeof(mouse));
   }
   void Input(HRAWINPUT input) {
+    // Left in the queue from before the hold went back to places.
+    if (!registered_) return;
     RAWINPUT raw{};
     UINT size = sizeof(raw);
     if (os_.raw(input, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == UINT(-1) ||
@@ -298,7 +359,7 @@ class RelativeMouse {
   RelativeDeltas deltas_;
   HWND root_ = nullptr;
   RECT held_{}, frame_{};
-  bool engaged_ = false, pinned_ = false, concealed_ = false, timer_ = false, modal_ = false;
+  bool engaged_ = false, pinned_ = false, concealed_ = false, holds_ = false, stays_ = false, registered_ = false, timer_ = false, modal_ = false;
   uint64_t pins_ = 0;
 };
 

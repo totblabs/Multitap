@@ -60,6 +60,7 @@ import '../data/session_guide_memory.dart';
 import '../data/relative_mouse.dart';
 import '../data/usb_game_mouse.dart';
 import '../data/remote_cursor.dart';
+import '../data/video_geometry.dart' show pictureShare;
 import '../data/file_drag.dart';
 import '../data/file_drop.dart';
 import '../data/paste_target.dart';
@@ -511,6 +512,16 @@ class _RemoteViewState extends State<RemoteView>
       _heldPointer = null;
       _pictureHeld.value = false;
     }
+    // A finger or a pen ends the lock, wherever in the window it comes down:
+    // a PC without a mouse at hand must reach the bar.
+    if (event is PointerDownEvent &&
+        const {
+          PointerDeviceKind.touch,
+          PointerDeviceKind.stylus,
+          PointerDeviceKind.invertedStylus,
+        }.contains(event.kind)) {
+      _relativeMouse?.release();
+    }
   }
 
   bool _pointerSyncScheduled = false;
@@ -537,6 +548,10 @@ class _RemoteViewState extends State<RemoteView>
           // cursor-compose-v1 (preferred): no cursor here, the Host draws the
           // VM's cursor into the video, so cursor and game move together.
           composed: () => _session?.cursorCompose == true,
+          // pointer-hold-v1 (preferred over both): the pointer stays this PC's
+          // own, only kept inside the picture; the Host brings the desktop's to
+          // it with its own USB mouse.
+          held: () => _session?.pointerHold == true,
           onChanged: _relativeMouseChanged,
           onEngaged: _relativeMouseEngaged,
           onToggle: () => _toggleGameMouse(shortcut: true),
@@ -544,6 +559,12 @@ class _RemoteViewState extends State<RemoteView>
       : null;
   bool _pictureHovered = false;
   bool get _relativeCapturing => _relativeMouse?.capturing == true;
+
+  /// The USB mouse the lock reaches the desktop with, which games take: the
+  /// one the Host has (pointer-hold-v1), or the one this window lends it.
+  bool get _mouseLockUsb => _session?.pointerHold == true
+      ? _relativeMouse?.word?.device == true
+      : _gameMouseUsb?.active == true;
 
   /// The picture in logical pixels of the window: where 마우스 잠금 holds the
   /// pointer (the bar is not part of it; it is reached after the release key).
@@ -690,7 +711,8 @@ class _RemoteViewState extends State<RemoteView>
           : (UsbGameMouse(usb: usb, native: widget.usbGameMouseNative)
               ..addListener(_gameMouseUsbChanged));
     }
-    _gameMouseUsb?.enabled = available;
+    // A Host that holds the pointer has a mouse of its own (pointer-hold-v1).
+    _gameMouseUsb?.enabled = available && _session?.pointerHold != true;
   }
 
   void _gameMouseUsbChanged() {
@@ -736,6 +758,9 @@ class _RemoteViewState extends State<RemoteView>
     // cursor-compose-v1: likewise, the Host composes exactly while a
     // concealed capture holds the mouse.
     _session?.composeCursor(_relativeMouse?.composedEngaged == true);
+    // pointer-hold-v1: the Host has the pointer from the moment the mouse is
+    // taken until it is let go.
+    _session?.holdPointer(_relativeMouse?.holdsPointer == true);
     // No lossless tiles while the mouse is the VM's: they
     // add nothing to a game and cost bandwidth. They come back on release.
     _session?.pauseLosslessTiles(_relativeMouse?.engaged == true);
@@ -752,6 +777,10 @@ class _RemoteViewState extends State<RemoteView>
   RemoteSession? _injectedNoticed;
   Timer? _injectedNoticeTimer;
 
+  /// The Host plugs its USB mouse in at a stream's first hold: Windows needs a
+  /// moment for it, so nothing is said before that is over.
+  static const _usbMouseComes = Duration(seconds: 6);
+
   void _relativeMouseEngaged() {
     const shown = Duration(milliseconds: 2500);
     _showToast(gameMouseNotice, duration: shown);
@@ -761,10 +790,15 @@ class _RemoteViewState extends State<RemoteView>
         identical(session, _injectedNoticed)) {
       return;
     }
-    _injectedNoticed = session;
+    final held = session.pointerHold;
+    if (!held) _injectedNoticed = session;
     _injectedNoticeTimer?.cancel();
-    _injectedNoticeTimer = Timer(shown, () {
+    _injectedNoticeTimer = Timer(held ? _usbMouseComes : shown, () {
       if (mounted && identical(_session, session)) {
+        if (held) {
+          if (_mouseLockUsb || _relativeMouse?.engaged != true) return;
+          _injectedNoticed = session;
+        }
         _showToast(
           gameMouseInjectedNotice,
           duration: const Duration(seconds: 4),
@@ -2651,7 +2685,7 @@ class _RemoteViewState extends State<RemoteView>
               qualitySummary: _qualitySummary,
               qualityReason: _qualityReason,
               mouseLock: _mouseLockOffered ? _gameMouse : null,
-              mouseLockUsb: _gameMouseUsb?.active == true,
+              mouseLockUsb: _mouseLockUsb,
               pinned: _toolbar?.pinned ?? false,
               onPinned: _toolbar == null
                   ? null
@@ -4229,6 +4263,9 @@ class _RemoteViewState extends State<RemoteView>
         discard: _discardPointerMoves,
       );
       session.addListener(_changed);
+      session.onPointerStanding = (word) {
+        if (identical(session, _session)) _relativeMouse?.standing(word);
+      };
       _transitionStage(ScreenTransitionStage.firstPicture);
       // Minimised while connecting: the session says so from its first picture.
       final lifecycle = WidgetsBinding.instance.lifecycleState;
@@ -5114,10 +5151,11 @@ class _RemoteViewState extends State<RemoteView>
         MediaQuery.devicePixelRatioOf(viewport),
       );
     }
+    final ratio = View.of(context).devicePixelRatio;
     return (
       track: null,
-      x: (event.localPosition.dx / width).clamp(0.0, 1.0),
-      y: (event.localPosition.dy / height).clamp(0.0, 1.0),
+      x: pictureShare(event.localPosition.dx, width, ratio),
+      y: pictureShare(event.localPosition.dy, height, ratio),
     );
   }
 
@@ -5173,8 +5211,8 @@ class _RemoteViewState extends State<RemoteView>
     if (size.isEmpty) return null;
     return (
       track: null,
-      x: (local.dx / size.width).clamp(0.0, 1.0),
-      y: (local.dy / size.height).clamp(0.0, 1.0),
+      x: pictureShare(local.dx, size.width, view.devicePixelRatio),
+      y: pictureShare(local.dy, size.height, view.devicePixelRatio),
     );
   }
 
@@ -5485,6 +5523,13 @@ class _RemoteViewState extends State<RemoteView>
               // is injected beside it (games such as League of Legends ignore
               // injected input). A pen or a finger never hands it over.
               final mouse = event.kind == PointerDeviceKind.mouse;
+              // A Host that holds the pointer (pointer-hold-v1) is told first:
+              // the click that takes the mouse is its USB mouse's too.
+              final told = mouse && session.pointerHold;
+              if (told) {
+                _syncRelativeMouse();
+                _relativeMouse?.pressed();
+              }
               final usbOnly =
                   mouse &&
                   !_relativeCapturing &&
@@ -5499,8 +5544,10 @@ class _RemoteViewState extends State<RemoteView>
                 }
               }
               if (mouse) {
-                _syncRelativeMouse();
-                _relativeMouse?.pressed();
+                if (!told) {
+                  _syncRelativeMouse();
+                  _relativeMouse?.pressed();
+                }
                 if (event.buttons == kPrimaryMouseButton &&
                     pending?.up == null &&
                     !_gameMouse) {
@@ -6064,33 +6111,37 @@ class _RemoteViewState extends State<RemoteView>
                     Positioned(
                       right: 16,
                       bottom: 16,
-                      child: Tooltip(
-                        message:
-                            !session.canResizeViewport &&
-                                !session.canResizeTracks
-                            ? l10n.connectionCantMatchResolutionWindow
-                            : l10n.matchesResolutionWindowSizeAgain,
-                        child: FilledButton.tonalIcon(
-                          key: const Key('viewport-status'),
-                          onPressed:
-                              session.resizeError != null &&
-                                  session.canResizeViewport &&
-                                  !_viewportOutsideBounds
-                              ? () {
-                                  _release();
-                                  _viewportAttempts = 0;
-                                  _attemptedViewport = null;
-                                  unawaited(_applyViewport());
-                                }
-                              : _stats,
-                          icon: const Icon(
-                            Icons.aspect_ratio_rounded,
-                            size: 17,
-                          ),
-                          label: KeepAllText(
-                            session.resizeError != null
-                                ? l10n.retryResolution
-                                : l10n.fixedResolution,
+                      // 마우스 잠금: a click there is the desktop's.
+                      child: IgnorePointer(
+                        ignoring: _relativeMouse?.holding == true,
+                        child: Tooltip(
+                          message:
+                              !session.canResizeViewport &&
+                                  !session.canResizeTracks
+                              ? l10n.connectionCantMatchResolutionWindow
+                              : l10n.matchesResolutionWindowSizeAgain,
+                          child: FilledButton.tonalIcon(
+                            key: const Key('viewport-status'),
+                            onPressed:
+                                session.resizeError != null &&
+                                    session.canResizeViewport &&
+                                    !_viewportOutsideBounds
+                                ? () {
+                                    _release();
+                                    _viewportAttempts = 0;
+                                    _attemptedViewport = null;
+                                    unawaited(_applyViewport());
+                                  }
+                                : _stats,
+                            icon: const Icon(
+                              Icons.aspect_ratio_rounded,
+                              size: 17,
+                            ),
+                            label: KeepAllText(
+                              session.resizeError != null
+                                  ? l10n.retryResolution
+                                  : l10n.fixedResolution,
+                            ),
                           ),
                         ),
                       ),
@@ -6103,7 +6154,7 @@ class _RemoteViewState extends State<RemoteView>
                         memory: _barMemory,
                         // 마우스 잠금 holds the pointer in the picture, over the
                         // bar's grip too: the bar is reached after the key.
-                        pointerHeld: held || _relativeCapturing,
+                        pointerHeld: held || _relativeMouse?.holding == true,
                         popups: _popups,
                         contentKey: _toolbarContent(),
                         layoutKey: _toolbarLayout(),
@@ -6150,7 +6201,7 @@ class _RemoteViewState extends State<RemoteView>
                         // never reads 연결 대기 during the texture swap.
                         connected: _connected,
                         gameMouse: _gameMouse,
-                        gameMouseUsb: _gameMouseUsb?.active == true,
+                        gameMouseUsb: _mouseLockUsb,
                         // 마우스 잠금's switch is in the 설정 panel; the bar
                         // only shows that it is on.
                         onMenuChanged: _pointerMenuChanged,

@@ -161,7 +161,12 @@ void main() {
       );
       expect(
         layout.pointAt(Offset(width * 1.5 / 1.5, height * .5 / 1.5), 1.5),
-        (track: '1', x: .5, y: .5),
+        // The middle pixel, on the way from the first one (0) to the last (1).
+        (
+          track: '1',
+          x: width / 2 / (width - 1),
+          y: height / 2 / (height - 1),
+        ),
       );
     }
   });
@@ -169,15 +174,15 @@ void main() {
   test('pointer routing resolves negative-origin mixed-DPI outputs and rejects union gaps', () {
     final layout = LocalDisplayLayout.fromMap(physicalLayout());
     final secondary = layout.pointAt(const Offset(960 / 1.5, 540 / 1.5), 1.5);
-    expect(secondary, (track: '1', x: .5, y: .5));
+    expect(secondary, (track: '1', x: 960 / 1919, y: 540 / 1079));
     final primary = layout.pointAt(const Offset(3200 / 1.5, 720 / 1.5), 1.5);
-    expect(primary, (track: '0', x: .5, y: .5));
+    expect(primary, (track: '0', x: 1280 / 2559, y: 720 / 1439));
     // The exact common edge belongs to the display starting there, not a
     // clamped point on both surfaces. The shorter display leaves an empty gap.
     expect(layout.pointAt(const Offset(1920 / 1.5, 720 / 1.5), 1.5), (
       track: '0',
       x: 0.0,
-      y: .5,
+      y: 720 / 1439,
     ));
     expect(layout.pointAt(const Offset(960 / 1.5, 1200 / 1.5), 1.5), isNull);
     expect(layout.pointAt(const Offset(-1, 100), 1.5), isNull);

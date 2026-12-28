@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.110 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.111 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -455,6 +455,15 @@ target_compile_options(MultitapHostUsbRedirectionTest PRIVATE /W4 /WX /permissiv
 add_executable(MultitapHostPointerDeviceTest EXCLUDE_FROM_ALL src/pointer_device_test.cpp)
 target_link_libraries(MultitapHostPointerDeviceTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi newdev cfgmgr32 wintrust)
 target_compile_options(MultitapHostPointerDeviceTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# pointer-hold-v1: the pointer of a client that holds the mouse, brought to its places by the movement of a USB mouse
+# (held_pointer.hpp), against a model of Windows' pointer. Standard C++ only.
+add_executable(MultitapHostHeldPointerTest EXCLUDE_FROM_ALL src/held_pointer_test.cpp)
+target_compile_options(MultitapHostHeldPointerTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# ... its messages and records (held_input.hpp) and the service's part (pointer_hold.hpp) with a pipe of its own and a
+# substituted mouse, injector and client. Nothing is installed, attached or injected.
+add_executable(MultitapHostPointerHoldTest EXCLUDE_FROM_ALL src/pointer_hold_test.cpp)
+target_link_libraries(MultitapHostPointerHoldTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 user32 gdi32 bcrypt ws2_32)
+target_compile_options(MultitapHostPointerHoldTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # gamepad-v1 (gamepad_device.hpp): the controller's descriptors and reports, four
 # pads with a fake kernel over loopback, the service's owner with a substituted
 # controller, the relayed messages. Nothing is installed or attached.

@@ -57,6 +57,8 @@ if (-not $SkipTests) {
     'MultitapHostUsbRedirectionTest',
     # The Host's own pointer device for a PC with no mouse (fake kernel over loopback, substituted controller).
     'MultitapHostPointerDeviceTest',
+    # pointer-hold-v1: places become the movement of that device (against a model of Windows' pointer), and the way of its reports.
+    'MultitapHostHeldPointerTest','MultitapHostPointerHoldTest',
     # gamepad-v1: the virtual Xbox 360 controllers (fake kernel over loopback, substituted controller).
     'MultitapHostGamepadDeviceTest',
     # The UAC helper's scope: SYSTEM on Winlogon of the unlocked session, and a security prompt in front.
