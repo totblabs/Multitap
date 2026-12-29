@@ -35,13 +35,15 @@ const kept = ['id', 'desktopId', 'localPc', 'userId', 'tokenHash', 'createdAt', 
   'initialViewport', 'profileViewport', 'profileTracks', 'profilePreparing', 'profileDispatched', 'viewportEncoderLimits', 'clipboardEnabled', 'clipboardPolicy', 'clipboardProtocol', 'clipboardSync', 'clipboardWiden', 'clipboardLivePolicy',
   'bitrateAdaptive', 'cursorTracks', 'cursorEcho', 'cursorCompose', 'backgroundVideo', 'gamepad', 'pointerHold', 'textInput', 'displayScaleControl', 'displayScale', 'displayScaleOutputs',
   'touchInput', 'horizontalWheel', 'relativeMouse', 'caret', 'streamSize', 'streamSizeVersion', 'print', 'driveEnabled', 'driveFs', 'driveClosed', 'deviceReach', 'source', 'usb',
-  'udpMedia', 'udpDirect', 'udpTracks', 'udpGranted', 'udpKeyed', 'audioOpus', 'resume', 'epoch', 'nextEpoch', 'streamReady', 'awaitingKeyFrame', 'clientOrigin', 'hostDispatched', 'notices', 'channelResume'];
+  'udpMedia', 'udpDirect', 'udpTracks', 'udpGranted', 'udpKeyed', 'audioOpus', 'resume', 'epoch', 'nextEpoch', 'streamReady', 'awaitingKeyFrame', 'clientOrigin', 'hostDispatched', 'notices', 'channelResume',
+  // 모니터링 (usage.mjs): the picture's size, which the Host says only when it changes.
+  'usagePicture'];
 // Written in a form of their own below.
 const shaped = ['cursor', 'inputLatency', 'gamepadPads', 'channelState', 'resumeTokens', 'unproven', 'detached', 'hostHeld'];
 // Counters, timers and sockets of this process: they begin anew. Two screens
 // and sign-in streams, which are never carried, have more (session-carry.test.mjs).
 const dropped = ['host', 'ws', 'trackState', 'trackTunnel', 'trackHeld', 'trackAlive', 'trackTraffic', 'alive', 'expiresAt', 'resize', 'resizeWindow', 'resizeCount', 'initialFrameDeadline', 'profileDeadline', 'consoleIdentity', 'keyFrameRequestedAt', 'skippingVideo',
-  'decoderReportAt', 'caretRate', 'gamepadRumble', 'releasedAt', 'resetOwed', 'observabilityForward', 'observabilityPending', 'hostPings', 'hostRttMaxMs', 'clipboardPair', 'printPair', 'drivePair', 'usbPair', 'takenBy', 'udpAgain'];
+  'decoderReportAt', 'caretRate', 'gamepadRumble', 'releasedAt', 'resetOwed', 'observabilityForward', 'observabilityPending', 'hostPings', 'hostRttMaxMs', 'clipboardPair', 'printPair', 'drivePair', 'usbPair', 'takenBy', 'udpAgain', 'usageStats'];
 const known = new Set([...kept, ...shaped, ...dropped]);
 export const unknownFields = session => Object.keys(session).filter(key => !known.has(key));
 

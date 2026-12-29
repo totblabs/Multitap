@@ -23,6 +23,20 @@ function Row-With([string[]]$parts, [string]$Without = '') {
     if ($all) { return ($name -replace '\s+', ' ') }
   }
 }
+# Where on the screen the part is whose name holds every part asked for.
+function Place-With([string[]]$parts) {
+  foreach ($id in App-Ids) {
+    $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
+    foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) {
+      if ($window.Current.Name -ne 'Multitap') { continue }
+      foreach ($one in $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+        $name = $one.Current.Name; if (-not $name) { continue }
+        $all = $true; foreach ($part in $parts) { if ($name -cnotmatch $part) { $all = $false; break } }
+        if ($all) { return $one.Current.BoundingRectangle }
+      }
+    }
+  }
+}
 function Said([string]$what, [int]$seconds, [string[]]$parts, [string]$Without = '') {
   try { Wait-For $what $seconds { Row-With $parts -Without $Without } }
   catch { throw "$($_.Exception.Message); wanted in one name: $($parts -join ' , ')$(if ($Without) { " without $Without" }); the names: $((@(Main-Words) | ForEach-Object { $_ -replace '\s+', ' ' } | Select-Object -First 30) -join ' | ')" }
@@ -42,6 +56,24 @@ App-Step 'monitoringNow' {
   # The account itself, marked as the one who looks, connected to the desktop from a Windows app at this address since a time.
   $seen.person = Said 'the account, connected to the desktop' 10 @((Own 'probe'), (Own 'You'), (Own 'Connected' ' now'), (Own 'Probe desktop' ' \u00B7'), $windows, 'Since \d\d:\d\d')
   if (@(Main-Words) -cmatch '^Stream$') { throw 'the list behind the window is read along with it' }
+  # From 1.1.110 (a server from 1.2.124). How the picture runs, on the desktop's card: its size, and the pictures a second and the rate
+  # as the Host says them once a second (the stand-in Host says what it really sent).
+  $seen.figures = Said 'the size and the rate of the picture on the card' 25 @((Own 'Probe desktop' ' \u00B7'), '\d{3,4}\u00D7\d{3,4} \u00B7 [1-9]\d*fps \u00B7 \d+(\.\d)?(Mbps|kbps)')
+  # They are this Host's own figures: the size of the picture it sends, and a rate it said within its last half minute.
+  if ($seen.figures -notmatch '(\d{3,4})\u00D7(\d{3,4}) \u00B7 (\d+)fps \u00B7 (\d+(?:\.\d)?(?:Mbps|kbps))') { throw "no figures in: $($seen.figures)" }
+  $shown = [ordered]@{ width = [int]$Matches[1]; height = [int]$Matches[2]; fps = [int]$Matches[3]; rate = $Matches[4] }
+  $host0 = State; $seen.hostSaid = $host0.said; $seen.hostSize = $host0.encoded; $seen.shown = $shown
+  if ($shown.width -ne [int]$host0.encoded[0] -or $shown.height -ne [int]$host0.encoded[1]) { throw "the card says $($shown.width) by $($shown.height), the Host sends $($host0.encoded -join ' by ')" }
+  $rates = @($host0.saidAll | ForEach-Object { [pscustomobject]@{ fps = [int][math]::Round([double]$_.fps, [MidpointRounding]::AwayFromZero); rate = $(if ([double]$_.kbps -ge 1000) { ([double]$_.kbps / 1000).ToString('0.0', [cultureinfo]::InvariantCulture) + 'Mbps' } else { "$([int]$_.kbps)kbps" }) } })
+  if (-not @($rates | Where-Object { $_.fps -eq $shown.fps -and $_.rate -ceq $shown.rate }).Count) { throw "the card says $($shown.fps)fps and $($shown.rate); the Host said in its last $($rates.Count) seconds: $(($rates | ForEach-Object { "$($_.fps)fps $($_.rate)" }) -join ', ')" }
+  # How many were connected at once today: one now, so the most of today is at least one, with its time.
+  $seen.atOnce = Said 'how many were connected at once today' 25 @('At once today', 'Peak [1-9]\d* \u00B7 \d\d:\d\d')
+  # The desktop's screen on its card, as its Host gives it to an administrator: the stand-in's small picture, which has the clip's
+  # quarters the other way round, inside the card's own place on the screen.
+  $card = @((Own 'probe'), (Own 'Probe desktop' ' \u00B7'), 'Since \d\d:\d\d'); $at = Get-Date
+  $small = Wait-For 'the screen of the desktop on its card' 60 { $r = Place-With $card; if ($r -and $r.Width -ge 40) { $p = [ProbeView]::Small([int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height); if ($p) { [pscustomobject]@{ x = $p[0]; y = $p[1]; width = $p[2]; height = $p[3]; cardWidth = [int]$r.Width; cardHeight = [int]$r.Height } } } }
+  $seen.picture = $small; $seen.pictureMs = [int]((Get-Date) - $at).TotalMilliseconds; $seen.pictures = (State).thumbnails
+  if ($small.width * 9 -lt $small.height * 14 -or $small.width * 9 -gt $small.height * 18) { throw "the picture on the card is $($small.width) by $($small.height): not a screen's shape" }
   Save-Screen 'monitoring-now'; $seen
 } -Needed
 App-Step 'monitoringHistory' {
@@ -49,12 +81,24 @@ App-Step 'monitoringHistory' {
   # Today's rows: the connection and the sign-in, both going on.
   $seen.connection = Said 'the connection of today' 15 @((Own 'probe'), "Probe desktop \u00B7 $windows", '\d\d:\d\d ~ Now', 'Ongoing')
   $seen.signIn = Said 'the sign-in of today' 15 @((Own 'probe'), 'Sign-in', $windows, '\d\d:\d\d ~ Now', 'Ongoing') -Without 'Probe desktop'
-  Save-Screen 'monitoring-history'; $seen
+  Save-Screen 'monitoring-history'
+  # The same day as a line per person: one person, and on the account's line the connection and the sign-in that go on, each
+  # with its words. The list comes back with its button.
+  $null = Click-Words $apps '^Timeline$' 10
+  $seen.day = Said 'the day in numbers' 15 @('^1 person \u00B7 .+ in total$')
+  $seen.bar = Said 'the connection on the line of the account' 15 @('^probe \u00B7 Probe desktop \u00B7 \d\d:\d\d ~ Now \u00B7 .+ \u00B7 Ongoing')
+  $seen.line = Said 'the sign-in on the line of the account' 15 @('^probe \u00B7 Sign-in \u00B7 \d\d:\d\d ~ Now \u00B7 .+ \u00B7 Ongoing')
+  Save-Screen 'monitoring-timeline'
+  $null = Click-Words $apps '^List$' 10; $null = Said 'the list again' 15 @((Own 'probe'), "Probe desktop \u00B7 $windows", '\d\d:\d\d ~ Now', 'Ongoing')
+  $seen
 }
 App-Step 'monitoringStatistics' {
   $null = Click-Words $apps '^Statistics$' 10; $seen = [ordered]@{}
   $seen.total = Said 'the total of the people' 15 @('Total .+ \u00B7 Connections [1-9]\d* \u00B7 Sign-ins [1-9]')
   $seen.person = Said 'the account in the statistics' 15 @((Own 'probe'), 'Connections [1-9]\d* \u00B7 Sign-ins [1-9]')
+  # The period in four numbers, each held against the period before (this server has no records of it), and the most at once.
+  $seen.tiles = Said 'the four numbers of the period' 20 @('Time connected', 'Connections\s+[1-9]', 'People\s+1\b', 'Peak at once\s+[1-9]', 'None in the prior \d+ days')
+  $seen.busiest = Said 'when the most is connected' 20 @('Busiest: \w+ \d{1,2}:00')
   Save-Screen 'monitoring-statistics'
   $null = Click-Words $apps '^By desktop$' 10
   $seen.desktop = Said 'the desktop in the statistics' 15 @((Own 'Probe desktop' ' \u00B7'), 'Connections [1-9]\d* \u00B7 People 1\b')

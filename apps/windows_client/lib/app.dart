@@ -322,7 +322,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   /// 모니터링 (ui/monitoring_window.dart): for an administrator, where the
   /// server's list of desktops offered it to this sign-in. The window closes
   /// by itself once that sign-in is no longer the app's.
-  void Function(BuildContext)? _monitoringCallback() {
+  void Function(BuildContext, bool)? _monitoringCallback() {
     final api = _api, session = _session;
     if (session == null ||
         !session.isAdministrator ||
@@ -331,13 +331,17 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
       return null;
     }
     final token = session.token;
-    return (context) => unawaited(
+    // [pictures]: the launcher shows desktop pictures (they can be turned
+    // off there); the cards of 지금 then show them too, from the same source.
+    return (context, pictures) => unawaited(
       showMonitoring(
         context,
         api: api as UsageBrokerApi,
         token: token,
         self: session.username,
         current: () => mounted && _session?.token == token,
+        previews: pictures ? _previewSource : null,
+        machines: () => _desktops,
       ),
     );
   }

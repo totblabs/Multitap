@@ -40,7 +40,7 @@ import { AccessRuntime } from './access-runtime.mjs';
 import { serverAccessHash, endpointOrigins } from '../update/server-access-policy.mjs';
 import { BrowserConsole, consoleHttpsPage, consoleHttpsPagePolicy, refusalPage } from './browser-console.mjs';
 import { RetentionSweeper } from './retention.mjs';
-import { UsageRecorder, noteLogin, noteClientReport, loginAsksForPerson, usageRoute } from './usage.mjs';
+import { UsageRecorder, noteLogin, noteClientReport, loginAsksForPerson, usageRoute, usageAppLevel } from './usage.mjs';
 import { clientPlatform, clientSessionPolicy, pcSessionPolicy, signInDevice, signInIssuer } from './client-session-policy.mjs';
 import { requestedSessionContext, existingLoginView } from './session-context.mjs';
 import { SessionAccess, SessionAccessError, forwardClock, sessionAccessProtocol } from './session-access.mjs';
@@ -952,7 +952,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         // ignore both.
         const { desktops, groups } = await desktopSnapshot(hash, { origin: requestOrigin, signinProtocol: req.headers['x-multitap-signin-protocol'] });
         // monitoring (app-monitoring-v1): only an administrator is told, and only an administrator may read it.
-        send(200, { desktops, groups, features: { desktopOrganize: 1, ...(store.authenticate(hash)?.role === 'admin' ? { monitoring: 1 } : {}) }, server: { version: VERSION } }); return;
+        send(200, { desktops, groups, features: { desktopOrganize: 1, ...(store.authenticate(hash)?.role === 'admin' ? { monitoring: usageAppLevel } : {}) }, server: { version: VERSION } }); return;
       }
       // 데스크톱 그룹 (desktop-organize.mjs): PUT replaces the account's whole
       // group list in the order sent. A listed id keeps (and renames) its

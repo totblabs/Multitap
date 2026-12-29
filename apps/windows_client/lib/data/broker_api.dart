@@ -3056,12 +3056,34 @@ class HttpBrokerApi
   // Not recorded in diagnostics (no observed route matches). Asked only where
   // the list of desktops offered it; whoever is no administrator gets 403.
   String? _monitoringToken;
+  int _monitoringLevel = 0;
   @override
   bool monitoringOffered(String token) => _monitoringToken == token;
 
   @override
+  int monitoringLevel(String token) =>
+      _monitoringToken == token ? _monitoringLevel : 0;
+
+  @override
   Future<UsageLive> usageLive(String token) async =>
       UsageLive.parse(await _request('/api/v1/usage/live', token: token));
+
+  /// Never sent to a server whose list of desktops did not say level 2.
+  @override
+  Future<UsageTimeline> usageTimeline(
+    String token, {
+    required String day,
+  }) async {
+    if (monitoringLevel(token) < 2) {
+      throw const BrokerException('usage_timeline_unavailable', 404);
+    }
+    if (!UsageDay.valid(day)) {
+      throw const BrokerException('invalid_usage_range');
+    }
+    return UsageTimeline.parse(
+      await _request('/api/v1/usage/timeline/$day', token: token),
+    );
+  }
 
   @override
   Future<UsageEvents> usageEvents(
@@ -4440,8 +4462,10 @@ class HttpBrokerApi
       final monitoring = features is Map ? features['monitoring'] : null;
       if (monitoring is int && monitoring >= 1) {
         _monitoringToken = token;
+        _monitoringLevel = monitoring;
       } else if (_monitoringToken == token) {
         _monitoringToken = null;
+        _monitoringLevel = 0;
       }
       _samePcDesktops = {
         for (final desktop in desktops)

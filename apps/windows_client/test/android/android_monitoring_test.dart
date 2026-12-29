@@ -15,7 +15,19 @@ import '../helpers/pump_work.dart';
 import '../helpers/usage_fixture.dart';
 import '../i18n/hangul_audit.dart';
 import '../monitoring_window_test.dart'
-    show detail, monitoringPicture, person, rank, textIn, value, window;
+    show
+        connection,
+        detail,
+        lane,
+        monitoringPicture,
+        person,
+        rank,
+        reach,
+        running,
+        stat,
+        textIn,
+        value,
+        window;
 import 'android_launcher_test.dart' show MemoryStore, mainButton;
 
 void main() {
@@ -132,13 +144,27 @@ void main() {
     expect(window, findsOneWidget);
     // The whole screen is the window.
     expect(t.getSize(window), const Size(360, 800));
-    expect(api.usage.calls, ['live']);
+    // Who is here now, then today's line by the server's own day.
+    expect(api.usage.calls, ['live', 'timeline $usageToday']);
+    // The desktops in use one under another, each a card of the screen's width.
+    expect(textIn(connection('pve-149'), 'TESTER'), findsOneWidget);
+    expect(t.widget<Text>(running('pve-149')).data, isNot('—'));
+    await monitoringPicture(t, boundary, 'android-now-ko');
+    await reach(t, connection('pve-150'), 'now');
+    expect(
+      t.getTopLeft(connection('pve-149')).dy,
+      lessThan(t.getTopLeft(connection('pve-150')).dy),
+    );
+    expect(t.getSize(connection('pve-149')).width, greaterThan(300));
+    // Then who is signed in.
+    await reach(t, person('admin'), 'now');
     expect(person('kim'), findsOneWidget);
     expect(
       find.descendant(of: person('admin'), matching: find.byKey(const Key('monitoring-me'))),
       findsOneWidget,
     );
-    await monitoringPicture(t, boundary, 'android-now-ko');
+    await monitoringPicture(t, boundary, 'android-now-people-ko');
+    await reach(t, find.byKey(const Key('monitoring-close')), 'now');
     // Buttons by finger.
     for (final key in ['monitoring-refresh', 'monitoring-close']) {
       expect(t.getSize(find.byKey(Key(key))).shortestSide, greaterThanOrEqualTo(48));
@@ -196,7 +222,7 @@ void main() {
     await t.tap(menuEntry);
     await t.pumpAndSettle();
     expect(window, findsOneWidget);
-    expect(api.usage.calls, ['live']);
+    expect(api.usage.calls, ['live', 'timeline $usageToday']);
     await monitoringPicture(t, boundary, 'android-landscape-now');
     // Everything is reachable though the screen is short.
     await tab(t, 'history');
@@ -318,33 +344,64 @@ void main() {
         await look('now');
         if (text == 1 && size.width == 360) {
           // One line under the list on a phone.
+          await reach(t, find.byKey(const Key('monitoring-now-note')), 'now');
           final note = t.renderObject<RenderBox>(
             find.byKey(const Key('monitoring-now-note')),
           );
           expect(note.size.height, lessThan(22), reason: 'two lines');
-          // Since when is whole, on the name's line (how long follows the
-          // device's clock here, so only its place is looked at).
+          // Since when is whole, on the line that says what it is (how long
+          // follows the device's clock here, so only its place is looked at).
           final since = textIn(
             person('kim'),
-            language == AppLanguage.ko ? '08:45부터' : 'Since 08:45',
+            language == AppLanguage.ko ? '08:40부터' : 'Since 08:40',
           );
           final render = t.renderObject<RenderParagraph>(
             find.descendant(of: since, matching: find.byType(RichText)),
           );
           expect(render.didExceedMaxLines, isFalse);
-          final name = t.getRect(textIn(person('kim'), 'TESTER'));
+          final name = t.getRect(
+            textIn(person('kim'), language == AppLanguage.ko ? '로그인' : 'Sign-in'),
+          );
           expect((t.getRect(since).center.dy - name.center.dy).abs(), lessThan(4));
           expect(t.getRect(since).left, greaterThan(name.right));
+          // On a card every line is whole.
+          await reach(t, connection('pve-149'), 'now');
+          for (final words in [
+            'TESTER',
+            '2560×1440 · 60fps · 8.4Mbps',
+            'Windows 1.1.109 · 192.168.0.17',
+            language == AppLanguage.ko ? '08:45부터' : 'Since 08:45',
+          ]) {
+            final line = t.renderObject<RenderParagraph>(
+              find.descendant(
+                of: textIn(connection('pve-149'), words),
+                matching: find.byType(RichText),
+              ),
+            );
+            expect(line.didExceedMaxLines, isFalse, reason: words);
+          }
         }
         await tab(t, 'history');
         await look('history');
-        await tab(t, 'stats');
-        await t.ensureVisible(rank('kim'));
+        final timeline = find.descendant(
+          of: find.byKey(const Key('monitoring-history-view')),
+          matching: find.text(language == AppLanguage.ko ? '타임라인' : 'Timeline'),
+        );
+        await t.ensureVisible(timeline);
         await t.pumpAndSettle();
+        await t.tap(timeline);
+        await t.pumpAndSettle();
+        expect(lane('kim'), findsOneWidget);
+        await look('timeline');
+        await tab(t, 'stats');
+        expect(stat('time'), findsOneWidget);
+        await look('stats');
+        await reach(t, rank('kim'), 'stats');
         await t.tap(rank('kim'));
         await t.pumpAndSettle();
         expect(detail('kim'), findsOneWidget);
-        await look('stats');
+        await reach(t, find.byKey(const ValueKey('monitoring-calendar-kim')), 'stats');
+        await look('stats-open');
         await done(t);
       });
     }
@@ -361,7 +418,7 @@ void main() {
     await t.sendKeyEvent(LogicalKeyboardKey.select);
     await t.pumpAndSettle();
     expect(window, findsOneWidget);
-    expect(person('kim'), findsOneWidget);
+    expect(connection('pve-149'), findsOneWidget);
     await t.sendKeyEvent(LogicalKeyboardKey.escape);
     await t.pumpAndSettle();
     expect(window, findsNothing);

@@ -48,6 +48,9 @@ Map<String, dynamic> connectionRow(
   String platform = 'windows',
   String? version = '1.1.109+370',
   String? address,
+  List<List<int>> screens = const [],
+  double? fps,
+  int? kbps,
 }) => {
   'sessionId': 'session-$id',
   'account': account,
@@ -60,6 +63,13 @@ Map<String, dynamic> connectionRow(
   'version': version,
   'address': address,
   'activeMs': null,
+  // As of server 1.2.124: the picture's size, and its rate while the Host
+  // keeps saying it.
+  'screens': [
+    for (final screen in screens) {'width': screen[0], 'height': screen[1]},
+  ],
+  'fps': fps,
+  'kbps': kbps,
 };
 
 /// 지금: admin on a PC and a phone, kim connected since the morning, lee only
@@ -110,7 +120,18 @@ Map<String, dynamic> liveAnswer({
     'connections':
         connections ??
         [
-          connectionRow('kim', 'pve-149', 'TESTER', at(8, 45), address: '192.168.0.17'),
+          connectionRow(
+            'kim',
+            'pve-149',
+            'TESTER',
+            at(8, 45),
+            address: '192.168.0.17',
+            screens: [
+              [2560, 1440],
+            ],
+            fps: 59.9,
+            kbps: 8400,
+          ),
           connectionRow(
             'admin',
             'pve-150',
@@ -308,6 +329,26 @@ Map<String, dynamic> summaryAnswer(int days, {bool truncated = false}) {
       first: first,
       last: last,
     )..remove('account'),
+    'weekHours': weekHoursAnswer(keys, total),
+    'peak': {'count': 3, 'at': at(11, 20)},
+    'dailyPeak': [
+      for (var i = 0; i < days; i++)
+        total[i] == 0 ? 0 : (i == days - 1 ? 3 : 2),
+    ],
+    'platforms': {
+      'windows': {
+        'connections':
+            [for (final value in total) value > 0 ? 3 : 0].fold<int>(0, (a, b) => a + b) -
+            lee.where((value) => value > 0).length,
+        'connectedMs':
+            (total.fold<int>(0, (a, b) => a + b) - lee.fold<int>(0, (a, b) => a + b)) *
+            60000,
+      },
+      'android': {
+        'connections': lee.where((value) => value > 0).length,
+        'connectedMs': lee.fold<int>(0, (a, b) => a + b) * 60000,
+      },
+    },
     'users': [
       rankRow(account: 'kim', minutes: kim, logins: days, first: first, last: last),
       rankRow(account: 'admin', minutes: admin, logins: days * 2, first: first, last: last),
@@ -351,6 +392,76 @@ Map<String, dynamic> summaryAnswer(int days, {bool truncated = false}) {
   };
 }
 
+/// The period before another, as 통계 holds a period against it: only kim,
+/// five hours a day.
+Map<String, dynamic> earlierAnswer(int days) {
+  final minutes = List<int>.filled(days, 300);
+  return summaryAnswer(days)
+    ..['totals'] = (rankRow(minutes: minutes, logins: days)..remove('account'))
+    ..['users'] = [rankRow(account: 'kim', minutes: minutes, logins: days)]
+    ..['desktops'] = <Map<String, dynamic>>[];
+}
+
+/// The hours of the week (Monday 00:00 first) of [minutes] a day on [keys]:
+/// each day's time laid out from nine o'clock on, an hour at a time, so the
+/// 168 add up to the range's total.
+List<int> weekHoursAnswer(List<String> keys, List<int> minutes) {
+  final hours = List<int>.filled(168, 0);
+  for (var i = 0; i < keys.length; i++) {
+    final day = keys[i];
+    final weekday =
+        DateTime(
+          int.parse(day.substring(0, 4)),
+          UsageDay.month(day),
+          UsageDay.dayOfMonth(day),
+        ).weekday -
+        1;
+    var left = minutes[i];
+    for (var hour = 9; left > 0; hour++) {
+      final piece = hour >= 23 || left < 60 ? left : 60;
+      hours[weekday * 24 + (hour > 23 ? 23 : hour)] += piece * 60000;
+      left -= piece;
+    }
+  }
+  return hours;
+}
+
+/// 타임라인 of [day] from the events of that day ([usageToday]'s by default).
+Map<String, dynamic> timelineAnswer(
+  String day, {
+  List<Map<String, dynamic>>? events,
+  bool truncated = false,
+  String? now,
+}) {
+  final year = int.parse(day.substring(0, 4));
+  final month = UsageDay.month(day), date = UsageDay.dayOfMonth(day);
+  return {
+    ..._zone(),
+    'day': day,
+    'start': DateTime(year, month, date).toUtc().toIso8601String(),
+    'end': DateTime(year, month, date + 1).toUtc().toIso8601String(),
+    'now': now ?? at(13, 30, second: 7),
+    'truncated': truncated,
+    'spans': [
+      for (final event in (events ?? todayEvents()).reversed)
+        {
+          'kind': event['kind'],
+          'account': event['account'],
+          if (event['kind'] == 'connection') ...{
+            'desktopId': event['desktopId'],
+            'desktopName': event['desktopName'],
+          },
+          'startedAt': event['startedAt'],
+          'endedAt': event['live'] == true ? null : event['endedAt'],
+          'live': event['live'],
+          'estimated': event['estimated'],
+          'endReason': event['endReason'],
+          'platform': event['platform'],
+        },
+    ],
+  };
+}
+
 /// The three reads, answered from memory in the server's shape.
 class FakeUsage implements UsageBrokerApi {
   FakeUsage({Map<String, List<Map<String, dynamic>>>? days, this.pageSize = 200})
@@ -373,6 +484,9 @@ class FakeUsage implements UsageBrokerApi {
   Map<String, dynamic> Function() live = liveAnswer;
   Map<String, dynamic> Function(int days) summary = summaryAnswer;
 
+  /// A period that ended before [usageToday] (the one 통계 compares with).
+  Map<String, dynamic> Function(int days) earlier = earlierAnswer;
+
   /// Held reads: an answer waits until its gate is completed.
   Completer<void>? liveGate, eventsGate, summaryGate;
 
@@ -386,6 +500,34 @@ class FakeUsage implements UsageBrokerApi {
   @override
   bool monitoringOffered(String token) => offered;
 
+  /// What the server says it holds: 2 as of server 1.2.124, 1 before.
+  int level = 2;
+
+  /// The day's 타임라인; by default made from [days].
+  Map<String, dynamic> Function(String day)? timeline;
+  BrokerException? timelineFailure;
+  Completer<void>? timelineGate;
+
+  @override
+  int monitoringLevel(String token) => offered ? level : 0;
+
+  @override
+  Future<UsageTimeline> usageTimeline(
+    String token, {
+    required String day,
+  }) async {
+    calls.add('timeline $day');
+    if (level < 2) {
+      throw const BrokerException('usage_timeline_unavailable', 404);
+    }
+    final gate = timelineGate;
+    if (gate != null) await gate.future;
+    if ((timelineFailure ?? failure) case final failure?) throw failure;
+    return UsageTimeline.parse(
+      timeline?.call(day) ?? timelineAnswer(day, events: days[day] ?? const []),
+    );
+  }
+
   @override
   Future<UsageLive> usageLive(String token) async {
     calls.add('live');
@@ -393,7 +535,18 @@ class FakeUsage implements UsageBrokerApi {
     if (gate != null) await gate.future;
     if (liveDelay case final delay?) await Future<void>.delayed(delay);
     if ((liveFailure ?? failure) case final failure?) throw failure;
-    return UsageLive.parse(live());
+    final answer = live();
+    if (level < 2) {
+      // A server before 1.2.124 says nothing of a connection's picture.
+      answer['connections'] = [
+        for (final row in answer['connections'] as List)
+          Map<String, dynamic>.of(row as Map<String, dynamic>)
+            ..remove('screens')
+            ..remove('fps')
+            ..remove('kbps'),
+      ];
+    }
+    return UsageLive.parse(answer);
   }
 
   @override
@@ -463,7 +616,15 @@ class FakeUsage implements UsageBrokerApi {
     final gate = summaryGate;
     if (gate != null) await gate.future;
     if ((summaryFailure ?? failure) case final failure?) throw failure;
-    return UsageSummary.parse(summary(UsageDay.between(from, to) + 1));
+    final answer = (to.compareTo(usageToday) < 0 ? earlier : summary)(
+      UsageDay.between(from, to) + 1,
+    );
+    if (level < 2) {
+      for (final key in const ['weekHours', 'peak', 'dailyPeak', 'platforms']) {
+        answer.remove(key);
+      }
+    }
+    return UsageSummary.parse(answer);
   }
 }
 
@@ -493,6 +654,14 @@ class UsageBroker extends FakeBroker implements UsageBrokerApi {
   @override
   bool monitoringOffered(String token) =>
       role == 'admin' && usage.monitoringOffered(token);
+
+  @override
+  int monitoringLevel(String token) =>
+      role == 'admin' ? usage.monitoringLevel(token) : 0;
+
+  @override
+  Future<UsageTimeline> usageTimeline(String token, {required String day}) =>
+      usage.usageTimeline(token, day: day);
 
   @override
   Future<UsageLive> usageLive(String token) => usage.usageLive(token);

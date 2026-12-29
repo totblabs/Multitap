@@ -69,6 +69,8 @@ void main() {
         };
       } else if (path == '/api/v1/usage/live') {
         body = liveAnswer();
+      } else if (path.startsWith('/api/v1/usage/timeline/')) {
+        body = timelineAnswer(path.split('/').last);
       } else if (path.startsWith('/api/v1/usage/summary/')) {
         body = summaryAnswer(7);
       } else if (path.startsWith('/api/v1/usage/events/')) {
@@ -121,6 +123,55 @@ void main() {
     features = {'monitoring': 2};
     await api.desktops('admin-token');
     expect(api.monitoringOffered('admin-token'), isTrue);
+  });
+
+  test('the number the server offers it with says what it holds', () async {
+    expect(api.monitoringLevel('admin-token'), 0);
+    await api.desktops('admin-token');
+    expect(api.monitoringLevel('admin-token'), 1);
+    expect(api.monitoringLevel('other-token'), 0);
+    // A server of 1.2.123 has no timeline: it is not asked for one.
+    await expectLater(
+      api.usageTimeline('admin-token', day: usageToday),
+      throwsA(
+        isA<BrokerException>()
+            .having((e) => e.status, 'status', 404)
+            .having((e) => UsageFailure.of(e), 'failure', UsageFailure.unsupported),
+      ),
+    );
+    expect([for (final request in requests) request.path], ['/api/v1/desktops']);
+    features = {'desktopOrganize': 1, 'monitoring': 2};
+    await api.desktops('admin-token');
+    expect(api.monitoringLevel('admin-token'), 2);
+    requests.clear();
+    final timeline = await api.usageTimeline('admin-token', day: usageToday);
+    expect(timeline.lanes, hasLength(3));
+    expect(requests.single.path, '/api/v1/usage/timeline/$usageToday');
+    expect(requests.single.method, 'GET');
+    expect(requests.single.bearer, 'Bearer admin-token');
+    // What is no date is not sent at all; another sign-in heard nothing.
+    requests.clear();
+    for (final day in ['today', '', '2026-12-29/../live', '2026-1-1']) {
+      await expectLater(
+        api.usageTimeline('admin-token', day: day),
+        throwsA(isA<BrokerException>().having((e) => e.code, 'code', 'invalid_usage_range')),
+        reason: day,
+      );
+    }
+    await expectLater(
+      api.usageTimeline('other-token', day: usageToday),
+      throwsA(isA<BrokerException>().having((e) => e.status, 'status', 404)),
+    );
+    expect(requests, isEmpty);
+    // The offer goes: so does the level.
+    features = {'desktopOrganize': 1};
+    await api.desktops('admin-token');
+    expect(api.monitoringLevel('admin-token'), 0);
+    // A number above what this app knows is still an offer of what it knows.
+    features = {'monitoring': 9};
+    await api.desktops('admin-token');
+    expect(api.monitoringLevel('admin-token'), 9);
+    expect((await api.usageTimeline('admin-token', day: usageToday)).day, usageToday);
   });
 
   test('the three reads are GETs with the sign-in, on their own paths', () async {

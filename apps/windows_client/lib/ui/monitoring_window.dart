@@ -3,19 +3,31 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../data/desktop_previews.dart';
 import '../data/server_clock.dart';
 import '../data/usage_monitor.dart';
 import '../l10n/l10n.dart';
+import '../models/desktop_machine.dart';
 import 'account_menu.dart' show AccountMonogram;
 import 'app_dialog.dart';
 import 'app_form.dart';
 import 'app_theme.dart';
 import 'korean_text.dart';
+import 'monitoring_charts.dart';
 
-/// 모니터링 inside the app, for an administrator (the owner, 2026-12-29):
-/// 지금 (who is signed in and connected now), 내역 (one day's sign-ins and
-/// connections, by person, with a search) and 통계 (connected time per person
-/// and per desktop). It only reads (lib/data/usage_monitor.dart).
+/// 모니터링 inside the app, for an administrator (the owner, 2026-12-29;
+/// "더 개쩔게", 2026-12-30): 지금 (who is signed in, and every desktop somebody
+/// is connected to with its screen, how long and how its picture runs), 내역
+/// (one day's sign-ins and connections as a list with a search, or as a
+/// timeline with a line per person) and 통계 (connected time against the
+/// period before, day by day, by hour of the week, per person and per
+/// desktop). It only reads (lib/data/usage_monitor.dart).
+///
+/// [previews] and [machines]: the launcher's source of desktop pictures and
+/// its list of desktops. With both, a connection's card shows the screen an
+/// administrator's launcher shows too, by the same rules (the picture stays
+/// in memory, and goes when the desktop's Windows session changes); without
+/// them, or where pictures are turned off, the cards have no picture.
 ///
 /// A window on a PC; the whole screen on a phone or in a small window.
 /// [current] says whether the sign-in it was opened by is still the app's:
@@ -27,7 +39,10 @@ Future<void> showMonitoring(
   required String token,
   String? self,
   bool Function()? current,
+  DesktopPreviewSource? previews,
+  Iterable<DesktopMachine> Function()? machines,
   DateTime Function() clock = serverNow,
+  Duration Function()? elapsed,
 }) => showDialog<void>(
   context: context,
   builder: (_) => MonitoringWindow(
@@ -35,7 +50,10 @@ Future<void> showMonitoring(
     token: token,
     self: self,
     current: current,
+    previews: previews,
+    machines: machines,
     clock: clock,
+    elapsed: elapsed,
   ),
 );
 
@@ -142,7 +160,10 @@ class MonitoringWindow extends StatefulWidget {
     required this.token,
     this.self,
     this.current,
+    this.previews,
+    this.machines,
     this.clock = serverNow,
+    this.elapsed,
     this.liveInterval = const Duration(seconds: 5),
   });
   final UsageBrokerApi api;
@@ -151,7 +172,16 @@ class MonitoringWindow extends StatefulWidget {
   /// The login id of whoever looks: marked 나 in 지금.
   final String? self;
   final bool Function()? current;
+
+  /// The launcher's desktop pictures and its desktops (see [showMonitoring]).
+  final DesktopPreviewSource? previews;
+  final Iterable<DesktopMachine> Function()? machines;
   final DateTime Function() clock;
+
+  /// A steady count of time, as a stopwatch gives it (the window's own where
+  /// none is given): lengths that run by the second are measured by it.
+  /// [clock] is no such count: it is set anew by the server's answers.
+  final Duration Function()? elapsed;
   final Duration liveInterval;
 
   @override
@@ -173,6 +203,64 @@ class _MonitoringWindowState extends State<MonitoringWindow>
   Timer? _watch;
   int _ticks = 0;
   bool _closing = false;
+
+  /// 내역 as a timeline instead of a list, and the mark that was touched.
+  bool _timelineView = false;
+  int? _mark;
+
+  /// Counts the answers of 지금: the dots beside what is live beat with it.
+  int _beat = 0;
+  UsageLive? _lastLive;
+
+  /// When the last answer of 지금 came here, by the steady count.
+  Duration? _liveSeen;
+  final Stopwatch _stopwatch = Stopwatch()..start();
+
+  Duration _steady() => widget.elapsed?.call() ?? _stopwatch.elapsed;
+
+  /// The route this window is, and the routes it opened above itself (the
+  /// date picker, a menu): they go with it.
+  Route<dynamic>? _route;
+  final Set<Route<dynamic>> _above = {};
+
+  /// What a route of this window shows, so the window knows that route.
+  Widget _mine(Widget child) => Builder(
+    builder: (context) {
+      final route = ModalRoute.of(context);
+      if (route != null && !identical(route, _route) && !_above.contains(route)) {
+        _above
+          ..removeWhere((known) => !known.isActive)
+          ..add(route);
+      }
+      return child;
+    },
+  );
+
+  /// The launcher's desktops by id, looked up once for a frame.
+  Map<String, DesktopMachine>? _machines;
+
+  /// The pictures of the desktops somebody is connected to (desktop-preview-v1,
+  /// as on the launcher): asked while 지금 is on screen, every half minute.
+  DesktopPreviewBoard? _board;
+  bool _onScreen = true;
+  Set<String> _wallIds = const {};
+
+  DesktopMachine? _machine(String desktopId) =>
+      (_machines ??= {
+        for (final machine in widget.machines?.call() ?? const <DesktopMachine>[])
+          machine.id: machine,
+      })[desktopId];
+
+  /// The desktops of the cards, as the launcher lists them.
+  List<DesktopMachine> _wallMachines() {
+    final ids = _wallIds;
+    return [
+      for (final machine in widget.machines?.call() ?? const <DesktopMachine>[])
+        if (ids.contains(machine.id)) machine,
+    ];
+  }
+
+  bool get _picturesWanted => _onScreen && _tab == MonitoringTab.now;
 
   /// The whole window scrolls (set while it is laid out, see [build]): a
   /// list then takes the height of its rows instead of the room that is left.
@@ -201,6 +289,15 @@ class _MonitoringWindowState extends State<MonitoringWindow>
       clock: widget.clock,
     )..addListener(_changed);
     _monitor.start();
+    final previews = widget.previews;
+    if (previews != null && widget.machines != null) {
+      _board = DesktopPreviewBoard(
+        changed: () {
+          if (mounted) setState(() {});
+        },
+        clock: widget.clock,
+      )..start(previews, machines: _wallMachines, visible: () => _picturesWanted);
+    }
     WidgetsBinding.instance.addObserver(this);
     // The sign-in this was opened by: looked at every second, because a
     // screen that was signed out must not keep showing it. Lengths that run
@@ -209,17 +306,28 @@ class _MonitoringWindowState extends State<MonitoringWindow>
       if (!mounted) return;
       if (widget.current?.call() == false) {
         _close();
-      } else if (++_ticks % 30 == 0) {
-        setState(() {});
+        return;
       }
+      _ticks++;
+      // A Host takes a new picture every 30 seconds at most: the cards ask
+      // that often while 지금 is on screen (the board itself asks once a
+      // minute, as on the first screen).
+      if (_ticks % 30 == 0 && _picturesWanted) unawaited(_board?.poll());
+      // The cards of 지금 count the seconds.
+      final running =
+          _tab == MonitoringTab.now &&
+          (_monitor.live.value?.connections.isNotEmpty ?? false);
+      if (running || _ticks % 30 == 0) setState(() {});
     });
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _monitor.active =
+    _onScreen =
         state == AppLifecycleState.resumed ||
         state == AppLifecycleState.inactive;
+    _monitor.active = _onScreen;
+    if (_picturesWanted) unawaited(_board?.poll());
   }
 
   void _changed() {
@@ -229,18 +337,51 @@ class _MonitoringWindowState extends State<MonitoringWindow>
       _close();
       return;
     }
+    final live = _monitor.live.value;
+    if (!identical(live, _lastLive)) {
+      _lastLive = live;
+      _liveSeen = _steady();
+      _beat++;
+      // The cards changed: a desktop that is new among them is asked for its
+      // picture at once, one that left loses it.
+      final ids = {for (final c in live?.connections ?? const <UsageConnection>[]) c.desktopId};
+      if (ids.length != _wallIds.length || !ids.containsAll(_wallIds)) {
+        _wallIds = ids;
+        _board?.listed(_wallMachines(), ask: _picturesWanted);
+      }
+    }
     setState(() {});
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
+  /// The sign-in ended: this window goes, with what it opened above itself.
+  /// Its own routes are taken away, not whatever is on top: that may be a
+  /// date picker of this window (the window would stay behind it), or the
+  /// app's own word about the sign-in (which must stay).
   void _close() {
     if (_closing || !mounted) return;
     _closing = true;
-    Navigator.of(context).maybePop();
+    for (final route in _above.toList()) {
+      if (route.isActive) route.navigator?.removeRoute(route);
+    }
+    _above.clear();
+    final route = _route;
+    if (route != null && route.isActive && !route.isFirst) {
+      route.navigator?.removeRoute(route);
+    } else {
+      Navigator.of(context).maybePop();
+    }
   }
 
   @override
   void dispose() {
     _watch?.cancel();
+    _board?.stop();
     WidgetsBinding.instance.removeObserver(this);
     _monitor
       ..removeListener(_changed)
@@ -257,10 +398,18 @@ class _MonitoringWindowState extends State<MonitoringWindow>
     if (tab == _tab) return;
     setState(() => _tab = tab);
     _monitor
+      ..watchNow = tab == MonitoringTab.now
       ..watchHistory = tab == MonitoringTab.history
+      ..watchTimeline = tab == MonitoringTab.history && _timelineView
       ..watchStats = tab == MonitoringTab.stats;
+    if (tab == MonitoringTab.now) unawaited(_board?.poll());
     if (tab == MonitoringTab.history && _monitor.history.value == null) {
       unawaited(_monitor.readHistory());
+    }
+    if (tab == MonitoringTab.history &&
+        _timelineView &&
+        _monitor.timeline.value == null) {
+      unawaited(_monitor.readTimeline());
     }
     if (tab == MonitoringTab.stats && _monitor.stats.value == null) {
       unawaited(_monitor.readStats());
@@ -274,6 +423,7 @@ class _MonitoringWindowState extends State<MonitoringWindow>
 
   @override
   Widget build(BuildContext context) {
+    _machines = null;
     final p = AppPalette.of(context);
     final size = MediaQuery.sizeOf(context);
     final scale = MediaQuery.textScalerOf(context).scale(1);
@@ -360,7 +510,7 @@ class _MonitoringWindowState extends State<MonitoringWindow>
         side: BorderSide(color: p.tileLine),
       ),
       child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: 960 * grow, maxHeight: 720 * grow),
+        constraints: BoxConstraints(maxWidth: 1040 * grow, maxHeight: 780 * grow),
         child: content,
       ),
     );
@@ -450,35 +600,37 @@ class _MonitoringWindowState extends State<MonitoringWindow>
   /// 지금 로그인 · 지금 접속 중 · 오늘 로그인 · 오늘 연결.
   Widget _strip(AppPalette p) {
     final live = _monitor.live.value;
-    String of(int? value, String Function(Object) unit) =>
-        value == null ? '—' : unit(value);
-    final tiles = [
+    final tiles = <(String, String, int?, IconData, String Function(int))>[
       (
         'people',
         l10n.usageSignedInNow,
-        of(live?.people, l10n.usagePeople),
+        live?.people,
         Icons.person_outline_rounded,
+        (value) => l10n.usagePeople(value),
       ),
       (
         'connected',
         l10n.usageConnectedNow,
-        of(live?.connections.length, l10n.usageOpen),
+        live?.connections.length,
         Icons.desktop_windows_outlined,
+        (value) => l10n.usageOpen(value),
       ),
       (
         'logins',
         l10n.usageSignInsToday,
-        of(live?.todayLogins, l10n.usageTimes),
+        live?.todayLogins,
         Icons.login_rounded,
+        (value) => l10n.usageTimes(value),
       ),
       (
         'connections',
         l10n.usageConnectionsToday,
-        of(live?.todayConnections, l10n.usageTimes),
+        live?.todayConnections,
         Icons.link_rounded,
+        (value) => l10n.usageTimes(value),
       ),
     ];
-    Widget tile((String, String, String, IconData) item) => Container(
+    Widget tile((String, String, int?, IconData, String Function(int)) item) => Container(
       key: Key('monitoring-tile-${item.$1}'),
       padding: const EdgeInsets.fromLTRB(12, 9, 12, 10),
       decoration: BoxDecoration(
@@ -505,16 +657,16 @@ class _MonitoringWindowState extends State<MonitoringWindow>
             ],
           ),
           const SizedBox(height: 3),
-          Text(
-            item.$3,
-            key: Key('monitoring-value-${item.$1}'),
-            maxLines: 1,
+          UsageCountText(
+            textKey: Key('monitoring-value-${item.$1}'),
+            value: item.$3,
+            format: item.$5,
             style: uiText(
               size: 20,
               weight: FontWeight.w700,
               color: p.ink,
               height: 1.3,
-            ).copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
+            ),
           ),
         ],
       ),
@@ -522,7 +674,9 @@ class _MonitoringWindowState extends State<MonitoringWindow>
     return LayoutBuilder(
       builder: (context, box) {
         final scale = MediaQuery.textScalerOf(context).scale(1);
-        Widget row(List<(String, String, String, IconData)> items) => Row(
+        Widget row(
+          List<(String, String, int?, IconData, String Function(int))> items,
+        ) => Row(
           children: [
             for (final (index, item) in items.indexed) ...[
               if (index > 0) const SizedBox(width: 8),
@@ -667,8 +821,10 @@ class _MonitoringWindowState extends State<MonitoringWindow>
   );
 
   /// The days are the server's: said only where this device's clock is in
-  /// another time zone.
-  String? get _zoneNote {
+  /// another time zone. [week]: with the table of weekdays and hours, which
+  /// the server counts by its own clock too (every other time of day in the
+  /// window, the hours along a day's charts with them, is this device's).
+  String? _zoneNote({bool week = false}) {
     final live = _monitor.live.value;
     if (live == null) return null;
     if (widget.clock().timeZoneOffset.inMinutes == live.utcOffsetMinutes) {
@@ -678,7 +834,7 @@ class _MonitoringWindowState extends State<MonitoringWindow>
     final zone =
         live.timeZone ??
         'UTC${offset < 0 ? '-' : '+'}${_two(offset.abs() ~/ 60)}:${_two(offset.abs() % 60)}';
-    return l10n.usageZoneNote(zone);
+    return week ? l10n.usageZoneNoteWeek(zone) : l10n.usageZoneNote(zone);
   }
 
   Widget _dot(Color color) => Container(
@@ -694,151 +850,533 @@ class _MonitoringWindowState extends State<MonitoringWindow>
 
   Widget _now(AppPalette p, bool wide) {
     final read = _monitor.live, live = read.value;
-    final persons = live?.persons ?? const <UsagePerson>[];
-    final now = widget.clock();
+    // The server's clock by its own word: what it said when it answered, and
+    // how long ago that came here. This device's clock only measures that
+    // length, so lengths that run by the second do not carry its error.
+    final seen = _liveSeen;
+    final now = live == null || seen == null
+        ? widget.clock()
+        : live.checkedAt.add(_steady() - seen);
+    if (live == null) {
+      return _page([
+        _strip(p),
+        const SizedBox(height: 12),
+        _fill(
+          _state(
+            p,
+            failure: read.failure,
+            onRetry: () => unawaited(_monitor.readLive()),
+          ),
+        ),
+      ]);
+    }
+    final persons = live.persons, connections = live.connections;
+    final parts = <Widget>[
+      if (_monitor.rich) ...[
+        _pulse(p),
+        // "오늘" is the server's day.
+        if (_zoneNote() case final zone?)
+          _note(p, zone, key: const Key('monitoring-zone-note')),
+        const SizedBox(height: 14),
+      ],
+      if (connections.isNotEmpty) ...[
+        _section(p, l10n.usageInUse, connections.length),
+        const SizedBox(height: 8),
+        _wall(p, connections, now),
+        const SizedBox(height: 16),
+      ],
+      if (persons.isEmpty)
+        SizedBox(
+          height: 160,
+          child: _state(p, text: l10n.usageNobodySignedIn),
+        )
+      else ...[
+        _section(p, l10n.usagePeopleSection, persons.length),
+        for (final person in persons)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: _person(p, person, now, wide),
+          ),
+        _note(p, l10n.usageStaysNote, key: const Key('monitoring-now-note')),
+      ],
+    ];
     return _page([
       _strip(p),
       const SizedBox(height: 12),
       _fill(
-        live == null
-            ? _state(
-                p,
-                failure: read.failure,
-                onRetry: () => unawaited(_monitor.readLive()),
-              )
-            : persons.isEmpty
-            ? _state(p, text: l10n.usageNobodySignedIn)
-            : ListView.separated(
+        _tight
+            ? Column(
                 key: const Key('monitoring-now'),
-                shrinkWrap: _tight,
-                physics: _still,
-                itemCount: persons.length,
-                separatorBuilder: (_, _) => const SizedBox(height: 8),
-                itemBuilder: (context, index) =>
-                    _person(p, persons[index], now, wide),
-              ),
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: parts,
+              )
+            : ListView(key: const Key('monitoring-now'), children: parts),
       ),
-      if (persons.isNotEmpty)
-        _note(p, l10n.usageStaysNote, key: const Key('monitoring-now-note')),
     ]);
   }
 
-  String _elapsed(DateTime? since, DateTime now) => since == null
-      ? '—'
-      : usageDuration(math.max(0, now.difference(since).inMilliseconds));
+  /// A part's name with how many it holds.
+  Widget _section(AppPalette p, String title, int count) => Semantics(
+    container: true,
+    child: Row(
+      children: [
+        Flexible(
+          child: Text(
+            title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: AppField.labelStyle(p),
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text(
+          '$count',
+          maxLines: 1,
+          style: _figures(
+            uiText(size: 12, weight: FontWeight.w600, color: p.faintText),
+          ),
+        ),
+      ],
+    ),
+  );
 
-  Widget _person(AppPalette p, UsagePerson person, DateTime now, bool wide) {
-    final name = person.account ?? l10n.usageUnknownAccount;
-    final busy = person.connections.isNotEmpty;
-    final self = person.account != null && person.account == widget.self;
-    return _well(
-      p,
-      child: Padding(
-        key: ValueKey('monitoring-person-$name'),
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+  /// 오늘 동시 연결: how many were connected at once since midnight, and the
+  /// most of them.
+  Widget _pulse(AppPalette p) {
+    final line = _monitor.pulse.value;
+    final scaler = MediaQuery.textScalerOf(context);
+    final span = line == null
+        ? 1
+        : math.max(1, line.end.difference(line.start).inMilliseconds);
+    final (most, at) = line?.most ?? (0, null);
+    final peak = line == null
+        ? ''
+        : most == 0 || at == null
+        ? l10n.usageNoneYet
+        : l10n.usagePeakAt(most, usageClock(at));
+    return Semantics(
+      container: true,
+      child: _well(
+        p,
+        child: Padding(
+          key: const Key('monitoring-pulse'),
+          padding: const EdgeInsets.fromLTRB(12, 9, 12, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      l10n.usageAtOnceToday,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppField.labelStyle(p),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    peak,
+                    key: const Key('monitoring-pulse-peak'),
+                    maxLines: 1,
+                    style: _figures(
+                      uiText(size: 12.5, weight: FontWeight.w600, color: p.ink2),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              if (line == null)
+                // The room the chart takes, so nothing jumps when it comes.
+                SizedBox(height: 64 + scaler.scale(11) + 6)
+              else
+                UsageAtOnce(
+                  steps: [
+                    for (final (time, count) in line.atOnce)
+                      (
+                        time.difference(line.start).inMilliseconds / span,
+                        count,
+                      ),
+                  ],
+                  until: line.until.difference(line.start).inMilliseconds / span,
+                  running: true,
+                  hours: usageDayHours(line.start, line.end),
+                  surface: p.tileWell,
+                  tip: (where, count) => l10n.usageAtOnceAt(
+                    usageClock(
+                      line.start.add(
+                        Duration(milliseconds: (span * where).round()),
+                      ),
+                    ),
+                    count,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The desktops somebody is connected to, as cards side by side.
+  Widget _wall(AppPalette p, List<UsageConnection> connections, DateTime now) =>
+      LayoutBuilder(
+        key: const Key('monitoring-wall'),
+        builder: (context, box) {
+          final scale = MediaQuery.textScalerOf(context).scale(1);
+          final columns = ((box.maxWidth / scale + 10) ~/ 270).clamp(1, 4);
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var at = 0; at < connections.length; at += columns) ...[
+                if (at > 0) const SizedBox(height: 10),
+                // The cards of a row end together, whatever each has to say.
+                IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = at; i < at + columns; i++) ...[
+                        if (i > at) const SizedBox(width: 10),
+                        Expanded(
+                          child: i < connections.length
+                              ? _connection(p, connections[i], now)
+                              : const SizedBox(),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          );
+        },
+      );
+
+  /// "1:05:09": a length that runs, to the second.
+  String _running(DateTime? since, DateTime now) {
+    if (since == null) return '—';
+    final seconds = math.max(0, now.difference(since).inSeconds);
+    return '${seconds ~/ 3600}:${_two(seconds % 3600 ~/ 60)}:${_two(seconds % 60)}';
+  }
+
+  /// "2560×1440 · 60fps · 8.4Mbps": the picture as the desktop's Host says
+  /// it right now. Null where it says nothing.
+  String? _picture(UsageConnection connection) {
+    final screens = connection.screens;
+    final parts = [
+      if (screens.length == 1)
+        '${screens.single.width}×${screens.single.height}'
+      else if (screens.length > 1)
+        l10n.usageScreens(screens.length),
+      if (connection.fps case final fps?) '${fps.round()}fps',
+      if (connection.kbps case final kbps?)
+        kbps >= 1000
+            ? '${(kbps / 1000).toStringAsFixed(1)}Mbps'
+            : '${kbps}kbps',
+    ];
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
+
+  /// One connection: the desktop's screen as its Host shows it to an
+  /// administrator (where pictures are on), who is on it from which app and
+  /// address, since when, for how long, and how the picture runs.
+  Widget _connection(AppPalette p, UsageConnection connection, DateTime now) {
+    final machine = _machine(connection.desktopId);
+    final preview = machine == null ? null : _board?.current(machine);
+    final picture = preview?.picture;
+    final note = desktopPreviewNote(preview?.state);
+    final name = connection.account ?? l10n.usageUnknownAccount;
+    final self = connection.account != null && connection.account == widget.self;
+    final figures = _picture(connection);
+    final since = connection.since;
+    const overInk = Color(0xFFF1F4F6);
+    Widget over(List<Widget> children) => Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: const Color(0xC40B0E10),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: children),
+    );
+    final state = over([
+      UsageLiveDot(
+        color: connection.ready
+            ? const Color(0xFF62E3A9)
+            : const Color(0xFF9AADB6),
+        beat: _beat,
+      ),
+      const SizedBox(width: 1),
+      Text(
+        connection.ready ? l10n.usageStateConnected : l10n.usagePreparing,
+        maxLines: 1,
+        style: uiText(size: 11.5, weight: FontWeight.w600, color: overInk),
+      ),
+    ]);
+    // The length runs by the second, for the eye. A name that changes every
+    // second would keep a screen reader from ever finishing the card; "since
+    // 09:12" below says the same to it.
+    final length = over([
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2.5),
+        child: ExcludeSemantics(
+          child: Text(
+            _running(since, now),
+            key: ValueKey('monitoring-running-${connection.desktopId}'),
+            maxLines: 1,
+            style: _figures(
+              uiText(size: 11.5, weight: FontWeight.w600, color: overInk),
+            ),
+          ),
+        ),
+      ),
+    ]);
+    final chips = Row(
+      children: [state, const Spacer(), const SizedBox(width: 8), length],
+    );
+    final quiet = _figures(uiText(size: 12.5, color: p.muted));
+    return Semantics(
+      container: true,
+      child: _well(
+        p,
         child: Column(
+          key: ValueKey('monitoring-connection-${connection.desktopId}'),
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              children: [
-                // The name follows: its first letter is not read before it.
-                ExcludeSemantics(
-                  child: AccountMonogram(label: name, size: 30, neutral: !busy),
+            if (_board != null)
+              // Pictures are on: every card keeps the room of a screen, so
+              // the cards stay even and nothing jumps when a picture comes.
+              // Without one it says why (locked, the sign-in screen, off).
+              AspectRatio(
+                aspectRatio: 16 / 9,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    const ColoredBox(color: AppPalette.stage),
+                    if (picture != null)
+                      Image(
+                        key: ValueKey(
+                          'monitoring-picture-${connection.desktopId}',
+                        ),
+                        image: picture.image,
+                        fit: BoxFit.contain,
+                        gaplessPlayback: true,
+                        excludeFromSemantics: true,
+                        filterQuality: FilterQuality.medium,
+                        errorBuilder: (_, _, _) => const SizedBox(),
+                      )
+                    else if (note != null)
+                      Center(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 28, 12, 8),
+                          child: Text(
+                            note,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: uiText(
+                              size: 12.5,
+                              color: const Color(0xFF9AADB6),
+                            ),
+                          ),
+                        ),
+                      ),
+                    Positioned(left: 8, top: 8, right: 8, child: chips),
+                  ],
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Row(
+              )
+            else
+              // Pictures are off: a strip for the two marks.
+              ColoredBox(
+                color: AppPalette.stage,
+                child: Padding(padding: const EdgeInsets.all(8), child: chips),
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 9, 12, 11),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    connection.desktopName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: uiText(
+                      size: 14.5,
+                      weight: FontWeight.w600,
+                      color: p.ink,
+                    ),
+                  ),
+                  if (figures != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Text(
+                        figures,
+                        key: ValueKey(
+                          'monitoring-figures-${connection.desktopId}',
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: quiet,
+                      ),
+                    ),
+                  const SizedBox(height: 9),
+                  Row(
                     children: [
+                      ExcludeSemantics(
+                        child: AccountMonogram(label: name, size: 22),
+                      ),
+                      const SizedBox(width: 8),
                       Flexible(
                         child: Text(
                           name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: uiText(
-                            size: 14.5,
+                            size: 13.5,
                             weight: FontWeight.w600,
                             color: p.ink,
                           ),
                         ),
                       ),
-                      if (self) ...[
-                        const SizedBox(width: 6),
-                        Container(
-                          key: const Key('monitoring-me'),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 1,
-                          ),
-                          decoration: BoxDecoration(
-                            color: p.quiet,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            l10n.usageMe,
-                            style: uiText(
-                              size: 11.5,
-                              weight: FontWeight.w600,
-                              color: p.muted,
-                            ),
-                          ),
-                        ),
-                      ],
+                      if (self) ...[const SizedBox(width: 6), _me(p)],
                     ],
                   ),
-                ),
-                const SizedBox(width: 8),
-                _dot(busy ? p.green : p.disabled),
-                const SizedBox(width: 6),
-                Text(
-                  busy ? l10n.usageStateConnected : l10n.usageStateSignedIn,
-                  maxLines: 1,
-                  style: uiText(
-                    size: 12.5,
-                    weight: FontWeight.w600,
-                    color: busy ? p.green : p.muted,
+                  const SizedBox(height: 4),
+                  Text(
+                    [
+                      usageClient(connection.platform, connection.version),
+                      ?connection.address,
+                    ].join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: quiet,
                   ),
-                ),
-              ],
+                  if (since != null)
+                    Text(
+                      l10n.usageSince(usageClock(since)),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: quiet,
+                    ),
+                ],
+              ),
             ),
-            const SizedBox(height: 4),
-            for (final connection in person.connections)
-              _liveLine(
-                p,
-                wide: wide,
-                icon: Icons.desktop_windows_outlined,
-                iconColor: p.green,
-                title: connection.desktopName,
-                details: [
-                  usageClient(connection.platform, connection.version),
-                  ?connection.address,
-                ].join(' · '),
-                since: connection.since,
-                now: now,
-                waiting: !connection.ready,
-              ),
-            for (final login in person.logins)
-              _liveLine(
-                p,
-                wide: wide,
-                icon: _platformIcon(login.platform),
-                iconColor: p.muted,
-                title: l10n.usageKindLogin,
-                details: [
-                  usageClient(login.platform, login.version),
-                  ?login.address,
-                ].join(' · '),
-                since: login.since,
-                now: now,
-              ),
           ],
         ),
       ),
     );
   }
 
-  /// One connection or one sign-in under a person: what, by which app from
-  /// where, since when and for how long. Two lines where one is too narrow.
+  /// 나: the one who looks.
+  Widget _me(AppPalette p) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+    decoration: BoxDecoration(
+      color: p.quiet,
+      borderRadius: BorderRadius.circular(999),
+    ),
+    child: Text(
+      l10n.usageMe,
+      style: uiText(size: 11.5, weight: FontWeight.w600, color: p.muted),
+    ),
+  );
+
+  String _elapsed(DateTime? since, DateTime now) => since == null
+      ? '—'
+      : usageDuration(math.max(0, now.difference(since).inMilliseconds));
+
+  /// One person: whether they are connected, and each app they are signed
+  /// in from (what they are connected to is in the cards above).
+  Widget _person(AppPalette p, UsagePerson person, DateTime now, bool wide) {
+    final name = person.account ?? l10n.usageUnknownAccount;
+    final busy = person.connections.isNotEmpty;
+    final self = person.account != null && person.account == widget.self;
+    return Semantics(
+      container: true,
+      child: _well(
+        p,
+        child: Padding(
+          key: ValueKey('monitoring-person-$name'),
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  // The name follows: its first letter is not read before it.
+                  ExcludeSemantics(
+                    child: AccountMonogram(
+                      label: name,
+                      size: 30,
+                      neutral: !busy,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: uiText(
+                              size: 14.5,
+                              weight: FontWeight.w600,
+                              color: p.ink,
+                            ),
+                          ),
+                        ),
+                        if (self) ...[
+                          const SizedBox(width: 6),
+                          KeyedSubtree(
+                            key: const Key('monitoring-me'),
+                            child: _me(p),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  _dot(busy ? p.green : p.disabled),
+                  const SizedBox(width: 6),
+                  Text(
+                    busy ? l10n.usageStateConnected : l10n.usageStateSignedIn,
+                    maxLines: 1,
+                    style: uiText(
+                      size: 12.5,
+                      weight: FontWeight.w600,
+                      color: busy ? p.green : p.muted,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              for (final login in person.logins)
+                _liveLine(
+                  p,
+                  wide: wide,
+                  icon: _platformIcon(login.platform),
+                  iconColor: p.muted,
+                  title: l10n.usageKindLogin,
+                  details: [
+                    usageClient(login.platform, login.version),
+                    ?login.address,
+                  ].join(' · '),
+                  since: login.since,
+                  now: now,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// One sign-in under a person: by which app from where, since when and
+  /// for how long. Two lines where one is too narrow.
   Widget _liveLine(
     AppPalette p, {
     required bool wide,
@@ -942,6 +1480,7 @@ class _MonitoringWindowState extends State<MonitoringWindow>
       firstDate: date(_monitor.firstDay),
       lastDate: date(_monitor.today),
       helpText: l10n.usagePickDate,
+      builder: (context, child) => _mine(child!),
     );
     if (picked == null || !mounted) return;
     _monitor.chooseDay(
@@ -1160,24 +1699,62 @@ class _MonitoringWindowState extends State<MonitoringWindow>
 
     final notes = [
       _note(p, l10n.usageAwayNote, key: const Key('monitoring-history-note')),
-      if (_zoneNote case final zone?)
+      if (_zoneNote() case final zone?)
         _note(p, zone, key: const Key('monitoring-zone-note')),
     ];
+    // The day as a list or as a timeline, where the server has the latter.
+    final lines = monitor.rich && _timelineView;
+    final views = !monitor.rich
+        ? null
+        : SegmentedButton<bool>(
+            key: const Key('monitoring-history-view'),
+            showSelectedIcon: false,
+            segments: [
+              ButtonSegment(value: false, label: Text(l10n.usageViewList)),
+              ButtonSegment(value: true, label: Text(l10n.usageViewTimeline)),
+            ],
+            selected: {_timelineView},
+            onSelectionChanged: (value) => _showTimeline(value.first),
+          );
     if (wide) {
       return _page([
-        Row(
-          children: [
-            stepper,
-            const SizedBox(width: 12),
-            Expanded(child: search),
-            const SizedBox(width: 12),
-            kinds,
-          ],
+        LayoutBuilder(
+          builder: (context, box) {
+            final scale = MediaQuery.textScalerOf(context).scale(1);
+            // One row where everything fits beside a search of some width.
+            if (views == null || box.maxWidth / scale >= 860) {
+              return Row(
+                children: [
+                  stepper,
+                  const SizedBox(width: 12),
+                  Expanded(child: search),
+                  if (views != null) ...[const SizedBox(width: 12), views],
+                  if (!lines) ...[const SizedBox(width: 12), kinds],
+                ],
+              );
+            }
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(children: [stepper, const Spacer(), views]),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(child: search),
+                    if (!lines) ...[const SizedBox(width: 12), kinds],
+                  ],
+                ),
+              ],
+            );
+          },
         ),
         const SizedBox(height: 12),
+        if (lines)
+          _fill(_timeline(p, wide))
+        else
         // 사용자별 beside the list; as a menu above it where the window
         // scrolls as a whole (a list beside a list has no height there).
-        if (_tight) ...[
+        ...[if (_tight) ...[
           Align(
             alignment: Alignment.centerLeft,
             child: SizedBox(
@@ -1200,26 +1777,32 @@ class _MonitoringWindowState extends State<MonitoringWindow>
                 Expanded(child: list),
               ],
             ),
-          ),
+          )],
         ...notes,
       ]);
     }
     return _page([
       Align(alignment: Alignment.centerLeft, child: stepper),
       const SizedBox(height: 8),
+      if (views != null) ...[
+        Align(alignment: Alignment.centerLeft, child: views),
+        const SizedBox(height: 8),
+      ],
       search,
-      const SizedBox(height: 8),
-      // Whose, and which kind: two menus in one row (three names side by
-      // side do not fit a phone in every language).
-      Row(
-        children: [
-          Expanded(child: _whoMenu(p, accounts, total, chosen)),
-          const SizedBox(width: 8),
-          Flexible(child: _kindMenu(p)),
-        ],
-      ),
+      if (!lines) ...[
+        const SizedBox(height: 8),
+        // Whose, and which kind: two menus in one row (three names side by
+        // side do not fit a phone in every language).
+        Row(
+          children: [
+            Expanded(child: _whoMenu(p, accounts, total, chosen)),
+            const SizedBox(width: 8),
+            Flexible(child: _kindMenu(p)),
+          ],
+        ),
+      ],
       const SizedBox(height: 10),
-      _fill(list),
+      _fill(lines ? _timeline(p, wide) : list),
       ...notes,
     ]);
   }
@@ -1328,7 +1911,9 @@ class _MonitoringWindowState extends State<MonitoringWindow>
       itemBuilder: (context) => [
         PopupMenuItem(
           value: '',
-          child: Text(total == null ? l10n.all : l10n.usageEveryone(total)),
+          child: _mine(
+            Text(total == null ? l10n.all : l10n.usageEveryone(total)),
+          ),
         ),
         for (final entry in accounts)
           PopupMenuItem(
@@ -1385,7 +1970,7 @@ class _MonitoringWindowState extends State<MonitoringWindow>
         _looking();
       }),
       itemBuilder: (context) => [
-        PopupMenuItem(value: 0, child: Text(_kindName(null))),
+        PopupMenuItem(value: 0, child: _mine(Text(_kindName(null)))),
         for (final kind in UsageEventKind.values)
           PopupMenuItem(value: kind.index + 1, child: Text(_kindName(kind))),
       ],
@@ -1609,6 +2194,330 @@ class _MonitoringWindowState extends State<MonitoringWindow>
     );
   }
 
+  // --- 타임라인 ---------------------------------------------------------------
+
+  void _showTimeline(bool value) {
+    if (value == _timelineView) return;
+    setState(() {
+      _timelineView = value;
+      _mark = null;
+    });
+    _monitor.watchTimeline = value && _tab == MonitoringTab.history;
+    if (value && _monitor.timeline.value == null) {
+      unawaited(_monitor.readTimeline());
+    }
+  }
+
+  /// A mark of the timeline by what it is, so the chosen one stays chosen
+  /// when the day is read again.
+  int _markId(UsageSpan span) => Object.hash(
+    span.kind,
+    span.startedAt.microsecondsSinceEpoch,
+    span.account,
+    span.desktopId,
+  );
+
+  /// One connection or sign-in in a line of words: who, what, from when to
+  /// when, how long and how it ended.
+  String _spanWords(UsageSpan span, UsageTimeline day, DateTime now) {
+    final end = span.endedAt;
+    // A time outside the day says its date.
+    String at(DateTime time) =>
+        time.isBefore(day.start) || !time.isBefore(day.end)
+        ? usageDateTime(time)
+        : usageClock(time);
+    final length = span.live
+        ? math.max(0, now.difference(span.startedAt).inMilliseconds)
+        : end?.difference(span.startedAt).inMilliseconds;
+    return [
+      span.account ?? l10n.usageUnknownAccount,
+      span.kind == UsageEventKind.login
+          ? l10n.usageKindLogin
+          : span.desktopName ?? span.desktopId ?? '—',
+      '${at(span.startedAt)} ~ '
+          '${span.live
+              ? l10n.usageTabNow
+              : end == null
+              ? '?'
+              : at(end)}',
+      if (length != null) usageDuration(length),
+      usageEndReason(span.event),
+      if (span.estimated && !span.live) l10n.usageEstimated,
+    ].join(' · ');
+  }
+
+  /// 내역 as a picture of the day: a line per person over the 24 hours,
+  /// with how many were connected at once on top.
+  Widget _timeline(AppPalette p, bool wide) {
+    final monitor = _monitor;
+    final read = monitor.timeline, data = read.value;
+    if (data == null) {
+      return _state(
+        p,
+        failure: read.failure,
+        onRetry: () => unawaited(monitor.readTimeline()),
+      );
+    }
+    final now = widget.clock();
+    final span = math.max(1, data.end.difference(data.start).inMilliseconds);
+    double part(DateTime time) =>
+        (time.difference(data.start).inMilliseconds / span).clamp(0.0, 1.0);
+    final query = _query.text.trim().toLowerCase();
+    final all = data.lanes;
+    final lanes = query.isEmpty
+        ? all
+        : [
+            for (final lane in all)
+              if ([
+                lane.account,
+                for (final span in lane.connections) ...[
+                  span.desktopName,
+                  span.desktopId,
+                ],
+              ].whereType<String>().any(
+                (text) => text.toLowerCase().contains(query),
+              ))
+                lane,
+          ];
+    if (lanes.isEmpty) {
+      return _state(
+        p,
+        text: all.isEmpty ? l10n.usageTimelineEmpty : l10n.usageNoMatch,
+        key: const Key('monitoring-timeline-empty'),
+      );
+    }
+    final today = data.now.isBefore(data.end) && !data.now.isBefore(data.start);
+    final at = today ? part(data.until) : null;
+    final hours = usageDayHours(data.start, data.end);
+    final total = lanes.fold<int>(0, (sum, lane) => sum + lane.connectedMs);
+    // The name beside its line where both have room; with large text the
+    // name goes above it, as in a narrow window.
+    final scale = MediaQuery.textScalerOf(context).scale(1);
+    final beside = wide && scale <= 1.3;
+    final nameWidth = beside ? 150.0 * scale : 0.0;
+    UsageSpan? chosen;
+    List<UsageTimelineMark> marks(UsageLane lane) => [
+      for (final span in [...lane.logins, ...lane.connections])
+        if (data.within(span) case (final from, final to)?)
+          () {
+            final id = _markId(span);
+            if (id == _mark) chosen = span;
+            return UsageTimelineMark(
+              id: id,
+              from: part(from),
+              to: part(to),
+              tip: _spanWords(span, data, now),
+              name: span.desktopName,
+              live: span.live,
+              bar: span.kind == UsageEventKind.connection,
+            );
+          }(),
+    ];
+    Widget lane(UsageLane lane, int index) {
+      final name = lane.account ?? l10n.usageUnknownAccount;
+      final who = Row(
+        children: [
+          ExcludeSemantics(child: AccountMonogram(label: name, size: 20)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: uiText(size: 13, weight: FontWeight.w600, color: p.ink),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            usageDuration(lane.connectedMs),
+            maxLines: 1,
+            style: _figures(uiText(size: 12, color: p.muted)),
+          ),
+          const SizedBox(width: 10),
+        ],
+      );
+      final track = UsageTimelineTrack(
+        marks: marks(lane),
+        now: at,
+        hours: hours,
+        selected: _mark,
+        onSelect: (id) => setState(() => _mark = id == _mark ? null : id),
+        surface: p.tileWell,
+      );
+      return Semantics(
+        container: true,
+        child: Container(
+          key: ValueKey('monitoring-lane-$name'),
+          padding: EdgeInsets.fromLTRB(12, beside ? 2 : 6, 12, beside ? 2 : 4),
+          decoration: BoxDecoration(
+            border: index == 0
+                ? null
+                : Border(top: BorderSide(color: p.tileLine)),
+          ),
+          child: beside
+              ? Row(
+                  children: [
+                    SizedBox(width: nameWidth, child: who),
+                    Expanded(child: track),
+                  ],
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [who, track],
+                ),
+        ),
+      );
+    }
+
+    final rows = [for (final (index, item) in lanes.indexed) lane(item, index)];
+    final picked = chosen;
+    return _page([
+      Padding(
+        padding: const EdgeInsets.fromLTRB(2, 0, 2, 6),
+        child: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 16,
+          runSpacing: 4,
+          children: [
+            Semantics(
+              container: true,
+              child: Text(
+                l10n.usageTimelineCount(lanes.length, usageDuration(total)),
+                key: const Key('monitoring-timeline-count'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: _figures(
+                  uiText(size: 12.5, weight: FontWeight.w600, color: p.muted),
+                ),
+              ),
+            ),
+            // What the colours are (each mark says its own words as well).
+            ExcludeSemantics(
+              child: UsageTimelineLegend(
+                key: const Key('monitoring-timeline-legend'),
+                live: l10n.usageOngoing,
+                ended: l10n.usageEnded,
+                login: l10n.usageKindLogin,
+              ),
+            ),
+          ],
+        ),
+      ),
+      _fill(
+        _well(
+          p,
+          child: Column(
+            key: const Key('monitoring-timeline'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: _tight ? MainAxisSize.min : MainAxisSize.max,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                child: Row(
+                  children: [
+                    SizedBox(width: nameWidth),
+                    Expanded(
+                      child: UsageTimelineAxis(
+                        now: at,
+                        nowLabel: today ? l10n.usageTabNow : null,
+                        hours: hours,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Semantics(
+                container: true,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      if (beside)
+                        SizedBox(
+                          width: nameWidth,
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 2),
+                            child: Text(
+                              l10n.usageAtOnceLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: uiText(size: 12, color: p.faintText),
+                            ),
+                          ),
+                        ),
+                      Expanded(
+                        child: UsageAtOnce(
+                          steps: [
+                            for (final (time, count) in data.atOnce)
+                              (part(time), count),
+                          ],
+                          until: part(data.until),
+                          running: today,
+                          axis: false,
+                          height: 34,
+                          surface: p.tileWell,
+                          label: beside ? null : l10n.usageAtOnceLabel,
+                          tip: (where, count) => l10n.usageAtOnceAt(
+                            usageClock(
+                              data.start.add(
+                                Duration(milliseconds: (span * where).round()),
+                              ),
+                            ),
+                            count,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Divider(height: 1, thickness: 1, color: p.tileLine),
+              if (_tight)
+                ...rows
+              else
+                Expanded(child: ListView(children: rows)),
+            ],
+          ),
+        ),
+      ),
+      // The mark that was touched, in words (a pointer gets them by resting
+      // on a mark as well).
+      if (picked != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: AppStatusLine(
+            _spanWords(picked, data, now),
+            textKey: const Key('monitoring-timeline-detail'),
+            tone: AppTone.neutral,
+            size: 12.5,
+            maxLines: 2,
+          ),
+        ),
+      if (data.truncated)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: AppStatusLine(
+            l10n.usageTimelineTruncated,
+            tone: AppTone.warn,
+            size: 12.5,
+          ),
+        ),
+      if (read.failure != null && _monitor.live.failure == null)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: AppStatusLine(
+            usageFailureText(read.failure!),
+            tone: AppTone.warn,
+            size: 12.5,
+            maxLines: 2,
+          ),
+        ),
+    ]);
+  }
+
   // --- 통계 -------------------------------------------------------------------
 
   Widget _stats(AppPalette p, bool wide) {
@@ -1663,9 +2572,17 @@ class _MonitoringWindowState extends State<MonitoringWindow>
           ? rows.fold<int>(0, (sum, row) => sum + row.connections)
           : data.total.connections;
       final top = rows.fold<int>(0, (m, row) => math.max(m, row.connectedMs));
-      body = _page([
-          Padding(
-            padding: const EdgeInsets.fromLTRB(2, 0, 2, 6),
+      final chosen = _open == null
+          ? null
+          : rows.where((row) => (row.key ?? '') == _open).firstOrNull;
+      final head = <Widget>[
+        Semantics(container: true, child: _statTiles(p, data)),
+        const SizedBox(height: 10),
+        ..._statCharts(p, data, chosen, wide),
+        Semantics(
+          container: true,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(2, 12, 2, 6),
             child: Text(
               _byDesktop
                   ? l10n.usageTotalDesktops(usageDuration(time), connections)
@@ -1682,41 +2599,78 @@ class _MonitoringWindowState extends State<MonitoringWindow>
               ),
             ),
           ),
-          _fill(
-            rows.isEmpty
-                ? _state(p, text: l10n.usageNoRecordsPeriod)
-                : _well(
-                    p,
-                    child: ListView.builder(
-                      key: const Key('monitoring-stats'),
-                      shrinkWrap: _tight,
-                      physics: _still,
+        ),
+      ];
+      body = _page([
+        _fill(
+          CustomScrollView(
+            key: const Key('monitoring-stats'),
+            shrinkWrap: _tight,
+            physics: _still,
+            slivers: [
+              SliverList.list(children: head),
+              if (rows.isEmpty)
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: 150,
+                    child: _state(p, text: l10n.usageNoRecordsPeriod),
+                  ),
+                )
+              else
+                DecoratedSliver(
+                  decoration: BoxDecoration(
+                    color: p.tileWell,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: p.tileLine),
+                  ),
+                  sliver: SliverPadding(
+                    padding: const EdgeInsets.all(1),
+                    sliver: SliverList.builder(
                       itemCount: rows.length,
-                      itemBuilder: (context, index) =>
-                          _rank(p, rows[index], index, top, data.days),
+                      itemBuilder: (context, index) => ClipRRect(
+                        // The well's own corners, on its first and last row.
+                        borderRadius: BorderRadius.vertical(
+                          top: Radius.circular(index == 0 ? 11 : 0),
+                          bottom: Radius.circular(
+                            index == rows.length - 1 ? 11 : 0,
+                          ),
+                        ),
+                        child: _rank(
+                          p,
+                          rows[index],
+                          index,
+                          top,
+                          time,
+                          data,
+                          wide,
+                        ),
+                      ),
                     ),
                   ),
+                ),
+            ],
           ),
-          if (data.truncated)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: AppStatusLine(
-                l10n.usageTruncated,
-                tone: AppTone.warn,
-                size: 12.5,
-              ),
+        ),
+        if (data.truncated)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: AppStatusLine(
+              l10n.usageTruncated,
+              tone: AppTone.warn,
+              size: 12.5,
             ),
-          if (read.failure != null && _monitor.live.failure == null)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: AppStatusLine(
-                usageFailureText(read.failure!),
-                tone: AppTone.warn,
-                size: 12.5,
-                maxLines: 2,
-              ),
+          ),
+        if (read.failure != null && _monitor.live.failure == null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: AppStatusLine(
+              usageFailureText(read.failure!),
+              tone: AppTone.warn,
+              size: 12.5,
+              maxLines: 2,
             ),
-        ]);
+          ),
+      ]);
     }
     final periodText = Text(
       period,
@@ -1748,14 +2702,372 @@ class _MonitoringWindowState extends State<MonitoringWindow>
       const SizedBox(height: 10),
       _fill(body),
       _note(p, l10n.usageAwayNote, key: const Key('monitoring-stats-note')),
-      if (_zoneNote case final zone?)
+      if (_zoneNote(week: _monitor.stats.value?.weekHours != null)
+          case final zone?)
         _note(p, zone, key: const Key('monitoring-zone-note')),
     ]);
   }
 
-  /// One person or desktop: its connected time as a bar against the longest,
-  /// and, opened, its days and (a desktop) who used it.
-  Widget _rank(AppPalette p, UsageRank row, int index, int top, List<String> days) {
+  /// How a number stands against the period before: "이전 7일보다 +12%",
+  /// "어제 3시간 10분" for one day (a day that is not over is not held
+  /// against a whole one), nothing where the period before is not known.
+  String? _against(int value, int? before, String Function(int) words) {
+    if (before == null) return null;
+    final days = _monitor.range.days;
+    if (days == 1) return l10n.usageYesterdayValue(words(before));
+    if (before == 0) return value == 0 ? null : l10n.usageBeforeNone(days);
+    final change = ((value - before) / before * 100).round();
+    return l10n.usageVersusBefore(
+      days,
+      '${change > 0 ? '+' : change < 0 ? '−' : ''}${change.abs()}%',
+    );
+  }
+
+  /// The period in four numbers: connected time, connections, how many
+  /// people, and the most that were connected at once.
+  Widget _statTiles(AppPalette p, UsageSummary data) {
+    final before = _monitor.statsBefore;
+    final days = data.days.length;
+    final peak = data.peak, peakAt = data.peakAt;
+    final tiles = [
+      (
+        'time',
+        l10n.usageTileTime,
+        usageDuration(data.total.connectedMs),
+        _against(
+          data.total.connectedMs,
+          before?.total.connectedMs,
+          usageDuration,
+        ),
+      ),
+      (
+        'connections',
+        l10n.usageTileConnections,
+        l10n.usageTimes(data.total.connections),
+        _against(
+          data.total.connections,
+          before?.total.connections,
+          (value) => l10n.usageTimes(value),
+        ),
+      ),
+      (
+        'people',
+        l10n.usageTilePeople,
+        l10n.usagePeople(data.people),
+        _against(
+          data.people,
+          before?.people,
+          (value) => l10n.usagePeople(value),
+        ),
+      ),
+      if (peak != null)
+        (
+          'peak',
+          l10n.usageTilePeak,
+          l10n.usageOpen(peak),
+          peak == 0 || peakAt == null
+              ? null
+              : days == 1
+              ? usageClock(peakAt)
+              : usageDateTime(peakAt),
+        )
+      else
+        (
+          'average',
+          l10n.usageTileAverage,
+          usageDuration(data.total.connectedMs ~/ math.max(1, days)),
+          null,
+        ),
+    ];
+    Widget tile((String, String, String, String?) item) => Container(
+      key: Key('monitoring-stat-${item.$1}'),
+      padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+      decoration: BoxDecoration(
+        color: p.tileWell,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: p.tileLine),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            item.$2,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: uiText(size: 12, weight: FontWeight.w600, color: p.muted),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            item.$3,
+            key: Key('monitoring-stat-value-${item.$1}'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: uiText(
+              size: 19,
+              weight: FontWeight.w700,
+              color: p.ink,
+              height: 1.3,
+            ),
+          ),
+          // The line is there with or without words, so four tiles are one
+          // height.
+          Text(
+            item.$4 ?? ' ',
+            key: Key('monitoring-stat-note-${item.$1}'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: _figures(uiText(size: 11.5, color: p.faintText)),
+          ),
+        ],
+      ),
+    );
+    return LayoutBuilder(
+      builder: (context, box) {
+        final scale = MediaQuery.textScalerOf(context).scale(1);
+        Widget row(List<(String, String, String, String?)> items) => Row(
+          children: [
+            for (final (index, item) in items.indexed) ...[
+              if (index > 0) const SizedBox(width: 8),
+              Expanded(child: tile(item)),
+            ],
+          ],
+        );
+        if (box.maxWidth / scale >= 640) return row(tiles);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            row(tiles.sublist(0, 2)),
+            const SizedBox(height: 8),
+            row(tiles.sublist(2)),
+          ],
+        );
+      },
+    );
+  }
+
+  /// A chart in its well, under its name (and what stands beside the name).
+  Widget _chart(
+    AppPalette p, {
+    required String title,
+    required Widget child,
+    Widget? beside,
+    Widget? under,
+    Key? key,
+  }) => Semantics(
+    container: true,
+    child: _well(
+      p,
+      child: Padding(
+        key: key,
+        padding: const EdgeInsets.fromLTRB(12, 9, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppField.labelStyle(p),
+                  ),
+                ),
+                if (beside != null) ...[const SizedBox(width: 8), beside],
+              ],
+            ),
+            const SizedBox(height: 8),
+            child,
+            if (under != null) ...[const SizedBox(height: 6), under],
+          ],
+        ),
+      ),
+    ),
+  );
+
+  /// What stands under the columns of [days]: the weekday for a week, the
+  /// day of the month for more (the month with it where one begins).
+  List<String?> _dayNames(List<String> days) {
+    final names = l10n.usageWeekdays.split(',');
+    return [
+      for (final (index, day) in days.indexed)
+        days.length <= 7
+            ? names[UsageDay.weekday(day) - 1]
+            : index == 0 || UsageDay.dayOfMonth(day) == 1
+            ? '${UsageDay.month(day)}/${UsageDay.dayOfMonth(day)}'
+            : '${UsageDay.dayOfMonth(day)}',
+    ];
+  }
+
+  /// A length on a chart's scale: whole hours, or minutes under one.
+  String _scaleWords(int ms) => ms >= 3600000 && ms % 3600000 == 0
+      ? l10n.usageHours(ms ~/ 3600000)
+      : ms >= 3600000
+      ? l10n.usageHoursMinutes(ms ~/ 3600000, ms % 3600000 ~/ 60000)
+      : l10n.usageMinutes(ms ~/ 60000);
+
+  /// The period as pictures: connected time day by day (hour by hour for
+  /// one day) and, for more than a day, by hour of the week. With a row of
+  /// the list open, its part of each day stands out.
+  List<Widget> _statCharts(
+    AppPalette p,
+    UsageSummary data,
+    UsageRank? chosen,
+    bool wide,
+  ) {
+    final days = data.days, hours = data.weekHours;
+    final names = l10n.usageWeekdays.split(',');
+    final colors = UsageChartColors(p);
+    Widget swatch(Color color, String name) => Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 9,
+          height: 9,
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(2),
+          ),
+        ),
+        const SizedBox(width: 5),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 110),
+          child: Text(
+            name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: uiText(size: 11.5, color: p.muted),
+          ),
+        ),
+      ],
+    );
+    Widget? trend;
+    if (days.length > 1) {
+      trend = _chart(
+        p,
+        key: const Key('monitoring-trend'),
+        title: l10n.usageByDay,
+        // Two colours on one chart are named.
+        beside: chosen == null
+            ? null
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  swatch(colors.series.withValues(alpha: .34), l10n.all),
+                  const SizedBox(width: 10),
+                  swatch(
+                    colors.accent,
+                    chosen.name ?? l10n.usageUnknownAccount,
+                  ),
+                ],
+              ),
+        child: UsageBars(
+          values: data.total.daily,
+          over: chosen?.daily,
+          labels: _dayNames(days),
+          scale: _scaleWords,
+          tip: (index) => chosen == null
+              ? l10n.usageDayBar(
+                  usageDayLabel(days[index]),
+                  usageDuration(data.total.daily[index]),
+                  data.total.dailyConnections[index],
+                )
+              : '${chosen.name ?? l10n.usageUnknownAccount} · ${l10n.usageDayBar(usageDayLabel(days[index]), usageDuration(chosen.daily[index]), chosen.dailyConnections[index])}',
+        ),
+      );
+    } else if (hours != null) {
+      // One day: its 24 hours (the other weekdays of the week hold nothing).
+      final day = [
+        for (var hour = 0; hour < 24; hour++)
+          [for (var d = 0; d < 7; d++) hours[d * 24 + hour]].fold<int>(
+            0,
+            (sum, value) => sum + value,
+          ),
+      ];
+      trend = _chart(
+        p,
+        key: const Key('monitoring-trend'),
+        title: l10n.usageByHour,
+        child: UsageBars(
+          values: day,
+          labels: [for (var hour = 0; hour < 24; hour++) hour % 6 == 0 ? '$hour' : null],
+          scale: _scaleWords,
+          tip: (hour) => l10n.usageHourValue(hour, usageDuration(day[hour])),
+        ),
+      );
+    }
+    Widget? heat;
+    if (hours != null && days.length > 1) {
+      final busiest = data.busiest;
+      heat = _chart(
+        p,
+        key: const Key('monitoring-heat'),
+        title: l10n.usageHeatTitle,
+        child: UsageHeatmap(
+          hours: hours,
+          weekdays: names,
+          surface: p.tileWell,
+          tip: (day, hour, ms) =>
+              l10n.usageHeatCell(names[day], hour, usageDuration(ms)),
+        ),
+        under: Row(
+          children: [
+            Expanded(
+              child: Text(
+                busiest == null
+                    ? ''
+                    : l10n.usageBusiest(names[busiest.$1], busiest.$2),
+                key: const Key('monitoring-busiest'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: _figures(uiText(size: 12, color: p.muted)),
+              ),
+            ),
+            const SizedBox(width: 8),
+            UsageHeatLegend(
+              less: l10n.usageLess,
+              more: l10n.usageMore,
+              surface: p.tileWell,
+            ),
+          ],
+        ),
+      );
+    }
+    if (trend == null && heat == null) return const [];
+    if (wide && trend != null && heat != null) {
+      return [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(flex: 5, child: trend),
+            const SizedBox(width: 10),
+            Expanded(flex: 6, child: heat),
+          ],
+        ),
+      ];
+    }
+    return [
+      ?trend,
+      if (trend != null && heat != null) const SizedBox(height: 10),
+      ?heat,
+    ];
+  }
+
+  /// One person or desktop: its place, its connected time as a bar against
+  /// the longest and as a part of all, its days as a small line, and,
+  /// opened, its days and (a desktop) who used it.
+  Widget _rank(
+    AppPalette p,
+    UsageRank row,
+    int index,
+    int top,
+    int all,
+    UsageSummary data,
+    bool wide,
+  ) {
+    final days = data.days;
     final key = row.key ?? '';
     final name = row.name ?? l10n.usageUnknownAccount;
     final open = _open == key;
@@ -1763,6 +3075,7 @@ class _MonitoringWindowState extends State<MonitoringWindow>
         ? l10n.usageRankDesktop(row.connections, row.users.length)
         : l10n.usageRankUser(row.connections, row.logins);
     final share = top <= 0 ? 0.0 : (row.connectedMs / top).clamp(0.0, 1.0);
+    final colors = UsageChartColors(p);
     return DecoratedBox(
       decoration: BoxDecoration(
         border: index == 0 ? null : Border(top: BorderSide(color: p.tileLine)),
@@ -1775,12 +3088,31 @@ class _MonitoringWindowState extends State<MonitoringWindow>
             color: open ? p.quiet.withValues(alpha: .6) : Colors.transparent,
             child: InkWell(
               key: ValueKey('monitoring-rank-$key'),
-              onTap: () => setState(() => _open = open ? null : key),
+              onTap: () {
+                setState(() => _open = open ? null : key);
+                if (!open) unawaited(_monitor.readCalendar());
+              },
               hoverColor: p.hover,
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
                 child: Row(
                   children: [
+                    ExcludeSemantics(
+                      child: SizedBox(
+                        width: 22,
+                        child: Text(
+                          '${index + 1}',
+                          maxLines: 1,
+                          style: _figures(
+                            uiText(
+                              size: 12.5,
+                              weight: FontWeight.w600,
+                              color: p.faintText,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1827,22 +3159,50 @@ class _MonitoringWindowState extends State<MonitoringWindow>
                                   FractionallySizedBox(
                                     alignment: Alignment.centerLeft,
                                     widthFactor: share,
-                                    child: ColoredBox(color: p.blue),
+                                    child: ColoredBox(
+                                      color: open
+                                          ? colors.accent
+                                          : colors.series,
+                                    ),
                                   ),
                                 ],
                               ),
                             ),
                           ),
                           const SizedBox(height: 5),
-                          Text(
-                            note,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: _figures(uiText(size: 12.5, color: p.muted)),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  note,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: _figures(
+                                    uiText(size: 12.5, color: p.muted),
+                                  ),
+                                ),
+                              ),
+                              if (all > 0) ...[
+                                const SizedBox(width: 10),
+                                ExcludeSemantics(
+                                  child: Text(
+                                    '${(row.connectedMs / all * 100).round()}%',
+                                    maxLines: 1,
+                                    style: _figures(
+                                      uiText(size: 12.5, color: p.muted),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ],
                       ),
                     ),
+                    if (wide && days.length > 1) ...[
+                      const SizedBox(width: 14),
+                      UsageSparkline(values: row.daily),
+                    ],
                     const SizedBox(width: 6),
                     AnimatedRotation(
                       turns: open ? .5 : 0,
@@ -1858,13 +3218,82 @@ class _MonitoringWindowState extends State<MonitoringWindow>
               ),
             ),
           ),
-          if (open) _rankDetail(p, row, days),
+          if (open) _rankDetail(p, row, data),
         ],
       ),
     );
   }
 
-  Widget _rankDetail(AppPalette p, UsageRank row, List<String> days) {
+  /// A row of names with a bar and a length each.
+  Widget _shares(AppPalette p, List<(String, int)> rows) {
+    final most = rows.fold<int>(0, (m, row) => math.max(m, row.$2));
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (name, ms) in rows.take(12))
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Row(
+              children: [
+                Expanded(
+                  flex: 4,
+                  child: Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: uiText(size: 13, color: p.ink2),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 5,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(3),
+                    child: SizedBox(
+                      height: 6,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          ColoredBox(color: p.quiet),
+                          FractionallySizedBox(
+                            alignment: Alignment.centerLeft,
+                            widthFactor: most <= 0
+                                ? 0
+                                : (ms / most).clamp(0.0, 1.0),
+                            child: ColoredBox(
+                              color: UsageChartColors(p).series,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 84),
+                  child: Text(
+                    usageDuration(ms),
+                    maxLines: 1,
+                    textAlign: TextAlign.right,
+                    style: _figures(
+                      uiText(
+                        size: 12.5,
+                        weight: FontWeight.w600,
+                        color: p.ink2,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _rankDetail(AppPalette p, UsageRank row, UsageSummary data) {
+    final days = data.days;
     Widget fact(String label, String value) => Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -1879,11 +3308,80 @@ class _MonitoringWindowState extends State<MonitoringWindow>
         ),
       ],
     );
-    final top = row.daily.fold<int>(0, math.max);
-    final shareTop = row.users.fold<int>(
-      0,
-      (m, user) => math.max(m, user.connectedMs),
-    );
+    // The last twelve weeks of the same person or desktop, where they are
+    // read (a row is opened: usage_monitor.dart readCalendar).
+    final weeks = _monitor.calendar.value;
+    final long = weeks == null
+        ? null
+        : (_byDesktop ? weeks.desktops : weeks.users)
+              .where((other) => other.key == row.key)
+              .firstOrNull;
+    final names = l10n.usageWeekdays.split(',');
+    final months = l10n.usageMonths.split(',');
+    // A person: the desktops they were on (as far as the list of desktops
+    // tells, which counts registered ones).
+    final used = _byDesktop
+        ? const <(String, int)>[]
+        : [
+            for (final desktop in data.desktops)
+              for (final user in desktop.users)
+                if (user.account == row.key && user.connectedMs > 0)
+                  (desktop.name ?? desktop.key ?? '—', user.connectedMs),
+          ];
+    final calendar = long == null || weeks == null
+        ? null
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                l10n.usageLastWeeks(UsageMonitor.calendarWeeks),
+                style: AppField.labelStyle(p),
+              ),
+              const SizedBox(height: 6),
+              UsageCalendar(
+                key: ValueKey('monitoring-calendar-${row.key ?? ''}'),
+                values: long.daily,
+                weekdays: names,
+                surface: p.tileWell,
+                month: (index) =>
+                    index < weeks.days.length &&
+                        (index == 0 ||
+                            UsageDay.dayOfMonth(weeks.days[index]) == 1)
+                    ? months[UsageDay.month(weeks.days[index]) - 1]
+                    : null,
+                tip: (index) => l10n.usageDayValue(
+                  usageDayLabel(weeks.days[index]),
+                  usageDuration(long.daily[index]),
+                ),
+              ),
+            ],
+          );
+    // Who was on a desktop, or which desktops a person was on.
+    final shares = row.users.isEmpty && used.isEmpty
+        ? null
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (row.users.isNotEmpty) ...[
+                Text(l10n.usageWhoUsed, style: AppField.labelStyle(p)),
+                _shares(p, [
+                  for (final user in row.users)
+                    (
+                      user.account ?? l10n.usageUnknownAccount,
+                      user.connectedMs,
+                    ),
+                ]),
+              ],
+              if (row.users.isNotEmpty && used.isNotEmpty)
+                const SizedBox(height: 12),
+              if (used.isNotEmpty) ...[
+                Text(l10n.usageDesktopsUsed, style: AppField.labelStyle(p)),
+                _shares(p, used..sort((a, b) => b.$2.compareTo(a.$2))),
+              ],
+            ],
+          );
     return Padding(
       key: ValueKey('monitoring-detail-${row.key ?? ''}'),
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 14),
@@ -1900,6 +3398,11 @@ class _MonitoringWindowState extends State<MonitoringWindow>
                   l10n.usageDaysConnected,
                   l10n.usageDaysOf(row.daysUsed, days.length),
                 ),
+              if (days.length > 1 && row.daysUsed > 0)
+                fact(
+                  l10n.usageTileAverage,
+                  usageDuration(row.connectedMs ~/ row.daysUsed),
+                ),
               if (row.firstAt != null)
                 fact(l10n.usageFirst, usageDateTime(row.firstAt!)),
               if (row.lastAt != null)
@@ -1910,129 +3413,50 @@ class _MonitoringWindowState extends State<MonitoringWindow>
             const SizedBox(height: 12),
             Text(l10n.usageByDay, style: AppField.labelStyle(p)),
             const SizedBox(height: 6),
-            SizedBox(
+            UsageBars(
+              key: ValueKey('monitoring-days-${row.key ?? ''}'),
               height: 84,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  for (final (index, day) in days.indexed)
-                    Expanded(
-                      child: Tooltip(
-                        message: l10n.usageDayBar(
-                          usageDayLabel(day),
-                          usageDuration(row.daily[index]),
-                          row.dailyConnections[index],
-                        ),
-                        child: Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: days.length > 14 ? 1 : 3,
-                          ),
-                          child: Align(
-                            alignment: Alignment.bottomCenter,
-                            child: FractionallySizedBox(
-                              heightFactor: top <= 0 || row.daily[index] <= 0
-                                  ? .025
-                                  : math.max(.05, row.daily[index] / top),
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(maxWidth: 28),
-                                child: DecoratedBox(
-                                  decoration: BoxDecoration(
-                                    color: row.daily[index] > 0
-                                        ? p.blue
-                                        : p.quiet,
-                                    borderRadius: const BorderRadius.vertical(
-                                      top: Radius.circular(3),
-                                    ),
-                                  ),
-                                  child: const SizedBox.expand(),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
+              values: row.daily,
+              labels: _dayNames(days),
+              scale: _scaleWords,
+              tip: (index) => l10n.usageDayBar(
+                usageDayLabel(days[index]),
+                usageDuration(row.daily[index]),
+                row.dailyConnections[index],
               ),
-            ),
-            const SizedBox(height: 4),
-            Row(
-              children: [
-                Text(
-                  usageDayLabel(days.first),
-                  style: _figures(uiText(size: 11.5, color: p.faintText)),
-                ),
-                const Spacer(),
-                Text(
-                  usageDayLabel(days.last),
-                  style: _figures(uiText(size: 11.5, color: p.faintText)),
-                ),
-              ],
             ),
           ],
-          if (row.users.isNotEmpty) ...[
+          if (calendar != null || shares != null) ...[
             const SizedBox(height: 12),
-            Text(l10n.usageWhoUsed, style: AppField.labelStyle(p)),
-            const SizedBox(height: 4),
-            for (final user in row.users.take(12))
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Row(
+            // Side by side where there is room for both.
+            LayoutBuilder(
+              builder: (context, box) {
+                if (calendar != null && shares != null && box.maxWidth >= 620) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      calendar,
+                      const SizedBox(width: 36),
+                      Expanded(child: shares),
+                    ],
+                  );
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Expanded(
-                      flex: 4,
-                      child: Text(
-                        user.account ?? l10n.usageUnknownAccount,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: uiText(size: 13, color: p.ink2),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      flex: 5,
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(3),
-                        child: SizedBox(
-                          height: 6,
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              ColoredBox(color: p.quiet),
-                              FractionallySizedBox(
-                                alignment: Alignment.centerLeft,
-                                widthFactor: shareTop <= 0
-                                    ? 0
-                                    : (user.connectedMs / shareTop).clamp(0.0, 1.0),
-                                child: ColoredBox(color: p.blue),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(minWidth: 84),
-                      child: Text(
-                        usageDuration(user.connectedMs),
-                        maxLines: 1,
-                        textAlign: TextAlign.right,
-                        style: _figures(
-                          uiText(
-                            size: 12.5,
-                            weight: FontWeight.w600,
-                            color: p.ink2,
-                          ),
-                        ),
-                      ),
-                    ),
+                    ?calendar,
+                    if (calendar != null && shares != null)
+                      const SizedBox(height: 12),
+                    ?shares,
                   ],
-                ),
-              ),
+                );
+              },
+            ),
           ],
         ],
       ),
     );
   }
+
 }

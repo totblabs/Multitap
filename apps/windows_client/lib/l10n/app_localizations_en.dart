@@ -13112,6 +13112,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String usageZoneNoteWeek(Object zone) {
+    return 'Days and the weekday-and-hour table follow the server time zone ($zone).';
+  }
+
+  @override
   String get usageFailUnreachable => 'Couldn’t reach the server.';
 
   @override
@@ -13195,5 +13200,131 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String usageHistoryCapped(Object count) {
     return 'Too many records, so only the first $count are shown.\nChoose one person.';
+  }
+
+  @override
+  String get usageInUse => 'Desktops in use';
+
+  @override
+  String get usagePeopleSection => 'People';
+
+  @override
+  String get usageAtOnceToday => 'At once today';
+
+  @override
+  String usagePeakAt(Object count, Object time) {
+    return 'Peak $count · $time';
+  }
+
+  @override
+  String get usageNoneYet => 'None yet';
+
+  @override
+  String usageAtOnceAt(Object time, Object count) {
+    return '$time · $count at once';
+  }
+
+  @override
+  String usageScreens(Object count) {
+    return '$count screens';
+  }
+
+  @override
+  String get usageViewList => 'List';
+
+  @override
+  String get usageViewTimeline => 'Timeline';
+
+  @override
+  String get usageTimelineEmpty => 'No connections or sign-ins on this day.';
+
+  @override
+  String usageTimelineCount(int people, Object time) {
+    String _temp0 = intl.Intl.pluralLogic(
+      people,
+      locale: localeName,
+      other: '$people people',
+      one: '1 person',
+    );
+    return '$_temp0 · $time in total';
+  }
+
+  @override
+  String get usageTimelineTruncated => 'Too many records: only part is drawn.';
+
+  @override
+  String get usageAtOnceLabel => 'At once';
+
+  @override
+  String get usageTileTime => 'Time connected';
+
+  @override
+  String get usageTileConnections => 'Connections';
+
+  @override
+  String get usageTilePeople => 'People';
+
+  @override
+  String get usageTilePeak => 'Peak at once';
+
+  @override
+  String get usageTileAverage => 'Daily average';
+
+  @override
+  String usageVersusBefore(Object days, Object change) {
+    return '$change vs prior $days days';
+  }
+
+  @override
+  String usageBeforeNone(Object days) {
+    return 'None in the prior $days days';
+  }
+
+  @override
+  String usageYesterdayValue(Object value) {
+    return 'Yesterday $value';
+  }
+
+  @override
+  String get usageByHour => 'Time connected by hour';
+
+  @override
+  String usageHourValue(Object hour, Object time) {
+    return '$hour:00 · $time';
+  }
+
+  @override
+  String get usageHeatTitle => 'Time connected by weekday and hour';
+
+  @override
+  String usageHeatCell(Object day, Object hour, Object time) {
+    return '$day $hour:00 · $time';
+  }
+
+  @override
+  String usageBusiest(Object day, Object hour) {
+    return 'Busiest: $day $hour:00';
+  }
+
+  @override
+  String get usageLess => 'Less';
+
+  @override
+  String get usageMore => 'More';
+
+  @override
+  String usageLastWeeks(Object weeks) {
+    return 'Last $weeks weeks';
+  }
+
+  @override
+  String get usageMonths => 'Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sep,Oct,Nov,Dec';
+
+  @override
+  String get usageDesktopsUsed => 'Desktops used';
+
+  @override
+  String usageDayValue(Object day, Object time) {
+    return '$day · $time';
   }
 }

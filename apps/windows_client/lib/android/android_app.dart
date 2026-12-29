@@ -4507,6 +4507,11 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         token: token,
         self: session.username,
         current: () => mounted && _session?.token == token,
+        // The pictures the list shows, unless they are turned off there.
+        previews: _showPreviews && api is DesktopPreviewBrokerApi
+            ? BrokerDesktopPreviews(api as DesktopPreviewBrokerApi, token)
+            : null,
+        machines: () => _desktops.map(_machine),
       ),
     );
   }

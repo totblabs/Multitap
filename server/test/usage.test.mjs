@@ -15,6 +15,16 @@ import { newToken, tokenHash } from '../src/security.mjs';
 import { pruneStep } from '../src/retention.mjs';
 import { UsageRecorder, usageLive, usageEvents, usageSummary, usageSummaryShared, noteLogin, noteClientReport, settleLogins, installUsage, dayStart, dayKey,
   usageRetentionMs, usageRetentionDays, usageRowsKept, usagePageSize, usageMaxRangeDays, usageAllEventsDays } from '../src/usage.mjs';
+// For the tests of monitoring level 2 at the end of this file.
+import { createServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { Relay } from '../src/relay.mjs';
+import { usageTimeline, usageRoute, noteStreamPicture, noteStreamStats, usageStatsFreshMs, usageTimelineRows, usageTimelineOldOpen, usageAppLevel } from '../src/usage.mjs';
+import { saveCarried, takeCarried, unknownFields } from '../src/session-carry.mjs';
+import { devicePolicyKeys } from '../src/device-policy.mjs';
+import { clipboardPolicyKeys } from '../src/clipboard-policy.mjs';
+import { desktop as peerDesktop, machine as peerMachine, opening, resuming, returning, streaming, type, until as peerUntil } from './session-carry-peers.mjs';
+import { requests as trackRequests, options as trackOptions, info as trackInfo } from './track-fixture.mjs';
 
 // 모니터링 (src/usage.mjs): sign-in and connection history, its one-time
 // backfill, the recorder the relay calls, the administrator reads and retention.
@@ -307,7 +317,7 @@ test('live: who is signed in and who is connected now, today and the running tot
     { account: 'bob', since: new Date(now - HOUR).toISOString(), platform: 'android', version: null, address: null, connections: 0, desktops: [] },
     { account: 'alice', since: new Date(now - 3 * HOUR).toISOString(), platform: 'windows', version: '1.0.41', address: '203.0.113.7', connections: 1, desktops: ['디자인 1'] }], 'who, with what, from where, since when; nothing about their input');
   assert.doesNotMatch(JSON.stringify(live), /input/i);
-  assert.deepEqual(live.connections, [{ sessionId: uuid(1), account: 'alice', desktopId: 'pve-149', desktopName: '디자인 1', mode: 'stream', since: new Date(now - 10 * MIN).toISOString(), ready: true, platform: 'windows', version: '1.0.41', address: '203.0.113.7', activeMs: null }], 'a ticket no client attached to is not a connection');
+  assert.deepEqual(live.connections, [{ sessionId: uuid(1), account: 'alice', desktopId: 'pve-149', desktopName: '디자인 1', mode: 'stream', since: new Date(now - 10 * MIN).toISOString(), ready: true, platform: 'windows', version: '1.0.41', address: '203.0.113.7', activeMs: null, screens: [], fps: null, kbps: null }], 'a ticket no client attached to is not a connection');
   for (const secret of [hash(1), hash(2)]) assert.equal(JSON.stringify(live).includes(secret), false);
   store.close();
 });
@@ -493,7 +503,7 @@ test('an administrator signed in to an app reads the same three; anyone else is 
   }
   assert.equal((await get('/usage/live?x=1', app)).status, 400);
   // The list of desktops tells an administrator's app that the reads are there, and nobody else.
-  assert.deepEqual((await get('/desktops', app)).body.features, { desktopOrganize: 1, monitoring: 1 });
+  assert.deepEqual((await get('/desktops', app)).body.features, { desktopOrganize: 1, monitoring: 2 });
   assert.deepEqual((await get('/desktops', f.tokens.alice)).body.features, { desktopOrganize: 1 });
   // No longer an administrator: the sign-in is gone with the role, and a new one of that account is a person's.
   assert.equal((await get('/usage/live', manager)).status, 200);
@@ -504,4 +514,429 @@ test('an administrator signed in to an app reads the same three; anyone else is 
   let refused = null;
   for (let i = 0; i < 260 && !refused; i++) { const answer = await get('/usage/live', app); if (answer.status !== 200) refused = answer; }
   assert.deepEqual([refused?.status, refused?.body.error.code], [429, 'too_many_usage_requests']);
+});
+
+// ---- Monitoring level 2 (usageAppLevel): the picture's figures in 지금, the hours of the week, the most at once and
+// the platforms in the summary, and the day's timeline. Days are the server's own, so every time below is built from
+// dayStart(), the clock the code itself reads.
+const local = (day, time = '00:00') => { const [hours, minutes] = time.split(':').map(Number); return dayStart(day) + hours * HOUR + minutes * MIN; };
+const isoOf = ms => new Date(ms).toISOString();
+const total = list => list.reduce((sum, value) => sum + value, 0);
+// 168 numbers from { the hour's place in the week: minutes }. Monday 00:00 is 0, Sunday 23:00 is 167.
+const weekOf = minutes => { const list = new Array(168).fill(0); for (const [index, value] of Object.entries(minutes)) list[index] = value * MIN; return list; };
+const MON = 0, TUE = 24, SAT = 5 * 24, SUN = 6 * 24;
+const platformOf = (store, n, platform) => store.db.prepare('UPDATE usage_connections SET platform=? WHERE session_id=?').run(platform, uuid(n));
+// What a platform has, without those that have nothing (whether an empty one is listed is not what these tests are about).
+const shares = summary => Object.fromEntries(Object.entries(summary.platforms).filter(([, value]) => value.connections || value.connectedMs).map(([name, value]) => [name, [value.connections, value.connectedMs / MIN]]));
+const signIn = (store, userId, start, end, { token = null, reason = end === null ? null : 'logout', estimated = 0, platform = null, source = 'server' } = {}) =>
+  store.db.prepare('INSERT INTO usage_logins(user_id,token_hash,started_at,ended_at,end_reason,estimated,platform,source) VALUES(?,?,?,?,?,?,?,?)').run(userId, token, start, end, reason, estimated, platform, source);
+
+test('live: every connection says its screens and, while its Host keeps saying it, its rate', () => {
+  const f = fixture(), { store } = f, relay = fakeRelay(), now = Date.now();
+  const add = (n, account, desktopId, extra = {}) => { const session = relaySession(f, n, account, desktopId, extra); relay.sessions.set(session.id, session); return session; };
+  const figures = (at = now) => Object.fromEntries(usageLive(store, relay, at).connections.map(c => [c.sessionId, { screens: c.screens, fps: c.fps, kbps: c.kbps }]));
+  const fresh = add(1, 'alice', 'pve-149'), edge = add(2, 'bob', 'pve-150'), old = add(3, 'alice', 'pve-150'), ahead = add(4, 'bob', 'pve-149');
+  const away = add(5, 'alice', 'pve-149', { ws: null, detached: { reason: 'client_timeout', at: now - 2000, until: now + 13000 } });
+  const track = (id, width, height, left) => ({ id, epoch: 1, width, height, sourceWidth: width, sourceHeight: height, left, top: 0, primary: id === '0', bitrateTarget: 4000000 });
+  const two = add(6, 'bob', 'pve-150', { trackState: { info: { type: 'stream.tracks.info', topologyEpoch: 1, tracks: [track('0', 2560, 1440, 0), track('1', 1920, 1080, 2560)] } } });
+  add(7, 'alice', 'pve-150'); add(8, 'bob', 'pve-149', { trackState: { info: null } });
+  const info = { type: 'stream.info', codec: 'h264', width: 1920, height: 1080, sourceWidth: 2560, sourceHeight: 1440, fpsTarget: 60 }, full = [{ width: 1920, height: 1080 }];
+  for (const session of [fresh, edge, old, ahead, away]) noteStreamPicture(session, info);
+  noteStreamPicture(two, { width: 800, height: 600 });      // one picture's size, said earlier: with two screens the track state counts
+  noteStreamStats(fresh, 59.94, 8200.4, now - 1000); noteStreamStats(edge, 30, 4000, now - usageStatsFreshMs); noteStreamStats(old, 30, 4000, now - usageStatsFreshMs - 1);
+  noteStreamStats(ahead, 30, 4000, now + 1); noteStreamStats(away, 30, 4000, now - 1000); noteStreamStats(two, 120, 30000, now);
+  assert.equal(usageStatsFreshMs, 15000);
+  let seen = figures();
+  assert.deepEqual(Object.keys(seen).sort(), [1, 2, 3, 4, 5, 6, 7, 8].map(uuid));
+  assert.deepEqual(seen[uuid(1)].screens, full, 'the width and height of the picture, nothing else of what the Host said');
+  assert.ok(Math.abs(seen[uuid(1)].fps - 59.94) <= 0.05 && Math.abs(seen[uuid(1)].kbps - 8200.4) <= 0.5, JSON.stringify(seen[uuid(1)]));
+  assert.deepEqual(seen[uuid(2)], { screens: full, fps: 30, kbps: 4000 }, 'said 15 s ago: still its rate');
+  assert.deepEqual(seen[uuid(3)], { screens: full, fps: null, kbps: null }, 'a Host silent for longer has no rate; the size stays');
+  assert.deepEqual(seen[uuid(4)], { screens: full, fps: null, kbps: null }, 'said at a moment that has not come');
+  assert.deepEqual(seen[uuid(5)], { screens: full, fps: null, kbps: null }, 'the client is away: no rate now');
+  assert.deepEqual(seen[uuid(6)], { screens: [{ width: 2560, height: 1440 }, { width: 1920, height: 1080 }], fps: 120, kbps: 30000 }, 'two screens, from the track state');
+  assert.deepEqual([seen[uuid(7)], seen[uuid(8)]], [{ screens: [], fps: null, kbps: null }, { screens: [], fps: null, kbps: null }], 'nothing said yet');
+  // The client that was away comes back while its Host's last word is still fresh; then time passes without a word.
+  away.ws = {}; away.detached = null;
+  assert.deepEqual(figures()[uuid(5)], { screens: full, fps: 30, kbps: 4000 });
+  seen = figures(now + usageStatsFreshMs);
+  assert.deepEqual([seen[uuid(1)].fps, seen[uuid(1)].kbps, seen[uuid(6)].fps, seen[uuid(6)].kbps, seen[uuid(4)].fps], [null, null, 120, 30000, 30]);
+  // A new size replaces the one before; what is not a size or not a rate changes nothing and breaks nothing.
+  noteStreamPicture(fresh, { ...info, width: 1280, height: 720 });
+  for (const bad of [{ width: 0, height: 720 }, { width: 1280.5, height: 720 }, { width: '1280', height: '720' }, { width: 16385, height: 720 }, { width: -1280, height: 720 }, { width: 1280 }, {}, null, undefined, 'x']) noteStreamPicture(fresh, bad);
+  noteStreamStats(fresh, 0, 0, now);       // a still screen: nothing encoded is a rate too, not an unknown one
+  for (const [fps, kbps] of [[NaN, 100], [60, Infinity], [-1, 100], [60, -1], ['60', 100], [60, null], [undefined, undefined]]) noteStreamStats(fresh, fps, kbps, now);
+  assert.doesNotThrow(() => { for (const none of [null, undefined]) { noteStreamPicture(none, info); noteStreamStats(none, 60, 100, now); } });
+  assert.deepEqual(figures()[uuid(1)], { screens: [{ width: 1280, height: 720 }], fps: 0, kbps: 0 });
+  // Both are known to the hand-over to the next server (session-carry.mjs): a stream that has them can still go on.
+  assert.deepEqual(unknownFields({ usagePicture: fresh.usagePicture, usageStats: fresh.usageStats }), []);
+  assert.deepEqual(Object.keys(usageLive(store, relay, now).connections[0]).sort(), ['account', 'activeMs', 'address', 'desktopId', 'desktopName', 'fps', 'kbps', 'mode', 'platform', 'ready', 'screens', 'sessionId', 'since', 'version']);
+  store.close();
+});
+
+test('summary: the hours of the week, the most at once and each platform\'s share', async () => {
+  const f = fixture(), { store } = f, alice = f.id('alice'), bob = f.id('bob'), relay = fakeRelay();
+  assert.equal(new Date(local('2026-11-09', '12:00')).getDay(), 1, '2026-11-09 is a Monday: 11-08 is the last day of a week, 11-10 the second of the next');
+  for (const [n, user, desktopId, start, end, platform] of [
+    [1, alice, 'pve-149', local('2026-11-08', '23:30'), local('2026-11-09', '01:15'), 'windows'],     // over midnight, Sunday into Monday
+    [2, bob, 'pve-150', local('2026-11-09', '00:45'), local('2026-11-09', '02:00'), 'android'],       // beside 1 for half an hour
+    [3, alice, 'pve-150', local('2026-11-09', '02:00'), local('2026-11-09', '03:00'), 'web'],         // begins at the moment 2 ends
+    [4, bob, 'pve-150', local('2026-11-10', '08:00'), null, null],                                    // running, and no platform was recorded
+    [5, bob, 'pve-150', local('2026-11-07', '22:00'), local('2026-11-08', '00:30'), 'windows'],       // began before the range
+    [6, alice, 'pve-149', local('2026-11-10', '08:30'), local('2026-11-10', '08:50'), 'linux'],       // a platform nobody knows
+    [7, alice, 'pve-151', local('2026-11-10', '08:40'), local('2026-11-10', '08:45'), 'android'],
+  ]) { connection(store, n, user, desktopId, start, end, end === null ? { seen: local('2026-11-10', '08:59') } : {}); platformOf(store, n, platform); }
+  relay.sessions.set(uuid(4), { id: uuid(4), ws: {} });
+  const now = local('2026-11-10', '09:00'), summary = await usageSummary(store, relay, { from: '2026-11-08', to: '2026-11-10' }, now);
+  assert.equal(summary.weekHours.length, 168);
+  assert.deepEqual(summary.weekHours, weekOf({ [SUN]: 30, [SUN + 23]: 30, [MON]: 75, [MON + 1]: 75, [MON + 2]: 60, [TUE + 8]: 85 }));
+  assert.deepEqual([summary.totals.connectedMs / MIN, total(summary.weekHours) / MIN, summary.totals.connections], [355, 355, 6], 'the hours add up to the connected time');
+  assert.deepEqual(summary.peak, { count: 3, at: isoOf(local('2026-11-10', '08:40')) });
+  assert.deepEqual(summary.dailyPeak, [1, 2, 3], 'Sunday: one as it began and another as it ended, never together');
+  assert.deepEqual(shares(summary), { windows: [1, 135], android: [2, 80], web: [1, 60], unknown: [2, 80] }, 'connections that began in the range, and the time inside it');
+  assert.deepEqual([total(Object.values(summary.platforms).map(value => value.connections)), total(Object.values(summary.platforms).map(value => value.connectedMs))], [summary.totals.connections, summary.totals.connectedMs]);
+  for (const name of Object.keys(summary.platforms)) assert.ok(['windows', 'android', 'web', 'unknown'].includes(name), name);
+  // One day of it: what came over midnight is there from the day's first moment, and did not begin on it.
+  const monday = await usageSummary(store, relay, { from: '2026-11-09', to: '2026-11-09' }, now);
+  assert.deepEqual([monday.weekHours, monday.totals.connectedMs / MIN, monday.peak, monday.dailyPeak, shares(monday)],
+    [weekOf({ [MON]: 75, [MON + 1]: 75, [MON + 2]: 60 }), 210, { count: 2, at: isoOf(local('2026-11-09', '00:45')) }, [2], { windows: [0, 75], android: [1, 75], web: [1, 60] }]);
+  // A year: the same hour of the week from every week, one number a day.
+  const year = await usageSummary(store, relay, { from: '2025-11-11', to: '2026-11-10' }, now);
+  assert.deepEqual([year.weekHours, year.dailyPeak.length, year.dailyPeak.slice(-4), year.peak.count, total(year.weekHours)],
+    [weekOf({ [SAT + 22]: 60, [SAT + 23]: 60, [SUN]: 30, [SUN + 23]: 30, [MON]: 75, [MON + 1]: 75, [MON + 2]: 60, [TUE + 8]: 85 }), 365, [1, 1, 2, 3], 3, year.totals.connectedMs]);
+  // Nothing in the range: 168 zeros, nobody at once, a zero for every day.
+  const empty = await usageSummary(store, relay, { from: '2026-10-01', to: '2026-10-07' }, now);
+  assert.deepEqual([empty.weekHours, empty.peak, empty.dailyPeak, shares(empty)], [new Array(168).fill(0), { count: 0, at: null }, [0, 0, 0, 0, 0, 0, 0], {}]);
+  // Read two rows at a time: the same answer.
+  assert.deepEqual(await usageSummary(store, relay, { from: '2026-11-08', to: '2026-11-10' }, now, { chunk: 2, pause: async () => {} }), summary);
+  store.close();
+});
+
+test('summary: a connection over midnight counts on both days, and one that ends as another begins was never beside it', async () => {
+  const f = fixture(), { store } = f, alice = f.id('alice'), bob = f.id('bob'), relay = fakeRelay(), now = local('2026-11-10', '09:00');
+  connection(store, 1, alice, 'pve-149', local('2026-11-08', '22:00'), local('2026-11-09', '00:10'));
+  connection(store, 2, bob, 'pve-150', local('2026-11-08', '23:00'), local('2026-11-09', '00:20'));
+  connection(store, 3, alice, 'pve-150', local('2026-11-08', '21:00'), local('2026-11-09'));                           // ends at midnight exactly
+  connection(store, 4, bob, 'pve-149', local('2026-11-09', '00:20'), local('2026-11-09', '00:40'));                     // begins as 2 ends
+  connection(store, 5, alice, 'pve-149', local('2026-11-09', '05:00'), null, { seen: local('2026-11-09', '05:30') });   // open, gone from the relay: its last heartbeat ends it
+  connection(store, 6, bob, 'pve-150', local('2026-11-02'), local('2026-11-02', '00:30'));                              // the Monday before
+  const read = async (from, to) => {
+    const summary = await usageSummary(store, relay, { from, to }, now);
+    assert.equal(total(summary.weekHours), summary.totals.connectedMs, `${from}..${to}: the hours add up to the connected time`);
+    assert.equal(Math.max(...summary.dailyPeak), summary.peak.count, `${from}..${to}: the range's most is its busiest day's`);
+    return [summary.weekHours, summary.totals.connectedMs / MIN, summary.peak, summary.dailyPeak];
+  };
+  const sunday = { [SUN + 21]: 60, [SUN + 22]: 120, [SUN + 23]: 180 }, three = { count: 3, at: isoOf(local('2026-11-08', '23:00')) };
+  assert.deepEqual(await read('2026-11-08', '2026-11-09'), [weekOf({ ...sunday, [MON]: 50, [MON + 5]: 30 }), 440, three, [3, 2]], 'two of the three were still there as Monday began');
+  assert.deepEqual(await read('2026-11-09', '2026-11-09'), [weekOf({ [MON]: 50, [MON + 5]: 30 }), 80, { count: 2, at: isoOf(local('2026-11-09')) }, [2]], 'the one that ended at midnight is not on Monday');
+  assert.deepEqual(await read('2026-11-08', '2026-11-08'), [weekOf(sunday), 360, three, [3]]);
+  assert.deepEqual(await read('2026-11-02', '2026-11-09'), [weekOf({ ...sunday, [MON]: 80, [MON + 5]: 30 }), 470, three, [1, 0, 0, 0, 0, 0, 3, 2]], 'two Mondays in one hour of the week');
+  store.close();
+});
+
+test('summary: a platform has its connections and its connected time, and nothing else', async () => {
+  const f = fixture(), { store } = f, relay = fakeRelay();
+  connection(store, 1, f.id('alice'), 'pve-149', local('2026-11-09', '09:00'), local('2026-11-09', '10:00')); platformOf(store, 1, 'windows');
+  const summary = await usageSummary(store, relay, { from: '2026-11-09', to: '2026-11-10' }, local('2026-11-10', '09:00'));
+  assert.deepEqual(summary.platforms.windows, { connections: 1, connectedMs: HOUR });
+  store.close();
+});
+
+test('timeline: every connection and sign-in that touches the day, whenever it began', () => {
+  const f = fixture(), { store } = f, alice = f.id('alice'), bob = f.id('bob'), relay = fakeRelay();
+  const day = '2026-11-10', before = '2026-11-09', after = '2026-11-11', now = local(after, '09:00'), beat = now - 10000, long = dayStart(day, -40), month = dayStart(day, -32) + 9 * HOUR;
+  connection(store, 1, alice, 'pve-149', local(before, '23:00'), local(day, '00:30'), { name: '디자인 1' }); platformOf(store, 1, 'windows');   // began the day before
+  connection(store, 2, bob, 'pve-150', local(day, '10:00'), null, { name: '개발 1', seen: beat }); platformOf(store, 2, 'android');             // began on the day, still running
+  connection(store, 3, alice, 'pve-150', local(before, '22:00'), local(day));                                   // ended as the day began
+  connection(store, 4, alice, 'pve-150', local(day, '11:00'), null, { seen: local(day, '11:20') });              // open, and the relay no longer has it
+  connection(store, 5, bob, 'pve-149', local(before, '20:00'), null, { seen: local(before, '21:00') });          // the same, last heard of the day before
+  connection(store, 6, bob, 'pve-149', local(after), local(after, '01:00'));                                     // began as the day ended
+  connection(store, 7, bob, 'pve-150', long + 9 * HOUR, null, { seen: beat });                                   // running for 40 days (its client is away just now)
+  connection(store, 8, alice, 'pve-149', long + 10 * HOUR, null, { seen: local(day, '05:00') });                 // open for 40 days, gone from the relay on the day
+  connection(store, 9, alice, 'pve-149', long + 11 * HOUR, null, { seen: long + DAY });                          // the same, gone long before
+  connection(store, 10, bob, 'pve-149', month, local(day, '01:00'));                                             // closed, began more than 31 days before the day: not looked for
+  connection(store, 11, alice, 'pve-149', local(day, '23:30'), local(after, '00:30'));                           // ends the day after
+  connection(store, 12, bob, 'pve-149', local(day, '06:00'), local(day, '06:30'), { estimated: 1 });
+  store.db.prepare("UPDATE usage_connections SET end_reason='client_timeout' WHERE session_id=?").run(uuid(12));
+  relay.sessions.set(uuid(2), { id: uuid(2), ws: {} }); relay.sessions.set(uuid(7), { id: uuid(7), ws: null, detached: { reason: 'client_timeout', at: beat, until: beat + 15000 } });
+  signIn(store, alice, local(before, '23:50'), local(day, '00:10'), { platform: 'windows' });                    // began the day before
+  signIn(store, bob, local(day, '09:00'), null, { token: hash(21), platform: 'android' });                       // signed in still
+  signIn(store, bob, local(day, '07:00'), null, { source: 'audit' });                                            // an older record: no end, and no live sign-in behind it
+  signIn(store, alice, local(before, '20:00'), local(day));                                                      // ended as the day began
+  signIn(store, alice, local(before, '08:00'), null, { token: hash(22) });                                       // signed in since the day before
+  signIn(store, bob, local(after), local(after, '01:00'));                                                       // began as the day ended
+  signIn(store, bob, local(day, '13:00'), local(day, '14:00'), { reason: 'session_idle_timeout', estimated: 1, source: 'audit' });
+  signIn(store, bob, month, local(day, '02:00'));                                                                // closed, began more than 31 days before the day
+  const C = (account, desktopId, desktopName, start, end, more = {}) => ({ kind: 'connection', account, desktopId, desktopName, startedAt: isoOf(start), endedAt: end === null ? null : isoOf(end), live: end === null, estimated: false, endReason: end === null ? null : 'client_stopped', platform: null, ...more });
+  const L = (account, start, end, more = {}) => ({ kind: 'login', account, startedAt: isoOf(start), endedAt: end === null ? null : isoOf(end), live: end === null, estimated: false, endReason: end === null ? null : 'logout', platform: null, ...more });
+  const lost = { estimated: true, endReason: 'unknown' }, brief = spans => spans.map(span => [span.kind, span.account, span.startedAt, span.endedAt]), line = span => [span.kind, span.account, span.startedAt, span.endedAt];
+  const expected = [
+    C('bob', 'pve-150', 'pve-150', long + 9 * HOUR, null),
+    C('alice', 'pve-149', 'pve-149', long + 10 * HOUR, local(day, '05:00'), lost),
+    L('alice', local(before, '08:00'), null),
+    C('alice', 'pve-149', '디자인 1', local(before, '23:00'), local(day, '00:30'), { platform: 'windows' }),
+    L('alice', local(before, '23:50'), local(day, '00:10'), { platform: 'windows' }),
+    C('bob', 'pve-149', 'pve-149', local(day, '06:00'), local(day, '06:30'), { estimated: true, endReason: 'client_timeout' }),
+    L('bob', local(day, '09:00'), null, { platform: 'android' }),
+    C('bob', 'pve-150', '개발 1', local(day, '10:00'), null, { platform: 'android' }),
+    C('alice', 'pve-150', 'pve-150', local(day, '11:00'), local(day, '11:20'), lost),
+    L('bob', local(day, '13:00'), local(day, '14:00'), { estimated: true, endReason: 'session_idle_timeout' }),
+    C('alice', 'pve-149', 'pve-149', local(day, '23:30'), local(after, '00:30')),
+  ];
+  const timeline = usageTimeline(store, relay, { day }, now);
+  assert.deepEqual(brief(timeline.spans), expected.map(line), 'what touches the day, by its start');
+  assert.deepEqual(timeline, { protocol: 'usage-v1', timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, utcOffsetMinutes: -new Date(now).getTimezoneOffset(), day,
+    start: isoOf(dayStart(day)), end: isoOf(dayStart(day, 1)), now: isoOf(now), truncated: false, spans: expected });
+  for (const secret of [hash(21), hash(22), uuid(2)]) assert.equal(JSON.stringify(timeline).includes(secret), false, 'neither a sign-in\'s token hash nor a session id');
+  // The day before: what ended as the next day began was there to its last moment; the month-old ones began within its 31 days.
+  assert.deepEqual(brief(usageTimeline(store, relay, { day: before }, now).spans), [
+    C('bob', 'pve-150', 'pve-150', long + 9 * HOUR, null), C('alice', 'pve-149', 'pve-149', long + 10 * HOUR, local(day, '05:00')),
+    C('bob', 'pve-149', 'pve-149', month, local(day, '01:00')), L('bob', month, local(day, '02:00')), L('alice', local(before, '08:00'), null),
+    C('bob', 'pve-149', 'pve-149', local(before, '20:00'), local(before, '21:00')), L('alice', local(before, '20:00'), local(day)),
+    C('alice', 'pve-150', 'pve-150', local(before, '22:00'), local(day)), C('alice', 'pve-149', '디자인 1', local(before, '23:00'), local(day, '00:30')), L('alice', local(before, '23:50'), local(day, '00:10')),
+  ].map(line));
+  // The day after, nine hours old: what began as it began, what came over midnight and what still runs.
+  assert.deepEqual(brief(usageTimeline(store, relay, { day: after }, now).spans), [
+    C('bob', 'pve-150', 'pve-150', long + 9 * HOUR, null), L('alice', local(before, '08:00'), null), L('bob', local(day, '09:00'), null), C('bob', 'pve-150', '개발 1', local(day, '10:00'), null),
+    C('alice', 'pve-149', 'pve-149', local(day, '23:30'), local(after, '00:30')), C('bob', 'pve-149', 'pve-149', local(after), local(after, '01:00')), L('bob', local(after), local(after, '01:00')),
+  ].map(line));
+  store.close();
+});
+
+// The recorder writes a connection's heartbeat every 20 s (UsageRecorder.heartbeatMs), so in the first seconds of a
+// day the last heartbeat of a connection that runs over midnight is still the day before's. The relay holds it: it
+// runs, and it is on the new day (the summary and 내역 count a held connection up to now whatever its heartbeat).
+test('timeline: a connection that runs over midnight is on the new day from its first moment', () => {
+  const f = fixture(), { store } = f, relay = fakeRelay(), day = '2026-11-10', now = local(day) + 10000;
+  connection(store, 1, f.id('alice'), 'pve-149', local('2026-11-09', '23:00'), null, { seen: local(day) - 5000 });
+  connection(store, 2, f.id('bob'), 'pve-150', dayStart(day, -40) + 9 * HOUR, null, { seen: local(day) - 5000 });     // and one that began more than 31 days before
+  for (const n of [1, 2]) relay.sessions.set(uuid(n), { id: uuid(n), ws: {} });
+  assert.deepEqual(usageTimeline(store, relay, { day }, now).spans.map(span => [span.kind, span.account, span.startedAt, span.endedAt, span.live]),
+    [['connection', 'bob', isoOf(dayStart(day, -40) + 9 * HOUR), null, true], ['connection', 'alice', isoOf(local('2026-11-09', '23:00')), null, true]]);
+  store.close();
+});
+
+test('timeline: nothing touches a day that has not begun', () => {
+  const f = fixture(), { store } = f, relay = fakeRelay(), now = local('2026-11-10', '12:00');
+  connection(store, 1, f.id('alice'), 'pve-149', local('2026-11-10', '10:00'), null, { seen: now - 5000 }); relay.sessions.set(uuid(1), { id: uuid(1), ws: {} });
+  signIn(store, f.id('alice'), local('2026-11-10', '09:00'), null, { token: hash(21) });
+  assert.deepEqual(usageTimeline(store, relay, { day: '2026-11-10' }, now).spans.map(span => [span.kind, span.live]), [['login', true], ['connection', true]], 'today: both run');
+  assert.deepEqual(usageTimeline(store, relay, { day: '2026-11-11' }, now).spans.map(span => [span.kind, span.account, span.startedAt]), [], 'tomorrow: neither has reached it');
+  store.close();
+});
+
+test('timeline: at most 4000 of each kind, and it says when there were more', () => {
+  const f = fixture(), { store } = f, alice = f.id('alice'), relay = fakeRelay(), day = '2026-10-20', from = local(day, '01:00'), now = local('2026-11-10', '09:00'), step = 10000;
+  assert.equal(usageTimelineRows, 4000);
+  const row = store.db.prepare("INSERT INTO usage_connections(session_id,user_id,desktop_id,desktop_name,mode,started_at,last_seen_at,ended_at,end_reason) VALUES(?,?,'pve-149','디자인 1','stream',?,?,?,'client_stopped')");
+  const connect = n => row.run(uuid(n + 1), alice, from + n * step, from + n * step + 5000, from + n * step + 5000);
+  const counted = () => { const timeline = usageTimeline(store, relay, { day }, now), of = kind => timeline.spans.filter(span => span.kind === kind); return [timeline.truncated, of('connection').length, of('login').length, of('connection').at(-1).startedAt]; };
+  store.transaction(() => { for (let n = 0; n < usageTimelineRows; n++) connect(n); });
+  assert.deepEqual(counted(), [false, usageTimelineRows, 0, isoOf(from + (usageTimelineRows - 1) * step)], 'exactly as many as it gives: all of them');
+  connect(usageTimelineRows);
+  assert.deepEqual(counted(), [true, usageTimelineRows, 0, isoOf(from + (usageTimelineRows - 1) * step)], 'one more: the earliest 4000, and it says so');
+  store.db.prepare('DELETE FROM usage_connections WHERE session_id=?').run(uuid(usageTimelineRows + 1));
+  const login = store.db.prepare("INSERT INTO usage_logins(user_id,started_at,ended_at,end_reason) VALUES(?,?,?,'logout')");
+  store.transaction(() => { for (let n = 0; n < usageTimelineRows; n++) login.run(alice, from + n * step, from + n * step + 5000); });
+  assert.deepEqual(counted().slice(0, 3), [false, usageTimelineRows, usageTimelineRows]);
+  login.run(alice, from + usageTimelineRows * step, from + usageTimelineRows * step + 5000);
+  assert.deepEqual(counted().slice(0, 3), [true, usageTimelineRows, usageTimelineRows], 'sign-ins are counted by themselves');
+  const next = usageTimeline(store, relay, { day: '2026-10-21' }, now);
+  assert.deepEqual([next.truncated, next.spans], [false, []], 'a day is counted by itself');
+  // Connections still open from more than 31 days before the day are looked for apart from the rest: 200 at most, the earliest.
+  const early = dayStart(day, -40), held = n => uuid(900000 + n);
+  store.transaction(() => { for (let n = 0; n <= 200; n++) { row.run(held(n), alice, early + n * step, now - 5000, null); relay.sessions.set(held(n), { id: held(n), ws: {} }); } });
+  const open = usageTimeline(store, relay, { day: '2026-10-21' }, now).spans;
+  assert.deepEqual([open.length, open.every(span => span.kind === 'connection' && span.live && span.endedAt === null), open[0].startedAt, open.at(-1).startedAt], [200, true, isoOf(early), isoOf(early + 199 * step)]);
+  store.close();
+});
+
+test('timeline: a day that is not one is refused, and the route takes timeline/<day> and nothing after it', async () => {
+  const f = fixture(), { store } = f, relay = fakeRelay(), now = local('2026-11-10', '12:00');
+  connection(store, 1, f.id('alice'), 'pve-149', local('2026-11-10', '09:00'), local('2026-11-10', '10:00'));
+  for (const day of ['2026-02-30', '2026-13-01', '2026-00-10', '2026-11-00', '2026-1-1', '2026-11-10T00:00', ' 2026-11-10', '2026/11/10', 'x', '', undefined, null, 20261110, '1999-12-31', '2201-01-01'])
+    assert.equal(usageTimeline(store, relay, { day }, now), null, String(day));
+  assert.equal(usageTimeline(store, relay, { day: '2028-02-29' }, now).day, '2028-02-29');
+  const routed = await usageRoute(store, relay, 'timeline/2026-11-10');
+  assert.deepEqual([routed.protocol, routed.day, routed.start, routed.end, routed.spans], ['usage-v1', '2026-11-10', isoOf(dayStart('2026-11-10')), isoOf(dayStart('2026-11-11')), usageTimeline(store, relay, { day: '2026-11-10' }, now).spans]);
+  assert.equal(routed.spans.length, 1); assert.ok(Math.abs(Date.parse(routed.now) - Date.now()) < 5000);
+  assert.deepEqual((await usageRoute(store, relay, 'timeline/2026-11-09')).spans, []);
+  for (const tail of ['timeline/2026-02-30', 'timeline/1999-12-31', 'timeline/2026-13-01']) await assert.rejects(usageRoute(store, relay, tail), { status: 400, code: 'invalid_usage_range' }, tail);
+  for (const tail of ['timeline', 'timeline/', 'timeline/2026-11-10/', 'timeline/2026-11-10/2026-11-10', 'timeline/2026-11-10/page/1', 'timeline/20261110', 'timeline/2026-1-1', 'timelines/2026-11-10', ' timeline/2026-11-10', 'timeline/2026-11-10\n'])
+    await assert.rejects(usageRoute(store, relay, tail), { status: 404, code: 'not_found' }, JSON.stringify(tail));
+  store.close();
+});
+
+test('the timeline and the new figures over HTTP: the administrator page and an administrator\'s app, nobody else', async t => {
+  const f = await broker(t), today = dayKey(Date.now()), path = '/usage/timeline/' + today;
+  const app = newToken(); f.store.createSession(f.store.findUser('admin'), tokenHash(app), Date.now(), 3600000, 'client', {});
+  const get = async (path, token, method = 'GET') => {
+    const response = await fetch(f.base + '/api/v1' + path, { method, headers: token ? { Authorization: 'Bearer ' + token } : {} });
+    return { status: response.status, text: await response.text(), get body() { return JSON.parse(this.text); } };
+  };
+  // The administrator page.
+  assert.equal((await f.admin('GET', path, { cookie: null })).status, 401); assert.equal((await f.admin('GET', path, { cookie: f.tokens.alice })).status, 401); assert.equal((await f.admin('POST', path)).status, 405);
+  const page = await f.admin('GET', path);
+  assert.equal(page.status, 200, page.text);
+  assert.deepEqual(Object.keys(page.body).sort(), ['day', 'end', 'now', 'protocol', 'spans', 'start', 'timeZone', 'truncated', 'utcOffsetMinutes']);
+  assert.deepEqual([page.body.protocol, page.body.day, page.body.start, page.body.end, page.body.truncated], ['usage-v1', today, isoOf(dayStart(today)), isoOf(dayStart(today, 1)), false]);
+  assert.deepEqual(page.body.spans.map(span => [span.kind, span.account, span.endedAt, span.live, span.endReason]).sort(), [['login', 'admin', null, true, null], ['login', 'alice', null, true, null]], 'the two apps that are signed in, not the administrator page');
+  // An administrator's app reads the same; a person's app, the page's cookie as a token and nobody at all read nothing.
+  assert.equal((await get(path, null)).status, 401); assert.equal((await get(path, f.tokens.admin)).status, 401); assert.equal((await get(path, app, 'POST')).status, 405);
+  const person = await get(path, f.tokens.alice);
+  assert.deepEqual([person.status, person.body.error.code], [403, 'administrator_required']);
+  const mine = await get(path, app), still = ({ now, ...value }) => value;
+  assert.equal(mine.status, 200, mine.text); assert.deepEqual(still(mine.body), still(page.body), 'the answer the page gets');
+  for (const text of [page.text, mine.text]) for (const secret of [f.tokens.admin, f.tokens.alice, app, tokenHash(app), tokenHash(f.tokens.alice), f.hostToken]) assert.equal(text.includes(secret), false);
+  for (const read of [target => f.admin('GET', target), target => get(target, app)]) {
+    for (const bad of ['/usage/timeline/2026-02-30', '/usage/timeline/1999-12-31']) { const refused = await read(bad); assert.deepEqual([refused.status, refused.body.error.code], [400, 'invalid_usage_range'], bad); }
+    for (const none of ['/usage/timeline', '/usage/timeline/', `/usage/timeline/${today}/`, `/usage/timeline/${today}/${today}`, `/usage/timeline/${today}/page/1`]) assert.equal((await read(none)).status, 404, none);
+    assert.equal((await read(path + '?x=1')).status, 400);
+  }
+  assert.equal((await get('/usage/timeline/2026-02-30', f.tokens.alice)).status, 403, 'a person learns nothing from the path');
+  // The app is told the level these reads belong to.
+  assert.equal(usageAppLevel, 2); assert.equal((await get('/desktops', app)).body.features.monitoring, usageAppLevel); assert.equal('monitoring' in (await get('/desktops', f.tokens.alice)).body.features, false);
+  // The summary's new figures as they go over the wire, with nobody connected yet.
+  const summary = (await get(`/usage/summary/${today}/${today}`, app)).body;
+  assert.deepEqual([summary.weekHours.length, total(summary.weekHours), summary.peak, summary.dailyPeak, shares(summary)], [168, 0, { count: 0, at: null }, [0], {}]);
+  // A connection: its figures in 지금 before the Host has said anything, and its line in the day.
+  const connect = await f.client('POST', '/desktops/pve-149/connect', {});
+  assert.equal(connect.status, 200, JSON.stringify(connect.body));
+  const ws = new WebSocket(f.base.replace('http:', 'ws:') + '/api/v1/sessions/' + connect.body.sessionId, { headers: { Authorization: 'Bearer ' + f.tokens.alice }, perMessageDeflate: false });
+  await once(ws, 'open'); await f.reply('session.start');
+  const live = await until(async () => { const value = (await get('/usage/live', app)).body; return value.connections.length ? value : null; }, 'live connection');
+  assert.deepEqual(live.connections.map(c => [c.sessionId, c.screens, c.fps, c.kbps]), [[connect.body.sessionId, [], null, null]]);
+  const running = (await get(path, app)).body.spans.filter(span => span.kind === 'connection');
+  assert.deepEqual(running.map(({ startedAt, ...span }) => span), [{ kind: 'connection', account: 'alice', desktopId: 'pve-149', desktopName: 'TESTER', endedAt: null, live: true, estimated: false, endReason: null, platform: 'android' }], 'the platform of the sign-in it came from');
+  assert.ok(Math.abs(Date.now() - Date.parse(running[0].startedAt)) < 5000);
+  ws.close(); await once(ws, 'close');
+  const ended = await until(async () => { const span = (await get(path, app)).body.spans.find(value => value.kind === 'connection'); return span?.live === false ? span : null; }, 'ended connection');
+  assert.deepEqual([ended.estimated, ended.endReason, Date.parse(ended.endedAt) >= Date.parse(ended.startedAt)], [false, 'client_disconnected', true]);
+});
+
+// The real relay with one picture, as session-carry.test.mjs builds it: a Host and a client that speak as the real
+// ones do, and a second server that takes the stream up from the first (restart-resume-v1).
+async function streamingBroker(t) {
+  const directory = mkdtempSync(join(tmpdir(), 'multitap-usage-carry-')), store = new Store(':memory:'), vault = new Vault(randomBytes(32)), peers = [];
+  store.addUser({ name: 'alice', role: 'user', passwordHash: 'fixture-unused' });
+  store.syncProxmox([{ vmid: 171, node: 'fixture', name: 'VM 171', status: 'running' }], 'fixture');
+  const all = keys => Object.fromEntries(keys.map(key => [key, true]));
+  store.assign('alice', peerDesktop); store.updateAssignmentPolicy('alice', peerDesktop, { devicePolicy: all(devicePolicyKeys), clipboardPolicy: all(clipboardPolicyKeys) }, 'fixture');
+  const alice = newToken(), hostToken = newToken(), code = newToken();
+  store.createSession(store.findUser('alice'), tokenHash(alice), Date.now(), 3600000, 'client');
+  store.issueEnrollment(peerDesktop, peerMachine, tokenHash(code), 'fixture');
+  store.consumeEnrollment(tokenHash(code), peerMachine, { hostname: 'Fixture', version: '9.0.0', tokenHash: tokenHash(hostToken) });
+  store.saveSetting('proxmox', vault.seal({ endpoint: 'https://fixture.invalid', tokenId: 'fixture@pve!fixture', secret: 'fixture-only' }), 'fixture');
+  const f = { store, alice, hostToken, peers, server: null }; opening(f);
+  f.start = async () => {
+    const server = f.server = await buildServer({ store, vault, proxmox: { consoleIdentity: async () => ({}) }, publicOrigin: 'https://usage-carry.example', logger: { error: value => assert.fail(value) },
+      relayOptions: { authorizationMs: 20, carried: takeCarried(directory), udp: { host: '127.0.0.1', port: f.udpPort ?? 0, media: true, relays: { host: [{ host: '127.0.0.1', port: 9 }], client: [{ host: '127.0.0.1', port: 9 }] } } } });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); f.base = '127.0.0.1:' + server.address().port;
+    await peerUntil(() => server.relay.udp.running); f.udpPort = server.relay.udp.port;
+  };
+  // As index.mjs does when the process is told to stop, and the next one starts.
+  f.restart = async () => { const { server } = f; f.server = null; const count = server.relay.carry(value => saveCarried(directory, value)); await new Promise(resolve => server.close(resolve)); await f.start(); return count; };
+  t.after(async () => { for (const ws of peers) ws.terminate(); if (f.server) await new Promise(resolve => f.server.close(resolve)); store.close(); rmSync(directory, { recursive: true, force: true }); });
+  await f.start();
+  return f;
+}
+
+test('the real relay keeps what the Host says of one picture; over a restart of the server the size stays and the rate begins anew', async t => {
+  const f = await streamingBroker(t), first = await f.host(), s = await streaming(f, first), size = [{ width: 1920, height: 1080 }];
+  const shown = () => { const { connections } = usageLive(f.store, f.server.relay); assert.equal(connections.length, 1); return [connections[0].sessionId, connections[0].screens, connections[0].fps, connections[0].kbps]; };
+  assert.deepEqual(shown(), [s.id, size, null, null], 'the Host has said the size of its picture, and no rate yet');
+  first.json({ type: 'stream.stats', capturedFps: 60, encodedFps: 58, bitrateKbps: 8560 });
+  const passed = await s.client.take(type('stream.stats'));
+  assert.deepEqual([passed.capturedFps, passed.encodedFps, passed.bitrateKbps], [60, 58, 8560], 'the client is told as before');
+  assert.deepEqual(shown(), [s.id, size, 58, 8560]);
+  const before = f.server.relay.sessions.get(s.id);
+  assert.deepEqual(before.usagePicture, size); assert.equal(typeof before.usageStats, 'object');
+  assert.deepEqual(unknownFields(before), [], 'a stream that has both is still one the next server can take up');
+  assert.equal(await f.restart(), 1);
+  const after = f.server.relay.sessions.get(s.id);
+  assert.deepEqual(after.usagePicture, size, 'the Host says the size only when it changes: it is carried'); assert.equal('usageStats' in after, false, 'the rate is not');
+  assert.deepEqual(shown(), [s.id, size, null, null], 'both sides are away');
+  const second = await returning(f, s), client = await f.client(s.id, resuming(s.token)); await client.take(type('session.resumed'));
+  assert.deepEqual(shown(), [s.id, size, null, null], 'back, and the Host has not said a rate again');
+  second.json({ type: 'stream.stats', capturedFps: 30, encodedFps: 24, bitrateKbps: 900 }); await client.take(type('stream.stats'));
+  assert.deepEqual(shown(), [s.id, size, 24, 900]);
+});
+
+test('two screens through the real relay: both sizes from its track state, the fastest screen\'s rate and all the bits together', async t => {
+  const store = new Store(':memory:'), vault = new Vault(randomBytes(32)), origin = 'https://usage-tracks.invalid', token = newToken(), hostToken = newToken(), code = newToken();
+  store.addUser({ name: 'alice', passwordHash: 'fixture' });
+  store.syncProxmox([{ vmid: 170, node: 'fixture', name: 'Two screens', status: 'running' }], 'fixture'); store.assign('alice', 'pve-170');
+  store.createSession(store.findUser('alice'), tokenHash(token), Date.now(), 60000);
+  store.issueEnrollment('pve-170', peerMachine, tokenHash(code), 'fixture'); store.consumeEnrollment(tokenHash(code), peerMachine, { hostname: 'fixture', version: '9.0.0', tokenHash: tokenHash(hostToken) });
+  const relay = new Relay({ store, vault, publicOrigin: origin, authorizationMs: 10, heartbeatMs: 10000 }), server = createServer(); relay.attach(server);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const f = { base: '127.0.0.1:' + server.address().port, alice: token, hostToken, peers: [] }; opening(f);
+  t.after(async () => { for (const ws of f.peers) ws.terminate(); await new Promise(resolve => server.close(resolve)); store.close(); });
+  const host = await f.host({ service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true, videoTrackProtocol: 'tracks-v1', trackViewportProvisioning: true, monitors: trackRequests.map(track => ({ id: track.id, width: track.width, height: track.height, primary: track.id === '0' })) });
+  const session = relay.connect(store.findUser('alice'), tokenHash(token), 'pve-170', 'stream', trackOptions, undefined, undefined, { mediaProtocol: 'tracks-v1', tracks: trackRequests });
+  const client = await f.client(session.sessionId, {}), start = await host.take(type('session.start'));
+  const shown = () => { const { connections } = usageLive(store, relay); assert.equal(connections.length, 1); return [connections[0].screens, connections[0].fps, connections[0].kbps]; };
+  assert.deepEqual(shown(), [[], null, null], 'two screens asked for, none said yet');
+  const source = await f.open(new URL(start.tunnelUrl, origin).pathname, 'Host ' + hostToken);
+  source.json(trackInfo(session.sessionId)); await client.take(type('stream.tracks.info'));
+  const sizes = trackRequests.map(track => ({ width: track.width, height: track.height }));
+  assert.deepEqual(sizes, [{ width: 640, height: 360 }, { width: 800, height: 600 }]); assert.deepEqual(shown(), [sizes, null, null]);
+  source.json({ type: 'stream.tracks.stats', sessionId: session.sessionId, topologyEpoch: 1, measuredMs: 1000, tracks: [{ id: '0', epoch: 1, capturedFps: 30, encodedFps: 24, bitrateKbps: 9000 }, { id: '1', epoch: 1, capturedFps: 60, encodedFps: 60, bitrateKbps: 3000 }] });
+  assert.deepEqual((await client.take(type('stream.tracks.stats'))).tracks.map(row => [row.id, row.encodedFps, row.bitrateKbps]), [['0', 24, 9000], ['1', 60, 3000]], 'the client is told as before');
+  assert.deepEqual(shown(), [sizes, 60, 12000]);
+  // One picture's words on the Host's own channel say nothing about a stream of two screens.
+  host.json({ type: 'stream.stats', capturedFps: 1, encodedFps: 1, bitrateKbps: 1 }); host.json({ type: 'stream.info', codec: 'h264', width: 320, height: 200, sourceWidth: 320, sourceHeight: 200, fpsTarget: 30 });
+  host.json({ type: 'host.heartbeat' }); await host.take(type('host.heartbeat.ack'));
+  assert.deepEqual(shown(), [sizes, 60, 12000]);
+});
+
+test('live: a connection whose Host is away has no rate either', () => {
+  const f = fixture(), { store } = f, relay = fakeRelay(), now = Date.now();
+  const add = (n, extra) => { const session = relaySession(f, n, 'alice', 'pve-149', extra); relay.sessions.set(session.id, session); noteStreamPicture(session, { width: 1920, height: 1080 }); noteStreamStats(session, 60, 9000, now - 1000); return session; };
+  const gone = add(1, { hostHeld: { at: now - 500, until: now + 14500 } }), track = add(2, { trackHeld: { at: now - 500, until: now + 14500 } }); add(3, {});
+  const figures = () => Object.fromEntries(usageLive(store, relay, now).connections.map(c => [c.sessionId, [c.screens.length, c.fps, c.kbps]]));
+  assert.deepEqual(figures(), { [uuid(1)]: [1, null, null], [uuid(2)]: [1, null, null], [uuid(3)]: [1, 60, 9000] });
+  gone.hostHeld = null; track.trackHeld = null;
+  assert.deepEqual(figures(), { [uuid(1)]: [1, 60, 9000], [uuid(2)]: [1, 60, 9000], [uuid(3)]: [1, 60, 9000] }, 'the Host is back within its last word\'s time');
+  store.close();
+});
+
+test('timeline: more connections open since long before than it looks for, and it says so', () => {
+  const f = fixture(), { store } = f, alice = f.id('alice'), relay = fakeRelay(), day = '2026-10-21', now = local('2026-11-10', '09:00'), early = dayStart(day, -40);
+  assert.equal(usageTimelineOldOpen, 200);
+  const row = store.db.prepare("INSERT INTO usage_connections(session_id,user_id,desktop_id,desktop_name,mode,started_at,last_seen_at) VALUES(?,?,'pve-149','디자인 1','stream',?,?)");
+  store.transaction(() => { for (let n = 0; n < usageTimelineOldOpen; n++) { row.run(uuid(n + 1), alice, early + n * 1000, now - 5000); relay.sessions.set(uuid(n + 1), { id: uuid(n + 1), ws: {} }); } });
+  const read = () => { const timeline = usageTimeline(store, relay, { day }, now); return [timeline.truncated, timeline.spans.length]; };
+  assert.deepEqual(read(), [false, usageTimelineOldOpen], 'exactly as many: all of them');
+  row.run(uuid(900), alice, early + 900 * 1000, now - 5000); relay.sessions.set(uuid(900), { id: uuid(900), ws: {} });
+  assert.deepEqual(read(), [true, usageTimelineOldOpen]);
+  // One of them the relay no longer holds, last heard before the day: it does not touch the day, so nothing is cut.
+  relay.sessions.delete(uuid(7)); store.db.prepare('UPDATE usage_connections SET last_seen_at=? WHERE session_id=?').run(dayStart(day) - 1, uuid(7));
+  assert.deepEqual(read(), [false, usageTimelineOldOpen]);
+  store.close();
+});
+
+test('summary: on a day whose clock changes, the hours of the week are those of the wall clock', async t => {
+  // New York, 2026: on 03-08 the clock goes from 02:00 to 03:00 (23 hours), on 11-01 from 02:00 back to 01:00 (25).
+  process.env.TZ = 'America/New_York';
+  t.after(() => { process.env.TZ = 'Asia/Seoul'; });
+  assert.equal(Intl.DateTimeFormat().resolvedOptions().timeZone, 'America/New_York');
+  const wall = (year, month, day, hour, minute = 0) => new Date(year, month - 1, day, hour, minute).getTime();
+  const f = fixture(), { store } = f, alice = f.id('alice'), relay = fakeRelay();
+  assert.deepEqual([dayStart('2026-03-08', 1) - dayStart('2026-03-08'), dayStart('2026-11-01', 1) - dayStart('2026-11-01')], [23 * HOUR, 25 * HOUR]);
+  connection(store, 1, alice, 'pve-149', wall(2026, 3, 8, 9), wall(2026, 3, 8, 10));               // after the hour that is skipped
+  connection(store, 2, alice, 'pve-149', wall(2026, 3, 8, 1, 30), wall(2026, 3, 8, 3, 30));        // over it: one hour passes, not two
+  connection(store, 3, alice, 'pve-149', wall(2026, 3, 8, 23), wall(2026, 3, 9, 0, 30));           // the last hour, into Monday
+  const spring = await usageSummary(store, relay, { from: '2026-03-08', to: '2026-03-09' }, wall(2026, 3, 10, 0));
+  assert.deepEqual(spring.weekHours, weekOf({ [SUN + 1]: 30, [SUN + 3]: 30, [SUN + 9]: 60, [SUN + 23]: 60, [MON + 0]: 30 }));
+  assert.equal(total(spring.weekHours), spring.totals.connectedMs);
+  const first = dayStart('2026-11-01');
+  connection(store, 4, alice, 'pve-149', first + 30 * MIN, first + 3 * HOUR + 30 * MIN);           // 00:30 to the second 02:30... by the wall clock 00:30 → 01:00 twice → 02:30
+  connection(store, 5, alice, 'pve-149', wall(2026, 11, 1, 9), wall(2026, 11, 1, 10));
+  connection(store, 6, alice, 'pve-149', wall(2026, 11, 1, 23), wall(2026, 11, 1, 23, 30));
+  const autumn = await usageSummary(store, relay, { from: '2026-11-01', to: '2026-11-01' }, wall(2026, 11, 3, 0));
+  assert.deepEqual(autumn.weekHours, weekOf({ [SUN + 0]: 30, [SUN + 1]: 120, [SUN + 2]: 30, [SUN + 9]: 60, [SUN + 23]: 30 }), 'the hour that comes twice has both');
+  assert.equal(total(autumn.weekHours), autumn.totals.connectedMs);
+  assert.deepEqual([autumn.timeZone, autumn.dailyPeak, autumn.peak.count], ['America/New_York', [1], 1]);
+  store.close();
 });

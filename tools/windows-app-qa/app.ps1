@@ -101,6 +101,22 @@ public static class ProbeView {
         if (row >= 10) { if (y0 < 0) y0 = y; y1 = y; x0 = Math.Min(x0, a); x1 = Math.Max(x1, b); } else if (y0 >= 0 && y1 - y0 >= 12) break; else { y0 = -1; x0 = 1 << 30; x1 = -1; } }
       return y0 < 0 || y1 - y0 < 12 ? null : new[] { left + (x0 + x1) / 2, top + (y0 + y1) / 2 }; }
   }
+  // The small picture a Host gives of its screen (thumbnail-capture-v1), which the stand-in Host makes with the clip's quarters the
+  // other way round: yellow, blue / green, red. Where it is in a part of the screen (x, y, width, height); null without it.
+  public static int[] Small(int left, int top, int width, int height) {
+    if (width < 40 || height < 40) return null;
+    using (var image = new Bitmap(width, height, PixelFormat.Format32bppRgb)) {
+      using (var g = Graphics.FromImage(image)) g.CopyFromScreen(left, top, 0, 0, image.Size);
+      int stride; var p = Pixels(image, out stride); var box = new int[4][]; const int step = 2;
+      for (int y = 4; y < height - 4; y += step) for (int x = 4; x < width - 4; x += step) { int c = Colour(p, y * stride + x * 4); if (c < 0) continue;
+        bool spot = true; for (int dy = -4; dy <= 4 && spot; dy += 4) for (int dx = -4; dx <= 4 && spot; dx += 4) spot = Colour(p, (y + dy) * stride + (x + dx) * 4) == c; if (!spot) continue;
+        if (box[c] == null) box[c] = new[] { x, y, x, y }; var b = box[c]; b[0] = Math.Min(b[0], x); b[1] = Math.Min(b[1], y); b[2] = Math.Max(b[2], x); b[3] = Math.Max(b[3], y); }
+      foreach (var b in box) if (b == null) return null;
+      int[] red = box[0], green = box[1], blue = box[2], yellow = box[3];
+      if (yellow[2] > blue[0] + 8 || green[2] > red[0] + 8 || yellow[3] > green[1] + 8 || blue[3] > red[1] + 8) return null;
+      int w = red[2] - yellow[0], h = red[3] - yellow[1]; return w < 40 || h < 20 ? null : new[] { left + yellow[0], top + yellow[1], w, h };
+    }
+  }
   public static int[] Picture(Bitmap image, int left, int top) {
     int stride, w = image.Width, h = image.Height; var p = Pixels(image, out stride); var box = new int[4][]; const int step = 4;
     // A spot of one colour: an icon of the toolbar has reds and greens too, but no such spot.

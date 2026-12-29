@@ -52,7 +52,7 @@ import { ChannelResume, channelResumeProtocol, channelResumeHeader, hostChannelR
 import { HostReadyWaits, hostReadyProtocol } from './host-ready-wait.mjs';
 import { DisplaySettleWaits, observeDisplayReady } from './display-settle.mjs';
 import { ImeState, imeStateProtocol, imeStateCapability } from './ime-state.mjs';
-import { lastConnection } from './usage.mjs';
+import { lastConnection, noteStreamPicture, noteStreamStats } from './usage.mjs';
 
 const MAX_MESSAGE = 4 * 1024 * 1024;
 // console_busy for a stream or a display change: a Console connection holds the VM. The code alone also names
@@ -1637,6 +1637,7 @@ export class Relay {
         const info = session.epochMedia ? { ...value, epoch: session.epoch } : value;
         cursorSource(session, value);
         this.resume.info(session, info, rescaled);
+        noteStreamPicture(session, value);
         session.streamReady = true; this.send(session.ws, info); this.grantUdpMedia(session); return;
       }
       // resize-accept-v1: only now does the client let its picture go.
@@ -1668,6 +1669,7 @@ export class Relay {
       if (value.type === 'stream.stats' && ['capturedFps', 'encodedFps', 'bitrateKbps'].every(key => Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= (key === 'bitrateKbps' ? adaptiveMaxBitrate / 100 : 100000))) {
         // input-latency-v1 sessions: the relay's own share of recent tagged packets.
         const forward = session.inputLatency ? inputLatencyForwardStats(session.inputLatency) : null;
+        noteStreamStats(session, value.encodedFps, value.bitrateKbps);
         if (session.mode === 'stream') {
           const stats = observabilityStats(session, value);
           // relayHostRttMaxMs: the slowest Host leg of the client's pings since the last statistics.
@@ -2264,7 +2266,12 @@ export class Relay {
       if(value.type==='stream.tracks.stats'){
         const result=state.stats(withoutObservability(value));
         if(result===false)return this.stop(session,'invalid_track_stats');
-        if(result)this.send(session.ws,observabilityStats(session,{...result,...(Object.hasOwn(value,'observability')?{observability:value.observability}:{})}));return;
+        if(result){
+          // 모니터링 (usage.mjs): the fastest screen's rate and all screens' bits together.
+          noteStreamStats(session,Math.max(0,...result.tracks.map(t=>t.encodedFps)),result.tracks.reduce((sum,t)=>sum+t.bitrateKbps,0));
+          this.send(session.ws,observabilityStats(session,{...result,...(Object.hasOwn(value,'observability')?{observability:value.observability}:{})}));
+        }
+        return;
       }
       if(value.type==='stream.tracks.resize.failed'){
         if(!state.failedResize(value))return;

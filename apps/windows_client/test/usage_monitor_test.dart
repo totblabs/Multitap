@@ -272,14 +272,15 @@ void main() {
         var changes = 0;
         monitor.addListener(() => changes++);
         time.flushMicrotasks();
-        expect(api.calls, ['live']);
+        // Who is here now, and today's line under it.
+        expect(api.calls, ['live', 'timeline $usageToday']);
         expect(monitor.live.value!.people, 3);
         expect(monitor.live.loading, isFalse);
         expect(changes, greaterThan(0));
         time.elapse(const Duration(seconds: 15));
         expect(api.count('live'), 4);
         // Nothing else is read while only 지금 is shown.
-        expect(api.calls.toSet(), {'live'});
+        expect(api.calls.toSet(), {'live', 'timeline $usageToday'});
         // Behind another window, or the phone put down: nothing is asked.
         monitor.active = false;
         time.elapse(const Duration(minutes: 5));
@@ -699,15 +700,19 @@ void main() {
       monitor.chooseRange(UsageRange.today);
       await pumpEventQueue();
       expect(monitor.span, (usageToday, usageToday));
+      // Each with the period of the same length before it.
       expect(api.calls.where((call) => call.startsWith('summary')), [
+        'summary 2026-12-16 2026-12-22',
         'summary 2026-12-23 $usageToday',
+        'summary 2026-10-31 2026-11-29',
         'summary 2026-11-30 $usageToday',
+        'summary 2026-12-28 2026-12-28',
         'summary $usageToday $usageToday',
       ]);
       // The same period again asks nothing.
       monitor.chooseRange(UsageRange.today);
       await pumpEventQueue();
-      expect(api.count('summary'), 3);
+      expect(api.count('summary'), 6);
       monitor.dispose();
     });
 
@@ -720,14 +725,15 @@ void main() {
         time.flushMicrotasks();
         unawaited(monitor.readStats());
         time.flushMicrotasks();
-        expect(api.count('summary'), 1);
-        time.elapse(const Duration(seconds: 50));
-        expect(api.count('summary'), 1);
-        time.elapse(const Duration(seconds: 15));
+        // The period, and once the period before it.
         expect(api.count('summary'), 2);
+        time.elapse(const Duration(seconds: 50));
+        expect(api.count('summary'), 2);
+        time.elapse(const Duration(seconds: 15));
+        expect(api.count('summary'), 3);
         monitor.watchStats = false;
         time.elapse(const Duration(minutes: 5));
-        expect(api.count('summary'), 2);
+        expect(api.count('summary'), 3);
         monitor.dispose();
       });
     });
@@ -736,8 +742,10 @@ void main() {
       final api = FakeUsage();
       final monitor = monitorOf(api);
       await monitor.refresh();
-      expect(api.calls, ['live']);
-      monitor.watchHistory = true;
+      expect(api.calls, ['live', 'timeline $usageToday']);
+      monitor
+        ..watchNow = false
+        ..watchHistory = true;
       await monitor.readHistory();
       api.calls.clear();
       await monitor.refresh();
@@ -747,7 +755,18 @@ void main() {
         ..watchStats = true;
       api.calls.clear();
       await monitor.refresh();
-      expect(api.calls, ['live', 'summary 2026-12-23 $usageToday']);
+      expect(api.calls, [
+        'live',
+        'summary 2026-12-16 2026-12-22',
+        'summary 2026-12-23 $usageToday',
+      ]);
+      // The timeline of 내역 with it, where that is what is shown.
+      monitor
+        ..watchStats = false
+        ..watchTimeline = true;
+      api.calls.clear();
+      await monitor.refresh();
+      expect(api.calls, ['live', 'timeline $usageToday']);
       monitor.dispose();
     });
 
@@ -774,6 +793,416 @@ void main() {
       final monitor = monitorOf(FakeUsage(), clock: () => DateTime(2027, 1, 2, 0, 5));
       expect(monitor.today, '2027-01-02');
       expect(monitor.span, ('2026-12-27', '2027-01-02'));
+      monitor.dispose();
+    });
+  });
+
+  group('what a server of 1.2.124 adds', () {
+    DateTime clock(int hour, int minute, {int day = 29, int second = 0}) =>
+        DateTime.parse(at(hour, minute, day: day, second: second));
+
+    test('a day\'s timeline: a line per person, the longest connected on top', () {
+      final timeline = UsageTimeline.parse(timelineAnswer(usageToday));
+      expect(timeline.day, usageToday);
+      expect(timeline.until, clock(13, 30, second: 7));
+      expect(timeline.spans, hasLength(7));
+      final lanes = timeline.lanes;
+      expect([for (final lane in lanes) lane.account], ['kim', 'admin', 'lee']);
+      // kim: 08:45 until now and 11:05 to 11:47.
+      expect(lanes[0].connections, hasLength(2));
+      expect(lanes[0].logins, hasLength(1));
+      expect(
+        lanes[0].connectedMs,
+        const Duration(hours: 4, minutes: 45, seconds: 7).inMilliseconds +
+            const Duration(minutes: 42).inMilliseconds,
+      );
+      expect(lanes[1].connectedMs, const Duration(minutes: 1, seconds: 7).inMilliseconds);
+      // Only signed in: a line without a bar.
+      expect(lanes[2].connections, isEmpty);
+      expect(lanes[2].logins, hasLength(2));
+      expect(lanes[2].connectedMs, 0);
+      expect(timeline.atOnce, [
+        (clock(0, 0), 0),
+        (clock(8, 45), 1),
+        (clock(11, 5), 2),
+        (clock(11, 47), 1),
+        (clock(13, 29), 2),
+      ]);
+      expect(timeline.most, (2, clock(11, 5)));
+      // A row of the list and a bar of the timeline share their words.
+      final event = timeline.spans
+          .firstWhere((span) => span.desktopId == 'pve-151')
+          .event;
+      expect(event.durationMs, const Duration(minutes: 42).inMilliseconds);
+      expect(event.endReason, 'client_stopped');
+    });
+
+    test('a day\'s timeline: only what lies inside the day, and nothing past now', () {
+      final answer = timelineAnswer(
+        usageToday,
+        events: [
+          // Began yesterday, ended today at 01:20.
+          connectionEvent('kim', 'pve-149', 'TESTER', at(22, 10, day: 28), ended: at(1, 20)),
+          // Ends at the moment the next begins: the two were never together.
+          connectionEvent('kim', 'pve-149', 'TESTER', at(9, 0), ended: at(10, 0)),
+          connectionEvent('lee', 'pve-150', '개발 VM', at(10, 0), ended: at(10, 30)),
+          // Over before the day began, and one whose clock is ahead of now.
+          connectionEvent('old', 'pve-149', 'TESTER', at(20, 0, day: 28), ended: at(21, 0, day: 28)),
+          connectionEvent('ahead', 'pve-149', 'TESTER', at(14, 0), live: true),
+        ],
+      );
+      final timeline = UsageTimeline.parse(answer);
+      expect([for (final lane in timeline.lanes) lane.account], ['kim', 'lee']);
+      expect(timeline.lanes.first.connectedMs, const Duration(hours: 2, minutes: 20).inMilliseconds);
+      expect(timeline.most.$1, 1);
+      expect(timeline.atOnce, [
+        (clock(0, 0), 1),
+        (clock(1, 20), 0),
+        (clock(9, 0), 1),
+        (clock(10, 30), 0),
+      ]);
+      // A day that is over runs to its end, whenever it is looked at.
+      final past = UsageTimeline.parse(
+        timelineAnswer(
+          '2026-12-28',
+          events: [connectionEvent('kim', 'pve-149', 'TESTER', at(22, 10, day: 28), live: true)],
+        ),
+      );
+      expect(past.until, clock(0, 0));
+      expect(past.lanes.single.connectedMs, const Duration(hours: 1, minutes: 50).inMilliseconds);
+    });
+
+    test('a timeline that is not one is refused; a span without its ends is left out', () {
+      final answer = timelineAnswer(usageToday);
+      answer['spans'] = <Object?>[
+        ...answer['spans'] as List,
+        {'kind': 'connection', 'account': 'x', 'startedAt': at(9, 0), 'endedAt': null, 'live': false},
+        {'kind': 'party', 'account': 'x', 'startedAt': at(9, 0), 'endedAt': at(9, 5), 'live': false},
+        {'kind': 'login', 'account': 'x', 'startedAt': 'yesterday', 'live': true},
+        'x',
+        null,
+      ];
+      expect(UsageTimeline.parse(answer).spans, hasLength(7));
+      for (final bad in <Map<String, dynamic>>[
+        {...timelineAnswer(usageToday), 'day': 'today'},
+        {...timelineAnswer(usageToday), 'spans': 'none'},
+        {...timelineAnswer(usageToday), 'now': null},
+        {...timelineAnswer(usageToday), 'end': timelineAnswer(usageToday)['start']},
+        {...timelineAnswer(usageToday), 'end': at(0, 0, day: 31)},
+        {...timelineAnswer(usageToday), 'protocol': 'usage-v9'},
+      ]) {
+        expect(
+          () => UsageTimeline.parse(bad),
+          throwsA(isA<BrokerException>().having((e) => e.code, 'code', 'invalid_response')),
+          reason: '$bad',
+        );
+      }
+    });
+
+    test('a connection says its picture; what is no size or no rate is left out', () {
+      final live = UsageLive.parse(liveAnswer());
+      final kim = live.connections.firstWhere((c) => c.account == 'kim');
+      expect([for (final screen in kim.screens) (screen.width, screen.height)], [(2560, 1440)]);
+      expect(kim.fps, closeTo(59.9, .01));
+      expect(kim.kbps, 8400);
+      final admin = live.connections.firstWhere((c) => c.account == 'admin');
+      expect(admin.screens, isEmpty);
+      expect(admin.fps, isNull);
+      expect(admin.kbps, isNull);
+      final odd = UsageLive.parse(
+        liveAnswer(
+          connections: [
+            connectionRow('kim', 'pve-149', 'TESTER', at(8, 45))
+              ..['screens'] = [
+                {'width': 0, 'height': 1080},
+                {'width': 1920, 'height': 1080},
+                {'width': '1920', 'height': 1080},
+                {'width': 99999, 'height': 1080},
+                'x',
+              ]
+              ..['fps'] = -1
+              ..['kbps'] = 'fast',
+          ],
+        ),
+      ).connections.single;
+      expect([for (final screen in odd.screens) (screen.width, screen.height)], [(1920, 1080)]);
+      expect(odd.fps, isNull);
+      expect(odd.kbps, isNull);
+      // A server before 1.2.124 says nothing of it.
+      final before = UsageLive.parse(
+        liveAnswer(
+          connections: [
+            connectionRow('kim', 'pve-149', 'TESTER', at(8, 45))
+              ..remove('screens')
+              ..remove('fps')
+              ..remove('kbps'),
+          ],
+        ),
+      ).connections.single;
+      expect(before.screens, isEmpty);
+      expect(before.fps, isNull);
+    });
+
+    test('the statistics say the hours of the week, the most at once and the apps', () {
+      final summary = UsageSummary.parse(summaryAnswer(7));
+      expect(summary.weekHours, hasLength(168));
+      expect(
+        summary.weekHours!.fold<int>(0, (a, b) => a + b),
+        summary.total.connectedMs,
+      );
+      expect(summary.peak, 3);
+      expect(summary.peakAt, DateTime.parse(at(11, 20)));
+      expect(summary.dailyPeak, [2, 2, 2, 2, 2, 2, 3]);
+      expect(summary.people, 3);
+      expect(summary.platforms[UsagePlatform.android]!.connections, 2);
+      expect(summary.platforms[UsagePlatform.windows]!.connectedMs, greaterThan(0));
+      // The first hour that holds the most: every day begins at nine.
+      final (weekday, hour, ms) = summary.busiest!;
+      expect(hour, 9);
+      expect(ms, summary.weekHours![weekday * 24 + 9]);
+      // What is not what it should be is not there; nothing else is lost.
+      final odd = UsageSummary.parse(
+        summaryAnswer(7)
+          ..['weekHours'] = [1, 2, 3]
+          ..['peak'] = {'count': -1, 'at': 'then'}
+          ..['dailyPeak'] = [1, 2]
+          ..['platforms'] = 'all',
+      );
+      expect(odd.weekHours, isNull);
+      expect(odd.busiest, isNull);
+      expect(odd.peak, isNull);
+      expect(odd.peakAt, isNull);
+      expect(odd.dailyPeak, isNull);
+      expect(odd.platforms, isEmpty);
+      expect(odd.total.connectedMs, summary.total.connectedMs);
+      // Nobody connected: no busiest hour.
+      final none = UsageSummary.parse(
+        summaryAnswer(7)..['weekHours'] = List<int>.filled(168, 0),
+      );
+      expect(none.busiest, isNull);
+    });
+
+    test('today\'s line under 지금 is read every half minute, and only while 지금 is shown', () {
+      fakeAsync((time) {
+        final api = FakeUsage();
+        final monitor = monitorOf(api, clock: () => usageNow().add(time.elapsed))
+          ..start();
+        time.flushMicrotasks();
+        expect(monitor.rich, isTrue);
+        expect(api.count('timeline $usageToday'), 1);
+        expect(monitor.pulse.value!.most.$1, 2);
+        time.elapse(const Duration(seconds: 25));
+        expect(api.count('timeline'), 1);
+        time.elapse(const Duration(seconds: 10));
+        expect(api.count('timeline'), 2);
+        monitor.watchNow = false;
+        time.elapse(const Duration(minutes: 3));
+        expect(api.count('timeline'), 2);
+        monitor.dispose();
+      });
+    });
+
+    test('a server before it is asked for nothing it does not have', () {
+      fakeAsync((time) {
+        final api = FakeUsage()..level = 1;
+        final monitor = monitorOf(api, clock: () => usageNow().add(time.elapsed))
+          ..watchTimeline = true
+          ..watchHistory = true
+          ..start();
+        time.flushMicrotasks();
+        expect(monitor.level, 1);
+        expect(monitor.rich, isFalse);
+        unawaited(monitor.readTimeline());
+        unawaited(monitor.readPulse());
+        unawaited(monitor.refresh());
+        time.elapse(const Duration(minutes: 2));
+        expect(api.count('timeline'), 0);
+        expect(monitor.pulse.value, isNull);
+        expect(monitor.timeline.value, isNull);
+        expect(monitor.timeline.loading, isFalse);
+        // What it has is read as before.
+        expect(api.count('live'), greaterThan(20));
+        expect(monitor.live.value!.connections.first.screens, isEmpty);
+        monitor.dispose();
+      });
+    });
+
+    test('the timeline follows the chosen day; only today is read again by itself', () {
+      fakeAsync((time) {
+        final api = FakeUsage(
+          days: {
+            usageToday: todayEvents(),
+            '2026-12-28': [
+              connectionEvent('kim', 'pve-149', 'TESTER', at(22, 10, day: 28), ended: at(23, 0, day: 28)),
+            ],
+          },
+        );
+        final monitor = monitorOf(api, clock: () => usageNow().add(time.elapsed))
+          ..watchNow = false
+          ..watchHistory = true
+          ..watchTimeline = true
+          ..start();
+        // The window asks when the timeline is chosen.
+        unawaited(monitor.readTimeline());
+        time.flushMicrotasks();
+        expect(api.count('timeline $usageToday'), 1);
+        expect(monitor.timeline.value!.lanes, hasLength(3));
+        time.elapse(const Duration(seconds: 31));
+        expect(api.count('timeline $usageToday'), 2);
+        monitor.chooseDay('2026-12-28');
+        expect(monitor.timeline.value, isNull);
+        time.flushMicrotasks();
+        expect(api.count('timeline 2026-12-28'), 1);
+        expect(monitor.timeline.value!.lanes.single.account, 'kim');
+        // A day that is over does not change.
+        time.elapse(const Duration(minutes: 3));
+        expect(api.count('timeline 2026-12-28'), 1);
+        // A failure keeps what was read.
+        api.timelineFailure = const BrokerException('network_error');
+        unawaited(monitor.readTimeline(quiet: true));
+        time.flushMicrotasks();
+        expect(monitor.timeline.failure, UsageFailure.unreachable);
+        expect(monitor.timeline.value!.lanes.single.account, 'kim');
+        monitor.dispose();
+      });
+    });
+
+    test('a timeline that comes after another day was chosen is not shown under that day', () {
+      fakeAsync((time) {
+        final api = FakeUsage(
+          days: {
+            usageToday: todayEvents(),
+            '2026-12-28': [
+              connectionEvent('kim', 'pve-149', 'TESTER', at(22, 10, day: 28), ended: at(23, 0, day: 28)),
+            ],
+          },
+        );
+        final monitor = monitorOf(api, clock: () => usageNow().add(time.elapsed))
+          ..watchNow = false
+          ..watchHistory = true
+          ..start();
+        time.flushMicrotasks();
+        // Today's timeline is on its way when the list is shown again and
+        // the day before is chosen there.
+        final gate = api.timelineGate = Completer<void>();
+        monitor.watchTimeline = true;
+        unawaited(monitor.readTimeline());
+        time.flushMicrotasks();
+        monitor.watchTimeline = false;
+        monitor.chooseDay('2026-12-28');
+        api.timelineGate = null;
+        gate.complete();
+        time.flushMicrotasks();
+        expect(monitor.day, '2026-12-28');
+        expect(monitor.timeline.value, isNull);
+        expect(monitor.timeline.loading, isFalse);
+        expect(monitor.timeline.failure, isNull);
+        // Shown as a timeline again, the chosen day is what is read.
+        monitor.watchTimeline = true;
+        unawaited(monitor.readTimeline());
+        time.flushMicrotasks();
+        expect(api.count('timeline 2026-12-28'), 1);
+        expect(monitor.timeline.value!.day, '2026-12-28');
+        expect(monitor.timeline.value!.lanes.single.account, 'kim');
+        // The same for an answer that fails late.
+        final late = api.timelineGate = Completer<void>();
+        unawaited(monitor.readTimeline(quiet: true));
+        time.flushMicrotasks();
+        monitor.watchTimeline = false;
+        monitor.chooseDay(null);
+        api.timelineGate = null;
+        api.timelineFailure = const BrokerException('network_error');
+        late.complete();
+        time.flushMicrotasks();
+        expect(monitor.timeline.value, isNull);
+        expect(monitor.timeline.failure, isNull);
+        monitor.dispose();
+      });
+    });
+
+    test('the period before is read once for a period, and its failure takes nothing away', () {
+      fakeAsync((time) {
+        final api = FakeUsage();
+        final monitor = monitorOf(api, clock: () => usageNow().add(time.elapsed))
+          ..watchNow = false
+          ..watchStats = true
+          ..start();
+        time.flushMicrotasks();
+        unawaited(monitor.readStats());
+        time.flushMicrotasks();
+        expect(api.calls.where((call) => call.startsWith('summary')), [
+          'summary 2026-12-16 2026-12-22',
+          'summary 2026-12-23 $usageToday',
+        ]);
+        expect(monitor.statsBefore!.days, hasLength(7));
+        time.elapse(const Duration(minutes: 3));
+        // The period itself again and again; the days before it once.
+        expect(api.count('summary 2026-12-16'), 1);
+        expect(api.count('summary 2026-12-23'), greaterThan(2));
+        monitor.dispose();
+      });
+      fakeAsync((time) {
+        final api = FakeUsage()
+          ..earlier = (days) =>
+              throw const BrokerException('server_restarting', 503);
+        final monitor = monitorOf(api)..watchStats = true;
+        unawaited(monitor.readStats());
+        time.flushMicrotasks();
+        expect(monitor.stats.value!.days, hasLength(7));
+        expect(monitor.stats.failure, isNull);
+        expect(monitor.statsBefore, isNull);
+        // It is asked again with the next read.
+        api.earlier = earlierAnswer;
+        unawaited(monitor.readStats(quiet: true));
+        time.flushMicrotasks();
+        expect(monitor.statsBefore, isNotNull);
+        monitor.dispose();
+      });
+    });
+
+    test('the twelve weeks of a person are whole weeks, read once in five minutes', () {
+      fakeAsync((time) {
+        final api = FakeUsage();
+        final monitor = monitorOf(api, clock: () => usageNow().add(time.elapsed));
+        // 2026-12-29 is a Tuesday: eleven weeks back from its Monday.
+        expect(monitor.calendarSpan, ('2026-10-12', usageToday));
+        expect(UsageDay.weekday(monitor.calendarSpan.$1), DateTime.monday);
+        unawaited(monitor.readCalendar());
+        time.flushMicrotasks();
+        expect(api.calls, ['summary 2026-10-12 $usageToday']);
+        expect(monitor.calendar.value!.days, hasLength(79));
+        unawaited(monitor.readCalendar());
+        time.elapse(const Duration(minutes: 4));
+        unawaited(monitor.readCalendar());
+        time.flushMicrotasks();
+        expect(api.count('summary'), 1);
+        time.elapse(const Duration(minutes: 2));
+        unawaited(monitor.readCalendar());
+        time.flushMicrotasks();
+        expect(api.count('summary'), 2);
+        monitor.dispose();
+      });
+    });
+
+    test('an account that may no longer read keeps nothing of the new reads either', () async {
+      final api = FakeUsage();
+      final monitor = monitorOf(api)
+        ..watchStats = true
+        ..watchTimeline = true;
+      await monitor.refresh();
+      await monitor.readCalendar();
+      expect(monitor.pulse.value, isNotNull);
+      expect(monitor.timeline.value, isNotNull);
+      expect(monitor.calendar.value, isNotNull);
+      expect(monitor.statsBefore, isNotNull);
+      api.failure = const BrokerException('administrator_required', 403);
+      await monitor.readPulse();
+      expect(monitor.pulse.value, isNull);
+      expect(monitor.timeline.value, isNull);
+      expect(monitor.calendar.value, isNull);
+      expect(monitor.statsBefore, isNull);
+      expect(monitor.live.value, isNull);
+      expect(monitor.live.failure, UsageFailure.notAdministrator);
       monitor.dispose();
     });
   });

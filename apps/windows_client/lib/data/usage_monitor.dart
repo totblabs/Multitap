@@ -122,6 +122,26 @@ class UsageLogin {
   }
 }
 
+/// One screen of a connection's picture, in pixels.
+@immutable
+class UsageScreen {
+  const UsageScreen(this.width, this.height);
+  final int width, height;
+
+  static UsageScreen? parse(Object? value) {
+    if (value is! Map) return null;
+    final width = value['width'], height = value['height'];
+    return width is int &&
+            height is int &&
+            width > 0 &&
+            height > 0 &&
+            width <= 16384 &&
+            height <= 16384
+        ? UsageScreen(width, height)
+        : null;
+  }
+}
+
 /// One desktop somebody is connected to now.
 @immutable
 class UsageConnection {
@@ -134,6 +154,9 @@ class UsageConnection {
     required this.platform,
     required this.version,
     required this.address,
+    this.screens = const [],
+    this.fps,
+    this.kbps,
   });
   final String? account, version, address;
   final String desktopId, desktopName;
@@ -142,6 +165,13 @@ class UsageConnection {
   /// False while the picture is still being prepared.
   final bool ready;
   final UsagePlatform platform;
+
+  /// The picture as the desktop's Host says it right now: the size of each
+  /// screen, frames a second and kilobits a second. Empty and null where
+  /// the server does not say (an older one, or a Host that is silent).
+  final List<UsageScreen> screens;
+  final double? fps;
+  final int? kbps;
 
   static UsageConnection? parse(Object? value) {
     if (value is! Map) return null;
@@ -156,6 +186,20 @@ class UsageConnection {
       platform: _platform(value['platform']),
       version: _appVersion(value['version']),
       address: _text(value['address'], 64),
+      screens: [
+        if (value['screens'] case final List screens)
+          for (final item in screens.take(8)) ?UsageScreen.parse(item),
+      ],
+      fps: switch (value['fps']) {
+        final num fps when fps.isFinite && fps >= 0 && fps <= 1000 =>
+          fps.toDouble(),
+        _ => null,
+      },
+      kbps: switch (value['kbps']) {
+        final num kbps when kbps.isFinite && kbps >= 0 && kbps <= 10000000 =>
+          kbps.round(),
+        _ => null,
+      },
     );
   }
 }
@@ -385,6 +429,235 @@ class UsageEvents {
   }
 }
 
+/// One connection or sign-in of a day's 타임라인.
+@immutable
+class UsageSpan {
+  const UsageSpan({
+    required this.kind,
+    required this.account,
+    required this.startedAt,
+    required this.endedAt,
+    required this.live,
+    this.estimated = false,
+    this.endReason,
+    this.desktopId,
+    this.desktopName,
+    this.platform = UsagePlatform.unknown,
+  });
+  final UsageEventKind kind;
+  final String? account, endReason, desktopId, desktopName;
+  final DateTime startedAt;
+
+  /// Null while it runs.
+  final DateTime? endedAt;
+  final bool live, estimated;
+  final UsagePlatform platform;
+
+  static UsageSpan? parse(Object? value) {
+    if (value is! Map) return null;
+    final started = _time(value['startedAt']), ended = _time(value['endedAt']);
+    final kind = switch (value['kind']) {
+      'login' => UsageEventKind.login,
+      'connection' => UsageEventKind.connection,
+      _ => null,
+    };
+    final live = value['live'] == true, reason = value['endReason'];
+    // A line needs its two ends: one that is over says when.
+    if (started == null || kind == null || (!live && ended == null)) {
+      return null;
+    }
+    return UsageSpan(
+      kind: kind,
+      account: _text(value['account'], 128),
+      startedAt: started,
+      endedAt: live ? null : ended,
+      live: live,
+      estimated: value['estimated'] == true,
+      endReason:
+          reason is String && RegExp(r'^[a-z][a-z0-9_]{0,47}$').hasMatch(reason)
+          ? reason
+          : null,
+      desktopId: _text(value['desktopId'], 128),
+      desktopName: _text(value['desktopName'], 200),
+      platform: _platform(value['platform']),
+    );
+  }
+
+  /// The same as a row of the list, for the words both share.
+  UsageEvent get event => UsageEvent(
+    kind: kind,
+    account: account,
+    startedAt: startedAt,
+    endedAt: endedAt,
+    live: live,
+    durationMs: endedAt?.difference(startedAt).inMilliseconds,
+    estimated: estimated,
+    endReason: endReason,
+    desktopId: desktopId,
+    desktopName: desktopName,
+    platform: platform,
+    version: null,
+    address: null,
+    older: false,
+  );
+}
+
+/// One person's line of a day: what of their connections and sign-ins lies
+/// inside the day.
+class UsageLane {
+  UsageLane(this.account);
+  final String? account;
+  final connections = <UsageSpan>[];
+  final logins = <UsageSpan>[];
+
+  /// Connected time inside the day.
+  int connectedMs = 0;
+}
+
+/// 타임라인: everything that ran on one day of the server's calendar.
+@immutable
+class UsageTimeline {
+  UsageTimeline({
+    required this.day,
+    required this.start,
+    required this.end,
+    required this.now,
+    required this.truncated,
+    required this.spans,
+  });
+  final String day;
+
+  /// The day's first moment, the next day's, and the server's clock when it
+  /// answered.
+  final DateTime start, end, now;
+
+  /// Too many records: only a part is here.
+  final bool truncated;
+  final List<UsageSpan> spans;
+
+  static UsageTimeline parse(Map<String, dynamic> value) {
+    _checked(value);
+    final day = value['day'], spans = value['spans'];
+    final start = _time(value['start']), end = _time(value['end']);
+    final now = _time(value['now']);
+    if (day is! String ||
+        !UsageDay.valid(day) ||
+        start == null ||
+        end == null ||
+        now == null ||
+        !end.isAfter(start) ||
+        end.difference(start) > const Duration(hours: 26) ||
+        spans is! List) {
+      throw const BrokerException('invalid_response');
+    }
+    return UsageTimeline(
+      day: day,
+      start: start,
+      end: end,
+      now: now,
+      truncated: value['truncated'] == true,
+      spans: [for (final item in spans.take(8200)) ?UsageSpan.parse(item)],
+    );
+  }
+
+  /// How far the day has come: its end, or the server's clock on a day that
+  /// is not over. Nothing is drawn past it.
+  DateTime get until =>
+      now.isBefore(end) ? (now.isAfter(start) ? now : start) : end;
+
+  /// The part of [span] inside the day; null when none of it is.
+  (DateTime, DateTime)? within(UsageSpan span) {
+    final limit = until;
+    final from = span.startedAt.isBefore(start) ? start : span.startedAt;
+    final ended = span.endedAt ?? limit;
+    final to = ended.isAfter(limit) ? limit : ended;
+    return to.isAfter(from) ? (from, to) : null;
+  }
+
+  /// A line per person: the one connected longest on top, then by name.
+  /// (This and the two below are worked out once: a window that counts the
+  /// seconds asks for them at every beat.)
+  late final List<UsageLane> lanes = List.unmodifiable(_lanes());
+
+  List<UsageLane> _lanes() {
+    final map = <String, UsageLane>{};
+    for (final span in spans) {
+      final part = within(span);
+      if (part == null) continue;
+      final lane = map.putIfAbsent(
+        span.account ?? '',
+        () => UsageLane(span.account),
+      );
+      if (span.kind == UsageEventKind.connection) {
+        lane.connections.add(span);
+        lane.connectedMs += part.$2.difference(part.$1).inMilliseconds;
+      } else {
+        lane.logins.add(span);
+      }
+    }
+    return map.values.toList()..sort((a, b) {
+      final time = b.connectedMs.compareTo(a.connectedMs);
+      if (time != 0) return time;
+      return (a.account ?? '').compareTo(b.account ?? '');
+    });
+  }
+
+  /// How many connections ran at once over the day, as steps: from each
+  /// moment on, that many (the first step is the day's start).
+  late final List<(DateTime, int)> atOnce = List.unmodifiable(_atOnce());
+
+  List<(DateTime, int)> _atOnce() {
+    final edges = <(DateTime, int)>[];
+    for (final span in spans) {
+      if (span.kind != UsageEventKind.connection) continue;
+      final part = within(span);
+      if (part == null) continue;
+      edges
+        ..add((part.$1, 1))
+        ..add((part.$2, -1));
+    }
+    // At one moment an end comes before a beginning: the two were not
+    // beside each other.
+    edges.sort((a, b) {
+      final time = a.$1.compareTo(b.$1);
+      return time != 0 ? time : a.$2.compareTo(b.$2);
+    });
+    final steps = <(DateTime, int)>[(start, 0)];
+    var count = 0;
+    for (var i = 0; i < edges.length; i++) {
+      count += edges[i].$2;
+      if (i + 1 < edges.length && edges[i + 1].$1 == edges[i].$1) continue;
+      if (steps.last.$1 == edges[i].$1) {
+        steps[steps.length - 1] = (edges[i].$1, count);
+      } else if (steps.last.$2 != count) {
+        steps.add((edges[i].$1, count));
+      }
+    }
+    // What still runs ends where the day has come to: that is no step down,
+    // and nothing is drawn from there on.
+    final limit = until;
+    while (steps.length > 1 && !steps.last.$1.isBefore(limit)) {
+      steps.removeLast();
+    }
+    return steps;
+  }
+
+  /// The most at once, and since when.
+  late final (int, DateTime?) most = _most();
+
+  (int, DateTime?) _most() {
+    var top = 0;
+    DateTime? at;
+    for (final (time, count) in atOnce) {
+      if (count > top) {
+        top = count;
+        at = time;
+      }
+    }
+    return (top, at);
+  }
+}
+
 /// One row of the statistics: a person, or a desktop.
 @immutable
 class UsageRank {
@@ -462,6 +735,11 @@ class UsageSummary {
     required this.total,
     required this.users,
     required this.desktops,
+    this.weekHours,
+    this.peak,
+    this.peakAt,
+    this.dailyPeak,
+    this.platforms = const {},
   });
 
   /// The days of the range, oldest first.
@@ -471,6 +749,35 @@ class UsageSummary {
   final bool truncated;
   final UsageRank total;
   final List<UsageRank> users, desktops;
+
+  /// Everyone's connected time in each hour of the week by the server's
+  /// clock, Monday 00:00 first (168 values). Null: a server that does not
+  /// say.
+  final List<int>? weekHours;
+
+  /// The most connections that ran at one moment in the range, when that
+  /// was first, and the most of each day. Null: a server that does not say.
+  final int? peak;
+  final DateTime? peakAt;
+  final List<int>? dailyPeak;
+
+  /// Connections and connected time by the kind of app.
+  final Map<UsagePlatform, UsageShare> platforms;
+
+  /// How many people were connected at all in the range.
+  int get people => users.where((row) => row.connectedMs > 0).length;
+
+  /// The hour of the week with the most connected time: (weekday from 0
+  /// Monday, hour, time). Null: nothing, or a server that does not say.
+  (int, int, int)? get busiest {
+    final hours = weekHours;
+    if (hours == null) return null;
+    var at = -1;
+    for (var i = 0; i < hours.length; i++) {
+      if (hours[i] > 0 && (at < 0 || hours[i] > hours[at])) at = i;
+    }
+    return at < 0 ? null : (at ~/ 24, at % 24, hours[at]);
+  }
 
   static UsageSummary parse(Map<String, dynamic> value) {
     _checked(value);
@@ -487,7 +794,28 @@ class UsageSummary {
     final count = days.length;
     final total = UsageRank._parse(value['totals'], count, desktop: false);
     if (total == null) throw const BrokerException('invalid_response');
+    final hours = value['weekHours'], peak = value['peak'];
+    final daily = value['dailyPeak'], platforms = value['platforms'];
+    final most = peak is Map ? peak['count'] : null;
     return UsageSummary(
+      weekHours: hours is List && hours.length == 168
+          ? _numbers(hours, 168)
+          : null,
+      peak: most is int && most >= 0 ? most : null,
+      peakAt: peak is Map ? _time(peak['at']) : null,
+      dailyPeak: daily is List && daily.length == count
+          ? _numbers(daily, count)
+          : null,
+      platforms: {
+        if (platforms is Map)
+          for (final MapEntry(:key, :value) in platforms.entries)
+            if (value is Map)
+              _platform(key): UsageShare(
+                null,
+                _count(value['connectedMs']),
+                _count(value['connections']),
+              ),
+      },
       days: days.cast<String>(),
       truncated: value['truncated'] == true,
       total: total,
@@ -511,7 +839,15 @@ abstract interface class UsageBrokerApi {
   /// nothing then shows it.
   bool monitoringOffered(String token);
 
+  /// What the server's 모니터링 holds for this account: 0 nothing, 1 the
+  /// three reads below, 2 also the day's [usageTimeline], a connection's
+  /// picture in [usageLive] and the hours of the week in [usageSummary].
+  int monitoringLevel(String token);
+
   Future<UsageLive> usageLive(String token);
+
+  /// Everything that ran on [day] (the server's): asked only at level 2.
+  Future<UsageTimeline> usageTimeline(String token, {required String day});
 
   /// The sign-ins and connections that started from [from] to [to] (the
   /// server's days), newest first, 200 a page; of one [account] if given.
@@ -611,8 +947,10 @@ class UsageMonitor extends ChangeNotifier {
   bool _closed = false, _active = true;
   Timer? _timer;
   int _historySequence = 0, _statsSequence = 0;
+  int _timelineSequence = 0, _pulseSequence = 0, _calendarSequence = 0;
   Future<void>? _liveReading;
-  DateTime? _historyRead, _statsRead;
+  DateTime? _historyRead, _statsRead, _timelineRead, _pulseRead, _calendarRead;
+  String? _calendarDay;
 
   UsageRead<UsageLive> live = const UsageRead();
 
@@ -640,8 +978,33 @@ class UsageMonitor extends ChangeNotifier {
   UsageRange range = UsageRange.week;
   UsageRead<UsageSummary> stats = const UsageRead();
 
+  /// The period of the same length right before [stats]' (for "more or
+  /// less than before"). Null until read, and where it could not be.
+  UsageSummary? statsBefore;
+  (String, String)? _beforeSpan;
+
+  /// The last [calendarWeeks] weeks, day by day, for a person's or a
+  /// desktop's calendar. Read when a row is opened.
+  UsageRead<UsageSummary> calendar = const UsageRead();
+  static const calendarWeeks = 12;
+
+  /// Today as a timeline, for 지금's "at once" chart.
+  UsageRead<UsageTimeline> pulse = const UsageRead();
+
+  /// The chosen day of the history as a timeline.
+  UsageRead<UsageTimeline> timeline = const UsageRead();
+
+  /// What the server holds for this account (see
+  /// [UsageBrokerApi.monitoringLevel]).
+  int get level => _api.monitoringLevel(_token);
+
+  /// The server has the day's timeline, a picture's figures and the hours
+  /// of the week. Without it the window shows what the three reads hold.
+  bool get rich => level >= 2;
+
   /// Which of them the window shows, so only that is read on the timer.
   bool watchHistory = false, watchStats = false;
+  bool watchNow = true, watchTimeline = false;
 
   /// The window looks for something in the chosen day (a search, one kind
   /// only): the day is then read to its end, page after page, so that what
@@ -709,6 +1072,16 @@ class UsageMonitor extends ChangeNotifier {
     if (watchStats && !stats.loading && due(_statsRead, todayInterval * 2)) {
       unawaited(readStats(quiet: true));
     }
+    if (rich && watchNow && !pulse.loading && due(_pulseRead, todayInterval)) {
+      unawaited(readPulse());
+    }
+    if (rich &&
+        watchTimeline &&
+        onToday &&
+        !timeline.loading &&
+        due(_timelineRead, todayInterval)) {
+      unawaited(readTimeline(quiet: true));
+    }
   }
 
   void _changed() {
@@ -727,6 +1100,11 @@ class UsageMonitor extends ChangeNotifier {
     live = UsageRead(failure: failure);
     history = UsageRead(failure: failure);
     stats = UsageRead(failure: failure);
+    pulse = UsageRead(failure: failure);
+    timeline = UsageRead(failure: failure);
+    calendar = UsageRead(failure: failure);
+    statsBefore = null;
+    _beforeSpan = null;
     dayCounts = null;
     historyMore = historyReadingMore = historyCapped = false;
     return UsageRead(failure: failure);
@@ -752,12 +1130,14 @@ class UsageMonitor extends ChangeNotifier {
       if (_closed) return;
       final before = live.value?.today;
       live = UsageRead(value: value);
+      // Today's line under 지금 is the server's day: asked for as soon as
+      // the first answer says which day that is, not a beat later.
+      if (rich && watchNow && _pulseRead == null) unawaited(readPulse());
       // Midnight passed on the server: "today" moved on with it.
-      if (before != null &&
-          before != value.today &&
-          _day == null &&
-          watchHistory) {
-        unawaited(readHistory());
+      if (before != null && before != value.today) {
+        if (_day == null && watchHistory) unawaited(readHistory());
+        if (_day == null && watchTimeline) unawaited(readTimeline());
+        if (watchNow) unawaited(readPulse());
       }
     } catch (error) {
       if (_closed) return;
@@ -776,7 +1156,51 @@ class UsageMonitor extends ChangeNotifier {
     who = null;
     dayCounts = null;
     history = const UsageRead();
+    timeline = const UsageRead();
+    // A timeline still on its way is of the day that was left.
+    _timelineSequence++;
+    _timelineRead = null;
     unawaited(readHistory());
+    if (watchTimeline) unawaited(readTimeline());
+  }
+
+  /// Today's timeline for 지금. A failure keeps what was read; the chart
+  /// then stands still, and the line under the header says why.
+  Future<void> readPulse() async {
+    if (_closed || !rich) return;
+    final sequence = ++_pulseSequence;
+    _pulseRead = _clock();
+    try {
+      final value = await _api.usageTimeline(_token, day: today);
+      if (_closed || sequence != _pulseSequence) return;
+      pulse = UsageRead(value: value);
+    } catch (error) {
+      if (_closed || sequence != _pulseSequence) return;
+      pulse = _failed(pulse, error);
+    }
+    _changed();
+  }
+
+  /// The chosen day as a timeline. [quiet]: what is on screen stays until
+  /// the answer is here.
+  Future<void> readTimeline({bool quiet = false}) async {
+    if (_closed || !rich) return;
+    final sequence = ++_timelineSequence;
+    final day = this.day;
+    _timelineRead = _clock();
+    if (!quiet) {
+      timeline = timeline.reading;
+      _changed();
+    }
+    try {
+      final value = await _api.usageTimeline(_token, day: day);
+      if (_closed || sequence != _timelineSequence || day != this.day) return;
+      timeline = UsageRead(value: value);
+    } catch (error) {
+      if (_closed || sequence != _timelineSequence || day != this.day) return;
+      timeline = _failed(timeline, error);
+    }
+    _changed();
   }
 
   void chooseWho(String? account) {
@@ -900,17 +1324,72 @@ class UsageMonitor extends ChangeNotifier {
     final sequence = ++_statsSequence;
     final (from, to) = span;
     _statsRead = _clock();
+    // The period before, of the same length, beside it: it only says "more
+    // or less than before", so its failure takes nothing away. Those days
+    // are over: they are read once for a period, not on every beat.
+    final earlier = (UsageDay.shift(from, -range.days), UsageDay.shift(from, -1));
+    final known = _beforeSpan == earlier ? statsBefore : null;
     if (!quiet) {
       stats = stats.reading;
+      statsBefore = known;
       _changed();
     }
+    final before = known != null
+        ? Future<UsageSummary?>.value(known)
+        : _api
+              .usageSummary(_token, from: earlier.$1, to: earlier.$2)
+              .then<UsageSummary?>((value) => value)
+              .catchError((Object _) => null);
     try {
       final value = await _api.usageSummary(_token, from: from, to: to);
+      final was = await before;
       if (_closed || sequence != _statsSequence) return;
       stats = UsageRead(value: value);
+      statsBefore = was;
+      _beforeSpan = was == null ? null : earlier;
     } catch (error) {
+      await before;
       if (_closed || sequence != _statsSequence) return;
       stats = _failed(stats, error);
+    }
+    _changed();
+  }
+
+  /// The first and last day of the calendar: whole weeks from a Monday,
+  /// the last one up to today.
+  (String, String) get calendarSpan => (
+    UsageDay.shift(
+      today,
+      1 - UsageDay.weekday(today) - 7 * (calendarWeeks - 1),
+    ),
+    today,
+  );
+
+  /// The calendar's days, read once and again when it is five minutes old
+  /// or the day changed.
+  Future<void> readCalendar() async {
+    if (_closed || calendar.loading) return;
+    final now = _clock(), last = _calendarRead;
+    if (calendar.value != null &&
+        _calendarDay == today &&
+        last != null &&
+        !now.difference(last).isNegative &&
+        now.difference(last) < const Duration(minutes: 5)) {
+      return;
+    }
+    final sequence = ++_calendarSequence;
+    final (from, to) = calendarSpan;
+    calendar = calendar.reading;
+    _changed();
+    try {
+      final value = await _api.usageSummary(_token, from: from, to: to);
+      if (_closed || sequence != _calendarSequence) return;
+      calendar = UsageRead(value: value);
+      _calendarRead = _clock();
+      _calendarDay = to;
+    } catch (error) {
+      if (_closed || sequence != _calendarSequence) return;
+      calendar = _failed(calendar, error);
     }
     _changed();
   }
@@ -920,6 +1399,8 @@ class UsageMonitor extends ChangeNotifier {
     readLive(),
     if (watchHistory) readHistory(quiet: history.value != null),
     if (watchStats) readStats(quiet: stats.value != null),
+    if (watchNow) readPulse(),
+    if (watchTimeline) readTimeline(quiet: timeline.value != null),
   ]);
 
   @override

@@ -9043,6 +9043,12 @@
       "zone": {}
     }
   },
+  "usageZoneNoteWeek": "날짜와 요일·시간별 표는 서버 시간대({zone}) 기준이에요.",
+  "@usageZoneNoteWeek": {
+    "placeholders": {
+      "zone": {}
+    }
+  },
   "usageFailUnreachable": "서버에 연결하지 못했어요.",
   "@usageFailUnreachable": {},
   "usageFailNotAdmin": "관리자 계정만 볼 수 있어요.",
@@ -9101,6 +9107,129 @@
   "@usageHistoryCapped": {
     "placeholders": {
       "count": {}
+    }
+  },
+  "usageInUse": "접속 중인 데스크톱",
+  "@usageInUse": {},
+  "usagePeopleSection": "로그인한 사람",
+  "@usagePeopleSection": {},
+  "usageAtOnceToday": "오늘 동시 연결",
+  "@usageAtOnceToday": {},
+  "usagePeakAt": "최고 {count}개 · {time}",
+  "@usagePeakAt": {
+    "placeholders": {
+      "count": {},
+      "time": {}
+    }
+  },
+  "usageNoneYet": "아직 없음",
+  "@usageNoneYet": {},
+  "usageAtOnceAt": "{time} · {count}개",
+  "@usageAtOnceAt": {
+    "placeholders": {
+      "time": {},
+      "count": {}
+    }
+  },
+  "usageScreens": "화면 {count}개",
+  "@usageScreens": {
+    "placeholders": {
+      "count": {}
+    }
+  },
+  "usageViewList": "목록",
+  "@usageViewList": {},
+  "usageViewTimeline": "타임라인",
+  "@usageViewTimeline": {},
+  "usageTimelineEmpty": "이날 연결이나 로그인이 없어요.",
+  "@usageTimelineEmpty": {},
+  "usageTimelineCount": "{people}명 · 모두 {time}",
+  "@usageTimelineCount": {
+    "placeholders": {
+      "people": {
+        "type": "int"
+      },
+      "time": {}
+    }
+  },
+  "usageTimelineTruncated": "기록이 너무 많아 일부만 그렸어요.",
+  "@usageTimelineTruncated": {},
+  "usageAtOnceLabel": "동시 연결",
+  "@usageAtOnceLabel": {},
+  "usageTileTime": "연결 시간",
+  "@usageTileTime": {},
+  "usageTileConnections": "연결",
+  "@usageTileConnections": {},
+  "usageTilePeople": "사용한 사람",
+  "@usageTilePeople": {},
+  "usageTilePeak": "동시 연결 최고",
+  "@usageTilePeak": {},
+  "usageTileAverage": "하루 평균",
+  "@usageTileAverage": {},
+  "usageVersusBefore": "이전 {days}일보다 {change}",
+  "@usageVersusBefore": {
+    "placeholders": {
+      "days": {},
+      "change": {}
+    }
+  },
+  "usageBeforeNone": "이전 {days}일엔 없었어요",
+  "@usageBeforeNone": {
+    "placeholders": {
+      "days": {}
+    }
+  },
+  "usageYesterdayValue": "어제 {value}",
+  "@usageYesterdayValue": {
+    "placeholders": {
+      "value": {}
+    }
+  },
+  "usageByHour": "시간별 연결 시간",
+  "@usageByHour": {},
+  "usageHourValue": "{hour}시 · {time}",
+  "@usageHourValue": {
+    "placeholders": {
+      "hour": {},
+      "time": {}
+    }
+  },
+  "usageHeatTitle": "요일·시간별 연결 시간",
+  "@usageHeatTitle": {},
+  "usageHeatCell": "{day} {hour}시 · {time}",
+  "@usageHeatCell": {
+    "placeholders": {
+      "day": {},
+      "hour": {},
+      "time": {}
+    }
+  },
+  "usageBusiest": "{day}요일 {hour}시에 가장 많아요",
+  "@usageBusiest": {
+    "placeholders": {
+      "day": {},
+      "hour": {}
+    }
+  },
+  "usageLess": "적음",
+  "@usageLess": {},
+  "usageMore": "많음",
+  "@usageMore": {},
+  "usageLastWeeks": "최근 {weeks}주",
+  "@usageLastWeeks": {
+    "placeholders": {
+      "weeks": {}
+    }
+  },
+  "usageMonths": "1월,2월,3월,4월,5월,6월,7월,8월,9월,10월,11월,12월",
+  "@usageMonths": {},
+  "usageDesktopsUsed": "쓴 데스크톱",
+  "@usageDesktopsUsed": {},
+  "usageDayValue": "{day} · {time}",
+  "@usageDayValue": {
+    "placeholders": {
+      "day": {},
+      "time": {}
     }
   }
 }

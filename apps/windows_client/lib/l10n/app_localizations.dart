@@ -21075,6 +21075,12 @@ abstract class AppLocalizations {
   /// **'날짜는 서버 시간대({zone}) 기준이에요.'**
   String usageZoneNote(Object zone);
 
+  /// No description provided for @usageZoneNoteWeek.
+  ///
+  /// In ko, this message translates to:
+  /// **'날짜와 요일·시간별 표는 서버 시간대({zone}) 기준이에요.'**
+  String usageZoneNoteWeek(Object zone);
+
   /// No description provided for @usageFailUnreachable.
   ///
   /// In ko, this message translates to:
@@ -21242,6 +21248,198 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'기록이 너무 많아 {count}건까지만 보여요.\n한 사람을 골라 보세요.'**
   String usageHistoryCapped(Object count);
+
+  /// No description provided for @usageInUse.
+  ///
+  /// In ko, this message translates to:
+  /// **'접속 중인 데스크톱'**
+  String get usageInUse;
+
+  /// No description provided for @usagePeopleSection.
+  ///
+  /// In ko, this message translates to:
+  /// **'로그인한 사람'**
+  String get usagePeopleSection;
+
+  /// No description provided for @usageAtOnceToday.
+  ///
+  /// In ko, this message translates to:
+  /// **'오늘 동시 연결'**
+  String get usageAtOnceToday;
+
+  /// No description provided for @usagePeakAt.
+  ///
+  /// In ko, this message translates to:
+  /// **'최고 {count}개 · {time}'**
+  String usagePeakAt(Object count, Object time);
+
+  /// No description provided for @usageNoneYet.
+  ///
+  /// In ko, this message translates to:
+  /// **'아직 없음'**
+  String get usageNoneYet;
+
+  /// No description provided for @usageAtOnceAt.
+  ///
+  /// In ko, this message translates to:
+  /// **'{time} · {count}개'**
+  String usageAtOnceAt(Object time, Object count);
+
+  /// No description provided for @usageScreens.
+  ///
+  /// In ko, this message translates to:
+  /// **'화면 {count}개'**
+  String usageScreens(Object count);
+
+  /// No description provided for @usageViewList.
+  ///
+  /// In ko, this message translates to:
+  /// **'목록'**
+  String get usageViewList;
+
+  /// No description provided for @usageViewTimeline.
+  ///
+  /// In ko, this message translates to:
+  /// **'타임라인'**
+  String get usageViewTimeline;
+
+  /// No description provided for @usageTimelineEmpty.
+  ///
+  /// In ko, this message translates to:
+  /// **'이날 연결이나 로그인이 없어요.'**
+  String get usageTimelineEmpty;
+
+  /// No description provided for @usageTimelineCount.
+  ///
+  /// In ko, this message translates to:
+  /// **'{people}명 · 모두 {time}'**
+  String usageTimelineCount(int people, Object time);
+
+  /// No description provided for @usageTimelineTruncated.
+  ///
+  /// In ko, this message translates to:
+  /// **'기록이 너무 많아 일부만 그렸어요.'**
+  String get usageTimelineTruncated;
+
+  /// No description provided for @usageAtOnceLabel.
+  ///
+  /// In ko, this message translates to:
+  /// **'동시 연결'**
+  String get usageAtOnceLabel;
+
+  /// No description provided for @usageTileTime.
+  ///
+  /// In ko, this message translates to:
+  /// **'연결 시간'**
+  String get usageTileTime;
+
+  /// No description provided for @usageTileConnections.
+  ///
+  /// In ko, this message translates to:
+  /// **'연결'**
+  String get usageTileConnections;
+
+  /// No description provided for @usageTilePeople.
+  ///
+  /// In ko, this message translates to:
+  /// **'사용한 사람'**
+  String get usageTilePeople;
+
+  /// No description provided for @usageTilePeak.
+  ///
+  /// In ko, this message translates to:
+  /// **'동시 연결 최고'**
+  String get usageTilePeak;
+
+  /// No description provided for @usageTileAverage.
+  ///
+  /// In ko, this message translates to:
+  /// **'하루 평균'**
+  String get usageTileAverage;
+
+  /// No description provided for @usageVersusBefore.
+  ///
+  /// In ko, this message translates to:
+  /// **'이전 {days}일보다 {change}'**
+  String usageVersusBefore(Object days, Object change);
+
+  /// No description provided for @usageBeforeNone.
+  ///
+  /// In ko, this message translates to:
+  /// **'이전 {days}일엔 없었어요'**
+  String usageBeforeNone(Object days);
+
+  /// No description provided for @usageYesterdayValue.
+  ///
+  /// In ko, this message translates to:
+  /// **'어제 {value}'**
+  String usageYesterdayValue(Object value);
+
+  /// No description provided for @usageByHour.
+  ///
+  /// In ko, this message translates to:
+  /// **'시간별 연결 시간'**
+  String get usageByHour;
+
+  /// No description provided for @usageHourValue.
+  ///
+  /// In ko, this message translates to:
+  /// **'{hour}시 · {time}'**
+  String usageHourValue(Object hour, Object time);
+
+  /// No description provided for @usageHeatTitle.
+  ///
+  /// In ko, this message translates to:
+  /// **'요일·시간별 연결 시간'**
+  String get usageHeatTitle;
+
+  /// No description provided for @usageHeatCell.
+  ///
+  /// In ko, this message translates to:
+  /// **'{day} {hour}시 · {time}'**
+  String usageHeatCell(Object day, Object hour, Object time);
+
+  /// No description provided for @usageBusiest.
+  ///
+  /// In ko, this message translates to:
+  /// **'{day}요일 {hour}시에 가장 많아요'**
+  String usageBusiest(Object day, Object hour);
+
+  /// No description provided for @usageLess.
+  ///
+  /// In ko, this message translates to:
+  /// **'적음'**
+  String get usageLess;
+
+  /// No description provided for @usageMore.
+  ///
+  /// In ko, this message translates to:
+  /// **'많음'**
+  String get usageMore;
+
+  /// No description provided for @usageLastWeeks.
+  ///
+  /// In ko, this message translates to:
+  /// **'최근 {weeks}주'**
+  String usageLastWeeks(Object weeks);
+
+  /// No description provided for @usageMonths.
+  ///
+  /// In ko, this message translates to:
+  /// **'1월,2월,3월,4월,5월,6월,7월,8월,9월,10월,11월,12월'**
+  String get usageMonths;
+
+  /// No description provided for @usageDesktopsUsed.
+  ///
+  /// In ko, this message translates to:
+  /// **'쓴 데스크톱'**
+  String get usageDesktopsUsed;
+
+  /// No description provided for @usageDayValue.
+  ///
+  /// In ko, this message translates to:
+  /// **'{day} · {time}'**
+  String usageDayValue(Object day, Object time);
 }
 
 class _AppLocalizationsDelegate

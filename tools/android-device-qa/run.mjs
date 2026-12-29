@@ -635,14 +635,33 @@ const steps = {
     tap(mine[0].x, mine[0].y);
     // A card or a row of the window is one name to a screen reader, its texts after each other, and so are the texts above the tabs:
     // the name that holds every part.
-    const shown = async (...parts) => { const found = await see(new RegExp('^' + parts.map(p => `(?=.*${p})`).join('')), 15_000); return { ms: found.ms, label: found.value.label }; };
+    const within = async (ms, ...parts) => { const found = await see(new RegExp('^' + parts.map(p => `(?=.*${p})`).join('')), ms); return { ms: found.ms, label: found.value.label }; };
+    const shown = (...parts) => within(15_000, ...parts);
+    // What stands further down a page than the screen is high is no name yet: the page is moved up, a part of the screen at a
+    // time, until it is one.
+    const [wide, high] = sh('wm', 'size').match(/(\d+)x(\d+)\s*$/).slice(1).map(Number);
+    const reach = async (...parts) => { for (let moves = 0; ; moves++) { try { return { ...await within(moves ? 4000 : 6000, ...parts), moves }; } catch (e) { if (moves >= 8) throw e; sh('input', 'swipe', ...[wide >> 1, Math.round(high * 0.7), wide >> 1, Math.round(high * 0.35), 500].map(String)); await sleep(900); } } };
     const top = await shown('Signed in now [1-9]', 'Connected now \\d', 'Sign-ins today [2-9]', 'Connections today \\d', 'As of \\d\\d:\\d\\d:\\d\\d'); seen.openMs = top.ms; seen.top = top.label;
     // The account itself, marked as the one who looks, signed in from this Android app since a time.
     seen.person = (await shown('(^| )probe You Signed in(?! now)', 'Sign-in Since \\d\\d:\\d\\d', 'Android( \\d+\\.\\d+\\.\\d+)? · ')).label;
-    if (has(/^Stream$/)) throw Error('the list behind the window is read along with it'); shot('monitoring-now');
+    if (has(/^Stream$/)) throw Error('the list behind the window is read along with it');
+    // From 1.1.74 (a server from 1.2.124): how many were connected at once today (nobody is while the phone looks: the most of today
+    // with its time, or that there was none), the day as a line per person, and the period in four numbers.
+    const more = since('1.1.74');
+    if (more) seen.atOnce = (await shown('At once today', '(None yet|Peak [1-9]\\d* · \\d\\d:\\d\\d)')).label;
+    shot('monitoring-now');
     await press(/^History$/); seen.history = (await shown('(^| )probe ', 'Sign-in · Android', '\\d\\d:\\d\\d ~ Now', 'Ongoing')).label; shot('monitoring-history');
-    await press(/^Statistics$/); seen.total = (await shown('Total .+ · Connections \\d+ · Sign-ins [1-9]')).label;
-    seen.statistics = (await shown('(^| )probe ', 'Connections \\d+ · Sign-ins [1-9]')).label; shot('monitoring-statistics');
+    if (more) {
+      await press(/^Timeline$/); seen.day = (await shown('^1 person · .+ in total$')).label;
+      seen.line = (await shown('^probe · Sign-in · \\d\\d:\\d\\d ~ Now · .+ · Ongoing')).label; shot('monitoring-timeline');
+      await press(/^List$/); await shown('(^| )probe ', 'Sign-in · Android', '\\d\\d:\\d\\d ~ Now', 'Ongoing');
+    }
+    await press(/^Statistics$/);
+    if (more) { seen.tiles = (await shown('Time connected', 'Connections \\d', 'People \\d', 'Peak at once \\d')).label; shot('monitoring-tiles'); }
+    // The people and their total: under the pictures of the period from 1.1.74, at the top before.
+    const total = await reach('Total .+ · Connections \\d+ · Sign-ins [1-9]'); seen.total = total.label;
+    const person = await reach('(^| )probe ', 'Connections \\d+ · Sign-ins [1-9]'); seen.statistics = person.label; seen.moves = total.moves + person.moves;
+    shot('monitoring-statistics');
     const at = Date.now(), ofTheWindow = /Signed in now|Sign-ins today|Connections today|Total .+ · Connections \d/; await act('person');
     // The app says that the sign-in ended, or is at its sign-in already: nothing of the window is on the screen then.
     await again(); seen.goneMs = Date.now() - at; const left = nodes().map(n => n.label).filter(l => ofTheWindow.test(l)); if (left.length) throw Error('still on the screen: ' + left.join(' | '));

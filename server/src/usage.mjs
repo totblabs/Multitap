@@ -26,6 +26,9 @@ import { HttpError } from './errors.mjs';
 // the same hash); cleared when the sign-in ends.
 export const usageRetentionMs = 730 * 86400000, usageRetentionDays = 730, usageRowsKept = 2000000;
 export const usageProtocol = 'usage-v1';
+// What `features.monitoring` says to an administrator's app: 1 the three reads (live, summary, events); 2 also
+// `timeline/<day>`, the picture's figures in `live`, and the hours of the week and the most at once in `summary`.
+export const usageAppLevel = 2;
 // round, not CAST alone: unixepoch('subsec')*1000 can come out as …999.9999 and a cast then
 // records a sign-out one millisecond early (before the moment it happened).
 const nowSql = "CAST(round(unixepoch('subsec')*1000) AS INTEGER)";
@@ -279,6 +282,29 @@ export class UsageRecorder {
   close() { clearInterval(this.timer); this.timer = null; }
 }
 
+// What a live connection's picture is right now, as its Host says it: the relay passes the Host's stream.info (the
+// size, said only when it changes) and stream.stats (every second or so) on to the client, and these two keep the
+// last of each on the session. In memory only, for 지금 alone: nothing of it is written, and nothing here is about
+// what is on the screen. Two screens name their sizes in the relay's own track state (usageLive reads them there).
+export const usageStatsFreshMs = 15000;
+const pictureSize = value => Number.isInteger(value?.width) && Number.isInteger(value?.height) && value.width > 0 && value.height > 0 && value.width <= 16384 && value.height <= 16384;
+export function noteStreamPicture(session, info) {
+  if (session && pictureSize(info)) session.usagePicture = [{ width: info.width, height: info.height }];
+}
+export function noteStreamStats(session, fps, kbps, at = Date.now()) {
+  if (!session || !Number.isFinite(fps) || !Number.isFinite(kbps) || fps < 0 || kbps < 0) return;
+  session.usageStats = { fps: Math.min(1000, Math.round(fps * 10) / 10), kbps: Math.min(10000000, Math.round(kbps)), at };
+}
+function liveFigures(session, now) {
+  const tracks = session.trackState?.info?.tracks, kept = Array.isArray(tracks) ? tracks : Array.isArray(session.usagePicture) ? session.usagePicture : [];
+  const screens = kept.filter(pictureSize).slice(0, 8).map(screen => ({ width: screen.width, height: screen.height }));
+  // A Host that has said nothing for a while, and a client or a Host that is away (the relay holds its place), has
+  // no rate now.
+  const away = session.detached || session.hostHeld || session.trackHeld;
+  const stats = session.usageStats, fresh = !!stats && !away && now >= stats.at && now - stats.at <= usageStatsFreshMs;
+  return { screens, fps: fresh ? stats.fps : null, kbps: fresh ? stats.kbps : null };
+}
+
 // ---- Read side (administrators only; admin-http.mjs). Days are the broker's
 // local calendar days; every answer names the time zone.
 const pad = value => String(value).padStart(2, '0');
@@ -325,7 +351,7 @@ export function usageLive(store, relay, now = Date.now()) {
     const row = recorded.get(session.id);
     return { sessionId: session.id, account: names.get(session.userId) ?? null, desktopId: session.desktopId, desktopName: row?.desktop_name ?? session.desktopId, mode: 'stream',
       since: iso(row?.started_at ?? session.createdAt ?? null), ready: session.streamReady === true,
-      platform: row?.platform ?? null, version: row?.client_version ?? null, address: row?.address ?? null, activeMs: null };
+      platform: row?.platform ?? null, version: row?.client_version ?? null, address: row?.address ?? null, activeMs: null, ...liveFigures(session, now) };
   }).sort((a, b) => Date.parse(a.since ?? 0) - Date.parse(b.since ?? 0));
   // What each sign-in has open: an account can be signed in on a PC and a phone at once.
   const perToken = new Map(); for (const session of sessions) perToken.set(session.tokenHash, [...(perToken.get(session.tokenHash) ?? []), recorded.get(session.id)?.desktop_name ?? session.desktopId]);
@@ -399,19 +425,32 @@ export async function usageSummary(store, relay, { from, to }, now = Date.now(),
   const names = new Map(db.prepare('SELECT id,username FROM users').all().map(row => [row.id, row.username]));
   const blank = () => ({ logins: 0, connections: 0, connectedMs: 0, firstAt: null, lastAt: null, daily: new Array(days.length).fill(0), dailyConnections: new Array(days.length).fill(0) });
   const users = new Map(), desktops = new Map(), totals = blank();
+  // 요일 × 시간: everyone's connected time in each hour of the week, Monday 00:00 first (168 numbers), by the
+  // server's wall clock: on a day whose clock changes, the hour that is skipped has nothing and the hour that comes
+  // twice has both. Each day's hours are laid out once, when a connection first touches it.
+  const weekHours = new Array(168).fill(0), weekday = days.map(day => (new Date(day.start).getDay() + 6) % 7), clocks = new Array(days.length);
+  const clock = index => clocks[index] ??= hoursOfDay(days[index].start, days[index].end);
+  // Each connection's piece of the range, for the most that were connected at once.
+  const begins = [], ends = [];
+  const platforms = new Map();
   // 데스크톱별 counts a desktop's connections since its current Host was registered. Records are kept by desktop id
   // (a VM's number), so without this a VM added again under a number used before, or a deleted desktop, would carry
   // the earlier one's connections. The 사용자별 view and the totals keep every connection; 로그인·연결 내역 lists them all.
   const registeredSince = new Map(db.prepare('SELECT desktop_id,created_at FROM hosts WHERE revoked=0').all().map(row => [row.desktop_id, row.created_at]));
   const entry = (map, key, extra) => { let value = map.get(key); if (!value) map.set(key, value = { ...extra(), ...blank() }); return value; };
   let read = 0, truncated = false;
-  const columns = 'id,session_id,user_id,desktop_id,desktop_name,started_at,ended_at,last_seen_at', reach = span.start - 31 * 86400000;
+  const columns = 'id,session_id,user_id,desktop_id,desktop_name,started_at,ended_at,last_seen_at,platform', reach = span.start - 31 * 86400000;
   const add = row => {
     const end = row.ended_at ?? (live.has(row.session_id) ? now : row.last_seen_at);
     const begin = Math.max(row.started_at, span.start), until = Math.min(end, span.end);
     const started = row.started_at >= span.start && row.started_at < span.end;
     if (!(until > begin) && !started) return;
     const user = entry(users, row.user_id, () => ({ account: names.get(row.user_id) ?? null })), targets = [user, totals];
+    const kind = ['windows', 'android', 'web'].includes(row.platform) ? row.platform : 'unknown';
+    let platform = platforms.get(kind);
+    if (!platform) platforms.set(kind, platform = { connections: 0, connectedMs: 0 });
+    if (started) platform.connections++;
+    if (until > begin) { platform.connectedMs += until - begin; begins.push(begin); ends.push(until); }
     const since = registeredSince.get(row.desktop_id);
     if (since !== undefined && row.started_at >= since) {
       const desktop = entry(desktops, row.desktop_id, () => ({ desktopId: row.desktop_id, desktopName: row.desktop_name, users: new Map() }));
@@ -424,8 +463,18 @@ export async function usageSummary(store, relay, { from, to }, now = Date.now(),
     while (index < days.length - 1 && days[index].end <= begin) index++;
     if (started) for (const target of targets) { target.connections++; target.dailyConnections[index]++; }
     for (let at = begin; at < until && index < days.length; index++) {
-      const piece = Math.min(until, days[index].end) - at;
-      if (piece > 0) for (const target of targets) { target.connectedMs += piece; target.daily[index] += piece; }
+      const stop = Math.min(until, days[index].end), piece = stop - at;
+      if (piece > 0) {
+        for (const target of targets) { target.connectedMs += piece; target.daily[index] += piece; }
+        const { edges, hours } = clock(index);
+        let slot = Math.min(edges.length - 1, Math.max(0, Math.floor((at - days[index].start) / 3600000)));
+        while (slot > 0 && edges[slot] > at) slot--;
+        while (slot < edges.length - 1 && edges[slot + 1] <= at) slot++;
+        for (let from = at; from < stop; slot++) {
+          const next = slot + 1 < edges.length ? Math.min(stop, edges[slot + 1]) : stop;
+          weekHours[weekday[index] * 24 + hours[slot]] += next - from; from = next;
+        }
+      }
       at = days[index].end;
     }
     for (const target of targets) {
@@ -452,10 +501,81 @@ export async function usageSummary(store, relay, { from, to }, now = Date.now(),
   }
   const view = ({ firstAt, lastAt, ...value }) => ({ ...value, firstAt: iso(firstAt), lastAt: iso(lastAt), activeMs: null });
   const byTime = (a, b) => b.connectedMs - a.connectedMs || b.connections - a.connections;
+  const most = mostAtOnce(begins, ends, days);
   return { protocol: usageProtocol, ...zone(now), from, to, days: days.map(day => day.key), truncated, recordingSince: recordingSince(store), retentionDays: usageRetentionDays,
-    totals: view(totals),
+    totals: view(totals), weekHours, peak: most.peak, dailyPeak: most.daily, platforms: Object.fromEntries(platforms),
     users: [...users.values()].map(view).sort((a, b) => byTime(a, b) || b.logins - a.logins || String(a.account).localeCompare(String(b.account), 'ko')),
     desktops: [...desktops.values()].map(({ users: shares, logins, ...value }) => ({ ...view(value), users: [...shares.values()].map(({ account, connections, connectedMs }) => ({ account, connections, connectedMs })).sort(byTime) })).sort(byTime) };
+}
+
+// The hours of one local day by the wall clock: when each begins and which hour of the day it is. 24 of them, except
+// on a day whose clock changes (23 or 25, or a piece of an hour where the change is not a whole one).
+function hoursOfDay(start, end) {
+  const edges = [], hours = [];
+  for (let at = start; at < end;) {
+    const date = new Date(at), into = (((at - date.getTimezoneOffset() * 60000) % 3600000) + 3600000) % 3600000;
+    edges.push(at); hours.push(date.getHours());
+    at += 3600000 - into;
+  }
+  return { edges, hours };
+}
+
+// The most connections that ran at the same moment, over the range and on each of its days. A connection that runs
+// over midnight counts on both days; one that ends at the moment another begins was not beside it.
+function mostAtOnce(begins, ends, days) {
+  const starts = Float64Array.from(begins).sort(), stops = Float64Array.from(ends).sort();
+  const daily = new Array(days.length).fill(0);
+  let peak = { count: 0, at: null }, current = 0, s = 0, e = 0;
+  for (let d = 0; d < days.length; d++) {
+    const { end } = days[d];
+    let top = current;
+    for (; s < starts.length && starts[s] < end; s++) {
+      while (e < stops.length && stops[e] <= starts[s]) { current--; e++; }
+      current++;
+      if (current > top) top = current;
+      if (current > peak.count) peak = { count: current, at: starts[s] };
+    }
+    while (e < stops.length && stops[e] <= end) { current--; e++; }
+    daily[d] = top;
+  }
+  return { peak: { count: peak.count, at: iso(peak.at) }, daily };
+}
+
+// 타임라인: everything that ran on one day, for a picture of the day with a line per person: the connections and the
+// sign-ins that touch the day, whenever they began (the list of 내역 has only those that began on it). A connection
+// still running has no end, whenever its last heartbeat was (right after midnight that is still yesterday's); one the
+// relay no longer holds ended at its last heartbeat, as in the list. A sign-in whose end was never recorded (an older
+// record) is left out: a line cannot be drawn to an end nobody knows. Closed ones that began more than 31 days before
+// the day are not looked for, as in the summary. Nothing touches a day that has not begun.
+export const usageTimelineRows = 4000, usageTimelineOldOpen = 200;
+export function usageTimeline(store, relay, { day }, now = Date.now()) {
+  const start = dayStart(day), end = dayStart(day, 1);
+  if (start === null) return null;
+  const db = store.db, live = liveIds(relay), reach = start - 31 * 86400000, begun = start <= now;
+  const names = new Map(db.prepare('SELECT id,username FROM users').all().map(row => [row.id, row.username]));
+  const columns = 'id,session_id,user_id,desktop_id,desktop_name,started_at,ended_at,last_seen_at,end_reason,estimated,platform';
+  // An open record touches the day when the relay holds its session, or when its last heartbeat was on the day.
+  const open = `ended_at IS NULL AND (last_seen_at>? OR session_id IN (SELECT value FROM json_each(?)))`, held = JSON.stringify([...live]);
+  const old = !begun ? [] : db.prepare(`SELECT ${columns} FROM usage_connections WHERE started_at<? AND ${open} ORDER BY started_at,id LIMIT ?`).all(reach, start, held, usageTimelineOldOpen + 1);
+  const recent = !begun ? [] : db.prepare(`SELECT ${columns} FROM usage_connections WHERE started_at>=? AND started_at<? AND (ended_at>? OR (${open})) ORDER BY started_at,id LIMIT ?`).all(reach, end, start, start, held, usageTimelineRows + 1);
+  const logins = !begun ? [] : db.prepare(`SELECT id,user_id,started_at,ended_at,end_reason,estimated,platform,token_hash IS NOT NULL live FROM usage_logins
+    WHERE started_at>=? AND started_at<? AND (ended_at>? OR (ended_at IS NULL AND token_hash IS NOT NULL)) ORDER BY started_at,id LIMIT ?`).all(reach, end, start, usageTimelineRows + 1);
+  const truncated = old.length > usageTimelineOldOpen || recent.length > usageTimelineRows || logins.length > usageTimelineRows;
+  const spans = [];
+  for (const row of [...old.slice(0, usageTimelineOldOpen), ...recent.slice(0, usageTimelineRows)]) {
+    const running = row.ended_at === null && live.has(row.session_id), stale = row.ended_at === null && !running;
+    const until = running ? null : stale ? row.last_seen_at : row.ended_at;
+    if (until !== null && until <= start) continue;
+    spans.push({ kind: 'connection', account: names.get(row.user_id) ?? null, desktopId: row.desktop_id, desktopName: row.desktop_name, startedAt: iso(row.started_at), endedAt: iso(until), live: running,
+      estimated: row.estimated === 1 || stale, endReason: running ? null : stale ? 'unknown' : row.end_reason ?? null, platform: row.platform ?? null });
+  }
+  for (const row of logins.slice(0, usageTimelineRows)) {
+    const running = row.ended_at === null;
+    spans.push({ kind: 'login', account: names.get(row.user_id) ?? null, startedAt: iso(row.started_at), endedAt: iso(row.ended_at), live: running,
+      estimated: row.estimated === 1, endReason: running ? null : row.end_reason ?? null, platform: row.platform ?? null });
+  }
+  spans.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
+  return { protocol: usageProtocol, ...zone(now), day, start: iso(start), end: iso(end), now: iso(now), truncated, spans };
 }
 
 // The same range asked again within a few seconds (the console polls, several
@@ -473,15 +593,17 @@ export function usageSummaryShared(store, relay, { from, to }, ttlMs = 10000) {
   return value;
 }
 
-// The three reads by the part of the path after `…/usage/`, for the administrator console (/api/v1/admin/usage/,
+// The reads by the part of the path after `…/usage/`, for the administrator console (/api/v1/admin/usage/,
 // admin-http.mjs) and for an administrator's app (/api/v1/usage/, http.mjs): `live`, `summary/<from>/<to>`,
-// `events/<from>/<to>[/user/<login id>|/desktop/<id>][/page/<n>]`. Dates are the broker's local days. Whoever calls
+// `events/<from>/<to>[/user/<login id>|/desktop/<id>][/page/<n>]`, `timeline/<day>`. Dates are the broker's local days. Whoever calls
 // it has checked the method and that an administrator asks.
 export async function usageRoute(store, relay, tail) {
   const summary = /^summary\/(\d{4}-\d\d-\d\d)\/(\d{4}-\d\d-\d\d)$/.exec(tail);
   const events = /^events\/(\d{4}-\d\d-\d\d)\/(\d{4}-\d\d-\d\d)(?:\/(user|desktop)\/([^/]{1,400}))?(?:\/page\/([1-9]\d{0,3}))?$/.exec(tail);
+  const timeline = /^timeline\/(\d{4}-\d\d-\d\d)$/.exec(tail);
   let result = null;
   if (tail === 'live') result = usageLive(store, relay);
+  else if (timeline) result = usageTimeline(store, relay, { day: timeline[1] });
   else if (summary) result = await usageSummaryShared(store, relay, { from: summary[1], to: summary[2] });
   else if (events) {
     let subject = null;

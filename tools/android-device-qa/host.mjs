@@ -8,7 +8,9 @@
 // (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1)
 // (phonein, pcin: the account's other device signs in as well; otherout: it signs the app out; otheraway: it leaves. other-device.mjs).
 // (admin, person: an administrator changes what the account is, as the administrator page does; its sign-ins end with that. With
-// PROBE_ROLE=admin it is an administrator from the start: app-monitoring-v1.)
+// PROBE_ROLE=admin it is an administrator from the start: app-monitoring-v1. The Host then also says once a second how its picture runs
+// (stream.stats: the pictures and bytes it really sent), and gives its screen as a small picture when the server asks
+// (thumbnail-capture-v1; make-picture.sh: the clip's quarters the other way round, so that it is never taken for the stream).)
 // With PROBE_DRIVES=yes folders may be shared, and GET /drive/<stat|list>/<path> asks the app about the first of them.
 // With PROBE_POINTER=yes the desktop has a mouse of its own (pointer-host.mjs); POST /do/<game|desktop>: a program hides the cursor and takes
 // movement, or shows it again at a quarter from the left and three quarters down.
@@ -94,6 +96,19 @@ const capabilities = { service: true, interactiveSession: true, streaming: true,
   streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
   keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1', ...(drives ? { driveProtocol: 'drive-v1', driveFs: true } : {}), ...(process.env.PROBE_POINTER === 'yes' ? pointerCapabilities : {}),
   monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
+// The runs that look at the monitoring: the Host's own word of its picture, and its screen as a small picture.
+const watched = process.env.PROBE_ROLE === 'admin', smallSize = [320, 180];
+if (watched) Object.assign(capabilities, { thumbnailCaptureProtocol: 'thumbnail-capture-v1', thumbnailPrivacy: { protocol: 'thumbnail-privacy-v1', epoch: randomBytes(8).toString('hex') + '0000000000000001', allowed: true } });
+let small = null;
+const smallPicture = () => small ??= new Promise((done, fail) => { const path = join(folder, 'small.jpg');
+  execFile(process.env.MAKE_CLIP ?? 'bash', [fileURLToPath(new URL('make-picture.sh', import.meta.url)), path, ...smallSize.map(String)], error => error ? fail(error) : done(readFileSync(path))); });
+// Host to server: "TVP1", the request, the JPEG; then what it is.
+async function thumbnail(to, requestId) {
+  let jpeg; try { jpeg = await smallPicture(); } catch (e) { say('no small picture', e.message); tell(to, { type: 'host.thumbnail.result', requestId, state: 'failed' }); return; }
+  if (to.host?.readyState !== 1) return;
+  to.host.send(Buffer.concat([Buffer.from('TVP1' + requestId, 'latin1'), jpeg])); state.thumbnails = (state.thumbnails ?? 0) + 1;
+  tell(to, { type: 'host.thumbnail.result', requestId, state: 'captured', epoch: capabilities.thumbnailPrivacy.epoch, bytes: jpeg.length, width: smallSize[0], height: smallSize[1] });
+}
 const desks = [{ token: hostToken, uuid: machineUuid, on: true }, { token: secondToken, uuid: secondUuid, on: false }];
 let desk = desks[0]; // the one whose picture is (or was last) asked for
 const tell = (to, m) => { if (to.host?.readyState === 1) to.host.send(JSON.stringify(m)); }, send = m => tell(desk, m);
@@ -109,7 +124,7 @@ function dial(mine) {
 }
 setInterval(() => { for (const one of desks) tell(one, { type: 'host.heartbeat', capabilities }); }, 10_000);
 
-let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, drive = null, pointer = null, held = false, more = 0, sentAt = 0;
+let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, drive = null, pointer = null, held = false, more = 0, sentAt = 0, sentBytes = 0;
 function picture() {
   // A decoder may show a picture only when a few more have come. A picture that stands still is sent again every second, as the Host
   // does: the app ends a stream it has heard nothing of for 15 s.
@@ -122,9 +137,15 @@ function picture() {
     b[0] = 1; b[1] = key ? 1 : 0; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(Math.round(sent * 1e6 / FPS)), 4); data.copy(b, 12);
     if (state.path === 'udp') udp.media(b); else if (desk.host.readyState === 1) desk.host.send(b);
     if (key && state.path !== 'udp') pointer?.picture(epoch);
-    at = (at + 1) % clip.length; sent++; sentAt = performance.now(); state.frames++; if (more) more--;
+    at = (at + 1) % clip.length; sent++; sentAt = performance.now(); state.frames++; sentBytes += b.length; if (more) more--;
   }
 }
+// What the Host says of its picture once a second, as the real one does: here what was really sent in that second.
+if (watched) { let frames = 0, bytes = 0, from = performance.now(); setInterval(() => {
+  const now = performance.now(), seconds = (now - from) / 1000, fps = Math.max(0, state.frames - frames) / seconds, kbps = Math.max(0, sentBytes - bytes) * 8 / 1000 / seconds;
+  frames = state.frames; bytes = sentBytes; from = now;
+  if (state.streaming && timer) { send({ type: 'stream.stats', sessionId, epoch, capturedFps: Math.round(fps * 10) / 10, encodedFps: Math.round(fps * 10) / 10, bitrateKbps: Math.round(kbps) }); state.said = { fps: Math.round(fps * 10) / 10, kbps: Math.round(kbps) }; (state.saidAll ??= []).push(state.said); if (state.saidAll.length > 30) state.saidAll.shift(); }
+}, 1000); }
 // What is asked for (a start's first size, or a later one) as a picture within the app's limits; then its frames.
 async function show(wanted, limits) {
   const mine = ++turn, from = performance.now(); clearInterval(timer); timer = null;
@@ -156,6 +177,7 @@ function received(from, d, binary) {
   if (binary) return;
   const m = JSON.parse(d.toString());
   if (/\.ack$/.test(m.type)) return;
+  if (m.type === 'host.thumbnail.request') { say('HOST', desks.indexOf(from), 'GOT', m.type); if (watched) thumbnail(from, m.requestId); return; }
   // What the desktop that was left still hears is about its own stream, which is over.
   if (from !== desk && m.type !== 'session.start') { if (m.type === 'session.stop') state.stops++; say('HOST', desks.indexOf(from), 'GOT', m.type, 'after its stream'); return; }
   if (pointer?.received(m)) return;

@@ -379,7 +379,8 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
       // sign-ins and connections of a range of days, and each account's and
       // desktop's connected time. Dates are the broker's local days, in the path
       // (queries are not accepted): /usage/live, /usage/summary/<from>/<to>,
-      // /usage/events/<from>/<to>[/user/<login id>|/desktop/<id>][/page/<n>].
+      // /usage/events/<from>/<to>[/user/<login id>|/desktop/<id>][/page/<n>],
+      // /usage/timeline/<day> (everything that ran on one day).
       if (path.startsWith('/api/v1/admin/usage/')) {
         if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
         send(200, await usageRoute(store, relay, path.slice('/api/v1/admin/usage/'.length)), false); return true;

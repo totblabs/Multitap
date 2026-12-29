@@ -12205,6 +12205,11 @@ class AppLocalizationsKo extends AppLocalizations {
   }
 
   @override
+  String usageZoneNoteWeek(Object zone) {
+    return '날짜와 요일·시간별 표는 서버 시간대($zone) 기준이에요.';
+  }
+
+  @override
   String get usageFailUnreachable => '서버에 연결하지 못했어요.';
 
   @override
@@ -12288,5 +12293,125 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String usageHistoryCapped(Object count) {
     return '기록이 너무 많아 $count건까지만 보여요.\n한 사람을 골라 보세요.';
+  }
+
+  @override
+  String get usageInUse => '접속 중인 데스크톱';
+
+  @override
+  String get usagePeopleSection => '로그인한 사람';
+
+  @override
+  String get usageAtOnceToday => '오늘 동시 연결';
+
+  @override
+  String usagePeakAt(Object count, Object time) {
+    return '최고 $count개 · $time';
+  }
+
+  @override
+  String get usageNoneYet => '아직 없음';
+
+  @override
+  String usageAtOnceAt(Object time, Object count) {
+    return '$time · $count개';
+  }
+
+  @override
+  String usageScreens(Object count) {
+    return '화면 $count개';
+  }
+
+  @override
+  String get usageViewList => '목록';
+
+  @override
+  String get usageViewTimeline => '타임라인';
+
+  @override
+  String get usageTimelineEmpty => '이날 연결이나 로그인이 없어요.';
+
+  @override
+  String usageTimelineCount(int people, Object time) {
+    return '$people명 · 모두 $time';
+  }
+
+  @override
+  String get usageTimelineTruncated => '기록이 너무 많아 일부만 그렸어요.';
+
+  @override
+  String get usageAtOnceLabel => '동시 연결';
+
+  @override
+  String get usageTileTime => '연결 시간';
+
+  @override
+  String get usageTileConnections => '연결';
+
+  @override
+  String get usageTilePeople => '사용한 사람';
+
+  @override
+  String get usageTilePeak => '동시 연결 최고';
+
+  @override
+  String get usageTileAverage => '하루 평균';
+
+  @override
+  String usageVersusBefore(Object days, Object change) {
+    return '이전 $days일보다 $change';
+  }
+
+  @override
+  String usageBeforeNone(Object days) {
+    return '이전 $days일엔 없었어요';
+  }
+
+  @override
+  String usageYesterdayValue(Object value) {
+    return '어제 $value';
+  }
+
+  @override
+  String get usageByHour => '시간별 연결 시간';
+
+  @override
+  String usageHourValue(Object hour, Object time) {
+    return '$hour시 · $time';
+  }
+
+  @override
+  String get usageHeatTitle => '요일·시간별 연결 시간';
+
+  @override
+  String usageHeatCell(Object day, Object hour, Object time) {
+    return '$day $hour시 · $time';
+  }
+
+  @override
+  String usageBusiest(Object day, Object hour) {
+    return '$day요일 $hour시에 가장 많아요';
+  }
+
+  @override
+  String get usageLess => '적음';
+
+  @override
+  String get usageMore => '많음';
+
+  @override
+  String usageLastWeeks(Object weeks) {
+    return '최근 $weeks주';
+  }
+
+  @override
+  String get usageMonths => '1월,2월,3월,4월,5월,6월,7월,8월,9월,10월,11월,12월';
+
+  @override
+  String get usageDesktopsUsed => '쓴 데스크톱';
+
+  @override
+  String usageDayValue(Object day, Object time) {
+    return '$day · $time';
   }
 }
