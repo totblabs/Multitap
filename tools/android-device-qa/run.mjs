@@ -613,6 +613,43 @@ const steps = {
     if (seen.asked) { await press(/^Sign out and sign in$/); await see(/^Stream$/, 30_000); if ((await state()).other.ended !== 'pc_login_replaced') throw Error('the PC is still signed in'); return seen; }
     await see(/^Also signed in on a PC/, 15_000); if ((await state()).other.ended) throw Error('the PC is signed out'); await act('otheraway'); await until('the line goes', 10_000, () => { const all = nodes(); return all.length > 3 && !all.some(n => /^Also signed in on/.test(n.label)); }); return seen;
   },
+  // app-monitoring-v1: the list of a person has no Monitoring (the buttons at the top are named by tooltips, which the dump does not have:
+  // they are counted, and Monitoring is the first of them). An administrator makes the account an administrator (its sign-ins end with
+  // that, as with every change of what an account is), and the list of the next sign-in has it: who is signed in now, the day's history and
+  // the statistics, as the real server tells them. Made a person again, the sign-in ends and the window goes with it.
+  async monitoring() {
+    if (!since('1.1.73')) return 'from 1.1.73';
+    const shot = name => writeFileSync(join(out, name + '.png'), adb('exec-out', 'screencap', '-p')), has = pattern => nodes().some(n => pattern.test(n.label));
+    // The buttons without a name in the row of the account menu, from the left.
+    const buttons = async () => (await until('the buttons beside the account menu', 15_000, () => {
+      const all = nodes(), menu = all.find(n => /^Account menu/.test(n.label)); if (!menu) return null;
+      const row = all.filter(n => !n.label && n.enabled && /Button/.test(n.kind ?? '') && Math.abs(n.y - menu.y) < menu.h / 2 && n.x < menu.x && n.w < menu.w * 2).sort((a, b) => a.x - b.x); return row.length ? row : null;
+    })).value;
+    const again = async () => { const { value: first } = await see(/^OK$|^Sign in$/, 30_000); if (/^OK$/.test(first.label)) { tap(first.x, first.y); await see(/^Sign in$/, 20_000); } };
+    // (With only the first steps asked for, a desktop is open here: it ends with the sign-in, and the list is looked at once the account is a person again.)
+    const seen = {}; if (!picture()) { await see(/^Stream$/, 30_000); await sleep(1500); seen.personButtons = (await buttons()).length; }
+    await act('admin'); await again(); seen.asAdministrator = nodes().map(n => n.label).filter(Boolean).slice(0, 12);
+    await signIn(); await see(/^Stream$/, 30_000); await sleep(1500);
+    const mine = await buttons(); seen.administratorButtons = mine.length; shot('monitoring-list');
+    if (seen.personButtons !== undefined && mine.length !== seen.personButtons + 1) throw Error(`an administrator has ${mine.length} buttons at the top, a person had ${seen.personButtons}`);
+    tap(mine[0].x, mine[0].y);
+    // A card or a row of the window is one name to a screen reader, its texts after each other, and so are the texts above the tabs:
+    // the name that holds every part.
+    const shown = async (...parts) => { const found = await see(new RegExp('^' + parts.map(p => `(?=.*${p})`).join('')), 15_000); return { ms: found.ms, label: found.value.label }; };
+    const top = await shown('Signed in now [1-9]', 'Connected now \\d', 'Sign-ins today [2-9]', 'Connections today \\d', 'As of \\d\\d:\\d\\d:\\d\\d'); seen.openMs = top.ms; seen.top = top.label;
+    // The account itself, marked as the one who looks, signed in from this Android app since a time.
+    seen.person = (await shown('(^| )probe You Signed in(?! now)', 'Sign-in Since \\d\\d:\\d\\d', 'Android( \\d+\\.\\d+\\.\\d+)? · ')).label;
+    if (has(/^Stream$/)) throw Error('the list behind the window is read along with it'); shot('monitoring-now');
+    await press(/^History$/); seen.history = (await shown('(^| )probe ', 'Sign-in · Android', '\\d\\d:\\d\\d ~ Now', 'Ongoing')).label; shot('monitoring-history');
+    await press(/^Statistics$/); seen.total = (await shown('Total .+ · Connections \\d+ · Sign-ins [1-9]')).label;
+    seen.statistics = (await shown('(^| )probe ', 'Connections \\d+ · Sign-ins [1-9]')).label; shot('monitoring-statistics');
+    const at = Date.now(), ofTheWindow = /Signed in now|Sign-ins today|Connections today|Total .+ · Connections \d/; await act('person');
+    // The app says that the sign-in ended, or is at its sign-in already: nothing of the window is on the screen then.
+    await again(); seen.goneMs = Date.now() - at; const left = nodes().map(n => n.label).filter(l => ofTheWindow.test(l)); if (left.length) throw Error('still on the screen: ' + left.join(' | '));
+    shot('monitoring-left'); await signIn(); await see(/^Stream$/, 30_000); await sleep(1500);
+    seen.personAgainButtons = (await buttons()).length; if (seen.personAgainButtons !== mine.length - 1) throw Error(`a person again has ${seen.personAgainButtons} buttons at the top, the administrator had ${mine.length}`);
+    return seen;
+  },
 };
 
 const result = []; let stopped = false;

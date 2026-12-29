@@ -454,3 +454,54 @@ test('summary: 데스크톱별 counts a desktop from its current Host registrati
   assert.deepEqual([summary.totals.connections, summary.totals.connectedMs / MIN], [3, 105], 'every connection still counts in the totals');
   assert.deepEqual(summary.users.map(u => [u.account, u.connectedMs / MIN]), [['alice', 60], ['bob', 45]]);
 });
+
+// app-monitoring-v1 (http.mjs): 모니터링 inside the apps. An app's sign-in of an administrator reads what the
+// console reads; a person's sign-in, an administrator page's cookie used as a token and no token at all read nothing.
+test('an administrator signed in to an app reads the same three; anyone else is refused', async t => {
+  const f = await broker(t), today = dayKey(Date.now());
+  const signIn = name => { const token = newToken(); f.store.createSession(f.store.findUser(name), tokenHash(token), Date.now(), 3600000, 'client', {}); return token; };
+  f.store.addUser({ name: 'manager', passwordHash: 'fixture', role: 'admin' });
+  const app = signIn('admin'), manager = signIn('manager');
+  const get = async (path, token, method = 'GET') => {
+    const response = await fetch(f.base + '/api/v1' + path, { method, headers: token ? { Authorization: 'Bearer ' + token } : {} });
+    return { status: response.status, text: await response.text(), get body() { return JSON.parse(this.text); } };
+  };
+  const paths = ['/usage/live', `/usage/summary/${today}/${today}`, `/usage/events/${today}/${today}`, `/usage/events/${today}/${today}/user/alice`, `/usage/events/${today}/${today}/desktop/pve-149/page/2`, `/usage/events/${today}/${today}/page/1`];
+  for (const path of paths) {
+    assert.equal((await get(path, null)).status, 401, path);
+    assert.equal((await get(path, f.tokens.admin)).status, 401, 'an administrator page is not an app');
+    const person = await get(path, f.tokens.alice);
+    assert.deepEqual([person.status, person.body.error.code], [403, 'administrator_required'], path);
+    assert.equal((await get(path, app, 'POST')).status, 405, path);
+    const ok = await get(path, app), page = await f.admin('GET', path);
+    assert.equal(ok.status, 200, path); assert.equal(ok.body.protocol, 'usage-v1');
+    const plain = ({ checkedAt, ...value }) => value;
+    // The same answer the console gets; only a running sign-in's or connection's length moves between two reads.
+    if (path !== '/usage/live') assert.deepEqual(Object.keys(plain(ok.body)).sort(), Object.keys(plain(page.body)).sort(), path);
+    else assert.deepEqual([ok.body.people, ok.body.logins.map(login => login.account).sort(), ok.body.connections], [page.body.people, page.body.logins.map(login => login.account).sort(), page.body.connections]);
+    for (const secret of [f.tokens.admin, f.tokens.alice, app, manager, tokenHash(app), f.hostToken]) assert.equal(ok.text.includes(secret), false, path);
+  }
+  // Who is signed in now: the three apps (two administrators' and a person's), not the administrator page.
+  const live = (await get('/usage/live', app)).body;
+  assert.deepEqual([live.people, live.logins.map(login => login.account).sort()], [3, ['admin', 'alice', 'manager']]);
+  // A person learns nothing from the path either: every path under it answers the same refusal.
+  for (const path of ['/usage/', '/usage/live/x', '/usage/nothing', `/usage/summary/${today}/2020-01-01`]) assert.equal((await get(path, f.tokens.alice)).status, 403, path);
+  for (const path of ['/usage/', '/usage/live/x', '/usage/summary/' + today, `/usage/events/${today}/${today}/user`, `/usage/events/${today}/${today}/page/0`, `/usage/events/${today}/${today}/other/x`]) assert.equal((await get(path, app)).status, 404, path);
+  assert.equal((await get('/usage', app)).status, 404);
+  for (const path of [`/usage/summary/${today}/2020-01-01`, '/usage/summary/2026-02-30/2026-03-01', '/usage/summary/2024-01-01/2026-01-01', `/usage/events/${today}/${today}/user/%E0%A4%A`, `/usage/events/${today}/${today}/page/501`, '/usage/events/2026-01-01/2026-03-01']) {
+    const refused = await get(path, app); assert.deepEqual([refused.status, refused.body.error.code], [400, 'invalid_usage_range'], path);
+  }
+  assert.equal((await get('/usage/live?x=1', app)).status, 400);
+  // The list of desktops tells an administrator's app that the reads are there, and nobody else.
+  assert.deepEqual((await get('/desktops', app)).body.features, { desktopOrganize: 1, monitoring: 1 });
+  assert.deepEqual((await get('/desktops', f.tokens.alice)).body.features, { desktopOrganize: 1 });
+  // No longer an administrator: the sign-in is gone with the role, and a new one of that account is a person's.
+  assert.equal((await get('/usage/live', manager)).status, 200);
+  f.store.updateUser('manager', { role: 'user' }, 'fixture');
+  assert.equal((await get('/usage/live', manager)).status, 401);
+  assert.equal((await get('/usage/live', signIn('manager'))).status, 403);
+  // A window that asks every few seconds stays far below the limit; a flood is turned away and says so.
+  let refused = null;
+  for (let i = 0; i < 260 && !refused; i++) { const answer = await get('/usage/live', app); if (answer.status !== 200) refused = answer; }
+  assert.deepEqual([refused?.status, refused?.body.error.code], [429, 'too_many_usage_requests']);
+});

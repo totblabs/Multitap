@@ -155,7 +155,13 @@ class WorkspaceShell extends StatefulWidget {
     this.sessionAccess,
     this.notices,
     this.noticesActive = true,
+    this.onMonitoring,
   });
+
+  /// Opens 모니터링 (monitoring_window.dart). Null: the account is no
+  /// administrator, or the server does not offer it; the header then has no
+  /// such button.
+  final void Function(BuildContext context)? onMonitoring;
 
   /// This account's desktop groups in their order, where the broker keeps
   /// them; null: none at all (an older broker, the design demo), and the
@@ -2649,6 +2655,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       noticeBell: widget.notices == null || widget.isDemo
           ? null
           : NoticeBell(center: widget.notices!),
+      onMonitoring: widget.isDemo || widget.onMonitoring == null
+          ? null
+          : () => widget.onMonitoring!(context),
       side: side,
       columnWidth: WorkspaceShell.columnWidth,
       isDemo: widget.isDemo,

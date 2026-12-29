@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import '../data/appearance_settings.dart';
 import '../data/broker_api.dart';
 import '../data/notices.dart';
+import '../data/usage_monitor.dart';
+import '../ui/monitoring_window.dart';
 import '../data/own_sign_in.dart';
 import 'android_notices.dart';
 import 'android_share.dart';
@@ -4487,6 +4489,28 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     }
   }
 
+  /// 모니터링 (ui/monitoring_window.dart): for an administrator, where the
+  /// server's list of desktops offered it to this sign-in. The window closes
+  /// by itself once that sign-in is no longer the app's.
+  VoidCallback? _monitoringCallback(BrokerSession session) {
+    final api = _api;
+    if (!session.isAdministrator ||
+        api is! UsageBrokerApi ||
+        !(api as UsageBrokerApi).monitoringOffered(session.token)) {
+      return null;
+    }
+    final token = session.token;
+    return () => unawaited(
+      showMonitoring(
+        context,
+        api: api as UsageBrokerApi,
+        token: token,
+        self: session.username,
+        current: () => mounted && _session?.token == token,
+      ),
+    );
+  }
+
   Future<void> _changePassword() async {
     final api = _api, session = _session;
     final origin = _origin, server = _serverRevision;
@@ -4998,6 +5022,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           ? null
           : AndroidNoticeBell(center: _notices!),
       noticeBellWidth: AndroidNoticeBell.width,
+      onMonitoring: _monitoringCallback(session),
       onUpdates: () => unawaited(_openUpdate()),
       onChangePassword: () => unawaited(_changePassword()),
       onManageMfa: _canManageMfa ? () => unawaited(_manageMfa()) : null,

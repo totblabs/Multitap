@@ -61,6 +61,7 @@ import 'stream_stats_report.dart';
 import 'stream_observability.dart';
 import 'desktop_previews.dart';
 import 'notices.dart';
+import 'usage_monitor.dart';
 import 'windows_roots.dart';
 
 import 'dart:convert';
@@ -2320,6 +2321,7 @@ class HttpBrokerApi
         DesktopPreviewBrokerApi,
         NoticeBrokerApi,
         NoticeRemovalBrokerApi,
+        UsageBrokerApi,
         HostReadyBrokerApi {
   HttpBrokerApi({
     required this.origin,
@@ -3047,6 +3049,51 @@ class HttpBrokerApi
       method: 'POST',
       token: token,
       data: {'ids': ids},
+    );
+  }
+
+  // ---- app-monitoring-v1 (usage_monitor.dart): 모니터링 for an administrator.
+  // Not recorded in diagnostics (no observed route matches). Asked only where
+  // the list of desktops offered it; whoever is no administrator gets 403.
+  String? _monitoringToken;
+  @override
+  bool monitoringOffered(String token) => _monitoringToken == token;
+
+  @override
+  Future<UsageLive> usageLive(String token) async =>
+      UsageLive.parse(await _request('/api/v1/usage/live', token: token));
+
+  @override
+  Future<UsageEvents> usageEvents(
+    String token, {
+    required String from,
+    required String to,
+    String? account,
+    int page = 1,
+  }) async {
+    if (!UsageDay.valid(from) || !UsageDay.valid(to) || page < 1 || page > 500) {
+      throw const BrokerException('invalid_usage_range');
+    }
+    final who = account == null ? '' : '/user/${Uri.encodeComponent(account)}';
+    return UsageEvents.parse(
+      await _request(
+        '/api/v1/usage/events/$from/$to$who${page > 1 ? '/page/$page' : ''}',
+        token: token,
+      ),
+    );
+  }
+
+  @override
+  Future<UsageSummary> usageSummary(
+    String token, {
+    required String from,
+    required String to,
+  }) async {
+    if (!UsageDay.valid(from) || !UsageDay.valid(to)) {
+      throw const BrokerException('invalid_usage_range');
+    }
+    return UsageSummary.parse(
+      await _request('/api/v1/usage/summary/$from/$to', token: token),
     );
   }
 
@@ -4388,6 +4435,14 @@ class HttpBrokerApi
         .toList();
     if (sequence == _inventorySequence) {
       _inventoryToken = token;
+      // 모니터링 only where this answer offered it (to an administrator).
+      final features = response['features'];
+      final monitoring = features is Map ? features['monitoring'] : null;
+      if (monitoring is int && monitoring >= 1) {
+        _monitoringToken = token;
+      } else if (_monitoringToken == token) {
+        _monitoringToken = null;
+      }
       _samePcDesktops = {
         for (final desktop in desktops)
           if (desktop.samePc) desktop.id,

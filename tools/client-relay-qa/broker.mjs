@@ -17,6 +17,8 @@ const store = new Store(':memory:'), machineUuid = randomUUID();
 store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid }], 'synthetic');
 store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1267') });
 store.assign('probe', 'pve-60000');
+// An administrator, for 모니터링 in the app (app-monitoring-v1).
+store.addUser({ name: 'probe-admin', passwordHash: await hashPassword('Probe-admin-1267'), role: 'admin' });
 const hostToken = newToken(), enrollment = tokenHash(newToken());
 store.issueEnrollment('pve-60000', machineUuid, enrollment, 'synthetic');
 store.consumeEnrollment(enrollment, machineUuid, { hostname: 'Probe', version: '1.1.80', tokenHash: tokenHash(hostToken) });

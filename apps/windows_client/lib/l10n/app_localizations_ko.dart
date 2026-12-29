@@ -11971,4 +11971,322 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get couldntSignOutPhone =>
       '휴대폰·태블릿에서 로그아웃하지 못했어요.\n네트워크를 확인하고 다시 시도하세요.';
+
+  @override
+  String get usageMonitoring => '모니터링';
+
+  @override
+  String usageAsOf(Object time) {
+    return '$time 기준';
+  }
+
+  @override
+  String get usageTabNow => '지금';
+
+  @override
+  String get usageTabHistory => '내역';
+
+  @override
+  String get usageTabStats => '통계';
+
+  @override
+  String get usageSignedInNow => '지금 로그인';
+
+  @override
+  String get usageConnectedNow => '지금 접속 중';
+
+  @override
+  String get usageSignInsToday => '오늘 로그인';
+
+  @override
+  String get usageConnectionsToday => '오늘 연결';
+
+  @override
+  String usagePeople(Object count) {
+    return '$count명';
+  }
+
+  @override
+  String usageOpen(Object count) {
+    return '$count개';
+  }
+
+  @override
+  String usageTimes(Object count) {
+    return '$count회';
+  }
+
+  @override
+  String get usageMe => '나';
+
+  @override
+  String get usageStateConnected => '접속 중';
+
+  @override
+  String get usageStateSignedIn => '로그인 중';
+
+  @override
+  String get usagePreparing => '준비 중';
+
+  @override
+  String usageSince(Object time) {
+    return '$time부터';
+  }
+
+  @override
+  String get usageUnderMinute => '1분 미만';
+
+  @override
+  String usageMinutes(Object minutes) {
+    return '$minutes분';
+  }
+
+  @override
+  String usageHours(Object hours) {
+    return '$hours시간';
+  }
+
+  @override
+  String usageHoursMinutes(Object hours, Object minutes) {
+    return '$hours시간 $minutes분';
+  }
+
+  @override
+  String get usageUnknownAccount => '알 수 없는 계정';
+
+  @override
+  String get usageUnknown => '알 수 없음';
+
+  @override
+  String get usageBrowserConsole => '브라우저 Console';
+
+  @override
+  String get usageNobodySignedIn => '지금 로그인한 사람이 없어요.';
+
+  @override
+  String get usageStaysNote => '앱만 닫은 사람은 로그인이 끝날 때까지 남아요.';
+
+  @override
+  String get usageKindLogin => '로그인';
+
+  @override
+  String get usageKindConnection => '연결';
+
+  @override
+  String get usageKindFilter => '종류';
+
+  @override
+  String get usagePreviousDay => '전날';
+
+  @override
+  String get usageNextDay => '다음 날';
+
+  @override
+  String get usagePickDate => '날짜 고르기';
+
+  @override
+  String usageTodayDay(Object day) {
+    return '오늘 ($day)';
+  }
+
+  @override
+  String get usageWeekdays => '월,화,수,목,금,토,일';
+
+  @override
+  String get usageSearchHint => '이름·주소·데스크톱 검색';
+
+  @override
+  String usageEveryone(Object count) {
+    return '전체 $count건';
+  }
+
+  @override
+  String usageAccountCount(Object account, Object count) {
+    return '$account $count건';
+  }
+
+  @override
+  String usageEntries(int count) {
+    return '$count건';
+  }
+
+  @override
+  String usageCounts(Object logins, Object connections) {
+    return '로그인 $logins회 · 연결 $connections회';
+  }
+
+  @override
+  String get usageOngoing => '진행 중';
+
+  @override
+  String get usageEstimated => '추정';
+
+  @override
+  String get usageOlderRecord => '이전 기록';
+
+  @override
+  String get usageShowMore => '더 보기';
+
+  @override
+  String get usageNoEventsDay => '이날 시작한 로그인이나 연결이 없어요.';
+
+  @override
+  String get usageNoMatch => '조건에 맞는 기록이 없어요.';
+
+  @override
+  String get usageByUser => '사용자별';
+
+  @override
+  String get usageByDesktop => '데스크톱별';
+
+  @override
+  String get usageDays7 => '7일';
+
+  @override
+  String get usageDays30 => '30일';
+
+  @override
+  String usageTotalUsers(Object time, Object connections, Object logins) {
+    return '모두 $time · 연결 $connections회 · 로그인 $logins회';
+  }
+
+  @override
+  String usageTotalDesktops(Object time, Object connections) {
+    return '모두 $time · 연결 $connections회';
+  }
+
+  @override
+  String usageRankUser(Object connections, Object logins) {
+    return '연결 $connections회 · 로그인 $logins회';
+  }
+
+  @override
+  String usageRankDesktop(Object connections, Object people) {
+    return '연결 $connections회 · $people명';
+  }
+
+  @override
+  String get usageDaysConnected => '연결한 날';
+
+  @override
+  String usageDaysOf(Object used, Object days) {
+    return '$used일 / $days일';
+  }
+
+  @override
+  String get usageFirst => '처음';
+
+  @override
+  String get usageLast => '마지막';
+
+  @override
+  String get usageWhoUsed => '누가 썼나';
+
+  @override
+  String get usageByDay => '날짜별 연결 시간';
+
+  @override
+  String usageDayBar(Object day, Object time, Object connections) {
+    return '$day · $time · 연결 $connections회';
+  }
+
+  @override
+  String get usageNoRecordsPeriod => '이 기간에는 기록이 없어요.';
+
+  @override
+  String get usageTruncated => '기록이 너무 많아 일부만 더했어요.\n기간을 줄여 보세요.';
+
+  @override
+  String get usageAwayNote => '연결 시간에는 자리를 비운 시간도 들어 있어요.';
+
+  @override
+  String usageZoneNote(Object zone) {
+    return '날짜는 서버 시간대($zone) 기준이에요.';
+  }
+
+  @override
+  String get usageFailUnreachable => '서버에 연결하지 못했어요.';
+
+  @override
+  String get usageFailNotAdmin => '관리자 계정만 볼 수 있어요.';
+
+  @override
+  String get usageFailUnsupported => '서버를 업데이트하면 볼 수 있어요.';
+
+  @override
+  String get usageFailBusy => '요청이 많아요. 잠시 뒤 다시 읽어요.';
+
+  @override
+  String get usageFailSignedOut => '로그인이 끝났어요. 다시 로그인해 주세요.';
+
+  @override
+  String get usageFailOther => '불러오지 못했어요.';
+
+  @override
+  String get usageEndLogout => '로그아웃';
+
+  @override
+  String get usageEndIdle => '자동 로그아웃';
+
+  @override
+  String get usageEndOtherDevice => '다른 기기에서 로그아웃';
+
+  @override
+  String get usageEndExpired => '로그인 만료';
+
+  @override
+  String get usageEndByServer => '서버에서 종료';
+
+  @override
+  String get usageEndByUser => '사용자가 끊음';
+
+  @override
+  String get usageEndAppError => '앱 오류로 끊김';
+
+  @override
+  String get usageEndAppUpdated => '앱 업데이트';
+
+  @override
+  String get usageEndAppClosed => '앱 종료';
+
+  @override
+  String get usageEndAppSilent => '앱 응답 없음';
+
+  @override
+  String get usageEndAppLost => '앱 연결 끊김';
+
+  @override
+  String get usageEndTakenOver => '다른 접속이 이어받음';
+
+  @override
+  String get usageEndServerStop => '서버 종료';
+
+  @override
+  String get usageEndServerRestart => '서버 다시 시작';
+
+  @override
+  String get usageEndRevoked => '로그아웃 또는 권한 변경';
+
+  @override
+  String get usageEndDesktopLost => '데스크톱 연결 끊김';
+
+  @override
+  String get usageEndDesktopRemoved => '데스크톱 등록 해제';
+
+  @override
+  String get usageEndDesktopMaintenance => '데스크톱 점검';
+
+  @override
+  String get usageEndError => '오류로 끊김';
+
+  @override
+  String get usageEnded => '종료';
+
+  @override
+  String get usageNoEnd => '끝난 시각 기록 없음';
+
+  @override
+  String usageHistoryCapped(Object count) {
+    return '기록이 너무 많아 $count건까지만 보여요.\n한 사람을 골라 보세요.';
+  }
 }

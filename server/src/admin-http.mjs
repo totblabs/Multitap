@@ -4,7 +4,7 @@ import { tokenHash, hashPassword, verifyPassword } from './security.mjs';
 import { clientDiagnostics } from './client-diagnostics.mjs';
 import { activeSessions, enrolledHosts, streamStatsSessions } from './admin-monitoring.mjs';
 import { connectionCounts, hostAddresses } from './activity.mjs';
-import { usageLive, usageEvents, usageSummaryShared } from './usage.mjs';
+import { usageRoute } from './usage.mjs';
 import { auditPage } from './audit-log.mjs';
 import { approvedPcSql } from './local-pc.mjs';
 import { createHash } from 'node:crypto';
@@ -382,19 +382,7 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
       // /usage/events/<from>/<to>[/user/<login id>|/desktop/<id>][/page/<n>].
       if (path.startsWith('/api/v1/admin/usage/')) {
         if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
-        const summary = /^\/api\/v1\/admin\/usage\/summary\/(\d{4}-\d\d-\d\d)\/(\d{4}-\d\d-\d\d)$/.exec(path);
-        const events = /^\/api\/v1\/admin\/usage\/events\/(\d{4}-\d\d-\d\d)\/(\d{4}-\d\d-\d\d)(?:\/(user|desktop)\/([^/]{1,400}))?(?:\/page\/([1-9]\d{0,3}))?$/.exec(path);
-        let result = null;
-        if (path === '/api/v1/admin/usage/live') result = usageLive(store, relay);
-        else if (summary) result = await usageSummaryShared(store, relay, { from: summary[1], to: summary[2] });
-        else if (events) {
-          let subject = null;
-          if (events[3]) { try { subject = decodeURIComponent(events[4]); } catch { throw new HttpError(400, 'invalid_usage_range'); } }
-          if (subject !== null && (subject.length > 128 || /[\x00-\x1f]/.test(subject))) throw new HttpError(400, 'invalid_usage_range');
-          result = usageEvents(store, relay, { from: events[1], to: events[2], account: events[3] === 'user' ? subject : null, desktopId: events[3] === 'desktop' ? subject : null, page: events[5] ? Number(events[5]) : 1 });
-        } else throw new HttpError(404, 'not_found');
-        if (!result) throw new HttpError(400, 'invalid_usage_range');
-        send(200, result, false); return true;
+        send(200, await usageRoute(store, relay, path.slice('/api/v1/admin/usage/'.length)), false); return true;
       }
       // 관리 기록 (audit-log.mjs), read-only: what was recorded in a range of time, newest first, 200 a page. Times are
       // epoch milliseconds in the path: /audit/<from>/<to>[/routine][/page/<n>]; `routine` adds the bookkeeping rows.

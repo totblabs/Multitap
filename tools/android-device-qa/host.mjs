@@ -7,6 +7,8 @@
 // (hold: a desktop nothing moves on, whose picture comes when it is asked for and once a second; move: the clip again)
 // (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1)
 // (phonein, pcin: the account's other device signs in as well; otherout: it signs the app out; otheraway: it leaves. other-device.mjs).
+// (admin, person: an administrator changes what the account is, as the administrator page does; its sign-ins end with that. With
+// PROBE_ROLE=admin it is an administrator from the start: app-monitoring-v1.)
 // With PROBE_DRIVES=yes folders may be shared, and GET /drive/<stat|list>/<path> asks the app about the first of them.
 // With PROBE_POINTER=yes the desktop has a mouse of its own (pointer-host.mjs); POST /do/<game|desktop>: a program hides the cursor and takes
 // movement, or shows it again at a quarter from the left and three quarters down.
@@ -53,7 +55,9 @@ const secondUuid = randomUUID();
 store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid },
   { node: 'synthetic', vmid: 60001, name: 'Second desktop', status: 'stopped', machineUuid: secondUuid }], 'synthetic');
 const login = { username: 'probe', password: 'Probe-desk-1280' };
-store.addUser({ name: login.username, passwordHash: await hashPassword(login.password) });
+// The administrator who stays one whatever the account becomes (the last administrator cannot be made a person).
+const keeper = store.addUser({ name: 'keeper', passwordHash: await hashPassword(randomUUID()), role: 'admin' });
+store.addUser({ name: login.username, passwordHash: await hashPassword(login.password), role: process.env.PROBE_ROLE === 'admin' ? 'admin' : 'user' });
 store.assign('probe', 'pve-60000'); store.assign('probe', 'pve-60001');
 // Files may go to the desktop and come from it; no text, so neither clipboard is looked at.
 const drives = process.env.PROBE_DRIVES === 'yes';
@@ -203,7 +207,13 @@ function png() {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), part('IHDR', head), part('IDAT', deflateSync(Buffer.concat(Array(64).fill(line)))), part('IEND', Buffer.alloc(0))]);
 }
 const other = new OtherDevice(`http://127.0.0.1:${port}`, publicOrigin, login, say);
+// What the administrator page's own request does (admin-http.mjs, PUT /api/v1/admin/users/<name>), without the page.
+function become(role) {
+  const { id } = store.findUser(login.username); store.updateUser(login.username, { role }, keeper, id);
+  server.relay.clipboardPolicyChanged(id); server.relay.devicePolicyChanged(id); server.relay.revalidate();
+}
 const acts = {
+  admin: () => become('admin'), person: () => become('user'),
   phonein: () => other.signIn('android'), pcin: () => other.signIn('windows'), otherout: () => other.signOthersOut(), otheraway: () => other.leave(),
   copyfolder() { copy([{ path: 'Reports/desk-1.bin', bytes: randomBytes(8 << 20) }, { path: 'Reports/2026/empty.txt', bytes: Buffer.alloc(0) }, { path: 'desk-2.txt', bytes: Buffer.from('from the desktop') }]); },
   copypicture() { copy([{ path: 'desk-3.png', bytes: png() }]); },

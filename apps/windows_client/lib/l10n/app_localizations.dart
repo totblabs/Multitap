@@ -20690,6 +20690,558 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'휴대폰·태블릿에서 로그아웃하지 못했어요.\n네트워크를 확인하고 다시 시도하세요.'**
   String get couldntSignOutPhone;
+
+  /// No description provided for @usageMonitoring.
+  ///
+  /// In ko, this message translates to:
+  /// **'모니터링'**
+  String get usageMonitoring;
+
+  /// No description provided for @usageAsOf.
+  ///
+  /// In ko, this message translates to:
+  /// **'{time} 기준'**
+  String usageAsOf(Object time);
+
+  /// No description provided for @usageTabNow.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금'**
+  String get usageTabNow;
+
+  /// No description provided for @usageTabHistory.
+  ///
+  /// In ko, this message translates to:
+  /// **'내역'**
+  String get usageTabHistory;
+
+  /// No description provided for @usageTabStats.
+  ///
+  /// In ko, this message translates to:
+  /// **'통계'**
+  String get usageTabStats;
+
+  /// No description provided for @usageSignedInNow.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 로그인'**
+  String get usageSignedInNow;
+
+  /// No description provided for @usageConnectedNow.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 접속 중'**
+  String get usageConnectedNow;
+
+  /// No description provided for @usageSignInsToday.
+  ///
+  /// In ko, this message translates to:
+  /// **'오늘 로그인'**
+  String get usageSignInsToday;
+
+  /// No description provided for @usageConnectionsToday.
+  ///
+  /// In ko, this message translates to:
+  /// **'오늘 연결'**
+  String get usageConnectionsToday;
+
+  /// No description provided for @usagePeople.
+  ///
+  /// In ko, this message translates to:
+  /// **'{count}명'**
+  String usagePeople(Object count);
+
+  /// No description provided for @usageOpen.
+  ///
+  /// In ko, this message translates to:
+  /// **'{count}개'**
+  String usageOpen(Object count);
+
+  /// No description provided for @usageTimes.
+  ///
+  /// In ko, this message translates to:
+  /// **'{count}회'**
+  String usageTimes(Object count);
+
+  /// No description provided for @usageMe.
+  ///
+  /// In ko, this message translates to:
+  /// **'나'**
+  String get usageMe;
+
+  /// No description provided for @usageStateConnected.
+  ///
+  /// In ko, this message translates to:
+  /// **'접속 중'**
+  String get usageStateConnected;
+
+  /// No description provided for @usageStateSignedIn.
+  ///
+  /// In ko, this message translates to:
+  /// **'로그인 중'**
+  String get usageStateSignedIn;
+
+  /// No description provided for @usagePreparing.
+  ///
+  /// In ko, this message translates to:
+  /// **'준비 중'**
+  String get usagePreparing;
+
+  /// No description provided for @usageSince.
+  ///
+  /// In ko, this message translates to:
+  /// **'{time}부터'**
+  String usageSince(Object time);
+
+  /// No description provided for @usageUnderMinute.
+  ///
+  /// In ko, this message translates to:
+  /// **'1분 미만'**
+  String get usageUnderMinute;
+
+  /// No description provided for @usageMinutes.
+  ///
+  /// In ko, this message translates to:
+  /// **'{minutes}분'**
+  String usageMinutes(Object minutes);
+
+  /// No description provided for @usageHours.
+  ///
+  /// In ko, this message translates to:
+  /// **'{hours}시간'**
+  String usageHours(Object hours);
+
+  /// No description provided for @usageHoursMinutes.
+  ///
+  /// In ko, this message translates to:
+  /// **'{hours}시간 {minutes}분'**
+  String usageHoursMinutes(Object hours, Object minutes);
+
+  /// No description provided for @usageUnknownAccount.
+  ///
+  /// In ko, this message translates to:
+  /// **'알 수 없는 계정'**
+  String get usageUnknownAccount;
+
+  /// No description provided for @usageUnknown.
+  ///
+  /// In ko, this message translates to:
+  /// **'알 수 없음'**
+  String get usageUnknown;
+
+  /// No description provided for @usageBrowserConsole.
+  ///
+  /// In ko, this message translates to:
+  /// **'브라우저 Console'**
+  String get usageBrowserConsole;
+
+  /// No description provided for @usageNobodySignedIn.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 로그인한 사람이 없어요.'**
+  String get usageNobodySignedIn;
+
+  /// No description provided for @usageStaysNote.
+  ///
+  /// In ko, this message translates to:
+  /// **'앱만 닫은 사람은 로그인이 끝날 때까지 남아요.'**
+  String get usageStaysNote;
+
+  /// No description provided for @usageKindLogin.
+  ///
+  /// In ko, this message translates to:
+  /// **'로그인'**
+  String get usageKindLogin;
+
+  /// No description provided for @usageKindConnection.
+  ///
+  /// In ko, this message translates to:
+  /// **'연결'**
+  String get usageKindConnection;
+
+  /// No description provided for @usageKindFilter.
+  ///
+  /// In ko, this message translates to:
+  /// **'종류'**
+  String get usageKindFilter;
+
+  /// No description provided for @usagePreviousDay.
+  ///
+  /// In ko, this message translates to:
+  /// **'전날'**
+  String get usagePreviousDay;
+
+  /// No description provided for @usageNextDay.
+  ///
+  /// In ko, this message translates to:
+  /// **'다음 날'**
+  String get usageNextDay;
+
+  /// No description provided for @usagePickDate.
+  ///
+  /// In ko, this message translates to:
+  /// **'날짜 고르기'**
+  String get usagePickDate;
+
+  /// No description provided for @usageTodayDay.
+  ///
+  /// In ko, this message translates to:
+  /// **'오늘 ({day})'**
+  String usageTodayDay(Object day);
+
+  /// No description provided for @usageWeekdays.
+  ///
+  /// In ko, this message translates to:
+  /// **'월,화,수,목,금,토,일'**
+  String get usageWeekdays;
+
+  /// No description provided for @usageSearchHint.
+  ///
+  /// In ko, this message translates to:
+  /// **'이름·주소·데스크톱 검색'**
+  String get usageSearchHint;
+
+  /// No description provided for @usageEveryone.
+  ///
+  /// In ko, this message translates to:
+  /// **'전체 {count}건'**
+  String usageEveryone(Object count);
+
+  /// No description provided for @usageAccountCount.
+  ///
+  /// In ko, this message translates to:
+  /// **'{account} {count}건'**
+  String usageAccountCount(Object account, Object count);
+
+  /// No description provided for @usageEntries.
+  ///
+  /// In ko, this message translates to:
+  /// **'{count}건'**
+  String usageEntries(int count);
+
+  /// No description provided for @usageCounts.
+  ///
+  /// In ko, this message translates to:
+  /// **'로그인 {logins}회 · 연결 {connections}회'**
+  String usageCounts(Object logins, Object connections);
+
+  /// No description provided for @usageOngoing.
+  ///
+  /// In ko, this message translates to:
+  /// **'진행 중'**
+  String get usageOngoing;
+
+  /// No description provided for @usageEstimated.
+  ///
+  /// In ko, this message translates to:
+  /// **'추정'**
+  String get usageEstimated;
+
+  /// No description provided for @usageOlderRecord.
+  ///
+  /// In ko, this message translates to:
+  /// **'이전 기록'**
+  String get usageOlderRecord;
+
+  /// No description provided for @usageShowMore.
+  ///
+  /// In ko, this message translates to:
+  /// **'더 보기'**
+  String get usageShowMore;
+
+  /// No description provided for @usageNoEventsDay.
+  ///
+  /// In ko, this message translates to:
+  /// **'이날 시작한 로그인이나 연결이 없어요.'**
+  String get usageNoEventsDay;
+
+  /// No description provided for @usageNoMatch.
+  ///
+  /// In ko, this message translates to:
+  /// **'조건에 맞는 기록이 없어요.'**
+  String get usageNoMatch;
+
+  /// No description provided for @usageByUser.
+  ///
+  /// In ko, this message translates to:
+  /// **'사용자별'**
+  String get usageByUser;
+
+  /// No description provided for @usageByDesktop.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱별'**
+  String get usageByDesktop;
+
+  /// No description provided for @usageDays7.
+  ///
+  /// In ko, this message translates to:
+  /// **'7일'**
+  String get usageDays7;
+
+  /// No description provided for @usageDays30.
+  ///
+  /// In ko, this message translates to:
+  /// **'30일'**
+  String get usageDays30;
+
+  /// No description provided for @usageTotalUsers.
+  ///
+  /// In ko, this message translates to:
+  /// **'모두 {time} · 연결 {connections}회 · 로그인 {logins}회'**
+  String usageTotalUsers(Object time, Object connections, Object logins);
+
+  /// No description provided for @usageTotalDesktops.
+  ///
+  /// In ko, this message translates to:
+  /// **'모두 {time} · 연결 {connections}회'**
+  String usageTotalDesktops(Object time, Object connections);
+
+  /// No description provided for @usageRankUser.
+  ///
+  /// In ko, this message translates to:
+  /// **'연결 {connections}회 · 로그인 {logins}회'**
+  String usageRankUser(Object connections, Object logins);
+
+  /// No description provided for @usageRankDesktop.
+  ///
+  /// In ko, this message translates to:
+  /// **'연결 {connections}회 · {people}명'**
+  String usageRankDesktop(Object connections, Object people);
+
+  /// No description provided for @usageDaysConnected.
+  ///
+  /// In ko, this message translates to:
+  /// **'연결한 날'**
+  String get usageDaysConnected;
+
+  /// No description provided for @usageDaysOf.
+  ///
+  /// In ko, this message translates to:
+  /// **'{used}일 / {days}일'**
+  String usageDaysOf(Object used, Object days);
+
+  /// No description provided for @usageFirst.
+  ///
+  /// In ko, this message translates to:
+  /// **'처음'**
+  String get usageFirst;
+
+  /// No description provided for @usageLast.
+  ///
+  /// In ko, this message translates to:
+  /// **'마지막'**
+  String get usageLast;
+
+  /// No description provided for @usageWhoUsed.
+  ///
+  /// In ko, this message translates to:
+  /// **'누가 썼나'**
+  String get usageWhoUsed;
+
+  /// No description provided for @usageByDay.
+  ///
+  /// In ko, this message translates to:
+  /// **'날짜별 연결 시간'**
+  String get usageByDay;
+
+  /// No description provided for @usageDayBar.
+  ///
+  /// In ko, this message translates to:
+  /// **'{day} · {time} · 연결 {connections}회'**
+  String usageDayBar(Object day, Object time, Object connections);
+
+  /// No description provided for @usageNoRecordsPeriod.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 기간에는 기록이 없어요.'**
+  String get usageNoRecordsPeriod;
+
+  /// No description provided for @usageTruncated.
+  ///
+  /// In ko, this message translates to:
+  /// **'기록이 너무 많아 일부만 더했어요.\n기간을 줄여 보세요.'**
+  String get usageTruncated;
+
+  /// No description provided for @usageAwayNote.
+  ///
+  /// In ko, this message translates to:
+  /// **'연결 시간에는 자리를 비운 시간도 들어 있어요.'**
+  String get usageAwayNote;
+
+  /// No description provided for @usageZoneNote.
+  ///
+  /// In ko, this message translates to:
+  /// **'날짜는 서버 시간대({zone}) 기준이에요.'**
+  String usageZoneNote(Object zone);
+
+  /// No description provided for @usageFailUnreachable.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버에 연결하지 못했어요.'**
+  String get usageFailUnreachable;
+
+  /// No description provided for @usageFailNotAdmin.
+  ///
+  /// In ko, this message translates to:
+  /// **'관리자 계정만 볼 수 있어요.'**
+  String get usageFailNotAdmin;
+
+  /// No description provided for @usageFailUnsupported.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버를 업데이트하면 볼 수 있어요.'**
+  String get usageFailUnsupported;
+
+  /// No description provided for @usageFailBusy.
+  ///
+  /// In ko, this message translates to:
+  /// **'요청이 많아요. 잠시 뒤 다시 읽어요.'**
+  String get usageFailBusy;
+
+  /// No description provided for @usageFailSignedOut.
+  ///
+  /// In ko, this message translates to:
+  /// **'로그인이 끝났어요. 다시 로그인해 주세요.'**
+  String get usageFailSignedOut;
+
+  /// No description provided for @usageFailOther.
+  ///
+  /// In ko, this message translates to:
+  /// **'불러오지 못했어요.'**
+  String get usageFailOther;
+
+  /// No description provided for @usageEndLogout.
+  ///
+  /// In ko, this message translates to:
+  /// **'로그아웃'**
+  String get usageEndLogout;
+
+  /// No description provided for @usageEndIdle.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동 로그아웃'**
+  String get usageEndIdle;
+
+  /// No description provided for @usageEndOtherDevice.
+  ///
+  /// In ko, this message translates to:
+  /// **'다른 기기에서 로그아웃'**
+  String get usageEndOtherDevice;
+
+  /// No description provided for @usageEndExpired.
+  ///
+  /// In ko, this message translates to:
+  /// **'로그인 만료'**
+  String get usageEndExpired;
+
+  /// No description provided for @usageEndByServer.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버에서 종료'**
+  String get usageEndByServer;
+
+  /// No description provided for @usageEndByUser.
+  ///
+  /// In ko, this message translates to:
+  /// **'사용자가 끊음'**
+  String get usageEndByUser;
+
+  /// No description provided for @usageEndAppError.
+  ///
+  /// In ko, this message translates to:
+  /// **'앱 오류로 끊김'**
+  String get usageEndAppError;
+
+  /// No description provided for @usageEndAppUpdated.
+  ///
+  /// In ko, this message translates to:
+  /// **'앱 업데이트'**
+  String get usageEndAppUpdated;
+
+  /// No description provided for @usageEndAppClosed.
+  ///
+  /// In ko, this message translates to:
+  /// **'앱 종료'**
+  String get usageEndAppClosed;
+
+  /// No description provided for @usageEndAppSilent.
+  ///
+  /// In ko, this message translates to:
+  /// **'앱 응답 없음'**
+  String get usageEndAppSilent;
+
+  /// No description provided for @usageEndAppLost.
+  ///
+  /// In ko, this message translates to:
+  /// **'앱 연결 끊김'**
+  String get usageEndAppLost;
+
+  /// No description provided for @usageEndTakenOver.
+  ///
+  /// In ko, this message translates to:
+  /// **'다른 접속이 이어받음'**
+  String get usageEndTakenOver;
+
+  /// No description provided for @usageEndServerStop.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버 종료'**
+  String get usageEndServerStop;
+
+  /// No description provided for @usageEndServerRestart.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버 다시 시작'**
+  String get usageEndServerRestart;
+
+  /// No description provided for @usageEndRevoked.
+  ///
+  /// In ko, this message translates to:
+  /// **'로그아웃 또는 권한 변경'**
+  String get usageEndRevoked;
+
+  /// No description provided for @usageEndDesktopLost.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱 연결 끊김'**
+  String get usageEndDesktopLost;
+
+  /// No description provided for @usageEndDesktopRemoved.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱 등록 해제'**
+  String get usageEndDesktopRemoved;
+
+  /// No description provided for @usageEndDesktopMaintenance.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱 점검'**
+  String get usageEndDesktopMaintenance;
+
+  /// No description provided for @usageEndError.
+  ///
+  /// In ko, this message translates to:
+  /// **'오류로 끊김'**
+  String get usageEndError;
+
+  /// No description provided for @usageEnded.
+  ///
+  /// In ko, this message translates to:
+  /// **'종료'**
+  String get usageEnded;
+
+  /// No description provided for @usageNoEnd.
+  ///
+  /// In ko, this message translates to:
+  /// **'끝난 시각 기록 없음'**
+  String get usageNoEnd;
+
+  /// No description provided for @usageHistoryCapped.
+  ///
+  /// In ko, this message translates to:
+  /// **'기록이 너무 많아 {count}건까지만 보여요.\n한 사람을 골라 보세요.'**
+  String usageHistoryCapped(Object count);
 }
 
 class _AppLocalizationsDelegate

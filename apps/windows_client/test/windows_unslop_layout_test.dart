@@ -8,9 +8,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/launcher_memory.dart';
 import 'package:multitap_client/data/session_activity.dart';
+import 'package:multitap_client/l10n/l10n.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/ui/app_info_dialog.dart';
+import 'package:multitap_client/ui/components.dart';
 import 'package:multitap_client/ui/desktop_organizer.dart';
+import 'package:multitap_client/ui/korean_text.dart';
 import 'package:multitap_client/ui/launcher_view_menu.dart';
 import 'package:multitap_client/ui/sign_in_screen.dart';
 import 'package:multitap_client/ui/workspace_header.dart';
@@ -57,6 +60,198 @@ Future<void> _mount(
 }
 
 void main() {
+  // An administrator with everything the row can hold at once: Host updates,
+  // 모니터링, the notice bell, a new app version and a long account name.
+  // Nothing overflows or covers another at any width, and the names go one by
+  // one as the row runs out of room: 모니터링 before the brand is any smaller,
+  // then Host 업데이트, 새 버전 and the account's name before the brand is
+  // under six tenths of its size.
+  for (final language in [AppLanguage.ko, AppLanguage.en]) {
+    for (final scale in [1.0, 1.15, 1.3, 2.0]) {
+      testWidgets('an administrator\'s header holds every control $language $scale', (
+        tester,
+      ) async {
+        await _fonts(tester);
+        await AppLanguageController.instance.select(language);
+        addTearDown(
+          () => AppLanguageController.instance.select(AppLanguage.auto),
+        );
+        final now = DateTime.utc(2026, 12, 29);
+        final activity = SessionActivity(clock: () => now);
+        SessionAccess policy(bool enabled) => SessionAccess(
+          serverTime: now,
+          idleDeadline: enabled ? now.add(const Duration(minutes: 30)) : null,
+          idleTimeout: const Duration(minutes: 30),
+          warning: const Duration(minutes: 1),
+          idleEnabled: enabled,
+        );
+        activity.start(
+          policy(true),
+          record: () async => policy(true),
+          onTerminal: (_) {},
+          setIdle: (value) async => policy(value),
+        );
+        // The launcher's own margins (workspace_shell.dart).
+        double side(double width) => width < 600
+            ? 16
+            : width < 1100
+            ? 32
+            : 48;
+        Future<void> show(double width) => _mount(
+          tester,
+          Column(
+            children: [
+              WorkspaceHeader(
+                side: side(width),
+                columnWidth: 4000,
+                isDemo: false,
+                accountLabel: '아주 긴 사용자 이름이 있는 테스트 계정',
+                server: 'synthetic.example.com',
+                version: '1.1.108',
+                update: '1.1.109',
+                hostUpdates: 12,
+                onHostUpdates: () {},
+                sessionAccess: activity,
+                noticeBell: const SizedBox(
+                  key: Key('bell'),
+                  width: HeaderControl.height,
+                  height: HeaderControl.height,
+                ),
+                onMonitoring: () {},
+                onUpdates: () {},
+                onClientInfo: () {},
+                onLog: () {},
+                onChangePassword: () {},
+                onSignOut: () {},
+              ),
+            ],
+          ),
+          size: Size(width, 640),
+          scale: scale,
+        );
+        // In the order their names go.
+        const names = [
+          'open-monitoring',
+          'open-host-updates',
+          'check-client-updates',
+          'workspace-account',
+        ];
+        const shares = [1.0, .6, .6, .6];
+        // By name: the control holds its words (the account's button its
+        // arrow, which comes and goes with the name; its letter is words too).
+        bool worded(String key) => find
+            .descendant(
+              of: _key(key),
+              matching: key == 'workspace-account'
+                  ? find.byIcon(Icons.expand_more_rounded)
+                  : find.byType(KeepAllText),
+            )
+            .evaluate()
+            .isNotEmpty;
+        Rect brandSlot() => tester.getRect(
+          find
+              .ancestor(of: find.byType(Brand), matching: find.byType(Align))
+              .first,
+        );
+        // How wide each control is by name, and the brand at its own size:
+        // read where there is room for all of it.
+        await show(4000);
+        expect(tester.takeException(), isNull);
+        final byName = [
+          for (final key in names) tester.getRect(_key(key)).width,
+        ];
+        final brand = tester.getRect(find.byType(Brand)).width;
+        expect(brandSlot().width, greaterThan(brand + 1000));
+        for (final key in names) {
+          expect(worded(key), isTrue, reason: key);
+        }
+        final seen = <double, List<bool>>{};
+        for (final width in <double>[
+          for (var w = 601.0; w <= 1320; w += 7) w,
+          600,
+          746,
+          759,
+          760,
+          840,
+          999,
+          1000,
+          1099,
+          1100,
+          1280,
+          1600,
+        ]) {
+          await show(width);
+          final at = '$width';
+          expect(tester.takeException(), isNull, reason: at);
+          final edge = side(width);
+          final row = [
+            brandSlot(),
+            for (final key in [
+              'open-host-updates',
+              'open-monitoring',
+              'bell',
+              'check-client-updates',
+              'open-app-settings',
+              'workspace-account',
+            ])
+              tester.getRect(_key(key)),
+          ];
+          for (var i = 1; i < row.length; i++) {
+            expect(
+              row[i - 1].right,
+              lessThanOrEqualTo(row[i].left - HeaderControl.gap + .1),
+              reason: '$at control $i',
+            );
+            expect(row[i].height, HeaderControl.height, reason: '$at $i');
+          }
+          expect(row.first.left, closeTo(edge, .1), reason: at);
+          expect(row.last.right, closeTo(width - edge, .1), reason: at);
+          final widths = [
+            for (final key in names) tester.getRect(_key(key)).width,
+          ];
+          final named = [for (final key in names) worded(key)];
+          seen[width] = named;
+          if (width / scale < HeaderControl.compactWidth) {
+            expect(named, everyElement(isFalse), reason: at);
+            continue;
+          }
+          // What the row had left for the brand with every name there, and
+          // which names had to go for it.
+          var room = row.first.width;
+          for (var i = 0; i < names.length; i++) {
+            if (!named[i]) room -= byName[i] - widths[i];
+          }
+          var going = true;
+          for (var i = 0; i < names.length; i++) {
+            going = going && room < brand * shares[i] - .01;
+            expect(named[i], !going, reason: '$at ${names[i]} room $room');
+            if (going) room += byName[i] - widths[i];
+            if (named[i]) {
+              expect(widths[i], closeTo(byName[i], .1), reason: at);
+            }
+          }
+          // The brand is whole wherever 모니터링 is shown by name.
+          final shown = tester.getRect(find.byType(Brand)).width;
+          if (named.first) expect(shown, closeTo(brand, .5), reason: at);
+          if (named[1]) {
+            expect(shown, greaterThanOrEqualTo(brand * .6 - .5), reason: at);
+          }
+        }
+        if (language == AppLanguage.ko && scale == 1.0) {
+          // In the smallest window (760 px outside, 746 inside) Host 업데이트
+          // is a mark as well, and the brand whole for it.
+          expect(seen[746], [false, false, true, true]);
+          expect(seen[760], [false, false, true, true]);
+          expect(seen[840], [false, true, true, true]);
+          expect(seen[1280], [true, true, true, true]);
+        }
+        expect(seen[1600], [true, true, true, true]);
+        await tester.pumpWidget(const SizedBox.shrink());
+        activity.dispose();
+      });
+    }
+  }
+
   for (final size in [
     const Size(1280, 800),
     const Size(760, 640),

@@ -24,6 +24,8 @@ import 'models/stream_options.dart';
 import 'data/desktop_watch.dart';
 import 'data/earlier_ends.dart';
 import 'data/notices.dart';
+import 'data/usage_monitor.dart';
+import 'ui/monitoring_window.dart';
 import 'models/vm_resources.dart';
 import 'data/console_resume.dart';
 import 'data/session_windows.dart';
@@ -315,6 +317,29 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     }
     // The live channel says so too, a moment later.
     if (mounted && _session == session) setState(() => _signedInToo = null);
+  }
+
+  /// 모니터링 (ui/monitoring_window.dart): for an administrator, where the
+  /// server's list of desktops offered it to this sign-in. The window closes
+  /// by itself once that sign-in is no longer the app's.
+  void Function(BuildContext)? _monitoringCallback() {
+    final api = _api, session = _session;
+    if (session == null ||
+        !session.isAdministrator ||
+        api is! UsageBrokerApi ||
+        !(api as UsageBrokerApi).monitoringOffered(session.token)) {
+      return null;
+    }
+    final token = session.token;
+    return (context) => unawaited(
+      showMonitoring(
+        context,
+        api: api as UsageBrokerApi,
+        token: token,
+        self: session.username,
+        current: () => mounted && _session?.token == token,
+      ),
+    );
   }
 
   void _bindNotices(BrokerSession session) {
@@ -3201,6 +3226,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             desktopChoice: _previewOpen ? null : _trayChoice,
             notices: _previewOpen ? null : _notices,
             noticesActive: _foreground,
+            onMonitoring: _previewOpen ? null : _monitoringCallback(),
             liveChannel: _previewOpen ? null : _liveChannel,
             listGeneration: _listGeneration,
             checkClientUpdate:

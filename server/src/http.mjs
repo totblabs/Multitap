@@ -40,7 +40,7 @@ import { AccessRuntime } from './access-runtime.mjs';
 import { serverAccessHash, endpointOrigins } from '../update/server-access-policy.mjs';
 import { BrowserConsole, consoleHttpsPage, consoleHttpsPagePolicy, refusalPage } from './browser-console.mjs';
 import { RetentionSweeper } from './retention.mjs';
-import { UsageRecorder, noteLogin, noteClientReport, loginAsksForPerson } from './usage.mjs';
+import { UsageRecorder, noteLogin, noteClientReport, loginAsksForPerson, usageRoute } from './usage.mjs';
 import { clientPlatform, clientSessionPolicy, pcSessionPolicy, signInDevice, signInIssuer } from './client-session-policy.mjs';
 import { requestedSessionContext, existingLoginView } from './session-context.mjs';
 import { SessionAccess, SessionAccessError, forwardClock, sessionAccessProtocol } from './session-access.mjs';
@@ -189,6 +189,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   const groupAttempts = new Limiter(120);
   // desktop-preview-v1: about one read per assigned desktop a minute, plus refreshes.
   const previewAttempts = new Limiter(300);
+  // 모니터링 in an administrator's app: its window asks every few seconds while it is open, on a PC and a phone at once.
+  const usageReads = new Limiter(240);
   // host-route-v1 (host-route.mjs): .env's route where it sets one, else the one saved in the console, taken over at once.
   const hostRoute = new HostRoute({ store, fixed: relayOptions.hostRoute ?? null, fixedChannel: relayOptions.hostChannelRoute ?? null });
   const relay = new Relay({ store, vault, proxmox, publicOrigin, ...relayOptions, hostRoute: hostRoute.channel(), udpHostRoute: hostRoute.current(), brokerVersion: VERSION });
@@ -892,6 +894,22 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         if (!current || current.id !== user.id || current.must_change_credentials) throw new HttpError(401, store.sessionRevocationReason(hash, Date.now(), user.id) ?? 'session_expired');
         send(200, notices.remove(current, input), false); return;
       }
+      // app-monitoring-v1: 모니터링 inside the apps, for an administrator who is signed in there (the owner, 2026-12-29).
+      // The administrator console's three reads (usage.mjs usageRoute), read-only, by an app's sign-in whose account
+      // is an administrator now; anyone else is refused, whatever the path. Reading is no activity: it does not
+      // move the idle sign-out, and nothing is recorded. The list of desktops says `features.monitoring` to an
+      // administrator, and an app shows its 모니터링 only where it is there.
+      if (path.startsWith('/api/v1/usage/')) {
+        if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
+        if (user.role !== 'admin') throw new HttpError(403, 'administrator_required');
+        if (!usageReads.take(user.id, Date.now())) throw new HttpError(429, 'too_many_usage_requests');
+        const result = await usageRoute(store, relay, path.slice('/api/v1/usage/'.length));
+        // The summary lets other work run while it adds up: the sign-in and the role are looked at again.
+        const current = store.authenticate(hash);
+        if (!current || current.id !== user.id) throw new HttpError(401, store.sessionRevocationReason(hash, Date.now(), user.id) ?? 'session_expired');
+        if (current.role !== 'admin') throw new HttpError(403, 'administrator_required');
+        send(200, result, false); return;
+      }
       // both-devices-v1: whoever is signed in here signs the account's other devices out; what they had open ends with them
       // (send() re-checks every live channel). An administrator page is no device of the apps and stays signed in.
       if (req.method === 'POST' && path === '/api/v1/auth/logout/others') {
@@ -933,7 +951,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         // each desktop's `group` is one of their ids or null. Released clients
         // ignore both.
         const { desktops, groups } = await desktopSnapshot(hash, { origin: requestOrigin, signinProtocol: req.headers['x-multitap-signin-protocol'] });
-        send(200, { desktops, groups, features: { desktopOrganize: 1 }, server: { version: VERSION } }); return;
+        // monitoring (app-monitoring-v1): only an administrator is told, and only an administrator may read it.
+        send(200, { desktops, groups, features: { desktopOrganize: 1, ...(store.authenticate(hash)?.role === 'admin' ? { monitoring: 1 } : {}) }, server: { version: VERSION } }); return;
       }
       // 데스크톱 그룹 (desktop-organize.mjs): PUT replaces the account's whole
       // group list in the order sent. A listed id keeps (and renames) its

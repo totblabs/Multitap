@@ -1,13 +1,14 @@
 # The Windows app on a Windows that never had it (a machine made for this, thrown away afterwards), used as a person
 # uses it: the installer, the server address, the sign-in, a desktop, its window in other sizes, a connection that is
 # cut, an app that is killed, and the removal. It looks at what is really on the screen.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <Multitap-x.y.z.exe> -Out <folder> [-From <an earlier Multitap-x.y.z.exe>] [-Person <account name>] [-ClockAhead <hours>] [-Behind <rest|list|pointer|play|others|second|full|screen>]
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <Multitap-x.y.z.exe> -Out <folder> [-From <an earlier Multitap-x.y.z.exe>] [-Person <account name>] [-ClockAhead <hours>] [-Behind <rest|list|pointer|play|others|second|full|screen>] [-Monitoring]
 # -Person: an ordinary account of that name uses the app, and another administrator account installs and removes it.
 # -ClockAhead: the app's PC has a clock that many hours ahead of the server's (the server's is put behind).
 # -Behind: after the first connection only this, whether the main window stays behind the desktop's (behind.ps1), and none of the rest.
+# -Monitoring: the account is an administrator; after the first connection only the monitoring in the app (monitoring.ps1), and none of the rest.
 # The server is this repository's code with a stand-in Host that streams a test picture (tools/android-device-qa/host.mjs).
 # Writes <Out>\result.json (one row for each step) and a picture of the screen after each; nothing is tried again to pass.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Person = '', [int]$ClockAhead = 0, [ValidateSet('', 'rest', 'list', 'pointer', 'play', 'others', 'second', 'full', 'screen')][string]$Behind = '')
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Person = '', [int]$ClockAhead = 0, [ValidateSet('', 'rest', 'list', 'pointer', 'play', 'others', 'second', 'full', 'screen')][string]$Behind = '', [switch]$Monitoring)
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -49,7 +50,7 @@ function Connect([string]$Button = '^Stream$') {
   [ordered]@{ startMs = $started; picture = $p; source = $s.source; encoded = $s.encoded; note = [bool]$note }
 }
 
-$env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-Path $Out 'clips'; New-Item -ItemType Directory -Force $clips | Out-Null; $env:SERVER_CLOCK_BEHIND = $ClockAhead; $env:PROBE_POINTER = 'yes'
+$env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-Path $Out 'clips'; New-Item -ItemType Directory -Force $clips | Out-Null; $env:SERVER_CLOCK_BEHIND = $ClockAhead; $env:PROBE_POINTER = 'yes'; if ($Monitoring) { $env:PROBE_ROLE = 'admin' }
 $broker = Start-Process node -ArgumentList '--import', ([Uri]"$(Resolve-Path (Join-Path $here '..\android-device-qa\clock.mjs'))").AbsoluteUri, "`"$(Resolve-Path (Join-Path $here '..\android-device-qa\host.mjs'))`"", "`"$clips`"", $origin, '8080', '8081', '8082' -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 $load = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $here 'load.ps1')`"", '-Out', "`"$Out`"" -WindowStyle Hidden -PassThru
@@ -63,7 +64,10 @@ try {
   } -Needed
   if (-not $Person) { App-Step 'firstScreen' { $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; Measure-Starts } }
   First-Use
+  # app-monitoring-v1: the list of a person has no Monitoring. An administrator's has it (monitoring.ps1).
+  if (-not $Monitoring) { App-Step 'noMonitoring' { Start-Sleep 2; if (Find-Words $apps '^Monitoring$') { throw 'the list of a person offers Monitoring' }; 'not offered' } }
   App-Step 'connect' { Connect } -Needed
+  if ($Monitoring) { . (Join-Path $here 'monitoring.ps1'); if (-not $stopped) { $script:stopped = 'not asked for' } }
   if ($Behind) { . (Join-Path $here 'behind.ps1'); if (-not $stopped) { $script:stopped = 'not asked for' } }
   App-Step 'click' {
     $p = Wait-For 'the picture' 5 { Picture }; $before = State; Click ([int]($p.x + $p.width * 3 / 4)) ([int]($p.y + $p.height / 4))
@@ -202,12 +206,14 @@ try {
     if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -lt [version]'1.1.108') {
       Start-Sleep 3; if (Find-Words $apps $says) { throw 'an app before 1.1.108 says so' }; $v.beside = Moving 'the desktop here' 10; if ((State).starts -ne $before.starts) { throw 'a new session instead of the same one' }; Act otheraway; return $v
     }
-    $null = Wait-For 'the line about the phone' 10 { Find-Words $apps $says }; $v.saidMs = [int]((Get-Date) - $at).TotalMilliseconds; Start-Sleep 1; Save-Screen 'phone-too'
+    $null = Wait-For 'the line about the phone' 10 { Find-Words $apps $says }; $v.saidMs = [int]((Get-Date) - $at).TotalMilliseconds
+    # The desktop goes on beside the phone. Its window lies over the list, so a person puts it aside first: a press there would go to the desktop.
+    $v.beside = Moving 'the desktop here' 10; $window = Session-Window; [void][ProbeView]::ShowWindow($window, 6); Start-Sleep 1; Save-Screen 'phone-too'
     $null = Click-Words $apps '^Sign out phone or tablet$' 10; $null = Wait-For 'the question' 10 { Find-Words $apps '^Sign out on the phone or tablet\?' }; Start-Sleep 1; Save-Screen 'phone-question'
     if ((State).other.ended) { throw 'the phone was signed out before the answer' }
     $null = Click-Words $apps '^Sign out phone or tablet$' 10; $null = Wait-For 'the phone hears that it is signed out' 10 { (State).other.ended -eq 'pc_login_replaced' }
     $null = Wait-For 'the line goes' 10 { -not (Find-Words $apps $says) }; $v.told = [bool](Find-Words $apps '^Signed out on the phone or tablet'); Save-Screen 'phone-out'
-    $v.picture = Moving 'the desktop here' 10; if ((State).starts -ne $before.starts) { throw 'a new session instead of the same one' }; $v
+    [void][ProbeView]::ShowWindow($window, 9); $v.picture = Moving 'the desktop here' 10; if ((State).starts -ne $before.starts) { throw 'a new session instead of the same one' }; $v
   }
   # The other way round: the phone signs this PC out. The desktop's window goes, the app says why and asks for the sign-in, and the phone stays
   # signed in after it. An app before 1.1.108 cannot sign the phone out, so its own sign-in asks and takes the phone's place, as ever.

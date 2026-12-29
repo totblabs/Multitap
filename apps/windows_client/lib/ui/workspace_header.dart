@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 import 'account_menu.dart';
 import '../data/session_activity.dart';
@@ -23,6 +25,11 @@ abstract final class HeaderControl {
   /// From this width on there is room for auto sign-out by name with its
   /// switch, beside both update buttons and a long account name.
   static const idleSwitchWidth = 1000.0;
+
+  /// The header's controls keep their names while the brand keeps this share
+  /// of its size (about what it had in the smallest window with both update
+  /// buttons and a long account name); with less, the names go one by one.
+  static const smallestBrand = .6;
 
   static OutlinedBorder get shape =>
       RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius));
@@ -162,7 +169,13 @@ class WorkspaceHeader extends StatelessWidget {
     this.onHostUpdates,
     this.sessionAccess,
     this.noticeBell,
+    this.onMonitoring,
   });
+
+  /// 모니터링 (monitoring_window.dart): only an administrator has it, where
+  /// the server offers it. By name where the row has room beside the whole
+  /// brand, its mark alone otherwise ([HeaderRow]). Null: no such button.
+  final VoidCallback? onMonitoring;
 
   /// 공지 (notice_widgets.dart): the bell with its unread count, left of the
   /// update control. Null: no notices here (the demo, an older server).
@@ -209,25 +222,58 @@ class WorkspaceHeader extends StatelessWidget {
         : SessionIdleHeader(activity: sessionAccess!);
     // Too narrow for its name and switch in the row: a line of its own below.
     final idleBelow = width < HeaderControl.idleSwitchWidth;
-    final row = Row(
-      children: [
-        Expanded(
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              // The version lives in the account menu's first row and
-              // its "클라이언트 정보", not here as well.
-              child: Brand(onDark: p.dark),
+    // A control that shows its name while the row has room for it (order:
+    // which name goes first); below 600 px none does. Its twin, never shown,
+    // tells the row how wide the control is by name.
+    List<Widget> named(
+      int order,
+      Widget Function(bool named, bool ruler) control, {
+      double brand = HeaderControl.smallestBrand,
+    }) => compact
+        ? [control(false, false)]
+        : [
+            _HeaderName(
+              order: order,
+              brand: brand,
+              builder: (named) => control(named, false),
             ),
+            _HeaderRuler(child: control(true, true)),
+          ];
+    final row = _HeaderRow(
+      children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            // The version lives in the account menu's first row and
+            // its "클라이언트 정보", not here as well.
+            child: Brand(onDark: p.dark),
           ),
         ),
         const SizedBox(width: 16),
         if (hostUpdates > 0) ...[
-          _HostUpdateButton(
-            hostUpdates: hostUpdates,
-            compact: compact,
-            onPressed: onHostUpdates,
+          ...named(
+            1,
+            (named, ruler) => _HostUpdateButton(
+              hostUpdates: hostUpdates,
+              compact: !named,
+              ruler: ruler,
+              onPressed: onHostUpdates,
+            ),
+          ),
+          const SizedBox(width: HeaderControl.gap),
+        ],
+        if (onMonitoring != null) ...[
+          // The first name to go, and the only one that goes before the
+          // brand is made any smaller.
+          ...named(
+            0,
+            brand: 1,
+            (named, ruler) => _MonitoringButton(
+              labelled: named,
+              ruler: ruler,
+              onPressed: onMonitoring!,
+            ),
           ),
           const SizedBox(width: HeaderControl.gap),
         ],
@@ -235,11 +281,18 @@ class WorkspaceHeader extends StatelessWidget {
           noticeBell!,
           const SizedBox(width: HeaderControl.gap),
         ],
-        _UpdateButton(
-          update: update,
-          compact: compact,
-          onPressed: onUpdates,
-        ),
+        if (update == null)
+          _UpdateButton(update: update, compact: compact, onPressed: onUpdates)
+        else
+          ...named(
+            2,
+            (named, ruler) => _UpdateButton(
+              update: update,
+              compact: !named,
+              ruler: ruler,
+              onPressed: onUpdates,
+            ),
+          ),
         const SizedBox(width: HeaderControl.gap),
         if (idle != null && !idleBelow) ...[
           idle,
@@ -261,16 +314,20 @@ class WorkspaceHeader extends StatelessWidget {
           icon: const Icon(Icons.settings_outlined),
         ),
         const SizedBox(width: HeaderControl.gap),
-        _AccountMenu(
-          compact: compact,
-          isDemo: isDemo,
-          label: accountLabel,
-          server: server,
-          version: version,
-          onClientInfo: onClientInfo,
-          onLog: onLog,
-          onSignOut: onSignOut,
-          signOutReason: signOutReason,
+        ...named(
+          3,
+          (named, ruler) => _AccountMenu(
+            compact: !named,
+            ruler: ruler,
+            isDemo: isDemo,
+            label: accountLabel,
+            server: server,
+            version: version,
+            onClientInfo: onClientInfo,
+            onLog: onLog,
+            onSignOut: onSignOut,
+            signOutReason: signOutReason,
+          ),
         ),
       ],
     );
@@ -296,6 +353,256 @@ class WorkspaceHeader extends StatelessWidget {
   }
 }
 
+/// The header's one row: the brand on the left takes what the controls on its
+/// right leave. Where that is less than the brand needs, the controls give up
+/// their names one after another ([_HeaderName.order]) until it has room. How
+/// wide a control is by name is read from its twin ([_HeaderRuler]), the same
+/// control laid out and never shown: so the row holds in every language and
+/// at every text size, and a control is built anew only when its name comes
+/// or goes. The first child is the brand.
+class _HeaderRow extends MultiChildRenderObjectWidget {
+  const _HeaderRow({required super.children});
+
+  @override
+  MultiChildRenderObjectElement createElement() => _HeaderRowElement(this);
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderHeaderRow();
+}
+
+class _HeaderRowElement extends MultiChildRenderObjectElement {
+  _HeaderRowElement(_HeaderRow super.widget);
+
+  // The twins are not on the screen.
+  @override
+  void debugVisitOnstageChildren(ElementVisitor visitor) {
+    for (final child in children) {
+      if (child.widget is! _HeaderRuler) visitor(child);
+    }
+  }
+}
+
+/// A control of the [_HeaderRow] that shows its name while there is room. Its
+/// [_HeaderRuler] is the next child.
+class _HeaderName extends ParentDataWidget<_HeaderRowData> {
+  _HeaderName({
+    required this.order,
+    required this.brand,
+    required Widget Function(bool named) builder,
+  }) : super(
+         child: LayoutBuilder(
+           // The row lays the control out without a width limit for its
+           // name, and with one for its mark alone.
+           builder: (_, constraints) => builder(!constraints.hasBoundedWidth),
+         ),
+       );
+
+  /// Lower gives its name up sooner.
+  final int order;
+
+  /// The name goes where the brand would get less than this share of its
+  /// size ([HeaderControl.smallestBrand]; 1: before the brand gets smaller).
+  final double brand;
+
+  @override
+  void applyParentData(RenderObject renderObject) {
+    final data = renderObject.parentData! as _HeaderRowData;
+    if (data.order == order && data.brand == brand && !data.ruler) return;
+    data
+      ..order = order
+      ..brand = brand
+      ..ruler = false;
+    renderObject.parent?.markNeedsLayout();
+  }
+
+  @override
+  Type get debugTypicalAncestorWidgetClass => _HeaderRow;
+}
+
+/// The control before it, by name: laid out for its width, never painted,
+/// pressed, focused or read.
+class _HeaderRuler extends ParentDataWidget<_HeaderRowData> {
+  _HeaderRuler({required Widget child})
+    : super(child: ExcludeFocus(child: child));
+
+  @override
+  void applyParentData(RenderObject renderObject) {
+    final data = renderObject.parentData! as _HeaderRowData;
+    if (data.ruler) return;
+    data
+      ..order = null
+      ..ruler = true;
+    renderObject.parent?.markNeedsLayout();
+  }
+
+  @override
+  Type get debugTypicalAncestorWidgetClass => _HeaderRow;
+}
+
+class _HeaderRowData extends ContainerBoxParentData<RenderBox> {
+  int? order;
+  double brand = 0;
+  bool ruler = false;
+}
+
+class _RenderHeaderRow extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _HeaderRowData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _HeaderRowData> {
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _HeaderRowData) {
+      child.parentData = _HeaderRowData();
+    }
+  }
+
+  static _HeaderRowData _data(RenderBox child) =>
+      child.parentData! as _HeaderRowData;
+
+  @override
+  void performLayout() {
+    final brand = firstChild;
+    if (brand == null) {
+      size = constraints.smallest;
+      return;
+    }
+    final height = constraints.maxHeight;
+    final natural = BoxConstraints(maxHeight: height);
+    // The same at every width of the row: a control whose name stays away is
+    // not built anew while the window is dragged wider or narrower.
+    final marks = BoxConstraints(maxWidth: double.maxFinite, maxHeight: height);
+    final names = <RenderBox>[];
+    var used = 0.0;
+    for (
+      var child = childAfter(brand);
+      child != null;
+      child = childAfter(child)
+    ) {
+      final data = _data(child);
+      if (data.order != null) {
+        // By name it is as wide as its twin, the next child.
+        final ruler = childAfter(child)!;
+        assert(_data(ruler).ruler);
+        ruler.layout(natural, parentUsesSize: true);
+        used += ruler.size.width;
+        names.add(child);
+        child = ruler;
+      } else if (!data.ruler) {
+        child.layout(natural, parentUsesSize: true);
+        used += child.size.width;
+      }
+    }
+    brand.layout(natural, parentUsesSize: true);
+    final wanted = brand.size.width;
+    final bounded = constraints.hasBoundedWidth;
+    var room = constraints.maxWidth - used;
+    final byOrder = [...names]
+      ..sort((a, b) => _data(a).order!.compareTo(_data(b).order!));
+    var going = bounded;
+    for (final child in byOrder) {
+      going = going && room < wanted * _data(child).brand - .01;
+      final before = childAfter(child)!.size.width;
+      child.layout(going ? marks : natural, parentUsesSize: true);
+      room += before - child.size.width;
+    }
+    if (bounded) {
+      final left = math.max(0.0, room);
+      brand.layout(
+        BoxConstraints(minWidth: left, maxWidth: left, maxHeight: height),
+        parentUsesSize: true,
+      );
+    }
+    var tall = 0.0, wide = 0.0;
+    for (var child = firstChild; child != null; child = childAfter(child)) {
+      if (_data(child).ruler) continue;
+      tall = math.max(tall, child.size.height);
+      wide += child.size.width;
+    }
+    size = constraints.constrain(
+      Size(bounded ? constraints.maxWidth : wide, tall),
+    );
+    var x = 0.0;
+    for (var child = firstChild; child != null; child = childAfter(child)) {
+      final data = _data(child);
+      if (data.ruler) continue;
+      data.offset = Offset(x, (size.height - child.size.height) / 2);
+      x += child.size.width;
+    }
+  }
+
+  void _shown(void Function(RenderBox child) visitor) {
+    for (var child = firstChild; child != null; child = childAfter(child)) {
+      if (!_data(child).ruler) visitor(child);
+    }
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      _shown((child) => context.paintChild(child, _data(child).offset + offset));
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    for (var child = lastChild; child != null; child = childBefore(child)) {
+      final data = _data(child);
+      if (data.ruler) continue;
+      if (result.addWithPaintOffset(
+        offset: data.offset,
+        position: position,
+        hitTest: (result, at) => child!.hitTest(result, position: at),
+      )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @override
+  void visitChildrenForSemantics(RenderObjectVisitor visitor) =>
+      _shown(visitor);
+}
+
+/// 모니터링, for an administrator: quiet like the other header controls, with
+/// its name where there is room.
+class _MonitoringButton extends StatelessWidget {
+  const _MonitoringButton({
+    required this.labelled,
+    required this.onPressed,
+    this.ruler = false,
+  });
+  final bool labelled, ruler;
+  final VoidCallback onPressed;
+
+  Key? get _key => ruler ? null : const Key('open-monitoring');
+
+  static const _icon = Icons.monitor_heart_outlined;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    if (!labelled) {
+      return IconButton(
+        key: _key,
+        tooltip: l10n.usageMonitoring,
+        onPressed: onPressed,
+        style: HeaderControl.quiet(p),
+        icon: const Icon(_icon),
+      );
+    }
+    return TextButton.icon(
+      key: _key,
+      onPressed: onPressed,
+      style: HeaderControl.quiet(p).copyWith(
+        padding: const WidgetStatePropertyAll(EdgeInsets.fromLTRB(8, 0, 11, 0)),
+        textStyle: WidgetStatePropertyAll(
+          uiText(size: 13, weight: FontWeight.w600),
+        ),
+      ),
+      icon: const Icon(_icon, size: HeaderControl.icon),
+      label: KeepAllText(l10n.usageMonitoring, maxLines: 1),
+    );
+  }
+}
+
 /// The Host program of assigned VMs/PCs: blue, a server glyph, its own label
 /// ("Host 업데이트 N대"). Never shares the amber app-update button.
 class _HostUpdateButton extends StatelessWidget {
@@ -303,10 +610,13 @@ class _HostUpdateButton extends StatelessWidget {
     required this.hostUpdates,
     required this.compact,
     required this.onPressed,
+    this.ruler = false,
   });
   final int hostUpdates;
-  final bool compact;
+  final bool compact, ruler;
   final VoidCallback? onPressed;
+
+  Key? get _key => ruler ? null : const Key('open-host-updates');
 
   static const _icon = Icons.dns_outlined;
 
@@ -316,7 +626,7 @@ class _HostUpdateButton extends StatelessWidget {
     final label = l10n.hostUpdates(hostUpdates);
     if (compact) {
       return IconButton(
-        key: const Key('open-host-updates'),
+        key: _key,
         tooltip: label,
         onPressed: onPressed,
         style: HeaderControl.hostNotice(p),
@@ -324,7 +634,7 @@ class _HostUpdateButton extends StatelessWidget {
       );
     }
     return FilledButton.icon(
-      key: const Key('open-host-updates'),
+      key: _key,
       onPressed: onPressed,
       style: HeaderControl.hostNotice(p),
       icon: const Icon(_icon),
@@ -342,10 +652,13 @@ class _UpdateButton extends StatelessWidget {
     required this.update,
     required this.compact,
     required this.onPressed,
+    this.ruler = false,
   });
   final String? update;
-  final bool compact;
+  final bool compact, ruler;
   final VoidCallback? onPressed;
+
+  Key? get _key => ruler ? null : const Key('check-client-updates');
 
   // One glyph in both states: an upward arrow in a circle, which reads as
   // "update" (the list's 새로고침 keeps the circular-arrow refresh glyph).
@@ -360,7 +673,7 @@ class _UpdateButton extends StatelessWidget {
     final Widget button;
     if (label == null) {
       button = IconButton(
-        key: const Key('check-client-updates'),
+        key: _key,
         tooltip: onPressed == null
             ? l10n.updatesCantCheckedDemo
             : l10n.checkAppUpdates,
@@ -370,7 +683,7 @@ class _UpdateButton extends StatelessWidget {
       );
     } else if (compact) {
       button = IconButton(
-        key: const Key('check-client-updates'),
+        key: _key,
         tooltip: tip,
         onPressed: onPressed,
         style: HeaderControl.notice(p),
@@ -380,7 +693,7 @@ class _UpdateButton extends StatelessWidget {
       button = Tooltip(
         message: tip,
         child: FilledButton.icon(
-          key: const Key('check-client-updates'),
+          key: _key,
           onPressed: onPressed,
           style: HeaderControl.notice(p),
           icon: const Icon(_icon),
@@ -400,7 +713,7 @@ class _UpdateButton extends StatelessWidget {
           right: -3,
           child: IgnorePointer(
             child: Container(
-              key: const Key('client-update-badge'),
+              key: ruler ? null : const Key('client-update-badge'),
               width: 12,
               height: 12,
               decoration: BoxDecoration(
@@ -425,6 +738,7 @@ class _UpdateButton extends StatelessWidget {
 class _AccountMenu extends StatelessWidget {
   const _AccountMenu({
     required this.compact,
+    this.ruler = false,
     required this.isDemo,
     required this.label,
     required this.server,
@@ -434,7 +748,7 @@ class _AccountMenu extends StatelessWidget {
     required this.onSignOut,
     required this.signOutReason,
   });
-  final bool compact, isDemo;
+  final bool compact, ruler, isDemo;
   final String label, server, version;
   final VoidCallback onClientInfo, onLog;
   final VoidCallback? onSignOut;
@@ -442,6 +756,8 @@ class _AccountMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Only the button's size is asked for.
+    if (ruler) return _button(context, false, () {}, null);
     // Only the client's main window offers 완전 종료 (see AppExitScope).
     final exit = AppExitScope.maybeOf(context);
     return AccountMenu(
@@ -494,12 +810,12 @@ class _AccountMenu extends StatelessWidget {
     BuildContext context,
     bool open,
     VoidCallback toggle,
-    FocusNode focusNode,
+    FocusNode? focusNode,
   ) {
     final p = AppPalette.of(context);
     final nameStyle = uiText(size: 14, weight: FontWeight.w500);
     final button = TextButton(
-      key: const Key('workspace-account'),
+      key: ruler ? null : const Key('workspace-account'),
       focusNode: focusNode,
       onPressed: toggle,
       style: HeaderControl.quiet(p, filled: open).copyWith(

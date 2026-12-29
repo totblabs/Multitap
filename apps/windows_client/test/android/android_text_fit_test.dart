@@ -211,6 +211,34 @@ void main() {
     _Fit('checkServiceStatusLocalPcs', 12.5, 250, bold: true),
     _Fit('virtualDisplayNeedsCheckedHost', 12.5, 250, bold: true),
     _Fit('youCanRepairHostSettings', 12.5, 250, bold: true),
+    // 모니터링 (app-monitoring-v1) on a phone: the four names above their
+    // numbers (two tiles a row: 160 less the edges and the mark), the notes
+    // under a list (328 less the mark), the search's hint, an empty list's
+    // line, and what is told when the server cannot be read.
+    _Fit('usageSignedInNow', 12, 117, bold: true),
+    _Fit('usageConnectedNow', 12, 117, bold: true),
+    _Fit('usageSignInsToday', 12, 117, bold: true),
+    _Fit('usageConnectionsToday', 12, 117, bold: true),
+    _Fit('usageStaysNote', 12, 308),
+    _Fit('usageAwayNote', 12, 308),
+    _Fit('usageZoneNote', 12, 308, sample: 'Asia/Seoul'),
+    _Fit('usageSearchHint', 14, 250),
+    _Fit('usageNobodySignedIn', 13.5, 288),
+    _Fit('usageNoEventsDay', 13.5, 288),
+    _Fit('usageNoMatch', 13.5, 288),
+    _Fit('usageNoRecordsPeriod', 13.5, 288),
+    _Fit('usageTruncated', 12.5, 300),
+    _Fit('usageHistoryCapped', 12.5, 300, sample: '10000'),
+    _Fit('usageFailUnreachable', 12.5, 300),
+    _Fit('usageFailNotAdmin', 12.5, 300),
+    _Fit('usageFailUnsupported', 12.5, 300),
+    _Fit('usageFailBusy', 12.5, 300),
+    _Fit('usageFailSignedOut', 12.5, 300),
+    _Fit('usageFailOther', 12.5, 300),
+    // A day's count line and a period's total with numbers of real length.
+    _Fit('usageCounts', 12.5, 250, bold: true, sample: '128'),
+    _Fit('usageRankUser', 12.5, 280, sample: '1284'),
+    _Fit('usageRankDesktop', 12.5, 280, sample: '1284'),
   ];
 
   test('Android texts fit the line they are shown on, in both languages', () async {

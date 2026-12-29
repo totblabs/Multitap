@@ -1,5 +1,6 @@
 import { safeClientDiagnosticReport } from './client-diagnostics.mjs';
 import { terminalSessionReason } from './session-access.mjs';
+import { HttpError } from './errors.mjs';
 
 // Usage history for the console's 모니터링 page: who signed in, and who was
 // connected to which desktop from when until when. The broker knows connected
@@ -470,4 +471,24 @@ export function usageSummaryShared(store, relay, { from, to }, ttlMs = 10000) {
   for (const [name, entry] of cache) if (cache.size > 16 || at - entry.at >= ttlMs) { if (name !== key) cache.delete(name); }
   value.catch(() => { if (cache.get(key)?.value === value) cache.delete(key); });
   return value;
+}
+
+// The three reads by the part of the path after `…/usage/`, for the administrator console (/api/v1/admin/usage/,
+// admin-http.mjs) and for an administrator's app (/api/v1/usage/, http.mjs): `live`, `summary/<from>/<to>`,
+// `events/<from>/<to>[/user/<login id>|/desktop/<id>][/page/<n>]`. Dates are the broker's local days. Whoever calls
+// it has checked the method and that an administrator asks.
+export async function usageRoute(store, relay, tail) {
+  const summary = /^summary\/(\d{4}-\d\d-\d\d)\/(\d{4}-\d\d-\d\d)$/.exec(tail);
+  const events = /^events\/(\d{4}-\d\d-\d\d)\/(\d{4}-\d\d-\d\d)(?:\/(user|desktop)\/([^/]{1,400}))?(?:\/page\/([1-9]\d{0,3}))?$/.exec(tail);
+  let result = null;
+  if (tail === 'live') result = usageLive(store, relay);
+  else if (summary) result = await usageSummaryShared(store, relay, { from: summary[1], to: summary[2] });
+  else if (events) {
+    let subject = null;
+    if (events[3]) { try { subject = decodeURIComponent(events[4]); } catch { throw new HttpError(400, 'invalid_usage_range'); } }
+    if (subject !== null && (subject.length > 128 || /[\x00-\x1f]/.test(subject))) throw new HttpError(400, 'invalid_usage_range');
+    result = usageEvents(store, relay, { from: events[1], to: events[2], account: events[3] === 'user' ? subject : null, desktopId: events[3] === 'desktop' ? subject : null, page: events[5] ? Number(events[5]) : 1 });
+  } else throw new HttpError(404, 'not_found');
+  if (!result) throw new HttpError(400, 'invalid_usage_range');
+  return result;
 }

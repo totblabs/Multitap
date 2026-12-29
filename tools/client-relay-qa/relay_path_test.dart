@@ -9,6 +9,7 @@ import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/broker_probe.dart';
 import 'package:multitap_client/data/desktop_watch.dart';
 import 'package:multitap_client/data/relay_socket.dart';
+import 'package:multitap_client/data/usage_monitor.dart';
 
 void main() {
   test('sign in, connect and hear the Host through the broker', () async {
@@ -33,6 +34,136 @@ void main() {
       await api.logout(login.token);
       api.close();
     }
+  });
+
+  // app-monitoring-v1 with the app's own code against the real broker: an administrator's app is offered 모니터링 and
+  // reads who is connected, the day's history and the statistics while a person has a desktop open; the person's app
+  // is neither offered it nor answered.
+  test('an administrator reads who is connected; a person is refused', () async {
+    final origin = Uri.parse('http://127.0.0.1');
+    await probeBroker(origin, httpConsentOrigin: 'http://127.0.0.1');
+    final person = await _Device.start(origin, 'windows');
+    final admin = HttpBrokerApi(origin: origin, clientPlatform: 'android');
+    addTearDown(person.close);
+    addTearDown(admin.close);
+    Future<void> until(String what, Future<bool> Function() test) async {
+      for (final watch = Stopwatch()..start(); !await test();) {
+        if (watch.elapsed > const Duration(seconds: 8)) fail(what);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+
+    await person.signIn();
+    final desktop = (await person.api.desktops(person.token)).single.id;
+    final window = await person.open(desktop);
+    expect(person.api.monitoringOffered(person.token), isFalse);
+    for (final read in [
+      () => person.api.usageLive(person.token),
+      () => person.api.usageEvents(person.token, from: '2026-12-29', to: '2026-12-29'),
+      () => person.api.usageSummary(person.token, from: '2026-12-29', to: '2026-12-29'),
+    ]) {
+      await expectLater(
+        read(),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.status, 'status', 403)
+              .having((e) => e.code, 'code', 'administrator_required'),
+        ),
+      );
+    }
+
+    final session = await admin.login('probe-admin', 'Probe-admin-1267');
+    try {
+      expect(session.isAdministrator, isTrue);
+      expect(admin.monitoringOffered(session.token), isFalse);
+      await admin.desktops(session.token);
+      expect(admin.monitoringOffered(session.token), isTrue);
+
+      // 지금: both are signed in, the person is connected, by the apps they said they are.
+      late UsageLive live;
+      await until('the person\'s picture is ready', () async {
+        live = await admin.usageLive(session.token);
+        return live.connections.length == 1 && live.connections.single.ready;
+      });
+      expect(live.people, 2);
+      final persons = live.persons;
+      expect([for (final one in persons) one.account], ['probe', 'probe-admin']);
+      final connection = persons.first.connections.single;
+      expect(connection.desktopId, desktop);
+      expect(connection.desktopName, 'Probe desktop');
+      expect(connection.platform, UsagePlatform.windows);
+      expect(connection.address, '127.0.0.1');
+      expect(DateTime.now().difference(connection.since!).inSeconds.abs(), lessThan(60));
+      expect(persons.first.logins.single.platform, UsagePlatform.windows);
+      expect(persons.first.logins.single.desktops, ['Probe desktop']);
+      expect(persons.last.logins.single.platform, UsagePlatform.android);
+      expect(persons.last.connections, isEmpty);
+      expect(live.todayConnections, greaterThanOrEqualTo(1));
+      expect(live.todayLogins, greaterThanOrEqualTo(2));
+      expect(UsageDay.valid(live.today), isTrue);
+
+      // 내역: today's page has that connection, still running, and both sign-ins.
+      final day = await admin.usageEvents(session.token, from: live.today, to: live.today);
+      final running = day.events.firstWhere((event) => event.kind == UsageEventKind.connection && event.live);
+      expect(running.account, 'probe');
+      expect(running.desktopName, 'Probe desktop');
+      expect(running.endedAt, isNull);
+      expect(
+        {for (final event in day.events) if (event.kind == UsageEventKind.login && event.live) event.account},
+        {'probe', 'probe-admin'},
+      );
+      expect(day.connections, live.todayConnections);
+      expect(day.logins, live.todayLogins);
+      final counted = day.accounts.firstWhere((entry) => entry.account == 'probe');
+      expect(counted.connections, greaterThanOrEqualTo(1));
+      // One person's part, by a login id in the path.
+      final mine = await admin.usageEvents(session.token, from: live.today, to: live.today, account: 'probe-admin');
+      expect(mine.events, isNotEmpty);
+      expect(mine.events.every((event) => event.account == 'probe-admin'), isTrue);
+      expect(mine.connections, 0);
+      final nobody = await admin.usageEvents(session.token, from: live.today, to: live.today, account: 'no such/one?');
+      expect(nobody.events, isEmpty);
+
+      // 통계: the day's connected time per person and per desktop.
+      final week = await admin.usageSummary(session.token, from: UsageDay.shift(live.today, -6), to: live.today);
+      expect(week.days, hasLength(7));
+      expect(week.days.last, live.today);
+      final user = week.users.firstWhere((row) => row.key == 'probe');
+      expect(user.connections, greaterThanOrEqualTo(1));
+      expect(user.dailyConnections.last, user.connections);
+      final used = week.desktops.single;
+      expect(used.key, desktop);
+      expect(used.name, 'Probe desktop');
+      expect(used.users.single.account, 'probe');
+      expect(week.total.connections, greaterThanOrEqualTo(user.connections));
+
+      // The picture closes: 지금 has nobody connected, and the history says when and how it ended.
+      await window.close();
+      await until('the connection is over', () async => (await admin.usageLive(session.token)).connections.isEmpty);
+      late UsageEvent ended;
+      await until('the history has its end', () async {
+        final after = await admin.usageEvents(session.token, from: live.today, to: live.today, account: 'probe');
+        ended = after.events.firstWhere((event) => event.kind == UsageEventKind.connection && event.startedAt == running.startedAt);
+        return !ended.live && ended.endedAt != null;
+      });
+      expect(ended.durationMs, isNotNull);
+      expect(ended.endReason, isNotNull);
+
+      // A method other than reading is refused, and so is the administrator once signed out.
+      final client = HttpClient();
+      final post = await client.postUrl(origin.resolve('/api/v1/usage/live'));
+      post.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${session.token}');
+      final answer = await post.close();
+      await answer.drain<void>();
+      client.close();
+      expect(answer.statusCode, 405);
+    } finally {
+      await admin.logout(session.token);
+    }
+    await expectLater(
+      admin.usageLive(session.token),
+      throwsA(isA<BrokerException>().having((e) => e.status, 'status', 401)),
+    );
   });
 
   // both-devices-v1, with the sign-in, the live channel and the relay dial of both apps: a PC and a phone of one account

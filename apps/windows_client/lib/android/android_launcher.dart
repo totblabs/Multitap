@@ -264,7 +264,14 @@ class AndroidWorkspaceHeader extends StatelessWidget {
     this.sessionAccess,
     this.noticeBell,
     this.noticeBellWidth = 0,
+    this.onMonitoring,
   });
+
+  /// 모니터링 (ui/monitoring_window.dart): only an administrator has it, where
+  /// the server offers it. Its own button left of the bell; a phone on its
+  /// side, whose one row also holds the filters, has it as the first entry of
+  /// the account menu. Null: nowhere.
+  final VoidCallback? onMonitoring;
 
   /// 공지 (android_notices.dart): the bell, left of the update button, and the
   /// width it needs. Null: no notices here (an older server).
@@ -355,6 +362,24 @@ class AndroidWorkspaceHeader extends StatelessWidget {
         icon: const Icon(Icons.settings_outlined, size: 22),
       ),
     );
+    final monitoringButton = onMonitoring == null || middle != null
+        ? null
+        : AndroidTvFocus(
+            builder: (context, focused) => IconButton(
+              key: const Key('open-monitoring'),
+              tooltip: l10n.usageMonitoring,
+              onPressed: onMonitoring,
+              style: AndroidTvFocus.style(
+                context,
+                _touch(HeaderControl.quiet(p)).copyWith(
+                  foregroundColor: WidgetStatePropertyAll(
+                    focused ? AndroidTvFocus.ink(context) : p.muted,
+                  ),
+                ),
+              ),
+              icon: const Icon(Icons.monitor_heart_outlined, size: 22),
+            ),
+          );
     final accountMenu = AccountMenu(
       touch: true,
       account: account,
@@ -364,6 +389,13 @@ class AndroidWorkspaceHeader extends StatelessWidget {
       // information window (app, server, open-source licenses) with the
       // Android notices; its 업데이트 확인 is the header's update dialog.
       apps: [
+        if (middle != null && onMonitoring != null)
+          AccountMenuEntry(
+            key: 'open-monitoring-menu',
+            icon: Icons.monitor_heart_outlined,
+            label: l10n.usageMonitoring,
+            onPressed: onMonitoring!,
+          ),
         AccountMenuEntry(
           key: 'android-update-menu',
           icon: Icons.info_outline_rounded,
@@ -482,7 +514,9 @@ class AndroidWorkspaceHeader extends StatelessWidget {
       l10n.autoSignOutOff,
     ], 44);
     final actionsWidth =
-        152.0 + (noticeBell == null ? 0 : noticeBellWidth);
+        152.0 +
+        (noticeBell == null ? 0 : noticeBellWidth) +
+        (monitoringButton == null ? 0 : 48);
     final wordmarkWidth = 36 + textWidth('Multitap', wordStyle);
     final idleHeader = !supportedIdle
         ? null
@@ -573,6 +607,7 @@ class AndroidWorkspaceHeader extends StatelessWidget {
                     const SizedBox(width: 4),
                   ] else
                     const Spacer(),
+                  ?monitoringButton,
                   ?noticeBell,
                   Stack(
                     clipBehavior: Clip.none,

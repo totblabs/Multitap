@@ -12870,4 +12870,330 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get couldntSignOutPhone =>
       'Couldn’t sign out on the phone or tablet.\nCheck the network and try again.';
+
+  @override
+  String get usageMonitoring => 'Monitoring';
+
+  @override
+  String usageAsOf(Object time) {
+    return 'As of $time';
+  }
+
+  @override
+  String get usageTabNow => 'Now';
+
+  @override
+  String get usageTabHistory => 'History';
+
+  @override
+  String get usageTabStats => 'Statistics';
+
+  @override
+  String get usageSignedInNow => 'Signed in now';
+
+  @override
+  String get usageConnectedNow => 'Connected now';
+
+  @override
+  String get usageSignInsToday => 'Sign-ins today';
+
+  @override
+  String get usageConnectionsToday => 'Connections today';
+
+  @override
+  String usagePeople(Object count) {
+    return '$count';
+  }
+
+  @override
+  String usageOpen(Object count) {
+    return '$count';
+  }
+
+  @override
+  String usageTimes(Object count) {
+    return '$count';
+  }
+
+  @override
+  String get usageMe => 'You';
+
+  @override
+  String get usageStateConnected => 'Connected';
+
+  @override
+  String get usageStateSignedIn => 'Signed in';
+
+  @override
+  String get usagePreparing => 'Preparing';
+
+  @override
+  String usageSince(Object time) {
+    return 'Since $time';
+  }
+
+  @override
+  String get usageUnderMinute => 'Under 1 min';
+
+  @override
+  String usageMinutes(Object minutes) {
+    return '$minutes min';
+  }
+
+  @override
+  String usageHours(Object hours) {
+    return '$hours h';
+  }
+
+  @override
+  String usageHoursMinutes(Object hours, Object minutes) {
+    return '$hours h $minutes min';
+  }
+
+  @override
+  String get usageUnknownAccount => 'Unknown account';
+
+  @override
+  String get usageUnknown => 'Unknown';
+
+  @override
+  String get usageBrowserConsole => 'Browser Console';
+
+  @override
+  String get usageNobodySignedIn => 'No one is signed in now.';
+
+  @override
+  String get usageStaysNote =>
+      'An app closed without signing out stays signed in.';
+
+  @override
+  String get usageKindLogin => 'Sign-in';
+
+  @override
+  String get usageKindConnection => 'Connection';
+
+  @override
+  String get usageKindFilter => 'Kind';
+
+  @override
+  String get usagePreviousDay => 'Previous day';
+
+  @override
+  String get usageNextDay => 'Next day';
+
+  @override
+  String get usagePickDate => 'Pick a date';
+
+  @override
+  String usageTodayDay(Object day) {
+    return 'Today ($day)';
+  }
+
+  @override
+  String get usageWeekdays => 'Mon,Tue,Wed,Thu,Fri,Sat,Sun';
+
+  @override
+  String get usageSearchHint => 'Search name, address, desktop';
+
+  @override
+  String usageEveryone(Object count) {
+    return 'All ($count)';
+  }
+
+  @override
+  String usageAccountCount(Object account, Object count) {
+    return '$account ($count)';
+  }
+
+  @override
+  String usageEntries(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count entries',
+      one: '1 entry',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String usageCounts(Object logins, Object connections) {
+    return 'Sign-ins $logins · Connections $connections';
+  }
+
+  @override
+  String get usageOngoing => 'Ongoing';
+
+  @override
+  String get usageEstimated => 'Estimated';
+
+  @override
+  String get usageOlderRecord => 'Older record';
+
+  @override
+  String get usageShowMore => 'Show more';
+
+  @override
+  String get usageNoEventsDay => 'No sign-ins or connections on this day.';
+
+  @override
+  String get usageNoMatch => 'No records match.';
+
+  @override
+  String get usageByUser => 'By user';
+
+  @override
+  String get usageByDesktop => 'By desktop';
+
+  @override
+  String get usageDays7 => '7 days';
+
+  @override
+  String get usageDays30 => '30 days';
+
+  @override
+  String usageTotalUsers(Object time, Object connections, Object logins) {
+    return 'Total $time · Connections $connections · Sign-ins $logins';
+  }
+
+  @override
+  String usageTotalDesktops(Object time, Object connections) {
+    return 'Total $time · Connections $connections';
+  }
+
+  @override
+  String usageRankUser(Object connections, Object logins) {
+    return 'Connections $connections · Sign-ins $logins';
+  }
+
+  @override
+  String usageRankDesktop(Object connections, Object people) {
+    return 'Connections $connections · People $people';
+  }
+
+  @override
+  String get usageDaysConnected => 'Days connected';
+
+  @override
+  String usageDaysOf(Object used, Object days) {
+    return '$used / $days days';
+  }
+
+  @override
+  String get usageFirst => 'First';
+
+  @override
+  String get usageLast => 'Last';
+
+  @override
+  String get usageWhoUsed => 'Used by';
+
+  @override
+  String get usageByDay => 'Connection time by day';
+
+  @override
+  String usageDayBar(Object day, Object time, Object connections) {
+    return '$day · $time · Connections $connections';
+  }
+
+  @override
+  String get usageNoRecordsPeriod => 'No records in this period.';
+
+  @override
+  String get usageTruncated =>
+      'Too many records, so only some were added up.\nTry a shorter period.';
+
+  @override
+  String get usageAwayNote => 'Connection time includes time away.';
+
+  @override
+  String usageZoneNote(Object zone) {
+    return 'Days follow the server time zone ($zone).';
+  }
+
+  @override
+  String get usageFailUnreachable => 'Couldn’t reach the server.';
+
+  @override
+  String get usageFailNotAdmin => 'Only administrators can see this.';
+
+  @override
+  String get usageFailUnsupported => 'Update the server to see this.';
+
+  @override
+  String get usageFailBusy => 'Too many requests. Reading again shortly.';
+
+  @override
+  String get usageFailSignedOut => 'The sign-in ended. Sign in again.';
+
+  @override
+  String get usageFailOther => 'Couldn’t load.';
+
+  @override
+  String get usageEndLogout => 'Signed out';
+
+  @override
+  String get usageEndIdle => 'Auto sign-out';
+
+  @override
+  String get usageEndOtherDevice => 'Signed out from another device';
+
+  @override
+  String get usageEndExpired => 'Sign-in expired';
+
+  @override
+  String get usageEndByServer => 'Ended by the server';
+
+  @override
+  String get usageEndByUser => 'User disconnected';
+
+  @override
+  String get usageEndAppError => 'App error';
+
+  @override
+  String get usageEndAppUpdated => 'App updated';
+
+  @override
+  String get usageEndAppClosed => 'App closed';
+
+  @override
+  String get usageEndAppSilent => 'App not responding';
+
+  @override
+  String get usageEndAppLost => 'App connection lost';
+
+  @override
+  String get usageEndTakenOver => 'Taken over';
+
+  @override
+  String get usageEndServerStop => 'Server shut down';
+
+  @override
+  String get usageEndServerRestart => 'Server restarted';
+
+  @override
+  String get usageEndRevoked => 'Signed out or permissions changed';
+
+  @override
+  String get usageEndDesktopLost => 'Desktop connection lost';
+
+  @override
+  String get usageEndDesktopRemoved => 'Desktop unregistered';
+
+  @override
+  String get usageEndDesktopMaintenance => 'Desktop maintenance';
+
+  @override
+  String get usageEndError => 'Dropped by an error';
+
+  @override
+  String get usageEnded => 'Ended';
+
+  @override
+  String get usageNoEnd => 'No end time';
+
+  @override
+  String usageHistoryCapped(Object count) {
+    return 'Too many records, so only the first $count are shown.\nChoose one person.';
+  }
 }
