@@ -14,10 +14,10 @@ import { render as renderServerAccess } from '../admin/js/server-access.js';
 process.env.TZ = 'Asia/Seoul';
 const answer = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
 const limits = { title: 60, body: 500, bodyLines: 12, generalHours: 24, maintenanceDays: 30, sendsPerMinute: 10, retentionDays: 180 };
-const login = (account, platform = 'windows', connections = 0) => ({ account, platform, version: platform === 'windows' ? '1.0.44' : '1.0.31', since: '2026-11-10T00:10:00.000Z', connections });
+const login = (account, platform = 'windows', ...desktops) => ({ account, platform, version: platform === 'windows' ? '1.0.44' : '1.0.31', since: '2026-11-10T00:10:00.000Z', connections: desktops.length, desktops });
 const connection = (account, desktopId, desktopName) => ({ account, desktopId, desktopName, mode: 'stream', since: '2026-11-10T00:20:00.000Z' });
 const audienceOf = (logins = [], connections = []) => ({ people: new Set(logins.map(row => row.account)).size, apps: logins.length, logins, connections });
-const busy = () => audienceOf([login('김민지', 'windows', 1), login('lee.junho', 'android')], [connection('김민지', 'pve-101', '디자인 1')]);
+const busy = () => audienceOf([login('김민지', 'windows', '디자인 1'), login('lee.junho', 'android')], [connection('김민지', 'pve-101', '디자인 1')]);
 const sentNotice = (change = {}) => ({ id: 'a'.repeat(32), kind: 'general', title: '오늘 오후 6시 서버 점검 안내', body: '저장하고 연결을 끊어 주세요.', target: { kind: 'all', label: '' }, source: 'manual',
   sentAt: '2026-11-10T03:00:00.000Z', expiresAt: '2099-01-01T00:00:00.000Z', scheduledAt: null, withdrawnAt: null, by: 'owner', addressed: 2, apps: 3, people: 2, seen: 1, active: true, ...change });
 const listOf = (audience = audienceOf(), notices = []) => ({ protocol: 'notice-v1', limits, audience, notices });
@@ -99,6 +99,14 @@ test('while the answer is on its way the page says so, and a failed read offers 
   failed.state.list = listOf(busy());
   failed.click(failed.content.querySelector('.notice-audience'), '다시 시도'); await failed.settle();
   assert.equal(failed.content.querySelectorAll('.notice-person').length, 2);
+});
+
+test('an account that is signed in on a PC and a phone has a line for each, with what that one has open', async t => {
+  const on = [connection('김민지', 'pve-101', '디자인 1'), connection('김민지', 'pve-102', '디자인 2'), connection('김민지', 'pve-103', '회계')];
+  const f = await open(t, 'both-devices', { list: listOf(audienceOf([login('김민지', 'windows', '디자인 1', '회계'), login('김민지', 'android', '디자인 2'), login('lee.junho', 'android')], on)) });
+  const people = [...f.content.querySelectorAll('.notice-person')].map(node => [node.querySelector('strong').textContent, node.querySelector('small').textContent.split(' ')[0], node.querySelector('.notice-where').textContent]);
+  assert.deepEqual(people, [['김민지', 'Windows', '디자인 1 외 1대'], ['김민지', 'Android', '디자인 2'], ['lee.junho', 'Android', '목록 화면']]);
+  assert.equal(f.content.querySelector('.notice-audience .count').textContent, '2', 'two people, on three devices');
 });
 
 test('the list beside the form names each sign-in with its app and desktop; the history shows who, to whom, how many apps and people', async t => {

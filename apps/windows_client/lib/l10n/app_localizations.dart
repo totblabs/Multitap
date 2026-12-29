@@ -4587,7 +4587,7 @@ abstract class AppLocalizations {
   /// No description provided for @youSignedSomewhereElseSo.
   ///
   /// In ko, this message translates to:
-  /// **'다른 곳에서 로그인해 여기서는 로그아웃됐어요.'**
+  /// **'다른 기기에서 로그아웃시켰어요.'**
   String get youSignedSomewhereElseSo;
 
   /// No description provided for @youWereSignedOutAfter.
@@ -17368,7 +17368,7 @@ abstract class AppLocalizations {
   /// No description provided for @youStaySignedWithoutInput.
   ///
   /// In ko, this message translates to:
-  /// **'입력이 없어도 로그아웃하지 않아요. 다른 곳에서 로그인하거나 로그인이 만료되면 로그아웃돼요.'**
+  /// **'입력이 없어도 로그아웃하지 않아요. 다른 기기에서 로그아웃시키거나 로그인이 만료되면 로그아웃돼요.'**
   String get youStaySignedWithoutInput;
 
   /// No description provided for @signsYouOutMultitapWhen.
@@ -20618,6 +20618,78 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'{name} 연결은 끊겨요.'**
   String connectionEndsForNext(String name);
+
+  /// No description provided for @alsoOnPc.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC에서도 로그인 중'**
+  String get alsoOnPc;
+
+  /// No description provided for @alsoOnPhone.
+  ///
+  /// In ko, this message translates to:
+  /// **'휴대폰·태블릿에서도 로그인 중'**
+  String get alsoOnPhone;
+
+  /// No description provided for @signOutPc.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC 로그아웃'**
+  String get signOutPc;
+
+  /// No description provided for @signOutPhone.
+  ///
+  /// In ko, this message translates to:
+  /// **'휴대폰·태블릿 로그아웃'**
+  String get signOutPhone;
+
+  /// No description provided for @askSignOutPc.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC에서 로그아웃할까요?'**
+  String get askSignOutPc;
+
+  /// No description provided for @askSignOutPhone.
+  ///
+  /// In ko, this message translates to:
+  /// **'휴대폰·태블릿에서 로그아웃할까요?'**
+  String get askSignOutPhone;
+
+  /// No description provided for @pcScreensClose.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC에 열려 있는 데스크톱 화면이 닫혀요.'**
+  String get pcScreensClose;
+
+  /// No description provided for @phoneScreensClose.
+  ///
+  /// In ko, this message translates to:
+  /// **'휴대폰·태블릿에 열려 있는 데스크톱 화면이 닫혀요.'**
+  String get phoneScreensClose;
+
+  /// No description provided for @signedOutPc.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC에서 로그아웃했어요.'**
+  String get signedOutPc;
+
+  /// No description provided for @signedOutPhone.
+  ///
+  /// In ko, this message translates to:
+  /// **'휴대폰·태블릿에서 로그아웃했어요.'**
+  String get signedOutPhone;
+
+  /// No description provided for @couldntSignOutPc.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC에서 로그아웃하지 못했어요.\n네트워크를 확인하고 다시 시도하세요.'**
+  String get couldntSignOutPc;
+
+  /// No description provided for @couldntSignOutPhone.
+  ///
+  /// In ko, this message translates to:
+  /// **'휴대폰·태블릿에서 로그아웃하지 못했어요.\n네트워크를 확인하고 다시 시도하세요.'**
+  String get couldntSignOutPhone;
 }
 
 class _AppLocalizationsDelegate

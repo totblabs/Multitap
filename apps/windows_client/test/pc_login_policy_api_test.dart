@@ -70,6 +70,8 @@ void main() {
           req.headers.values[pcLoginIntentHeader],
           interactive ? 'confirmable-v1' : 'recovery-v1',
         );
+        // both-devices-v1: this app has the button for the other device.
+        expect(req.headers.values[bothDevicesHeader], 'v1');
         expect(jsonDecode(req.body.toString()), {
           'username': 'alice',
           'password': 'fixture-password',
@@ -96,6 +98,10 @@ void main() {
     );
     expect(
       client.requests.single.headers.values.containsKey(pcLoginIntentHeader),
+      isFalse,
+    );
+    expect(
+      client.requests.single.headers.values.containsKey(bothDevicesHeader),
       isFalse,
     );
     expect(s.pcSessionPolicy, isNull);
@@ -160,6 +166,10 @@ void main() {
             interactive ? 'confirmable-v1' : 'recovery-v1',
           ],
         );
+        expect(
+          client.requests.map((r) => r.headers.values[bothDevicesHeader]),
+          ['v1', 'v1'],
+        );
         expect(jsonDecode(client.requests.last.body.toString()).keys.toSet(), {
           'challengeToken',
           'code',
@@ -168,6 +178,82 @@ void main() {
         expect(challenge.token, isEmpty);
       },
     );
+  }
+  test('the other device is signed out with this sign-in alone, and the server says how many ended', () async {
+    final client = AckClient()
+      ..queue.addAll([
+        (200, {'ended': 1}, null),
+        (200, {'ended': 0}, null),
+      ]);
+    final api = HttpBrokerApi(
+      origin: origin,
+      client: client,
+      requestPcLoginReplacement: true,
+    );
+    addTearDown(api.close);
+    expect(await api.signOutOthers('fixture-token'), 1);
+    // It was gone already: no failure.
+    expect(await api.signOutOthers('fixture-token'), 0);
+    final request = client.requests.first;
+    expect(request.method, 'POST');
+    expect(request.uri.path, '/api/v1/auth/logout/others');
+    expect(request.uri.query, isEmpty);
+    expect(
+      request.headers.values.entries
+          .singleWhere((entry) => entry.key.toLowerCase() == 'authorization')
+          .value,
+      'Bearer fixture-token',
+    );
+    expect(jsonDecode(request.body.toString()), isEmpty);
+    // No sign-in: it says nothing of a policy or an intent.
+    for (final header in [
+      pcSessionPolicyHeader,
+      pcLoginIntentHeader,
+      bothDevicesHeader,
+    ]) {
+      expect(request.headers.values.containsKey(header), isFalse);
+    }
+  });
+  for (final (status, answer, code) in <(int, Map<String, dynamic>, String)>[
+    (200, {}, 'invalid_response'),
+    (200, {'ended': -1}, 'invalid_response'),
+    (200, {'ended': '1'}, 'invalid_response'),
+    (
+      401,
+      {
+        'error': {'code': 'pc_login_replaced'},
+      },
+      'pc_login_replaced',
+    ),
+    (
+      404,
+      {
+        'error': {'code': 'not_found'},
+      },
+      'not_found',
+    ),
+  ]) {
+    test('signing out the other device: $status $answer is a failure', () async {
+      final client = AckClient()..queue.add((status, answer, null));
+      final api = HttpBrokerApi(
+        origin: origin,
+        client: client,
+        requestPcLoginReplacement: true,
+      );
+      addTearDown(api.close);
+      await expectLater(
+        api.signOutOthers('fixture-token'),
+        throwsA(
+          isA<BrokerException>()
+              .having((error) => error.code, 'code', code)
+              .having(
+                (error) => error.status == 401,
+                'signed out here',
+                status == 401,
+              ),
+        ),
+      );
+    });
   }
   test('child optional policy roundtrip and legacy absent bootstrap remain compatible', () {
     SessionWindowLaunch make(String? policy) => SessionWindowLaunch(

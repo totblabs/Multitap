@@ -61,6 +61,7 @@ import '../ui/desktop_tile.dart'
 import '../ui/launcher_view_menu.dart' show LauncherCardSizeButton;
 import '../ui/korean_text.dart';
 import '../ui/mfa_login_dialog.dart';
+import '../ui/other_device_line.dart';
 import '../ui/initial_password_dialog.dart';
 import '../ui/mfa_account_dialog.dart';
 import '../ui/mfa_completion_overlay.dart';
@@ -679,6 +680,57 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   String? _noticeToken;
   StreamSubscription<void>? _noticeFeed;
 
+  /// both-devices-v1: what else the account is signed in on, as the live
+  /// channel of the sign-in with this token said it last. Kept while the
+  /// channel is away (the app behind another one, a cut); its first answer
+  /// after that says what is now.
+  ({String token, Set<OtherDevice> devices})? _signedInToo;
+  StreamSubscription<Set<OtherDevice>>? _othersFeed;
+  bool _otherSigningOut = false;
+  OtherDevice? get _otherDevice {
+    final others = _signedInToo;
+    return others == null ||
+            others.token != _session?.token ||
+            _api is! OtherDevicesBrokerApi
+        ? null
+        : others.devices.firstOrNull;
+  }
+
+  /// The button of the line about it: asks, signs the account out there, and
+  /// says how it went.
+  Future<void> _signOutOther(OtherDevice device) async {
+    final session = _session, api = _api;
+    if (session == null || api is! OtherDevicesBrokerApi || _otherSigningOut) {
+      return;
+    }
+    if (!await confirmOtherDeviceSignOut(context, device) ||
+        !mounted ||
+        _session != session) {
+      return;
+    }
+    setState(() => _otherSigningOut = true);
+    var done = false, unknown = false;
+    try {
+      await (api as OtherDevicesBrokerApi).signOutOthers(session.token);
+      done = true;
+    } catch (error) {
+      if (error is BrokerException && error.status == 401) {
+        // Signed out here meanwhile: the sign-in screen says why.
+        if (mounted && _session == session) _expired(error);
+        return;
+      }
+      // A server put back to a version without this button does not say what
+      // else the account is signed in on either: the line goes.
+      unknown = error is BrokerException && error.status == 404;
+    } finally {
+      if (mounted) setState(() => _otherSigningOut = false);
+    }
+    if (!mounted || _session != session) return;
+    // The live channel says so too, a moment later.
+    if (done || unknown) setState(() => _signedInToo = null);
+    _notice(otherDeviceSignOutResult(device, done: done));
+  }
+
   /// Called from build: whatever path signed in, out or again, the notices
   /// follow the session's token. The layer above the pages hears it after
   /// this frame.
@@ -1244,6 +1296,17 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           if (mounted && _watch == watch) _notices?.signal();
         }, onError: (Object _) {});
       }
+      if (watch is OtherDevicesFeed) {
+        _othersFeed = (watch as OtherDevicesFeed).otherDevices.listen((
+          devices,
+        ) {
+          if (mounted && _watch == watch && _session == session) {
+            setState(
+              () => _signedInToo = (token: session.token, devices: devices),
+            );
+          }
+        }, onError: (Object _) {});
+      }
       _sampleClock = Timer.periodic(
         const Duration(seconds: 5),
         (_) => _markExpiredSamples(),
@@ -1265,12 +1328,18 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     _feedSeen = false;
     _sampleClock?.cancel();
     _sampleClock = null;
-    for (final feed in [_resourceFeed, _catalogFeed, _noticeFeed]) {
+    for (final feed in [
+      _resourceFeed,
+      _catalogFeed,
+      _noticeFeed,
+      _othersFeed,
+    ]) {
       if (feed != null) {
         unawaited(Future<void>.sync(feed.cancel).catchError((Object _) {}));
       }
     }
     _resourceFeed = _catalogFeed = _noticeFeed = null;
+    _othersFeed = null;
     watch?.removeListener(_watchStateChanged);
     if (changes != null) {
       unawaited(Future<void>.sync(changes.cancel).catchError((Object _) {}));
@@ -5519,7 +5588,24 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
                       children: [
                         if (!shortLandscape) ...[title],
                         organizeBar,
-                        SizedBox(height: shortLandscape ? 12 : 16),
+                        if (_otherDevice case final device?) ...[
+                          SizedBox(height: shortLandscape ? 6 : 16),
+                          AndroidTvRow(
+                            child: OtherDeviceLine(
+                              device: device,
+                              signingOut: _otherSigningOut,
+                              touch: true,
+                              low: shortLandscape,
+                              buttonStyle: (base) =>
+                                  AndroidTvFocus.style(context, base),
+                              onSignOut: _signingOut
+                                  ? null
+                                  : () => unawaited(_signOutOther(device)),
+                            ),
+                          ),
+                          SizedBox(height: shortLandscape ? 2 : 12),
+                        ] else
+                          SizedBox(height: shortLandscape ? 12 : 16),
                         content,
                       ],
                     ),

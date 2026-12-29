@@ -294,6 +294,23 @@ const steps = {
     tap(control.x, control.y); const { ms } = await see(/^This time you stay signed in without input/, 10_000); writeFileSync(join(out, 'auto-sign-out.png'), adb('exec-out', 'screencap', '-p'));
     tap(control.x, control.y); await see(/^Without input, you're signed out in/, 10_000); sh('input', 'keyevent', '4'); await see(time); return { offMs: ms, control: [control.w, control.h] };
   },
+  // both-devices-v1: the account's PC signs in too (other-device.mjs). Nothing is asked. From 1.1.72 on the list says so, also with the phone on
+  // its side, where the desktop's button stays on the screen, and its button signs the PC out.
+  async pcToo() {
+    await act('pcin'); const { other } = await state(); if (other.answer !== 'signed in') throw Error('the PC was not signed in: ' + other.answer);
+    const line = /^Also signed in on a PC/, gone = () => { const all = nodes(); return all.length > 3 && !all.some(n => line.test(n.label)); };
+    if (!since('1.1.72')) { await sleep(3000); if (!gone()) throw Error('an app before 1.1.72 says so'); await see(/Probe desktop/); await act('otheraway'); return 'signed in beside it; from 1.1.72 the app says so'; }
+    const { ms } = await see(line, 15_000), { value: b } = await see(/^Sign out PC$/); writeFileSync(join(out, 'pc-too.png'), adb('exec-out', 'screencap', '-p'));
+    const seen = { saidMs: ms, button: [b.w, b.h] };
+    sh('settings', 'put', 'system', 'accelerometer_rotation', '0'); sh('settings', 'put', 'system', 'user_rotation', '1');
+    try {
+      const { value: wide } = await until('the line and the button of the desktop, on its side', 15_000, () => { const all = nodes(), at = all.find(n => line.test(n.label)), go = all.find(n => /^Stream$/.test(n.label)), w = Math.max(...all.map(n => n.x + n.w / 2)), h = Math.max(...all.map(n => n.y + n.h / 2)); return at && go && w > h && go.y < h ? { line: [at.y, at.h], stream: [go.y, go.h], screen: [w, h] } : null; });
+      await sleep(1000); writeFileSync(join(out, 'pc-too-wide.png'), adb('exec-out', 'screencap', '-p')); seen.onItsSide = wide;
+    } finally { sh('settings', 'put', 'system', 'user_rotation', '0'); await sleep(1500); }
+    await press(/^Sign out PC$/); await see(/^Sign out on the PC\?/); await sleep(700); writeFileSync(join(out, 'pc-question.png'), adb('exec-out', 'screencap', '-p'));
+    if ((await state()).other.ended) throw Error('the PC was signed out before the answer');
+    await press(/^Sign out PC$/); await until('the PC hears that it is signed out', 10_000, async () => (await state()).other.ended === 'pc_login_replaced'); await until('the line goes', 10_000, gone); return seen;
+  },
   // The desktop in the menu of the app's icon, then on the home screen by itself.
   async shortcut() {
     if (!since('1.1.68')) return 'from 1.1.68';
@@ -583,6 +600,18 @@ const steps = {
     if (!since('1.1.68')) return 'from 1.1.68';
     const { starts } = await state(), icon = await homeIcon('Probe desktop'); tap(icon.x, icon.y);
     const p = await moving('still open', 15_000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return p;
+  },
+  // both-devices-v1: the PC signs in while a desktop is open here, which goes on; then it signs this phone out. The picture goes, the app says why
+  // and asks for the sign-in, and the PC stays signed in after it. An app before 1.1.72 cannot sign the PC out: its sign-in takes its place.
+  async signedOutByPc() {
+    const before = await state(), seen = {}; await act('pcin'); let { other } = await state(); if (other.answer !== 'signed in') throw Error('the PC was not signed in: ' + other.answer);
+    seen.beside = await moving('the desktop here', 15_000); if ((await state()).starts !== before.starts) throw Error('a new session instead of the same one');
+    await act('otherout'); ({ other } = await state()); if (other.signedOut !== 1) throw Error('the PC signed out ' + other.signedOut);
+    seen.saidMs = (await see(/^You were signed out from another device|^You signed in somewhere else/, 20_000)).ms; writeFileSync(join(out, 'signed-out-by-pc.png'), adb('exec-out', 'screencap', '-p'));
+    await until('session.stop at the Host', 10_000, async () => (await state()).stops > before.stops); await press(/^OK$/); await see(/^Sign in$/, 20_000); await signIn();
+    const { value: next } = await see(/^Stream$|^Sign out and sign in$/, 30_000); seen.asked = /^Sign out/.test(next.label); if (seen.asked === since('1.1.72')) throw Error(seen.asked ? 'asked about the PC, which stays signed in' : 'an app before 1.1.72 came in beside the PC');
+    if (seen.asked) { await press(/^Sign out and sign in$/); await see(/^Stream$/, 30_000); if ((await state()).other.ended !== 'pc_login_replaced') throw Error('the PC is still signed in'); return seen; }
+    await see(/^Also signed in on a PC/, 15_000); if ((await state()).other.ended) throw Error('the PC is signed out'); await act('otheraway'); await until('the line goes', 10_000, () => { const all = nodes(); return all.length > 3 && !all.some(n => /^Also signed in on/.test(n.label)); }); return seen;
   },
 };
 

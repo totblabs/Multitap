@@ -2768,7 +2768,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get youSignedSomewhereElseSo =>
-      'You signed in somewhere else, so you were signed out here.';
+      'You were signed out from another device.';
 
   @override
   String get youWereSignedOutAfter =>
@@ -10768,7 +10768,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get youStaySignedWithoutInput =>
-      'You stay signed in without input. You\'re signed out if you sign in elsewhere or the sign-in expires.';
+      'You stay signed in without input. You\'re signed out if another device signs you out or the sign-in expires.';
 
   @override
   String get signsYouOutMultitapWhen =>
@@ -12832,4 +12832,42 @@ class AppLocalizationsEn extends AppLocalizations {
   String connectionEndsForNext(String name) {
     return 'The connection to $name ends.';
   }
+
+  @override
+  String get alsoOnPc => 'Also signed in on a PC';
+
+  @override
+  String get alsoOnPhone => 'Also signed in on a phone or tablet';
+
+  @override
+  String get signOutPc => 'Sign out PC';
+
+  @override
+  String get signOutPhone => 'Sign out phone or tablet';
+
+  @override
+  String get askSignOutPc => 'Sign out on the PC?';
+
+  @override
+  String get askSignOutPhone => 'Sign out on the phone or tablet?';
+
+  @override
+  String get pcScreensClose => 'Desktops open on the PC close.';
+
+  @override
+  String get phoneScreensClose => 'Desktops open on the phone or tablet close.';
+
+  @override
+  String get signedOutPc => 'Signed out on the PC.';
+
+  @override
+  String get signedOutPhone => 'Signed out on the phone or tablet.';
+
+  @override
+  String get couldntSignOutPc =>
+      'Couldn’t sign out on the PC.\nCheck the network and try again.';
+
+  @override
+  String get couldntSignOutPhone =>
+      'Couldn’t sign out on the phone or tablet.\nCheck the network and try again.';
 }

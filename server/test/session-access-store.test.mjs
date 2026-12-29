@@ -74,3 +74,21 @@ test('each prepared client lookup still observes fresh identity, expiry, policy 
     }
   } finally { for (const store of dbs) store.close(); }
 });
+
+// both-devices-v1: what the store itself sees to, whatever its caller has looked at before.
+test('a sign-in that is over signs nobody out, and one whose time is up is no other device', () => {
+  const store = new Store(':memory:'); let now = Date.UTC(2026, 11, 29);
+  try {
+    const { authority, otherDevices } = createSessionAccessStore(store, { now: () => now });
+    const [pc, phone] = ['pc', 'phone'].map(name => createHash('sha256').update(name).digest('hex'));
+    const userId = store.addUser({ name: 'client', passwordHash: 'synthetic-hash' });
+    store.createSession(store.findUser('client'), pc, now, 3600000, 'client', { issuer: 'windows-pc-v1', loginIntent: 'interactive-v1' });
+    store.createSession(store.findUser('client'), phone, now, 1800000, 'client');
+    assert.deepEqual(otherDevices(pc, userId), ['phone']); assert.deepEqual(otherDevices(phone, userId), ['pc']);
+    const seen = [];
+    assert.deepEqual(authority.endOthers({ tokenHash: pc, userId, now, reason: 'pc_login_replaced', validateCurrent: value => { seen.push(value.tokenHash); return false; } }), []);
+    assert.deepEqual(seen, [pc]); assert.deepEqual(otherDevices(pc, userId), ['phone']); assert.equal(store.sessionRevocationReason(phone, now), null);
+    now += 1800000; assert.deepEqual(otherDevices(pc, userId), []); assert.deepEqual(otherDevices(phone, userId), ['pc']);
+    assert.ok(store.db.prepare('SELECT 1 FROM sessions WHERE token_hash=?').get(phone), 'its row is still there');
+  } finally { store.close(); }
+});

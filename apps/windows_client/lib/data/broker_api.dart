@@ -2266,6 +2266,15 @@ abstract interface class UpdateSignInBrokerApi {
   );
 }
 
+/// both-devices-v1 (client_session_policy.dart): signs the account's other
+/// devices out, wherever they are. What they have open closes, and their apps
+/// do not sign in again by themselves; the programs on the desktops go on.
+/// Called only where the server has said that there is one ([OtherDevicesFeed]).
+abstract interface class OtherDevicesBrokerApi {
+  /// How many sign-ins it ended; none is no failure.
+  Future<int> signOutOthers(String token);
+}
+
 abstract interface class SessionActivityBrokerApi {
   Future<SessionAccess> recordHumanActivity(String token);
   Future<SessionAccess> setIdleEnabled(String token, bool enabled);
@@ -2286,6 +2295,7 @@ class HttpBrokerApi
         InitialPasswordBrokerApi,
         LoginConfirmationBrokerApi,
         UpdateSignInBrokerApi,
+        OtherDevicesBrokerApi,
         SessionActivityBrokerApi,
         MfaBrokerApi,
         MfaAccountBrokerApi,
@@ -3182,6 +3192,7 @@ class HttpBrokerApi
       if (requestPcLoginReplacement && loginIntent != null) {
         request.headers.set(pcSessionPolicyHeader, windowsPcSessionPolicy);
         request.headers.set(pcLoginIntentHeader, loginIntent.wire);
+        request.headers.set(bothDevicesHeader, bothDevicesProtocol);
       }
       if (token != null) {
         request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
@@ -4049,6 +4060,20 @@ class HttpBrokerApi
       throw const BrokerException('invalid_response');
     }
     return code;
+  }
+
+  @override
+  Future<int> signOutOthers(String token) async {
+    final ended = (await _request(
+      '/api/v1/auth/logout/others',
+      method: 'POST',
+      token: token,
+      data: const {},
+    ))['ended'];
+    if (ended is! int || ended < 0) {
+      throw const BrokerException('invalid_response');
+    }
+    return ended;
   }
 
   @override

@@ -41,7 +41,7 @@ import { serverAccessHash, endpointOrigins } from '../update/server-access-polic
 import { BrowserConsole, consoleHttpsPage, consoleHttpsPagePolicy, refusalPage } from './browser-console.mjs';
 import { RetentionSweeper } from './retention.mjs';
 import { UsageRecorder, noteLogin, noteClientReport, loginAsksForPerson } from './usage.mjs';
-import { clientPlatform, clientSessionPolicy, pcSessionPolicy } from './client-session-policy.mjs';
+import { clientPlatform, clientSessionPolicy, pcSessionPolicy, signInDevice, signInIssuer } from './client-session-policy.mjs';
 import { requestedSessionContext, existingLoginView } from './session-context.mjs';
 import { SessionAccess, SessionAccessError, forwardClock, sessionAccessProtocol } from './session-access.mjs';
 import { createSessionAccessStore, latestSignInTime } from './session-access-store.mjs';
@@ -364,7 +364,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     powerTaskCursor = (powerTaskCursor + batch.length) % rows.length;
     await atMost(power.answerMs, Promise.allSettled(batch.map(row => power.poll(row))));
   }
-  desktopEvents = new DesktopEvents({ store, publicOrigin, refresh: refreshDesktopObservations, snapshot: hash => desktopSnapshot(hash, { refresh: false }), ...desktopEventOptions });
+  desktopEvents = new DesktopEvents({ store, publicOrigin, refresh: refreshDesktopObservations, snapshot: hash => desktopSnapshot(hash, { refresh: false }), otherDevices: (hash, userId) => sessionAuthority.otherDevices(hash, userId), ...desktopEventOptions });
   // A published/replaced release shows at once: the Host update view forgets
   // its short catalog cache, watchers re-read their list and ask clients to
   // re-read the public catalog (update badges).
@@ -600,8 +600,11 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
             // the reason is kept, or it could never sign in again.
             const automatic = sessionPolicy.loginIntent === 'recovery-v1' || (sessionPolicy.issuer === 'legacy' && sessionPolicy.loginIntent === undefined &&
               store.db.prepare('SELECT 1 FROM session_end_reasons WHERE user_id=? AND retain_until>? LIMIT 1').get(user.id, issuedAt) !== undefined);
-            if (automatic && loginAsksForPerson(store, user.id)) throw new HttpError(409, 'session_reauthentication_required');
-            const admission = sessionAccess.begin(user), next = { tokenHash: tokenHash(token), ttlMs: sessionTtlMs, issuer: sessionPolicy.issuer ?? 'legacy' };
+            // both-devices-v1: which of the account's two devices signs in, where the other one may stay; null where it may
+            // not, and then every sign-in of the account counts, as before there were two.
+            const issuer = signInIssuer(sessionPolicy), beside = sessionPolicy.beside === true ? signInDevice(issuer) : null;
+            if (automatic && loginAsksForPerson(store, user.id, beside)) throw new HttpError(409, 'session_reauthentication_required');
+            const admission = sessionAccess.begin(user, { beside }), next = { tokenHash: tokenHash(token), ttlMs: sessionTtlMs, issuer };
             // update-sign-in-v1: the app that comes back from its own update ends the sign-in it left open, and no other.
             const continued = admission.kind === 'confirmation-required' && sessionPolicy.loginIntent === 'recovery-v1' && sessionAccess.continueUpdated(admission.challenge, updateCode, next) !== null;
             if (admission.kind === 'confirmation-required' && !continued) {
@@ -616,7 +619,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
                     .map(session => store.assignedDesktop(user.id, session.desktopId)).filter(Boolean))); }
                 catch (error) { sessionAccess.cancel(admission.challenge); throw error; }
               }
-              pendingLoginContexts.set(tokenHash(admission.challenge), { origin: requestOrigin, issuer: sessionPolicy.issuer ?? 'legacy', userId: user.id, until: Date.parse(admission.expiresAt) });
+              pendingLoginContexts.set(tokenHash(admission.challenge), { origin: requestOrigin, issuer: sessionPolicy.issuer ?? 'legacy', storedIssuer: issuer, userId: user.id, until: Date.parse(admission.expiresAt) });
               throw new HttpError(409, 'login_confirmation_required', 'login_confirmation_required', details);
             }
             if (!continued) sessionAccess.commitDirect(admission.admission, next);
@@ -679,7 +682,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         pendingLoginContexts.delete(key);
         if (context.until <= sessionClock()) { sessionAccess.cancel(input.challengeToken); throw new HttpError(410, 'login_confirmation_expired'); }
         const token = newToken();
-        try { sessionAccess.confirm(input.challengeToken, { tokenHash: tokenHash(token), ttlMs: sessionTtlMs, issuer: context.issuer }); }
+        try { sessionAccess.confirm(input.challengeToken, { tokenHash: tokenHash(token), ttlMs: sessionTtlMs, issuer: context.storedIssuer }); }
         catch (error) { throw accessFailure(error); }
         noteLogin(store, tokenHash(token), { address, platform: clientPlatform(req), at: serverClock() });
         const user = store.db.prepare('SELECT * FROM users WHERE id=?').get(context.userId);
@@ -888,6 +891,15 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         const current = store.authenticate(hash);
         if (!current || current.id !== user.id || current.must_change_credentials) throw new HttpError(401, store.sessionRevocationReason(hash, Date.now(), user.id) ?? 'session_expired');
         send(200, notices.remove(current, input), false); return;
+      }
+      // both-devices-v1: whoever is signed in here signs the account's other devices out; what they had open ends with them
+      // (send() re-checks every live channel). An administrator page is no device of the apps and stays signed in.
+      if (req.method === 'POST' && path === '/api/v1/auth/logout/others') {
+        fields(await body(req, 1024), []);
+        const current = store.authenticate(hash);
+        if (!current || current.id !== user.id) throw new HttpError(401, store.sessionRevocationReason(hash) ?? 'session_expired');
+        let ended; try { ended = sessionAccess.endOthers(hash); } catch (error) { throw accessFailure(error); }
+        desktopEvents.devicesEnded(hash); send(200, ended); return;
       }
       if (req.method === 'POST' && path === '/api/v1/auth/logout') { store.logout(hash); store.audit('logout', user.id, ''); send(200, { ok: true }); return; }
       const webviewMatch = /^\/api\/v1\/desktops\/([^/]+)\/(console-webview|console-webviews\/close)$/.exec(path);

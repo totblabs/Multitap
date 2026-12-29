@@ -2612,7 +2612,7 @@ class AppLocalizationsKo extends AppLocalizations {
   String get versionUnknown => '버전 확인 필요';
 
   @override
-  String get youSignedSomewhereElseSo => '다른 곳에서 로그인해 여기서는 로그아웃됐어요.';
+  String get youSignedSomewhereElseSo => '다른 기기에서 로그아웃시켰어요.';
 
   @override
   String get youWereSignedOutAfter => '오랫동안 입력이 없어 로그아웃됐어요.';
@@ -10025,7 +10025,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get youStaySignedWithoutInput =>
-      '입력이 없어도 로그아웃하지 않아요. 다른 곳에서 로그인하거나 로그인이 만료되면 로그아웃돼요.';
+      '입력이 없어도 로그아웃하지 않아요. 다른 기기에서 로그아웃시키거나 로그인이 만료되면 로그아웃돼요.';
 
   @override
   String get signsYouOutMultitapWhen =>
@@ -11934,4 +11934,41 @@ class AppLocalizationsKo extends AppLocalizations {
   String connectionEndsForNext(String name) {
     return '$name 연결은 끊겨요.';
   }
+
+  @override
+  String get alsoOnPc => 'PC에서도 로그인 중';
+
+  @override
+  String get alsoOnPhone => '휴대폰·태블릿에서도 로그인 중';
+
+  @override
+  String get signOutPc => 'PC 로그아웃';
+
+  @override
+  String get signOutPhone => '휴대폰·태블릿 로그아웃';
+
+  @override
+  String get askSignOutPc => 'PC에서 로그아웃할까요?';
+
+  @override
+  String get askSignOutPhone => '휴대폰·태블릿에서 로그아웃할까요?';
+
+  @override
+  String get pcScreensClose => 'PC에 열려 있는 데스크톱 화면이 닫혀요.';
+
+  @override
+  String get phoneScreensClose => '휴대폰·태블릿에 열려 있는 데스크톱 화면이 닫혀요.';
+
+  @override
+  String get signedOutPc => 'PC에서 로그아웃했어요.';
+
+  @override
+  String get signedOutPhone => '휴대폰·태블릿에서 로그아웃했어요.';
+
+  @override
+  String get couldntSignOutPc => 'PC에서 로그아웃하지 못했어요.\n네트워크를 확인하고 다시 시도하세요.';
+
+  @override
+  String get couldntSignOutPhone =>
+      '휴대폰·태블릿에서 로그아웃하지 못했어요.\n네트워크를 확인하고 다시 시도하세요.';
 }

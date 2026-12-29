@@ -214,8 +214,8 @@ function audiencePanel(ctx) {
   const entry = ctx.resource('notices'), audience = entry?.value?.audience, ui = noticeUi(ctx);
   if (!audience) return panel({ title: t('notices.51'), className: 'notice-audience' }, entry?.error ? errorState(t('notices.52'), entry.error, () => ctx.load('notices', { force: true })) : loadingState(t('notices.53')));
   const rows = audience.logins.map(login => {
-    const connected = audience.connections.filter(row => row.account === login.account);
-    const names = [...new Set(connected.map(row => row.desktopName))];
+    // Its own: the same account can be on another desktop from its other device.
+    const names = [...new Set(login.desktops ?? [])];
     return el('li', { class: 'notice-person' },
       el('span', { class: 'notice-person-text' }, el('strong', {}, login.account ?? t('common.121')),
         el('small', {}, [[platforms[login.platform] ?? t('notices.54'), login.version ? login.version.replace(/\+\d+$/, '') : null].filter(Boolean).join(' '), login.since ? t('notices.55', { hhmm: hhmm(login.since) }) : null].filter(Boolean).join(' · '))),

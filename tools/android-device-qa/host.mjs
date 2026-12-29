@@ -5,7 +5,8 @@
 // The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon|hold|move|restart|second|secondaway>
 // (second: the desktop that is off gets a Host as well, until secondaway; the picture goes where the last session began)
 // (hold: a desktop nothing moves on, whose picture comes when it is asked for and once a second; move: the clip again)
-// (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1).
+// (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1)
+// (phonein, pcin: the account's other device signs in as well; otherout: it signs the app out; otheraway: it leaves. other-device.mjs).
 // With PROBE_DRIVES=yes folders may be shared, and GET /drive/<stat|list>/<path> asks the app about the first of them.
 // With PROBE_POINTER=yes the desktop has a mouse of its own (pointer-host.mjs); POST /do/<game|desktop>: a program hides the cursor and takes
 // movement, or shows it again at a quarter from the left and three quarters down.
@@ -28,6 +29,7 @@ import { UdpHost } from './udp-host.mjs';
 import { ClipboardHost } from './clipboard-host.mjs';
 import { DriveHost } from './drive-host.mjs';
 import { PointerHost, pointerCapabilities } from './pointer-host.mjs';
+import { OtherDevice } from './other-device.mjs';
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 
 const [folder, publicOrigin, port = '8080', controlPort = '8081', udpPort = '8082'] = process.argv.slice(2);
@@ -50,7 +52,8 @@ const store = new Store(':memory:'), machineUuid = randomUUID();
 const secondUuid = randomUUID();
 store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid },
   { node: 'synthetic', vmid: 60001, name: 'Second desktop', status: 'stopped', machineUuid: secondUuid }], 'synthetic');
-store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
+const login = { username: 'probe', password: 'Probe-desk-1280' };
+store.addUser({ name: login.username, passwordHash: await hashPassword(login.password) });
 store.assign('probe', 'pve-60000'); store.assign('probe', 'pve-60001');
 // Files may go to the desktop and come from it; no text, so neither clipboard is looked at.
 const drives = process.env.PROBE_DRIVES === 'yes';
@@ -199,7 +202,9 @@ function png() {
   const line = Buffer.concat([Buffer.from([0]), Buffer.alloc(64 * 3, 160)]);
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), part('IHDR', head), part('IDAT', deflateSync(Buffer.concat(Array(64).fill(line)))), part('IEND', Buffer.alloc(0))]);
 }
+const other = new OtherDevice(`http://127.0.0.1:${port}`, publicOrigin, login, say);
 const acts = {
+  phonein: () => other.signIn('android'), pcin: () => other.signIn('windows'), otherout: () => other.signOthersOut(), otheraway: () => other.leave(),
   copyfolder() { copy([{ path: 'Reports/desk-1.bin', bytes: randomBytes(8 << 20) }, { path: 'Reports/2026/empty.txt', bytes: Buffer.alloc(0) }, { path: 'desk-2.txt', bytes: Buffer.from('from the desktop') }]); },
   copypicture() { copy([{ path: 'desk-3.png', bytes: png() }]); },
   copyimage() { copy([{ path: '', bytes: png(), image: { width: 64, height: 64 } }]); },
@@ -219,10 +224,14 @@ const acts = {
 };
 createServer((q, res) => {
   const act = q.method === 'POST' && q.url.match(/^\/do\/([a-z]+)$/)?.[1];
-  if (act && Object.hasOwn(acts, act)) { say('do', act); Promise.resolve(acts[act]()).catch(error => { say('do', act, 'FAILED', error.stack); process.exit(5); }); res.end('ok'); return; }
+  // The answer comes when the act is done: the test reads the state right after it. Only a server that is away is the test's own to wait for.
+  if (act && Object.hasOwn(acts, act)) {
+    say('do', act); const done = Promise.resolve(acts[act]()).catch(error => { say('do', act, 'FAILED', error.stack); process.exit(5); });
+    if (act === 'restart') res.end('ok'); else done.then(() => res.end('ok')); return;
+  }
   const question = q.url.match(/^\/drive\/(stat|list)\/(.*)$/);
   if (question) { (drive?.ask(question[1], decodeURIComponent(question[2])) ?? Promise.resolve({ ok: false, error: 'no desktop is open' })).then(answer => res.end(JSON.stringify(answer))); return; }
-  if (q.url === '/state') { state.shares = drive?.shares ?? []; state.sessions = server.relay.sessions.size; state.attached = [...server.relay.sessions.values()].filter(s => s.ws).length; res.end(JSON.stringify(state)); return; }
+  if (q.url === '/state') { state.other = other.told; state.shares = drive?.shares ?? []; state.sessions = server.relay.sessions.size; state.attached = [...server.relay.sessions.values()].filter(s => s.ws).length; res.end(JSON.stringify(state)); return; }
   if (q.url === '/events') { res.end(JSON.stringify(events())); return; }
   res.statusCode = 404; res.end();
 // The test looks at the screen for seconds between two questions: the connection stays open meanwhile.

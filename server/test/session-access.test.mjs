@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { SessionAccess, SessionAccessError, forwardClock, sessionAccessProtocol, sessionAccessDefaults, sessionIdleTimeout, pcLoginReplaced, terminalSessionReason } from '../src/session-access.mjs';
+import { signInsPerAccount } from '../src/client-session-policy.mjs';
 
 // These are real module algorithms over an explicitly transactional MEMORY
 // adapter. They do not claim Store/schema18/HTTP or installed-client acceptance.
@@ -31,6 +32,13 @@ function fixture(policy = {}) {
       rows.clear(); for (const [key, row] of draft) rows.set(key, row);
       reasons.clear(); for (const [key, reason] of ends) reasons.set(key, reason);
       return true;
+    },
+    endOthers(value) {
+      ++counts.ends; hooks.beforeEnd?.();
+      if (!value.validateCurrent(clone(rows.get(value.tokenHash) ?? null))) return [];
+      const others = activeClients(value.userId).filter(row => row.tokenHash !== value.tokenHash);
+      for (const row of others) { rows.delete(row.tokenHash); reasons.set(row.tokenHash, { tokenHash: row.tokenHash, userId: row.userId, reason: value.reason }); }
+      return others.map(row => row.tokenHash);
     },
     currentClient(hash) { const row = rows.get(hash); return live(row) && row.purpose === 'client' ? clone(row) : null; },
     acceptedInput(proof) { const accepted = inputProofs.get(proof); inputProofs.delete(proof); return accepted ?? null; },
@@ -103,6 +111,49 @@ test('confirmation replaces all client issuers, including browser console, while
   assert.throws(() => f.api.confirm(offer.challenge, f.next()), fails('login_confirmation_invalid'));
 });
 
+test('a sign-in beside the other device asks about, replaces and is spoilt by its own kind of device alone', () => {
+  const f = fixture(), desk = f.add('windows-pc-v1'), web = f.add('browser-console');
+  const ready = f.api.begin(clone(f.user), { beside: 'phone' }); assert.equal(ready.kind, 'ready');
+  // The other kind coming in meanwhile is no matter of it.
+  const later = f.add('windows-pc-v1'), pocket = f.next('legacy'); assert.equal(f.api.commitDirect(ready.admission, pocket).replaced, 0); assert.equal(f.rows.size, 4);
+  const offer = f.api.begin(clone(f.user), { beside: 'pc' }); assert.equal(offer.sessions, 3);
+  let described; f.api.describeConfirmation(offer.challenge, rows => { described = rows.map(row => row.issuer).sort(); }); assert.deepEqual(described, ['browser-console', 'windows-pc-v1', 'windows-pc-v1']);
+  f.rows.delete(pocket.tokenHash); const other = f.add('legacy'), next = f.next(); assert.equal(f.api.confirm(offer.challenge, next).replaced, 3);
+  assert.deepEqual([...f.rows.keys()].sort(), [other, next.tokenHash].sort()); for (const hash of [desk, web, later]) assert.equal(f.reasons.get(hash).reason, 'pc_login_replaced');
+  // One of its own kind spoils it, before the transaction and in it.
+  const spoilt = f.api.begin(clone(f.user), { beside: 'pc' }); f.add('windows-pc-v1'); assert.throws(() => f.api.confirm(spoilt.challenge, f.next()), fails('login_confirmation_stale'));
+  const raced = f.api.begin(clone(f.user), { beside: 'phone' }); f.hooks.beforeCommit = () => { f.hooks.beforeCommit = null; f.add('legacy'); }; assert.throws(() => f.api.confirm(raced.challenge, f.next('legacy')), fails('login_confirmation_stale'));
+  // Without it every kind counts, and a kind this module does not know is refused.
+  assert.equal(f.api.begin(clone(f.user)).sessions, 4); for (const beside of ['tablet', '', true, 'PC']) assert.throws(() => f.api.begin(clone(f.user), { beside }), fails('invalid_session_access_input'));
+});
+
+test('a sign-in is stored as the kind of device it was admitted for', () => {
+  const f = fixture(), begin = beside => f.api.begin(clone(f.user), { beside }).admission;
+  for (const [beside, issuer] of [['phone', 'windows-pc-v1'], ['phone', 'browser-console'], ['pc', 'legacy']]) assert.throws(() => f.api.commitDirect(begin(beside), f.next(issuer)), fails('invalid_session_access_input'));
+  assert.equal(f.rows.size, 0); f.api.commitDirect(begin('phone'), f.next('legacy')); f.api.commitDirect(begin('pc'), f.next()); assert.equal(f.rows.size, 2);
+});
+
+test('the account\'s own cap still holds with two kinds of device', () => {
+  const f = fixture(); for (let i = 0; i < signInsPerAccount; i++) f.add('admin', 'admin');
+  assert.throws(() => f.api.commitDirect(f.api.begin(clone(f.user), { beside: 'phone' }).admission, f.next('legacy')), fails('active_session_limit')); assert.equal(f.rows.size, signInsPerAccount);
+});
+
+test('signing the others out ends every other client sign-in of the account at once, and only while its own still counts', () => {
+  const f = fixture(), desk = f.add('windows-pc-v1'), web = f.add('browser-console'), pocket = f.add('legacy'), admin = f.add('admin', 'admin');
+  assert.deepEqual(f.api.endOthers(pocket), { ended: 2 }); assert.deepEqual([...f.rows.keys()].sort(), [admin, pocket].sort());
+  for (const hash of [desk, web]) assert.deepEqual(f.reasons.get(hash), { tokenHash: hash, userId: f.user.id, reason: 'pc_login_replaced' });
+  assert.deepEqual(f.api.endOthers(pocket), { ended: 0 });
+  for (const hash of [admin, desk, tokenHash('nobody')]) assert.throws(() => f.api.endOthers(hash), fails('session_expired'));
+  assert.throws(() => f.api.endOthers('a peer\'s text'), fails('invalid_session_access_input'));
+  // Ended in the very moment, and left alone for too long although its row is still there.
+  const other = f.add('windows-pc-v1'); f.hooks.beforeEnd = () => { f.hooks.beforeEnd = null; f.rows.delete(pocket); }; assert.throws(() => f.api.endOthers(pocket), fails('session_expired')); assert.ok(f.rows.has(other));
+  const idle = f.add('legacy'); f.advance(sessionAccessDefaults.idleTimeoutMs); assert.throws(() => f.api.endOthers(idle), fails('session_expired')); assert.ok(f.rows.has(other));
+  // An authority that did not look again, or that answers something else, is not believed.
+  const last = f.add('legacy'), real = f.authority.endOthers;
+  for (const wrong of [() => [], () => true, value => { value.validateCurrent(clone(f.rows.get(last))); return [last]; }, value => { value.validateCurrent(clone(f.rows.get(last))); return ['?']; }, value => { value.validateCurrent(null); return [other]; }]) { f.authority.endOthers = wrong; assert.throws(() => f.api.endOthers(last), fails('session_access_commit_unverified')); }
+  f.authority.endOthers = real;
+});
+
 for (const mode of ['cancel', 'expired', 'password', 'disabled', 'account-id', 'new-client', 'removed-client']) test('confirmation '+mode+' never evicts an observed owner', () => {
   const f = fixture(), old = f.add(), offer = f.api.begin(clone(f.user));
   if (mode === 'cancel') f.api.cancel(offer.challenge);
@@ -157,10 +208,10 @@ test('the code of an app\'s own update answers the question for its one open sig
 test('missing transaction validation and capacity made only of admin sessions never produce a client admission', () => {
   const f = fixture(); f.add(); const offer = f.api.begin(clone(f.user)); f.hooks.omitCommitGuard = true;
   assert.throws(() => f.api.confirm(offer.challenge, f.next()), fails('session_access_commit_unverified'));
-  const capped = fixture(); for (let i = 0; i < 5; ++i) capped.add('admin', 'admin');
+  const capped = fixture(); for (let i = 0; i < signInsPerAccount; ++i) capped.add('admin', 'admin');
   const ready = capped.api.begin(clone(capped.user));
   assert.throws(() => capped.api.commitDirect(ready.admission, capped.next()), fails('active_session_limit'));
-  assert.equal(capped.rows.size, 5); assert.equal(capped.reasons.size, 0);
+  assert.equal(capped.rows.size, signInsPerAccount); assert.equal(capped.reasons.size, 0);
 });
 
 test('confirmation map is bounded and expiration releases capacity without evicting authentication', () => {

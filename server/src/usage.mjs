@@ -143,8 +143,8 @@ export function backfillUsage(store, now = Date.now()) {
 }
 
 // A sign-in's annotations, where the broker learns them: the address of the
-// request that signed in, the platform the app names there (the Android app
-// signs in under the Windows app's one-sign-in rule, so the issuer alone says
+// request that signed in, the platform the app names there (a phone's sign-in
+// before 1.2.122 was stored under the Windows app's issuer, so that alone said
 // "windows"; a browser sign-in stays "web"), and the version a client names in
 // its own reports. The times of a sign-in follow a clock that can be ahead
 // (session-access.mjs); `at` is when it really was.
@@ -172,11 +172,15 @@ export function noteClientReport(store, hash, userId, report) {
   } catch { /* A report is stored whether or not history could use it. */ }
 }
 // Whether the account's next sign-in is for a person to make: its last one ended because nobody used it, or because the
-// account signed in elsewhere. An app does not undo either by itself (http.mjs); a person who signed in since makes it
-// history. The last one is the one that began last by the order of the rows: ends can share a moment, and a clock can be
-// set back. The reason is still here when its row in session_end_reasons is gone (7 days), and it travels in a backup.
-export function loginAsksForPerson(store, userId) {
-  const last = store.db.prepare("SELECT end_reason FROM usage_logins WHERE user_id=? AND source='server' ORDER BY id DESC LIMIT 1").get(userId);
+// account signed in elsewhere or signed this device out from there. An app does not undo either by itself (http.mjs); a
+// person who signed in since makes it history. The last one is the one that began last by the order of the rows: ends can
+// share a moment, and a clock can be set back. The reason is still here when its row in session_end_reasons is gone (7
+// days), and it travels in a backup.
+// device (both-devices-v1): 'pc' or 'phone' where the two are signed in side by side. A PC that was left alone says nothing
+// about the phone then, and the other way round. Null: whichever device it was.
+export function loginAsksForPerson(store, userId, device = null) {
+  const last = store.db.prepare(`SELECT end_reason FROM usage_logins WHERE user_id=? AND source='server' AND (? IS NULL OR (platform IS 'android')=(?='phone'))
+    ORDER BY id DESC LIMIT 1`).get(userId, device, device);
   return terminalSessionReason(last?.end_reason) !== null;
 }
 // Sign-ins whose `sessions` row says they are over although it still exists
@@ -322,13 +326,14 @@ export function usageLive(store, relay, now = Date.now()) {
       since: iso(row?.started_at ?? session.createdAt ?? null), ready: session.streamReady === true,
       platform: row?.platform ?? null, version: row?.client_version ?? null, address: row?.address ?? null, activeMs: null };
   }).sort((a, b) => Date.parse(a.since ?? 0) - Date.parse(b.since ?? 0));
-  const perToken = new Map(); for (const session of sessions) perToken.set(session.tokenHash, (perToken.get(session.tokenHash) ?? 0) + 1);
+  // What each sign-in has open: an account can be signed in on a PC and a phone at once.
+  const perToken = new Map(); for (const session of sessions) perToken.set(session.tokenHash, [...(perToken.get(session.tokenHash) ?? []), recorded.get(session.id)?.desktop_name ?? session.desktopId]);
   // Nothing about a person's input is read here (input time is not measured).
   const logins = db.prepare(`SELECT s.token_hash,coalesce(l.started_at,s.created_at) AS since,s.issuer,u.username,l.platform,l.client_version,l.address
     FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN usage_logins l ON l.token_hash=s.token_hash
     WHERE s.purpose='client' AND s.replaced_at IS NULL AND s.expires_at>? AND u.disabled=0 ORDER BY s.created_at DESC LIMIT 500`).all(now)
     .map(row => ({ account: row.username, since: iso(row.since), platform: row.platform ?? ({ 'windows-pc-v1': 'windows', 'browser-console': 'web', legacy: 'android' })[row.issuer] ?? null,
-      version: row.client_version ?? null, address: row.address ?? null, connections: perToken.get(row.token_hash) ?? 0 }));
+      version: row.client_version ?? null, address: row.address ?? null, connections: perToken.get(row.token_hash)?.length ?? 0, desktops: perToken.get(row.token_hash) ?? [] }));
   const count = table => Number(db.prepare(`SELECT count(*) n FROM ${table} WHERE started_at>=? AND started_at<?`).get(start, end).n);
   return { protocol: usageProtocol, checkedAt: iso(now), ...zone(now), today: { date: today, logins: count('usage_logins'), connections: count('usage_connections') },
     totals: { logins: sequence(store, 'usage_logins'), connections: sequence(store, 'usage_connections') }, recordingSince: recordingSince(store), retentionDays: usageRetentionDays,

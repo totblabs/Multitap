@@ -1880,7 +1880,7 @@
   "@allFinished": {},
   "versionUnknown": "버전 확인 필요",
   "@versionUnknown": {},
-  "youSignedSomewhereElseSo": "다른 곳에서 로그인해 여기서는 로그아웃됐어요.",
+  "youSignedSomewhereElseSo": "다른 기기에서 로그아웃시켰어요.",
   "@youSignedSomewhereElseSo": {},
   "youWereSignedOutAfter": "오랫동안 입력이 없어 로그아웃됐어요.",
   "@youWereSignedOutAfter": {},
@@ -7277,7 +7277,7 @@
       "minutes": {}
     }
   },
-  "youStaySignedWithoutInput": "입력이 없어도 로그아웃하지 않아요. 다른 곳에서 로그인하거나 로그인이 만료되면 로그아웃돼요.",
+  "youStaySignedWithoutInput": "입력이 없어도 로그아웃하지 않아요. 다른 기기에서 로그아웃시키거나 로그인이 만료되면 로그아웃돼요.",
   "@youStaySignedWithoutInput": {},
   "signsYouOutMultitapWhen": "키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.",
   "@signsYouOutMultitapWhen": {},
@@ -8797,5 +8797,29 @@
         "type": "String"
       }
     }
-  }
+  },
+  "alsoOnPc": "PC에서도 로그인 중",
+  "@alsoOnPc": {},
+  "alsoOnPhone": "휴대폰·태블릿에서도 로그인 중",
+  "@alsoOnPhone": {},
+  "signOutPc": "PC 로그아웃",
+  "@signOutPc": {},
+  "signOutPhone": "휴대폰·태블릿 로그아웃",
+  "@signOutPhone": {},
+  "askSignOutPc": "PC에서 로그아웃할까요?",
+  "@askSignOutPc": {},
+  "askSignOutPhone": "휴대폰·태블릿에서 로그아웃할까요?",
+  "@askSignOutPhone": {},
+  "pcScreensClose": "PC에 열려 있는 데스크톱 화면이 닫혀요.",
+  "@pcScreensClose": {},
+  "phoneScreensClose": "휴대폰·태블릿에 열려 있는 데스크톱 화면이 닫혀요.",
+  "@phoneScreensClose": {},
+  "signedOutPc": "PC에서 로그아웃했어요.",
+  "@signedOutPc": {},
+  "signedOutPhone": "휴대폰·태블릿에서 로그아웃했어요.",
+  "@signedOutPhone": {},
+  "couldntSignOutPc": "PC에서 로그아웃하지 못했어요.\n네트워크를 확인하고 다시 시도하세요.",
+  "@couldntSignOutPc": {},
+  "couldntSignOutPhone": "휴대폰·태블릿에서 로그아웃하지 못했어요.\n네트워크를 확인하고 다시 시도하세요.",
+  "@couldntSignOutPhone": {}
 }

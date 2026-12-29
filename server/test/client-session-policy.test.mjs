@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
 import { Store as Store18 } from './fixtures/mfa-store18.mjs';
 import { tokenHash } from '../src/security.mjs';
-import { clientSessionPolicy, pcSessionPolicy, replacedSessionsPerUser, replacedSessionsTotal } from '../src/client-session-policy.mjs';
+import { clientSessionPolicy, pcSessionPolicy, phoneIssuer, replacedSessionsPerUser, replacedSessionsTotal, signInDevice, signInIssuer } from '../src/client-session-policy.mjs';
 
 const pc = { issuer: pcSessionPolicy, loginIntent: 'interactive-v1' };
 function fixture(t) {
@@ -21,9 +21,9 @@ function fixture(t) {
 }
 
 test('Exact additive policy/intent headers reject malformed/duplicate fields without widening body grammar', () => {
-  assert.deepEqual(clientSessionPolicy({ headers: {} }), { issuer: 'legacy' });
+  assert.deepEqual(clientSessionPolicy({ headers: {} }), { issuer: 'legacy', device: 'phone', beside: false });
   for (const loginIntent of ['interactive-v1', 'recovery-v1'])
-    assert.deepEqual(clientSessionPolicy({ headers: { 'x-multitap-session-policy': pcSessionPolicy, 'x-multitap-login-intent': loginIntent } }), { issuer: pcSessionPolicy, loginIntent });
+    assert.deepEqual(clientSessionPolicy({ headers: { 'x-multitap-session-policy': pcSessionPolicy, 'x-multitap-login-intent': loginIntent } }), { issuer: pcSessionPolicy, loginIntent, device: 'pc', beside: false });
   for (const headers of [
     { 'x-multitap-session-policy': pcSessionPolicy }, { 'x-multitap-login-intent': 'interactive-v1' },
     { 'x-multitap-session-policy': 'WINDOWS-PC-V1', 'x-multitap-login-intent': 'interactive-v1' },
@@ -32,6 +32,21 @@ test('Exact additive policy/intent headers reject malformed/duplicate fields wit
   ]) assert.throws(() => clientSessionPolicy({ headers }), error => error.code === 'invalid_session_policy' && error.status === 400);
   for (const name of ['X-Multitap-Session-Policy', 'X-Multitap-Login-Intent'])
     assert.throws(() => clientSessionPolicy({ headers: { 'x-multitap-session-policy': pcSessionPolicy, 'x-multitap-login-intent': 'interactive-v1' }, rawHeaders: [name, 'one', name.toLowerCase(), 'two'] }), /invalid_session_policy/);
+});
+
+test('A sign-in is of a phone or of a PC, and comes in beside the other one only when its app says exactly that it can', () => {
+  const named = { 'x-multitap-session-policy': pcSessionPolicy, 'x-multitap-login-intent': 'confirmable-v1' };
+  const of = (platform, both, base = named) => clientSessionPolicy({ headers: { ...base, ...(platform ? { 'x-multitap-client-platform': platform } : {}), ...(both ? { 'x-multitap-both-devices': both } : {}) } });
+  for (const [platform, device] of [['android', 'phone'], ['windows', 'pc'], ['Android', 'pc'], ['android, android', 'pc'], [undefined, 'pc']]) {
+    assert.deepEqual([of(platform).device, of(platform).beside], [device, false]); assert.deepEqual([of(platform, 'v1').device, of(platform, 'v1').beside], [device, true]);
+    for (const value of ['V1', 'v2', '1', 'v1, v1', ' v1']) assert.equal(of(platform, value).beside, false);
+  }
+  // An app from before the policy headers was a phone's; it has no such button, whatever it says.
+  assert.deepEqual(of('windows', 'v1', {}), { issuer: 'legacy', device: 'pc', beside: false }); assert.deepEqual(of(undefined, 'v1', {}), { issuer: 'legacy', device: 'phone', beside: false });
+  // What is stored tells the two apart, by names the database and the version before both know.
+  assert.equal(signInIssuer(of('android', 'v1')), phoneIssuer); assert.equal(signInIssuer(of('android')), phoneIssuer); assert.equal(signInIssuer(of('windows', 'v1')), pcSessionPolicy);
+  assert.equal(signInIssuer({ issuer: 'browser-console' }), 'browser-console'); assert.equal(phoneIssuer, 'legacy');
+  for (const [issuer, device] of [[phoneIssuer, 'phone'], [pcSessionPolicy, 'pc'], ['browser-console', 'pc'], ['admin', 'pc']]) assert.equal(signInDevice(issuer), device);
 });
 
 test('Atomic Windows replacement overrides only its own live protection and keeps original expiry', t => {

@@ -37,7 +37,9 @@ function snapshotFingerprints(value) {
 // (a released one) gets only ready/changed and keeps its list-reread path.
 // notices (notice-v1, notices.mjs): a contentless push; the client then reads
 // GET /api/v1/notices.
-const liveKnown=new Set(['resources','catalog','notices']);
+// devices (both-devices-v1): the kinds of device ('pc', 'phone') the account is
+// signed in on besides this one, all there is to say about them.
+const liveKnown=new Set(['resources','catalog','notices','devices']);
 function liveFeatures(header) {
   if(typeof header!=='string'||header.length>64)return new Set();
   return new Set(header.split(',').map(item=>item.trim().toLowerCase()).filter(item=>liveKnown.has(item)));
@@ -54,8 +56,8 @@ function resourceMap(desktops) {
   return map;
 }
 export class DesktopEvents {
-  constructor({store,publicOrigin,snapshot,refresh,tickMs=1000,authorizationMs=250,heartbeatMs=10000,refreshTimeoutMs=9000,redialMs=700,maxClients=500,maxQueue=16384,now=Date.now}) {
-    Object.assign(this,{store,publicOrigin,snapshot,refresh,refreshTimeoutMs,redialMs,maxClients:Math.min(500,maxClients),maxQueue,now});
+  constructor({store,publicOrigin,snapshot,refresh,otherDevices=null,tickMs=1000,authorizationMs=250,heartbeatMs=10000,refreshTimeoutMs=9000,redialMs=700,maxClients=500,maxQueue=16384,now=Date.now}) {
+    Object.assign(this,{store,publicOrigin,snapshot,refresh,otherDevices,refreshTimeoutMs,redialMs,maxClients:Math.min(500,maxClients),maxQueue,now});
     this.clients=new Map();this.catalogRevision=0;this.noticesRevision=0;this.closed=false;this.ticking=false;this.scheduled=false;
     this.wss=new WebSocketServer({noServer:true,maxPayload:1024,maxFragments:16,perMessageDeflate:false,closeTimeout:1000});
     this.timer=setInterval(()=>this.notify(),tickMs);this.timer.unref();
@@ -83,7 +85,7 @@ export class DesktopEvents {
     }
     if(this.wss.clients.size>=this.maxClients){reject(503,'Unavailable');return true;}
     this.wss.handleUpgrade(req,socket,head,ws=>{
-      const entry={ws,hash,userId:user.id,live:liveFeatures(req.headers['x-totb-live']),sentResources:new Map(),resourcesRevision:0,fingerprint:null,revision:0,alive:true,asked:false,createdAt:this.now(),windowStart:this.now(),controls:0};
+      const entry={ws,hash,userId:user.id,live:liveFeatures(req.headers['x-totb-live']),sentResources:new Map(),resourcesRevision:0,sentDevices:null,devicesRevision:0,fingerprint:null,revision:0,alive:true,asked:false,createdAt:this.now(),windowStart:this.now(),controls:0};
       this.clients.set(hash,entry);
       const cleanup=()=>{if(this.clients.get(hash)===entry)this.clients.delete(hash);};
       ws.on('close',cleanup);ws.on('error',cleanup);
@@ -153,6 +155,19 @@ export class DesktopEvents {
       this.send(entry,{type:'resources',revision:++entry.resourcesRevision,desktops:changed.slice(index,index+resourceChunk)});
     }
   }
+  // Read with every tick rather than told from each place that begins or ends a
+  // sign-in (signed out, left alone, expired, ended by an administrator): the
+  // app shows what is, whichever way it came about. The first answer is sent
+  // even when it is empty, for an app that still shows the one before a cut.
+  sendDevices(entry) {
+    const others=this.otherDevices(entry.hash,entry.userId),state=others.join();
+    if(entry.sentDevices===state)return;
+    if(entry.devicesRevision===Number.MAX_SAFE_INTEGER){entry.ws.close(1012,'watch_expired');return;}
+    entry.sentDevices=state;this.send(entry,{type:'devices',revision:++entry.devicesRevision,others});
+  }
+  // This sign-in signed the others out (http.mjs) and its app has taken the line about them away. The next look says what
+  // is then, also when that is what was said last: the other device can be signed in again before it.
+  devicesEnded(hash) {const entry=this.clients.get(hash);if(entry)entry.sentDevices=null;}
   // The public download catalog changed: clients that asked for it re-read it.
   catalogChanged() {
     if(this.closed)return;
@@ -191,6 +206,7 @@ export class DesktopEvents {
           if(entry.fingerprint===null){entry.fingerprint=fingerprint;this.send(entry,{type:'desktops.ready'});}
           else if(entry.fingerprint!==fingerprint){entry.fingerprint=fingerprint;if(entry.revision===Number.MAX_SAFE_INTEGER){entry.ws.close(1012,'watch_expired');continue;}this.send(entry,{type:'desktops.changed',revision:++entry.revision});}
           if(entry.live.has('resources'))this.sendResources(entry,snap.resources);
+          if(this.otherDevices&&entry.live.has('devices'))this.sendDevices(entry);
         } catch {entry.ws.close(1013,'snapshot_unavailable');}
       }
     } catch {

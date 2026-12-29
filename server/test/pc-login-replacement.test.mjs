@@ -6,6 +6,7 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
 import { hashPassword, tokenHash } from '../src/security.mjs';
+import { signInsPerAccount } from '../src/client-session-policy.mjs';
 
 const password = 'Only-isolated-PC-login-fixture-41!';
 const hashed = hashPassword(password);
@@ -165,11 +166,12 @@ test('Legacy client participates in confirmation while another account and admin
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM sessions WHERE user_id=? AND purpose='admin'").get(f.store.findUser('owner').id).n, 1);
 });
 
-test('New client admission refuses to evict five administrator-purpose authorities', async t => {
-  const f = await fixture(t), user = f.store.findUser('owner'), old = [];
-  for (let index = 0; index < 5; index++) {
+test('New client admission refuses to evict administrator-purpose authorities', async t => {
+  // More of them than createSession lets in now: a store from before that was so can hold them.
+  const f = await fixture(t), user = f.store.findUser('owner'), old = [], at = Date.now();
+  for (let index = 0; index < signInsPerAccount; index++) {
     const hash = tokenHash('isolated-admin-cap-' + index); old.push(hash);
-    assert.equal(f.store.createSession(user, hash, Date.now(), 60000, 'admin', { issuer: 'admin' }), true);
+    f.store.db.prepare("INSERT INTO sessions(token_hash,user_id,created_at,expires_at,purpose,issuer) VALUES(?,?,?,?,'admin','admin')").run(hash, user.id, at, at + 60000);
   }
   const result = await f.login(policy, 'owner'); assert.equal(result.status, 409); assert.equal(result.body.error.code, 'active_session_limit');
   for (const hash of old) assert.equal(f.store.authenticate(hash, Date.now(), 'admin').id, user.id);

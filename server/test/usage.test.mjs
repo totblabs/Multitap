@@ -304,8 +304,8 @@ test('live: who is signed in and who is connected now, today and the running tot
     { date: dayKey(now), logins: todays([now - 3 * HOUR, now - HOUR, now - 2 * HOUR]), connections: todays([now - 10 * MIN]) }, { logins: 3, connections: 1 }, usageRetentionDays]);
   assert.ok(Number.isFinite(Date.parse(live.recordingSince)));
   assert.deepEqual(live.logins, [
-    { account: 'bob', since: new Date(now - HOUR).toISOString(), platform: 'android', version: null, address: null, connections: 0 },
-    { account: 'alice', since: new Date(now - 3 * HOUR).toISOString(), platform: 'windows', version: '1.0.41', address: '203.0.113.7', connections: 1 }], 'who, with what, from where, since when; nothing about their input');
+    { account: 'bob', since: new Date(now - HOUR).toISOString(), platform: 'android', version: null, address: null, connections: 0, desktops: [] },
+    { account: 'alice', since: new Date(now - 3 * HOUR).toISOString(), platform: 'windows', version: '1.0.41', address: '203.0.113.7', connections: 1, desktops: ['디자인 1'] }], 'who, with what, from where, since when; nothing about their input');
   assert.doesNotMatch(JSON.stringify(live), /input/i);
   assert.deepEqual(live.connections, [{ sessionId: uuid(1), account: 'alice', desktopId: 'pve-149', desktopName: '디자인 1', mode: 'stream', since: new Date(now - 10 * MIN).toISOString(), ready: true, platform: 'windows', version: '1.0.41', address: '203.0.113.7', activeMs: null }], 'a ticket no client attached to is not a connection');
   for (const secret of [hash(1), hash(2)]) assert.equal(JSON.stringify(live).includes(secret), false);

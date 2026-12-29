@@ -376,6 +376,16 @@ Change the app settings with **⚙** (Settings) at the top of the desktop list.
 | **Two-step verification** | Also asks for an authenticator app code when you sign in. |
 | **Change password** | Changes your Multitap sign-in password. |
 
+### Use a PC and a phone together
+
+You can stay signed in with the same account on one PC and one phone or tablet. An Android TV counts as a phone or tablet.
+While the other one is signed in too, **Also signed in on a phone or tablet** appears above the list.
+Click **Sign out phone or tablet** next to it to sign out there and close the desktop screens open there. Work running on the desktops stays as it is.
+
+- On two PCs or two phones, only the later sign-in stays. You are asked once before the earlier one is signed out.
+- A desktop is shown in one place at a time. When you open it on the other device, you are asked once and it moves there.
+- Auto sign-out counts for each device on its own.
+
 ### Auto sign-out
 
 With no keyboard, mouse or gamepad input for 30 minutes, you are signed out automatically and the connection is closed.

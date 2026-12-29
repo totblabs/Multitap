@@ -165,6 +165,15 @@ void main() {
     _Fit('couldntPrepareNewScreenSize', 13, 296),
     _Fit('shareFolderDesktopAsDrive', 17, 240, bold: true, sample: 'Documents'),
     _Fit('signOutElsewhereSignHere', 17, 240, bold: true, sample: 'Documents'),
+    // both-devices-v1: the line over the desktops and its button (308 less
+    // the icon, the gaps and the button's own edges), its question (two
+    // sentences, each on its own line) and what is told (two lines at most).
+    _Fit('alsoOnPc', 13, 150),
+    _Fit('signOutPc', 13, 89, bold: true),
+    _Fit('askSignOutPc', 17, 240, bold: true),
+    _Fit('pcScreensClose', 13.5, 286),
+    _Fit('signedOutPc', 13, 296),
+    _Fit('couldntSignOutPc', 13, 296),
     _Fit('disconnectConsoleConnect', 17, 240, bold: true, sample: 'Documents'),
     // Whose connection a power action or 'Console 끊고 연결' ends: the one
     // line of a dialog above the two of what it does.

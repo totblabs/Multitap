@@ -74,6 +74,7 @@ void main() {
     final confirm = client.requests.last;
     expect(confirm.uri.path, '/api/v1/auth/login/confirm');
     expect(confirm.headers.values[pcLoginIntentHeader], 'confirmable-v1');
+    expect(confirm.headers.values[bothDevicesHeader], 'v1');
     expect(jsonDecode(confirm.body.toString()), {
       'challengeToken': 'synthetic_challenge_00000001',
       'confirm': true,

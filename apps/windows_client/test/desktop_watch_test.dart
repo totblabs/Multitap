@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:multitap_client/data/client_session_policy.dart';
 import 'package:multitap_client/data/desktop_watch.dart';
 
 import 'remote_session_test.dart' show SessionSocket;
@@ -319,6 +320,116 @@ void main() {
       await _closeWatch(t, watch);
     },
   );
+
+  String devices(Object? revision, Object? others) =>
+      jsonEncode({'type': 'devices', 'revision': revision, 'others': others});
+
+  testWidgets(
+    'devices: what else the account is signed in on, the latest said counts',
+    (t) async {
+      final socket = _WatchSocket();
+      final watch = _watch(socket);
+      final said = <Set<OtherDevice>>[];
+      var changes = 0;
+      watch.otherDevices.listen(said.add);
+      await _connect(t, watch, socket);
+      watch.changes.listen((_) => changes++);
+      for (final (revision, others) in <(int, List<String>)>[
+        (1, []),
+        (2, ['phone']),
+        // Said again, or late: the later one stands.
+        (2, []),
+        (1, ['pc']),
+        (3, ['phone', 'pc', 'pc']),
+        // A kind this app has no word for is left out, not refused.
+        (4, ['watch']),
+        (5, ['watch', 'pc']),
+      ]) {
+        socket.incoming.add(devices(revision, others));
+        await t.pump();
+      }
+      expect(said, [
+        <OtherDevice>{},
+        {OtherDevice.phone},
+        {OtherDevice.pc, OtherDevice.phone},
+        <OtherDevice>{},
+        {OtherDevice.pc},
+      ]);
+      expect(watch.connected, isTrue);
+      expect(changes, 0, reason: 'the desktops are not read again for it');
+      expect(socket.sent, isEmpty);
+      await _closeWatch(t, watch);
+    },
+  );
+
+  testWidgets('devices: a new connection counts from its own first answer', (
+    t,
+  ) async {
+    final sockets = [_WatchSocket(), _WatchSocket()];
+    var dials = 0;
+    final watch = _watch(
+      sockets.first,
+      dialer: (_, _, _) async => sockets[dials++],
+    );
+    final said = <Set<OtherDevice>>[];
+    watch.otherDevices.listen(said.add);
+    await _connect(t, watch, sockets.first);
+    sockets.first.incoming.add(devices(9, ['phone']));
+    await t.pump();
+    await sockets.first.incoming.close();
+    await t.pump();
+    expect(watch.connected, isFalse);
+    // Nothing is said while it is away: the app keeps what it knew.
+    expect(said, hasLength(1));
+    await t.pump(const Duration(seconds: 5));
+    expect(dials, 2);
+    sockets.last.incoming.add(_ready);
+    await t.pump();
+    sockets.last.incoming.add(devices(1, []));
+    await t.pump();
+    expect(said, [
+      {OtherDevice.phone},
+      <OtherDevice>{},
+    ]);
+    await _closeWatch(t, watch);
+  });
+
+  testWidgets('devices: malformed, or before ready, closes the watch', (
+    t,
+  ) async {
+    for (final message in [
+      devices(null, []),
+      devices(0, []),
+      devices('1', []),
+      devices(1, null),
+      devices(1, 'phone'),
+      devices(1, [1]),
+      devices(1, [null]),
+      devices(1, List.filled(9, 'pc')),
+    ]) {
+      final socket = _WatchSocket();
+      final watch = _watch(socket);
+      final said = <Set<OtherDevice>>[];
+      watch.otherDevices.listen(said.add);
+      await _connect(t, watch, socket);
+      socket.incoming.add(message);
+      await t.pump();
+      expect(watch.connected, isFalse, reason: message);
+      expect(socket.wasClosed, isTrue, reason: message);
+      expect(said, isEmpty, reason: message);
+      await _closeWatch(t, watch);
+    }
+    final socket = _WatchSocket();
+    final watch = _watch(socket);
+    final said = <Set<OtherDevice>>[];
+    watch.otherDevices.listen(said.add);
+    await _connect(t, watch, socket, ready: false);
+    socket.incoming.add(devices(1, ['phone']));
+    await t.pump();
+    expect(watch.connected, isFalse);
+    expect(said, isEmpty);
+    await _closeWatch(t, watch);
+  });
 
   testWidgets(
     'Failures retry with capped backoff and close cancels the next attempt',

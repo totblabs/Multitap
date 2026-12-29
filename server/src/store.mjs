@@ -8,7 +8,7 @@ import { devicePolicyBits, devicePolicyFromMask, devicePolicyMask } from './devi
 import { normalizeTags, normalizePool, storedTags, groupEntries, newGroupId } from './desktop-organize.mjs';
 import { approvedPcSql, availableDesktopSql } from './local-pc.mjs';
 import { wakeAdapters } from './pc-power.mjs';
-import { pcSessionPolicy, pcLoginReplaced, replacedSessionsPerUser, replacedSessionsTotal } from './client-session-policy.mjs';
+import { pcSessionPolicy, pcLoginReplaced, replacedSessionsPerUser, replacedSessionsTotal, signInsPerAccount, pagesPerAccount } from './client-session-policy.mjs';
 import { clientDiagnosticEvidenceSql } from './client-diagnostics.mjs';
 import { sessionAccessSchema } from './session-access-store.mjs';
 import { installUsage, noteLoginEnd } from './usage.mjs';
@@ -1146,8 +1146,8 @@ export class Store {
   }
   createSession(user, hash, now, ttl, purpose = 'client', { protectedHashes = new Set(), issuer = 'legacy', loginIntent } = {}) {
     // Server-owned live bindings only. This option is never a login-body field.
-    // Retain the existing total cap5 across client AND administrator purposes.
-    if (!(protectedHashes instanceof Set) || protectedHashes.size > 5 || [...protectedHashes].some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))) throw new Error('invalid_session_protection');
+    // One total cap (signInsPerAccount) across client AND administrator purposes.
+    if (!(protectedHashes instanceof Set) || protectedHashes.size > signInsPerAccount || [...protectedHashes].some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))) throw new Error('invalid_session_protection');
     if (!['legacy', pcSessionPolicy, 'browser-console', 'admin'].includes(issuer) ||
         (issuer === pcSessionPolicy && (purpose !== 'client' || !['interactive-v1', 'recovery-v1'].includes(loginIntent))) ||
         (issuer !== pcSessionPolicy && loginIntent !== undefined)) throw new Error('invalid_session_policy');
@@ -1160,10 +1160,14 @@ export class Store {
         if (previous && loginIntent !== 'interactive-v1') throw Object.assign(new Error('pc_login_requires_interaction'), { code: 'pc_login_requires_interaction' });
         this.db.prepare("UPDATE sessions SET replaced_at=? WHERE user_id=? AND issuer='windows-pc-v1' AND replaced_at IS NULL").run(now, user.id);
       }
-      const existing = this.db.prepare('SELECT token_hash FROM sessions WHERE user_id=? AND replaced_at IS NULL ORDER BY created_at ASC,rowid ASC LIMIT 6').all(user.id);
+      const open = this.db.prepare('SELECT token_hash,purpose FROM sessions WHERE user_id=? AND replaced_at IS NULL ORDER BY created_at ASC,rowid ASC LIMIT ?').all(user.id, signInsPerAccount + 1);
+      // A page that signs in takes the place of the oldest page once the pages have used up theirs, not that of an app.
+      const pages = purpose === 'admin' ? open.filter(row => row.purpose === 'admin') : [], surplus = pages.slice(0, Math.max(0, pages.length + 1 - pagesPerAccount));
+      const existing = open.filter(row => !surplus.includes(row)), end = row => this.db.prepare('DELETE FROM sessions WHERE token_hash=? AND user_id=?').run(row.token_hash, user.id);
       const victim = existing.find(row => !protectedHashes.has(row.token_hash));
-      if (existing.length > 5 || (existing.length === 5 && (!victim || issuer === pcSessionPolicy))) throw Object.assign(new Error('active_session_limit'), { code: 'active_session_limit' });
-      if (existing.length === 5) this.db.prepare('DELETE FROM sessions WHERE token_hash=? AND user_id=?').run(victim.token_hash, user.id);
+      if (existing.length > signInsPerAccount || (existing.length === signInsPerAccount && (!victim || issuer === pcSessionPolicy))) throw Object.assign(new Error('active_session_limit'), { code: 'active_session_limit' });
+      for (const row of surplus) end(row);
+      if (existing.length === signInsPerAccount) end(victim);
       this.db.prepare('INSERT INTO sessions(token_hash,user_id,created_at,expires_at,purpose,issuer) VALUES(?,?,?,?,?,?)').run(hash, user.id, now, now + ttl, purpose, issuer);
       if (issuer === pcSessionPolicy) {
         this.db.prepare('DELETE FROM sessions WHERE token_hash IN (SELECT token_hash FROM sessions WHERE user_id=? AND replaced_at IS NOT NULL ORDER BY replaced_at DESC,rowid DESC LIMIT -1 OFFSET ?)').run(user.id, replacedSessionsPerUser);

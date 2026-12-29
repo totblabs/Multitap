@@ -194,6 +194,36 @@ try {
     $v.log = @(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'desktop icon' } | ForEach-Object { $_ -replace '^\S+ ' }); $v
   } }
   App-Step 'afterKill' { Connect }
+  # both-devices-v1: the account's phone signs in too (tools/android-device-qa/other-device.mjs). Nothing is asked, and the desktop that is
+  # open here goes on. From 1.1.108 on the list says so, and its button signs the phone out.
+  App-Step 'phoneToo' {
+    $says = '^Also signed in on a phone or tablet'; $before = State; if (Find-Words $apps $says) { throw 'the line is there without a phone' }
+    Act phonein; $at = Get-Date; if ((State).other.answer -ne 'signed in') { throw "the phone was not signed in: $((State).other.answer)" }; $v = [ordered]@{}
+    if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -lt [version]'1.1.108') {
+      Start-Sleep 3; if (Find-Words $apps $says) { throw 'an app before 1.1.108 says so' }; $v.beside = Moving 'the desktop here' 10; if ((State).starts -ne $before.starts) { throw 'a new session instead of the same one' }; Act otheraway; return $v
+    }
+    $null = Wait-For 'the line about the phone' 10 { Find-Words $apps $says }; $v.saidMs = [int]((Get-Date) - $at).TotalMilliseconds; Start-Sleep 1; Save-Screen 'phone-too'
+    $null = Click-Words $apps '^Sign out phone or tablet$' 10; $null = Wait-For 'the question' 10 { Find-Words $apps '^Sign out on the phone or tablet\?' }; Start-Sleep 1; Save-Screen 'phone-question'
+    if ((State).other.ended) { throw 'the phone was signed out before the answer' }
+    $null = Click-Words $apps '^Sign out phone or tablet$' 10; $null = Wait-For 'the phone hears that it is signed out' 10 { (State).other.ended -eq 'pc_login_replaced' }
+    $null = Wait-For 'the line goes' 10 { -not (Find-Words $apps $says) }; $v.told = [bool](Find-Words $apps '^Signed out on the phone or tablet'); Save-Screen 'phone-out'
+    $v.picture = Moving 'the desktop here' 10; if ((State).starts -ne $before.starts) { throw 'a new session instead of the same one' }; $v
+  }
+  # The other way round: the phone signs this PC out. The desktop's window goes, the app says why and asks for the sign-in, and the phone stays
+  # signed in after it. An app before 1.1.108 cannot sign the phone out, so its own sign-in asks and takes the phone's place, as ever.
+  App-Step 'signedOutByPhone' {
+    $new = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.108'; $before = State; $v = [ordered]@{}
+    Act phonein; if ((State).other.answer -ne 'signed in') { throw "the phone was not signed in: $((State).other.answer)" }
+    $at = Get-Date; Act otherout; if ((State).other.signedOut -ne 1) { throw "the phone signed out $((State).other.signedOut)" }
+    $null = Wait-For 'the app says why' 15 { Find-Words $apps '^You were signed out from another device|^You signed in somewhere else' }; $v.saidMs = [int]((Get-Date) - $at).TotalMilliseconds; Start-Sleep 1; Save-Screen 'signed-out-by-phone'
+    $null = Wait-For 'the window of the desktop goes' 10 { -not (Session-Window) }; $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $before.stops }
+    $null = Click-Words $apps '^OK$' 15; $null = Wait-For 'the sign-in' 20 { Find-Words $apps '^Sign in$' }; Sign-In
+    $next = Wait-For 'the desktop list' 30 { Find-Words $apps '^Stream$|^Sign out and sign in$' }; $v.asked = $next.Current.Name -match '^Sign out'
+    if ($v.asked -eq $new) { throw $(if ($new) { 'asked about the phone, which stays signed in' } else { 'an app before 1.1.108 came in beside the phone' }) }
+    if ($v.asked) { $null = Click-Words $apps '^Sign out and sign in$' 5; $null = Wait-For 'the desktop list' 30 { Find-Words $apps '^Stream$' }; if ((State).other.ended -ne 'pc_login_replaced') { throw 'the phone is still signed in' } }
+    else { $null = Wait-For 'the line about the phone' 10 { Find-Words $apps '^Also signed in on a phone or tablet' }; if ((State).other.ended) { throw 'the phone is signed out' }; Act otheraway; $null = Wait-For 'the line goes' 10 { -not (Find-Words $apps '^Also signed in on') } }
+    $v.again = Connect; $v
+  }
   # From 1.1.87 on a desktop opens the way its window was left: in full screen after full screen, with the stream started
   # at that size (one size asked for, not the window's and then the screen's), and in a window again after its user went
   # back to one. Maximize is full screen for a desktop's window; Ctrl+Alt+Shift+F12 leaves it.

@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_transport.dart';
+import 'package:multitap_client/data/desktop_watch.dart';
 import 'package:multitap_client/data/relay_socket.dart';
 
 void main() {
@@ -14,11 +15,13 @@ void main() {
   late ({void Function() release}) approval;
   var upgrades = 0;
   Duration? delay;
+  late Completer<HttpRequest> dialled;
 
   setUp(() async {
     BrokerTransport.clear();
     upgrades = 0;
     delay = Duration.zero;
+    dialled = Completer();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     origin = Uri.parse('http://127.0.0.1:${server.port}');
     final approved = BrokerTransport.approve(origin, origin.origin);
@@ -37,6 +40,7 @@ void main() {
         return;
       }
       upgrades++;
+      if (!dialled.isCompleted) dialled.complete(request);
       final wait = delay;
       if (wait == null) return; // the answer is lost
       await Future<void>.delayed(wait);
@@ -72,6 +76,21 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 600));
     expect(socket.readyState, WebSocket.open);
     await socket.close();
+  });
+
+  // The server sends only what is asked for here (desktop-events.mjs): a name
+  // that is left out goes missing in the app without any other sign.
+  test('the live channel asks for all that the app reads from it', () async {
+    delay = null; // only the question is looked at
+    final watch = BrokerDesktopWatch(origin: origin, token: 'fixture-only-token')
+      ..start();
+    final request = await dialled.future.timeout(const Duration(seconds: 20));
+    expect(request.uri.path, '/api/v1/events');
+    expect(
+      request.headers.value('x-totb-live'),
+      'resources,catalog,notices,devices',
+    );
+    await watch.close();
   });
 
   test('without a limit a slow answer is waited for', () async {

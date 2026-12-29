@@ -153,7 +153,7 @@ export class NoticeService {
   audience(at = this.now()) {
     const live = usageLive(this.store, this.relay, at);
     return { people: live.people, apps: live.logins.length,
-      logins: live.logins.map(row => ({ account: row.account, platform: row.platform, version: row.version, since: row.since, connections: row.connections })),
+      logins: live.logins.map(row => ({ account: row.account, platform: row.platform, version: row.version, since: row.since, connections: row.connections, desktops: row.desktops })),
       connections: live.connections.map(row => ({ account: row.account, desktopId: row.desktopId, desktopName: row.desktopName, mode: row.mode, since: row.since })) };
   }
   // lang: the sending console's language (Accept-Language); it names a group of desktops in the record.

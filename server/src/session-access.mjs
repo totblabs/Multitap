@@ -1,6 +1,6 @@
 import { createHash, randomBytes as cryptoRandomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { pcLoginReplaced } from './client-session-policy.mjs';
+import { pcLoginReplaced, signInDevice, signInsPerAccount } from './client-session-policy.mjs';
 
 export { pcLoginReplaced };
 export const sessionAccessProtocol = 'session-access-v1';
@@ -13,7 +13,7 @@ export const appUpdated = 'app_updated';
 export const sessionAccessDefaults = Object.freeze({ idleTimeoutMs: 1800000, warningMs: 60000,
   persistInputIntervalMs: 5000, maximumChallenges: 1024, challengesPerAccount: 4,
   maximumActivityEntries: 4096, sweepBatch: 1024 });
-const confirmationTtlMs = 120000, updateCodeTtlMs = 900000, maximumSessions = 5;
+const confirmationTtlMs = 120000, updateCodeTtlMs = 900000, maximumSessions = signInsPerAccount;
 const hashPattern = /^[a-f0-9]{64}$/, identityPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const issuerPattern = /^[A-Za-z0-9_-]{1,64}$/, challengePattern = /^[A-Za-z0-9_-]{43}$/;
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -76,7 +76,7 @@ export function forwardClock(now = Date.now, { monotonic = () => performance.now
 export class SessionAccess {
   #authority; #time; #run; #random; #policy; #challenges = new Map(); #direct = new WeakMap(); #activity = new Map(); #updateCodes = new Map();
   constructor({ authority, now = Date.now, monotonic = () => performance.now(), randomBytes = cryptoRandomBytes, policy = {} } = {}) {
-    for (const name of ['account', 'clientSessions', 'commitLogin', 'currentClient', 'acceptedInput', 'persistInputCAS', 'endIdleCAS', 'idleCandidates', 'setIdleEnabledCAS']) {
+    for (const name of ['account', 'clientSessions', 'commitLogin', 'endOthers', 'currentClient', 'acceptedInput', 'persistInputCAS', 'endIdleCAS', 'idleCandidates', 'setIdleEnabledCAS']) {
       if (typeof authority?.[name] !== 'function') fail('session_access_authority_required');
     }
     if (typeof now !== 'function' || typeof monotonic !== 'function' || typeof randomBytes !== 'function' || !policy || typeof policy !== 'object' || Array.isArray(policy) ||
@@ -88,17 +88,23 @@ export class SessionAccess {
     this.#authority = authority; this.#time = forwardClock(now); this.#run = monotonic; this.#random = randomBytes; this.#policy = Object.freeze(p);
   }
   #prune(now) { for (const [key, value] of this.#challenges) if (now >= value.expiresAt || now < value.issuedAt) this.#challenges.delete(key); }
+  // The sign-ins a new one takes the place of (both-devices-v1, client-session-policy.mjs): those of its own kind of
+  // device where it comes in beside the other, all of them where it cannot.
+  #replaces(bound, rows) { return bound.device === null ? rows : rows.filter(row => signInDevice(row.issuer) === bound.device); }
   #currentBound(bound, now) {
     const current = accountFingerprint(sync(this.#authority.account(bound.accountId, now)));
     if (!same(current, { accountId: bound.accountId, passwordFingerprint: bound.passwordFingerprint, authorizationRevision: bound.authorizationRevision }) ||
-        !same(sessions(sync(this.#authority.clientSessions(bound.accountId, now)), bound.accountId), bound.expectedSessions)) fail('login_confirmation_stale');
+        !same(this.#replaces(bound, sessions(sync(this.#authority.clientSessions(bound.accountId, now)), bound.accountId)), bound.expectedSessions)) fail('login_confirmation_stale');
   }
   // verifiedAccountSnapshot comes only from Root's successful password/MFA job.
   // It is not a peer JSON object or an assertion of authentication.
-  begin(verifiedAccountSnapshot) {
+  // beside: the device this sign-in is of ('pc' or 'phone'), when the
+  // account's other device may stay signed in; null where it may not.
+  begin(verifiedAccountSnapshot, { beside = null } = {}) {
+    if (![null, 'pc', 'phone'].includes(beside)) fail('invalid_session_access_input');
     const now = this.#time(); this.#prune(now);
-    const bound = { ...accountFingerprint(verifiedAccountSnapshot), issuedAt: now, expiresAt: now + confirmationTtlMs };
-    bound.expectedSessions = sessions(sync(this.#authority.clientSessions(bound.accountId, now)), bound.accountId);
+    const bound = { ...accountFingerprint(verifiedAccountSnapshot), device: beside, issuedAt: now, expiresAt: now + confirmationTtlMs };
+    bound.expectedSessions = this.#replaces(bound, sessions(sync(this.#authority.clientSessions(bound.accountId, now)), bound.accountId));
     this.#currentBound(bound, now);
     if (!bound.expectedSessions.length) {
       const admission = Object.freeze(Object.create(null)); this.#direct.set(admission, bound);
@@ -129,12 +135,12 @@ export class SessionAccess {
     if (now < bound.issuedAt || now >= bound.expiresAt) fail('login_confirmation_expired');
     this.#currentBound(bound, now);
     const next = newSession(value, now);
-    if (bound.expectedSessions.some(row => row.tokenHash === next.tokenHash)) fail('invalid_session_access_input');
+    if (bound.expectedSessions.some(row => row.tokenHash === next.tokenHash) || (bound.device !== null && signInDevice(next.issuer) !== bound.device)) fail('invalid_session_access_input');
     let checked = false;
     const validateCurrent = actual => {
       const current = accountFingerprint(actual?.account);
       if (!same(current, { accountId: bound.accountId, passwordFingerprint: bound.passwordFingerprint, authorizationRevision: bound.authorizationRevision }) ||
-          !same(sessions(actual?.currentSessions, bound.accountId), bound.expectedSessions)) fail('login_confirmation_stale');
+          !same(this.#replaces(bound, sessions(actual?.currentSessions, bound.accountId)), bound.expectedSessions)) fail('login_confirmation_stale');
       if (!integer(actual?.totalSessionCount, bound.expectedSessions.length, maximumSessions) ||
           actual.totalSessionCount - bound.expectedSessions.length + 1 > maximumSessions) fail('active_session_limit');
       checked = true; return true;
@@ -156,6 +162,25 @@ export class SessionAccess {
     const key = digest(challenge), bound = this.#challenges.get(key); this.#challenges.delete(key);
     if (!bound) fail('login_confirmation_invalid');
     return this.#commit(bound, value, now);
+  }
+  // both-devices-v1: whoever is signed in here signs the account's other
+  // devices out. They end as at a sign-in that takes their place, and their
+  // apps do not come back by themselves either (usage.mjs loginAsksForPerson).
+  // Input is what proves a person, and it is reported on its own.
+  endOthers(hash) {
+    const now = this.#time(), own = this.describe(hash) ? this.#client(hash, now) : null;
+    if (!own) fail('session_expired');
+    let checked = false, current = false;
+    const validateCurrent = actual => {
+      checked = true;
+      current = !!actual && actual.tokenHash === own.tokenHash && actual.userId === own.userId && actual.purpose === 'client' && actual.createdAt === own.createdAt;
+      return current;
+    };
+    const ended = sync(this.#authority.endOthers({ tokenHash: hash, userId: own.userId, now, reason: pcLoginReplaced, validateCurrent }));
+    if (!checked || !Array.isArray(ended) || (!current && ended.length) || ended.some(value => typeof value !== 'string' || !hashPattern.test(value) || value === hash)) fail('session_access_commit_unverified');
+    if (!current) fail('session_expired');
+    for (const value of ended) this.#activity.delete(value);
+    return { ended: ended.length };
   }
   cancel(challenge) {
     if (typeof challenge !== 'string' || !challengePattern.test(challenge)) fail('login_confirmation_invalid');
@@ -180,8 +205,8 @@ export class SessionAccess {
   // the monotonic one while the machine was paused.
   #updateCodeCounts(value, now) { return now < value.until && this.#run() < value.runUntil; }
   // The code answers begin()'s question; it proves nobody's password. Null,
-  // and nothing changed, unless it is the code of the only sign-in this
-  // account has open, and that one is still in use.
+  // and nothing changed, unless it is the code of the only sign-in the
+  // question is about, and that one is still in use.
   continueUpdated(challenge, code, value) {
     const now = this.#time(), key = digest(challenge), bound = this.#challenges.get(key);
     const own = bound?.expectedSessions.length === 1 ? bound.expectedSessions[0].tokenHash : null, issued = this.#updateCodes.get(own);

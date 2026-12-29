@@ -326,7 +326,7 @@ If it is not approved, the connections and the app stay as they are.
 When the app opens again after the update, check the new version.
 
 If **Remember password** is on, the app also signs you in again.
-With two-step verification, or if you were signed out before the update or signed in somewhere else meanwhile, the sign-in screen appears with the password filled in. Click **Sign in**.
+With two-step verification, or if you were signed out before the update or signed in on another PC meanwhile, the sign-in screen appears with the password filled in. Click **Sign in**.
 
 ## Android client
 
@@ -343,6 +343,6 @@ If the downloaded file fails its check, or the app signature does not match, the
 If the error keeps coming back, tell your administrator before you delete the app.
 
 If **Remember password** is on, the app signs you in again when you open it.
-With two-step verification, or if you were signed out before the update, signed in somewhere else meanwhile, or open the app more than 15 minutes after the install started, the sign-in screen appears with the password filled in. Tap **Sign in**.
+With two-step verification, or if you were signed out before the update, signed in on another phone or tablet meanwhile, or open the app more than 15 minutes after the install started, the sign-in screen appears with the password filled in. Tap **Sign in**.
 
 [Next: Troubleshooting](09-troubleshooting.md)

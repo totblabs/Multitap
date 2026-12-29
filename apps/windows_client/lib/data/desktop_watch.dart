@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../models/vm_resources.dart';
+import 'client_session_policy.dart' show OtherDevice;
 import 'notices.dart' show noticeLiveFeature;
 import 'relay_socket.dart';
 
@@ -38,6 +39,13 @@ abstract interface class NoticeFeed {
   Stream<void> get notices;
 }
 
+/// both-devices-v1: what else this account is signed in on. Said once after
+/// every connect, also when there is nothing, and again whenever it changes;
+/// a server before it never says anything.
+abstract interface class OtherDevicesFeed {
+  Stream<Set<OtherDevice>> get otherDevices;
+}
+
 /// Optional fixed terminal authentication notice; legacy feeds need no change.
 abstract interface class TerminalDesktopAuthFeed {
   Stream<String> get terminalAuthentication;
@@ -56,7 +64,9 @@ Future<WebSocket> _dial(Uri url, String token, Uri origin) =>
       token,
       origin: origin,
       maxPayloadLength: _maxResources,
-      headers: const {'x-totb-live': 'resources,catalog,$noticeLiveFeature'},
+      headers: const {
+        'x-totb-live': 'resources,catalog,$noticeLiveFeature,devices',
+      },
     );
 
 const _maxControl = 2048, _maxResources = 65536;
@@ -68,6 +78,7 @@ class BrokerDesktopWatch extends ChangeNotifier
         DesktopUpdates,
         LiveDesktopFeeds,
         NoticeFeed,
+        OtherDevicesFeed,
         TerminalDesktopAuthFeed {
   BrokerDesktopWatch({
     required this.origin,
@@ -92,6 +103,7 @@ class BrokerDesktopWatch extends ChangeNotifier
   final _resources = StreamController<List<LiveResourceSample>>.broadcast();
   final _catalog = StreamController<void>.broadcast();
   final _notices = StreamController<void>.broadcast();
+  final _otherDevices = StreamController<Set<OtherDevice>>.broadcast();
   final _terminalAuthentication = StreamController<String>.broadcast();
   bool _authRetired = false;
   WebSocket? _socket;
@@ -100,6 +112,7 @@ class BrokerDesktopWatch extends ChangeNotifier
   bool _started = false, _closed = false, _connected = false;
   int _generation = 0, _attempts = 0, _revision = 0;
   int _resourcesRevision = 0, _catalogRevision = 0, _noticesRevision = 0;
+  int _devicesRevision = 0;
   Future<void>? _closing;
   final _socketClosures = Expando<Future<void>>();
   @override
@@ -113,6 +126,8 @@ class BrokerDesktopWatch extends ChangeNotifier
   @override
   Stream<void> get notices => _notices.stream;
   @override
+  Stream<Set<OtherDevice>> get otherDevices => _otherDevices.stream;
+  @override
   Stream<String> get terminalAuthentication => _terminalAuthentication.stream;
   @override
   void start() {
@@ -125,6 +140,7 @@ class BrokerDesktopWatch extends ChangeNotifier
     if (_closed || _authRetired) return;
     final generation = ++_generation;
     _revision = _resourcesRevision = _catalogRevision = _noticesRevision = 0;
+    _devicesRevision = 0;
     final url = origin.replace(
       scheme: brokerRelayScheme(origin),
       path: '/api/v1/events',
@@ -197,6 +213,8 @@ class BrokerDesktopWatch extends ChangeNotifier
                 if (revision <= _noticesRevision) return;
                 _noticesRevision = revision;
                 _notices.add(null);
+              case 'devices':
+                _devicesMessage(value);
               default:
                 throw const FormatException();
             }
@@ -242,6 +260,24 @@ class BrokerDesktopWatch extends ChangeNotifier
     if (revision <= _resourcesRevision) return;
     _resourcesRevision = revision;
     if (samples.isNotEmpty) _resources.add(samples);
+  }
+
+  void _devicesMessage(Map<String, dynamic> value) {
+    final revision = value['revision'], list = value['others'];
+    if (!_connected ||
+        revision is! int ||
+        revision < 1 ||
+        list is! List ||
+        list.length > 8 ||
+        list.any((item) => item is! String)) {
+      throw const FormatException();
+    }
+    if (revision <= _devicesRevision) return;
+    _devicesRevision = revision;
+    // A kind of device this app has no word for is left out, not refused.
+    _otherDevices.add({
+      for (final item in list.cast<String>()) ?OtherDevice.named(item),
+    });
   }
 
   void _lost(int generation) {
@@ -314,6 +350,7 @@ class BrokerDesktopWatch extends ChangeNotifier
         _resources.close(),
         _catalog.close(),
         _notices.close(),
+        _otherDevices.close(),
         _terminalAuthentication.close(),
       ]).timeout(const Duration(seconds: 2));
     } catch (_) {}

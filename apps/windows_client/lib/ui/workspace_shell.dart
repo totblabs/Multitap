@@ -25,6 +25,7 @@ import 'remote_view.dart';
 import '../data/remote_session.dart';
 import '../data/session_activity.dart';
 import '../data/broker_api.dart' show BrokerException, clientVmPowerActions;
+import '../data/client_session_policy.dart' show OtherDevice;
 import '../data/stream_takeover.dart';
 import '../models/pc_power.dart' show pcWakeFailure;
 import 'pc_power_help.dart';
@@ -49,6 +50,7 @@ import 'app_menu.dart';
 import 'release_notes.dart' show showReleaseHistory;
 import 'host_update_dialog.dart';
 import 'korean_text.dart';
+import 'other_device_line.dart';
 import 'workspace_header.dart';
 import 'notice_widgets.dart';
 import '../data/notices.dart' show NoticeCenter;
@@ -108,6 +110,8 @@ class WorkspaceShell extends StatefulWidget {
     this.error,
     this.signOutError,
     this.notice,
+    this.otherDevice,
+    this.onSignOutOther,
     required this.serverOrigin,
     this.onChangePassword,
     this.onManageMfa,
@@ -253,6 +257,14 @@ class WorkspaceShell extends StatefulWidget {
 
   /// One neutral line above the list (the server restarting), or null.
   final String? notice;
+
+  /// both-devices-v1: what else this account is signed in on now, or null
+  /// (nothing, or a server that does not say it): a line above the list with
+  /// the button that signs it out there.
+  final OtherDevice? otherDevice;
+
+  /// Signs the account out on [otherDevice]; it throws where that failed.
+  final Future<void> Function()? onSignOutOther;
   final String serverOrigin;
   final Future<void> Function(String, String, String)? onChangePassword;
   final Future<void> Function(BuildContext)? onManageMfa;
@@ -424,6 +436,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   /// PCs whose 절전하지 않기 change is being sent.
   final _awakeSending = <String>{};
+
+  /// The account is being signed out on its other device.
+  bool _otherSigningOut = false;
 
   /// A desktop's group change in flight (shown at once), the ones being
   /// sent, the folded sections (DesktopSection.key) and a group list change
@@ -678,6 +693,31 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       messenger
         ..hideCurrentSnackBar()
         ..showSnackBar(noticeBar(message));
+    }
+  }
+
+  /// The button of the line about the account's other device: asks, signs it
+  /// out there, and says how it went.
+  Future<void> _signOutOther(OtherDevice device) async {
+    final send = widget.onSignOutOther;
+    if (send == null || _otherSigningOut) return;
+    final messenger = ScaffoldMessenger.of(context);
+    if (!await confirmOtherDeviceSignOut(context, device) || !mounted) return;
+    setState(() => _otherSigningOut = true);
+    var done = false;
+    try {
+      await send();
+      done = true;
+    } catch (error) {
+      // Signed out here meanwhile: the sign-in screen says why.
+      if (error is BrokerException && error.status == 401) return;
+    } finally {
+      if (mounted) setState(() => _otherSigningOut = false);
+    }
+    if (messenger.mounted) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(noticeBar(otherDeviceSignOutResult(device, done: done)));
     }
   }
 
@@ -3476,6 +3516,17 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                       )
                                     : null,
                               ),
+                              if (widget.otherDevice
+                                  case final device?) ...[
+                                OtherDeviceLine(
+                                  device: device,
+                                  signingOut: _otherSigningOut,
+                                  onSignOut: widget.busy
+                                      ? null
+                                      : () => unawaited(_signOutOther(device)),
+                                ),
+                                const SizedBox(height: 16),
+                              ],
                               if (widget.signingOut)
                                 _busyNotice(
                                   context,

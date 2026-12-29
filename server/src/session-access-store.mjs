@@ -2,6 +2,7 @@
 // Token hashes are retained for bounded termination notices; tokens and
 // passwords are never stored here.
 import { appUpdated, sessionInputPersistenceDeferred } from './session-access.mjs';
+import { phoneIssuer, signInDevice } from './client-session-policy.mjs';
 import { noteLoginEnd } from './usage.mjs';
 export const sessionAccessSchema = `
 CREATE TABLE session_activity (
@@ -42,9 +43,15 @@ export function createSessionAccessStore(store, { now = Date.now } = {}) {
     store.db.prepare(`INSERT OR IGNORE INTO session_activity(token_hash,tracking_started_at,last_input_at)
       SELECT s.token_hash,?,NULL FROM sessions s WHERE s.purpose='client' AND s.replaced_at IS NULL AND s.created_at<=? AND s.expires_at>?`).run(at, at, at);
   }
+  // both-devices-v1: the version before stored a phone's sign-in as a PC's. Left that way, the next PC would take the
+  // place of a phone that is signed in while the server is updated. The sign-in history knows which one it is.
+  function nameOpenPhones() {
+    store.db.prepare(`UPDATE sessions SET issuer=? WHERE issuer='windows-pc-v1' AND purpose='client' AND replaced_at IS NULL
+      AND token_hash IN (SELECT token_hash FROM usage_logins WHERE platform='android' AND token_hash IS NOT NULL)`).run(phoneIssuer);
+  }
   // Reuse only the prepared SQL. Every access reads current session and
   // account state with the supplied time, including within a transaction.
-  let currentQuery;
+  let currentQuery, othersQuery;
   function currentClient(hash, at) {
     const query = currentQuery ??= store.db.prepare(`SELECT s.token_hash AS tokenHash,s.user_id AS userId,s.purpose,s.created_at AS createdAt,s.expires_at AS expiresAt,
       a.tracking_started_at AS activityStartedAt,a.last_input_at AS lastInputAt,a.idle_enabled AS idleEnabled
@@ -92,6 +99,20 @@ export function createSessionAccessStore(store, { now = Date.now } = {}) {
         return true;
       });
     },
+    // Its own sign-in is read again in the transaction: one that was ended a moment ago ends nobody else's.
+    endOthers({ tokenHash, userId, now: at, reason, validateCurrent }) {
+      return atomic(() => {
+        if (!validateCurrent(currentClient(tokenHash, at))) return [];
+        const others = sessionRows(store, userId, at).filter(row => row.tokenHash !== tokenHash);
+        for (const row of others) {
+          const removed = store.db.prepare("DELETE FROM sessions WHERE token_hash=? AND user_id=? AND purpose='client' AND replaced_at IS NULL").run(row.tokenHash, userId).changes;
+          if (removed !== 1) throw Error('session_access_commit_unverified');
+          endReason(row.tokenHash, userId, reason, at);
+        }
+        if (others.length) { store.audit('client_logout_others', userId, String(others.length), wall(at)); prune(at); }
+        return others.map(row => row.tokenHash);
+      });
+    },
     currentClient,
     acceptedInput(proof, at) {
       const bound = proof && typeof proof === 'object' ? proofs.get(proof) : null;
@@ -136,9 +157,15 @@ export function createSessionAccessStore(store, { now = Date.now } = {}) {
         AND u.disabled=0 AND u.must_change_credentials=0 AND a.idle_enabled=1 ORDER BY COALESCE(a.last_input_at,a.tracking_started_at),s.token_hash LIMIT ?`).all(at, limit).map(row => row.token_hash);
     },
   };
-  initializeTracking(now());
+  initializeTracking(now()); nameOpenPhones();
   return {
     authority,
+    // both-devices-v1: what kinds of device the account is signed in on besides this sign-in ('pc', 'phone'), for the
+    // app's line about them (desktop-events.mjs). Asked every second for every app that is open.
+    otherDevices(tokenHash, userId) {
+      othersQuery ??= store.db.prepare("SELECT issuer FROM sessions WHERE user_id=? AND purpose='client' AND token_hash<>? AND replaced_at IS NULL AND expires_at>?");
+      return [...new Set(othersQuery.all(userId, tokenHash, now()).map(row => signInDevice(row.issuer)))].sort();
+    },
     // What is over by this clock is gone at once: by the wall clock, or after a restart, its row would still be a live sign-in.
     endExpired() {
       const rows = store.db.prepare("DELETE FROM sessions WHERE purpose='client' AND expires_at<=? RETURNING token_hash").all(now());

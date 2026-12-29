@@ -7,6 +7,7 @@ import { SigninStreamPhase, SigninEligibilityOffers, SigninServiceLease, parseSi
 import { WebSocketServer, WebSocket } from 'ws';
 import { HttpError } from './errors.mjs';
 import { newToken, tokenHash, text } from './security.mjs';
+import { signInsPerAccount } from './client-session-policy.mjs';
 import { localPcCapabilities } from './local-pc.mjs';
 import { ClipboardRelay } from './clipboard.mjs';
 import { anyClipboardAllowed, clipboardPolicyRestricted } from './clipboard-policy.mjs';
@@ -233,7 +234,7 @@ export class Relay {
     for (const record of this.sessionStop.pending.values()) take(this.cleanupAuthorization.get(record));
     // The caller supplies only its internally owned DesktopEvents entries.
     for (const value of liveClients) if (value.ws?.readyState === WebSocket.OPEN) take(value);
-    if (protectedHashes.size > 5) throw Object.assign(new Error('active_session_limit'), { code: 'active_session_limit' });
+    if (protectedHashes.size > signInsPerAccount) throw Object.assign(new Error('active_session_limit'), { code: 'active_session_limit' });
     return protectedHashes;
   }
   // The signals the VM state machine reads (vm-state.mjs).

@@ -375,7 +375,7 @@ export const eventNames = { user_created: t('labels.eventNames.user_created'), u
   session_resumed: t('labels.eventNames.session_resumed'), session_resume_expired: t('labels.eventNames.session_resume_expired'),
   // The remaining audit events: every store.audit(...) name in server/src has a name in this table
   // (one without a name shows its raw code in 활동 기록).
-  client_idle_logout: t('labels.eventNames.client_idle_logout'), client_login_replaced: t('labels.eventNames.client_login_replaced'), client_login_continued: t('labels.eventNames.client_login_continued'),
+  client_idle_logout: t('labels.eventNames.client_idle_logout'), client_login_replaced: t('labels.eventNames.client_login_replaced'), client_login_continued: t('labels.eventNames.client_login_continued'), client_logout_others: t('labels.eventNames.client_logout_others'),
   console_granted: t('labels.eventNames.console_granted'), console_ready: t('labels.eventNames.console_ready'), console_ended: t('labels.eventNames.console_ended'), console_logout: t('labels.eventNames.console_logout'), console_taken_over: t('labels.eventNames.console_taken_over'),
   desktop_permissions_replaced: t('labels.eventNames.desktop_permissions_replaced'), sound_card_add_permission_changed: t('labels.eventNames.sound_card_add_permission_changed'),
   host_identity_changed: t('labels.eventNames.host_identity_changed'), local_pc_approved: t('labels.eventNames.local_pc_approved'), power_refused: t('labels.eventNames.power_refused'), power_no_graphics: t('labels.eventNames.power_no_graphics'),

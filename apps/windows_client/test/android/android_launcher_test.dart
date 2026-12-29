@@ -144,6 +144,9 @@ class MemoryStore {
     : prefs = prefs ?? {};
   String? origin;
   String username;
+
+  /// The remembered one ("비밀번호 기억"), where a test needs it.
+  String? password;
   final Map<String, String> prefs;
   final calls = <MethodCall>[];
   Completer<void>? qualityWrite;
@@ -162,7 +165,7 @@ class MemoryStore {
               origin = args['origin'] as String;
               return null;
             case 'login':
-              return {'username': username, 'password': null};
+              return {'username': username, 'password': password};
             case 'saveLogin':
               username = args['username'] as String;
               return null;

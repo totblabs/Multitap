@@ -8,6 +8,7 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
 import { hashPassword, tokenHash, newToken } from '../src/security.mjs';
+import { signInsPerAccount } from '../src/client-session-policy.mjs';
 
 const password = 'synthetic-login-capacity-only-42!';
 async function fixture(t) {
@@ -15,8 +16,9 @@ async function fixture(t) {
   store.addUser({ name: 'primary', role: 'admin', passwordHash: 'memory-primary-only' });
   store.addUser({ name: 'alice', role: 'admin', passwordHash: await hashPassword(password) });
   const machine = vmid => '12345678-1234-1234-1234-' + String(vmid).padStart(12, '0');
-  store.syncProxmox([149, 150, 151, 152, 153].map(vmid => ({ vmid, node: 'memory', name: 'Memory VM', status: 'running', machineUuid: machine(vmid) })), 'fixture');
-  for (let vmid = 149; vmid < 154; ++vmid) store.assign('alice', 'pve-' + vmid);
+  const vmids = Array.from({ length: signInsPerAccount }, (_, n) => 149 + n);
+  store.syncProxmox(vmids.map(vmid => ({ vmid, node: 'memory', name: 'Memory VM', status: 'running', machineUuid: machine(vmid) })), 'fixture');
+  for (const vmid of vmids) store.assign('alice', 'pve-' + vmid);
   const server = await buildServer({ store, vault: new Vault(randomBytes(32)), publicOrigin: 'https://capacity.invalid', initialSetupOptions: { announce: () => {} },
     relayOptions: { authorizationMs: 3600000, heartbeatMs: 3600000 }, logger: { error: value => assert.fail('Unexpected fixed handler error: ' + value) } });
   t.after(async () => {
@@ -56,11 +58,11 @@ async function fixture(t) {
   return { store, server, login, reserve, seedClient, confirm };
 }
 
-test('Actual client/admin login returns fixed409 at five live owners and emits no new bearer or success audit', async t => {
+test('Actual client/admin login returns fixed409 at as many live owners as an account may have, and emits no new bearer or success audit', async t => {
   const f = await fixture(t), tokens = [];
-  for (let n = 0; n < 5; ++n) tokens.push(f.seedClient());
+  for (let n = 0; n < signInsPerAccount; ++n) tokens.push(f.seedClient());
   const user = f.store.findUser('alice'), originalProtection = f.server.relay.protectedSessionHashes.bind(f.server.relay);
-  // Actual Relay.connect creates five independent authorized pending tickets.
+  // Actual Relay.connect creates that many independent authorized pending tickets.
   // Hosts are EventEmitters and no native session.start/transport is invoked.
   for (let n = 0; n < tokens.length; ++n) assert.ok(f.reserve(tokens[n], 149 + n).sessionId);
   const rows = f.store.db.prepare('SELECT * FROM sessions ORDER BY rowid').all();
@@ -70,7 +72,7 @@ test('Actual client/admin login returns fixed409 at five live owners and emits n
     assert.equal(Object.hasOwn(response.body, 'sessionToken'), false); assert.equal(response.headers.has('set-cookie'), false);
     for (const token of tokens) { assert.ok(f.store.authenticate(tokenHash(token))); assert.equal(JSON.stringify(response.body).includes(token), false); }
   }
-  assert.equal(originalProtection(user.id).size, 5); assert.deepEqual(f.store.db.prepare('SELECT * FROM sessions ORDER BY rowid').all(), rows);
+  assert.equal(originalProtection(user.id).size, signInsPerAccount); assert.deepEqual(f.store.db.prepare('SELECT * FROM sessions ORDER BY rowid').all(), rows);
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='login_succeeded'").get().n, audits);
 });
 

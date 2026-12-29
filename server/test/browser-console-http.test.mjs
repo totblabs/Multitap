@@ -133,6 +133,16 @@ test('browser duplicate confirmation issues only a scoped cookie after explicit 
   const replay=await f.call('/console/api/login/confirm',{method:'POST',data:pending});assert.equal(replay.status,409);assert.equal(replay.headers['set-cookie'],undefined);
 });
 
+test('the browser Console cannot sign the other device out: it asks about the PC and the phone alike, and takes the place of both',async t=>{
+  const f=await fixture(t),app=platform=>f.call('/api/v1/auth/login',{method:'POST',data:{username:'alice',password},headers:{'X-Multitap-Session-Policy':'windows-pc-v1','X-Multitap-Login-Intent':'confirmable-v1','X-Multitap-Client-Platform':platform,'X-Multitap-Both-Devices':'v1'}});
+  const both=[await app('windows'),await app('android')].map(reply=>{assert.equal(reply.status,200);return tokenHash(reply.body.sessionToken);});
+  const asked=await f.call('/console/api/login',{method:'POST',data:{username:'alice',password},headers:{'X-Multitap-Both-Devices':'v1','X-Multitap-Client-Platform':'android'}});
+  const pending=confirmation(asked);for(const hash of both)assert.ok(f.store.authenticate(hash));
+  assert.equal((await f.call('/console/api/login/confirm',{method:'POST',data:pending})).status,200);for(const hash of both)assert.equal(f.store.authenticate(hash),undefined);
+  // It counts for a PC: the phone comes in beside it, the next PC takes its place after the question.
+  assert.equal((await app('android')).status,200);confirmation(await app('windows'));
+});
+
 test('browser and native confirmation challenges cannot cross issuer purposes or consume the correct flow',async t=>{
   const f=await fixture(t);await f.login();
   const native=confirmation(await f.call('/api/v1/auth/login',{method:'POST',data:{username:'alice',password}}));

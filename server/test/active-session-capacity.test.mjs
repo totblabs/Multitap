@@ -8,6 +8,7 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { Relay } from '../src/relay.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
+import { signInsPerAccount, pagesPerAccount } from '../src/client-session-policy.mjs';
 
 const settle = async () => { for (let n = 0; n < 20; ++n) await Promise.resolve(); };
 const machine = vmid => '12345678-1234-1234-1234-' + String(vmid).padStart(12, '0');
@@ -54,18 +55,18 @@ function fixture(t) {
   return { store, vault, now, relay, proxmox, user, seed, binding, login, ticket };
 }
 
-test('An oldest live token survives a sixth login while the oldest inactive token is evicted', t => {
-  const f = fixture(t), hashes = Array.from({ length: 5 }, () => f.seed());
+test('An oldest live token survives one login too many while the oldest inactive token is evicted', t => {
+  const f = fixture(t), hashes = Array.from({ length: signInsPerAccount }, () => f.seed());
   // This Store boundary is also usable unchanged against the old implementation
   // (which ignores the extra server-owned argument and deletes hashes[0]).
   const issued = f.login(new Set([hashes[0]])); assert.equal(issued.result, true);
   assert.ok(f.store.authenticate(hashes[0], f.now + 2000)); assert.equal(f.store.authenticate(hashes[1], f.now + 2000), undefined);
   assert.ok(f.store.authenticate(issued.hash, f.now + 2000));
-  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM sessions WHERE user_id=?').get(f.user().id).n, 5);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM sessions WHERE user_id=?').get(f.user().id).n, signInsPerAccount);
 });
 
-test('All five live tokens refuse the new login atomically, preserving rows, expiry and success audit', t => {
-  const f = fixture(t), hashes = Array.from({ length: 5 }, () => f.seed());
+test('As many live tokens as an account may have refuse the new login atomically, preserving rows, expiry and success audit', t => {
+  const f = fixture(t), hashes = Array.from({ length: signInsPerAccount }, () => f.seed());
   const rows = f.store.db.prepare('SELECT * FROM sessions ORDER BY rowid').all();
   const audits = f.store.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='login_succeeded'").get().n;
   assert.throws(() => f.login(new Set(hashes)), error => error.code === 'active_session_limit' && error.message === 'active_session_limit');
@@ -74,25 +75,37 @@ test('All five live tokens refuse the new login atomically, preserving rows, exp
   for (const hash of hashes) assert.ok(f.store.authenticate(hash, f.now + 2000));
 });
 
-test('Administrator and client purposes retain the same total5 cap without evicting any live client', t => {
-  const f = fixture(t), hashes = Array.from({ length: 5 }, () => f.seed());
+test('Administrator and client purposes retain the same total cap without evicting any live client', t => {
+  const f = fixture(t), hashes = Array.from({ length: signInsPerAccount }, () => f.seed());
   assert.throws(() => f.login(new Set(hashes), 'admin'), error => error.code === 'active_session_limit');
-  const issued = f.login(new Set(hashes.slice(0, 4)), 'admin');
+  const live = hashes.slice(0, -1), issued = f.login(new Set(live), 'admin');
   assert.ok(f.store.authenticate(issued.hash, f.now + 2000, 'admin')); assert.equal(f.store.authenticate(issued.hash, f.now + 2000), undefined);
-  for (const hash of hashes.slice(0, 4)) assert.ok(f.store.authenticate(hash, f.now + 2000));
-  assert.equal(f.store.authenticate(hashes[4], f.now + 2000), undefined);
-  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM sessions WHERE user_id=?').get(f.user().id).n, 5);
+  for (const hash of live) assert.ok(f.store.authenticate(hash, f.now + 2000));
+  assert.equal(f.store.authenticate(hashes.at(-1), f.now + 2000), undefined);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM sessions WHERE user_id=?').get(f.user().id).n, signInsPerAccount);
+});
+
+test('An administrator page takes the place of older pages alone, and two places stay free for the account\'s apps', t => {
+  const f = fixture(t), first = f.seed(), open = () => f.store.db.prepare('SELECT token_hash,purpose FROM sessions WHERE user_id=? ORDER BY rowid').all(f.user().id);
+  const pages = Array.from({ length: pagesPerAccount }, () => f.seed('alice', 'admin')), second = f.seed(); assert.deepEqual(open().map(row => row.token_hash), [first, ...pages, second], 'an app ends no page');
+  // Nothing protects the app that came first: the oldest page goes all the same.
+  const next = f.login(new Set(), 'admin').hash; assert.deepEqual(open().map(row => row.token_hash), [first, ...pages.slice(1), second, next]);
+  // Pages alone do not fill the account, and what a store from before that was so has too many of goes with the next page.
+  const insert = f.store.db.prepare("INSERT INTO sessions(token_hash,user_id,created_at,expires_at,purpose,issuer) VALUES(?,?,?,?,'admin','admin')");
+  f.store.db.prepare("DELETE FROM sessions WHERE purpose='client' AND user_id=?").run(f.user().id); for (const name of ['one', 'two']) insert.run(tokenHash('left-' + name), f.user().id, f.now + 500, f.now + 3600000);
+  const last = f.login(new Set(), 'admin').hash; assert.equal(open().length, pagesPerAccount); assert.equal(open().at(-1).token_hash, last); assert.equal(open().some(row => row.token_hash === tokenHash('left-one')), true);
+  assert.equal(open().some(row => pages.slice(1).includes(row.token_hash)), false, 'the oldest go');
 });
 
 test('Default Store callers preserve bounded inactive eviction and stale-password false return compatibility', t => {
-  const f = fixture(t), first = f.seed(); for (let n = 0; n < 5; ++n) f.seed();
+  const f = fixture(t), first = f.seed(); for (let n = 0; n < signInsPerAccount; ++n) f.seed();
   assert.equal(f.store.authenticate(first, f.now + 2000), undefined);
   const stale = f.user(); f.store.db.prepare('UPDATE users SET password_hash=? WHERE id=?').run('changed-memory', stale.id);
   assert.equal(f.store.createSession(stale, tokenHash('stale-password-attempt'), f.now + 2000, 60000), false);
 });
 
 for (const attached of [false, true]) test(`Actual ${attached ? 'attached stream' : 'pending ticket'} authorization is protected by the fresh Relay observation`, async t => {
-  const f = fixture(t), hashes = Array.from({ length: 5 }, () => f.seed()), grant = f.ticket(hashes[0]);
+  const f = fixture(t), hashes = Array.from({ length: signInsPerAccount }, () => f.seed()), grant = f.ticket(hashes[0]);
   const session = f.relay.sessions.get(grant.sessionId);
   if (attached) { f.relay.attachClient(new Wire(), session); await settle(); assert.equal(session.hostDispatched, true); }
   const protection = f.relay.protectedSessionHashes(f.user().id, f.now + 2000);
@@ -101,7 +114,7 @@ for (const attached of [false, true]) test(`Actual ${attached ? 'attached stream
 });
 
 test('A session, an active console and an unresolved display owner all protect their own current tokens', async t => {
-  const f = fixture(t), hashes = Array.from({ length: 5 }, () => f.seed());
+  const f = fixture(t), hashes = Array.from({ length: signInsPerAccount }, () => f.seed());
   const session = { ...f.binding(hashes[0]), mode: 'stream' }; f.relay.sessions.set(session.id, session);
   const consoleGrant = await f.relay.console.create(f.user(), hashes[1], 'pve-150');
   const operation = { ...f.binding(hashes[2], 151), status: 'unknown' }; f.relay.displayBusy.set(operation.desktopId, operation);
@@ -113,7 +126,7 @@ test('A session, an active console and an unresolved display owner all protect t
 });
 
 test('Actual stop-v1 cleanup preserves its token privately until the pending record is removed', async t => {
-  const f = fixture(t), hashes = Array.from({ length: 5 }, () => f.seed()), grant = f.ticket(hashes[0]);
+  const f = fixture(t), hashes = Array.from({ length: signInsPerAccount }, () => f.seed()), grant = f.ticket(hashes[0]);
   const session = f.relay.sessions.get(grant.sessionId); f.relay.attachClient(new Wire(), session); await settle();
   assert.equal(session.hostDispatched, true); f.relay.stop(session, 'disconnected');
   const record = f.relay.sessionStop.pending.get('pve-149'); assert.ok(record); assert.equal(f.relay.sessions.has(session.id), false);
@@ -127,7 +140,7 @@ test('Actual stop-v1 cleanup preserves its token privately until the pending rec
 });
 
 test('Retired console still protects its live token until its actual held identity query returns', async t => {
-  const f = fixture(t), hashes = Array.from({ length: 5 }, () => f.seed()); let resolve;
+  const f = fixture(t), hashes = Array.from({ length: signInsPerAccount }, () => f.seed()); let resolve;
   f.proxmox.consoleSnapshot = () => new Promise(done => { resolve = done; });
   const abort = new AbortController(), pending = f.relay.console.create(f.user(), hashes[0], 'pve-149', { signal: abort.signal });
   const rejected = assert.rejects(pending, error => error.code === 'console_cancelled'); await settle(); abort.abort();
@@ -138,7 +151,7 @@ test('Retired console still protects its live token until its actual held identi
 });
 
 test('Internal live UI entries are protected only while open and belonging to the current authenticated user', t => {
-  const f = fixture(t), hashes = Array.from({ length: 5 }, () => f.seed()), foreign = f.seed('bobby'), wire = new Wire();
+  const f = fixture(t), hashes = Array.from({ length: signInsPerAccount }, () => f.seed()), foreign = f.seed('bobby'), wire = new Wire();
   const clients = [{ hash: hashes[0], userId: f.user().id, ws: wire }, { hash: foreign, userId: f.user().id, ws: new Wire() }];
   assert.deepEqual([...f.relay.protectedSessionHashes(f.user().id, f.now + 2000, clients)], [hashes[0]]);
   wire.close(); assert.equal(f.relay.protectedSessionHashes(f.user().id, f.now + 2000, clients).size, 0);

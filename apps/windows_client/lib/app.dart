@@ -278,6 +278,45 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   StreamSubscription<void>? _noticeFeed;
   String? _noticeBalloon;
 
+  /// both-devices-v1: what else the account is signed in on, as the live
+  /// channel of the sign-in with this token said it last. Kept while the
+  /// channel is away (the window in the tray, a cut); its first answer after
+  /// that says what is now.
+  ({String token, Set<OtherDevice> devices})? _signedInToo;
+  StreamSubscription<Set<OtherDevice>>? _othersFeed;
+  OtherDevice? get _otherDevice {
+    final others = _signedInToo;
+    return others == null || others.token != _session?.token
+        ? null
+        : others.devices.firstOrNull;
+  }
+
+  /// Signs the account out on its other device; a failure is the caller's to
+  /// say.
+  Future<void> _signOutOther() async {
+    final session = _session, api = _api;
+    if (session == null || api is! OtherDevicesBrokerApi) {
+      throw const BrokerException('session_expired', 401);
+    }
+    try {
+      await (api as OtherDevicesBrokerApi).signOutOthers(session.token);
+    } on BrokerException catch (error) {
+      if (mounted && _session == session) {
+        if (error.status == 401 ||
+            pcLoginTerminalCode(error.code, error.status) != null) {
+          _expired(error);
+        } else if (error.status == 404) {
+          // A server put back to a version without this button does not say
+          // what else the account is signed in on either: the line goes.
+          setState(() => _signedInToo = null);
+        }
+      }
+      rethrow;
+    }
+    // The live channel says so too, a moment later.
+    if (mounted && _session == session) setState(() => _signedInToo = null);
+  }
+
   void _bindNotices(BrokerSession session) {
     _releaseNotices();
     final api = _api;
@@ -848,6 +887,17 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
           }
         }, onError: (Object _, StackTrace _) {});
       }
+      if (updates is OtherDevicesFeed) {
+        _othersFeed = (updates as OtherDevicesFeed).otherDevices.listen((
+          devices,
+        ) {
+          if (mounted && _session == session && _desktopUpdates == updates) {
+            setState(
+              () => _signedInToo = (token: session.token, devices: devices),
+            );
+          }
+        }, onError: (Object _, StackTrace _) {});
+      }
       if (updates is TerminalDesktopAuthFeed) {
         _terminalAuthFeed = (updates as TerminalDesktopAuthFeed)
             .terminalAuthentication
@@ -883,9 +933,10 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     if (updates != null && listener != null) updates.removeListener(listener);
     _liveChannel.value = false;
     final resourceFeed = _resourceFeed, catalogFeed = _catalogFeed;
-    final noticeFeed = _noticeFeed;
+    final noticeFeed = _noticeFeed, othersFeed = _othersFeed;
     _resourceFeed = _catalogFeed = _noticeFeed = null;
-    for (final feed in [resourceFeed, catalogFeed, noticeFeed]) {
+    _othersFeed = null;
+    for (final feed in [resourceFeed, catalogFeed, noticeFeed, othersFeed]) {
       if (feed != null) {
         unawaited(Future<void>.sync(feed.cancel).catchError((Object _) {}));
       }
@@ -3134,6 +3185,10 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             notice: _restartShown && !_previewOpen
                 ? serverRestartingMessage
                 : null,
+            otherDevice: _previewOpen || _api is! OtherDevicesBrokerApi
+                ? null
+                : _otherDevice,
+            onSignOutOther: _signOutOther,
             serverOrigin: _origin?.toString() ?? l10n.notSet,
             launcherMemory: _launcherMemory,
             sessionGuideEnabled: !_previewOpen && _session != null,

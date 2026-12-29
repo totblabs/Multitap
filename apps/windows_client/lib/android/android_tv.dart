@@ -132,6 +132,50 @@ class _AndroidTvFocusState extends State<AndroidTvFocus> {
   }
 }
 
+/// A row whose only control is narrower than the row. The arrow keys look
+/// straight above and below: this lets them find the control from everything
+/// over or under the row. The row passes the focus on and never keeps it.
+class AndroidTvRow extends StatefulWidget {
+  const AndroidTvRow({super.key, required this.child});
+  final Widget child;
+  @override
+  State<AndroidTvRow> createState() => _AndroidTvRowState();
+}
+
+class _AndroidTvRowState extends State<AndroidTvRow> {
+  late final _row = FocusNode(debugLabel: 'tv-row')..addListener(_pass);
+
+  void _pass() {
+    if (!_row.hasPrimaryFocus) return;
+    _row.descendants
+        .where((node) => node.canRequestFocus && !node.skipTraversal)
+        .firstOrNull
+        ?.requestFocus();
+  }
+
+  /// A control that is grey while its work goes on gives the focus back to the
+  /// row, where nobody sees it: it gets it again once it can take it.
+  @override
+  void didUpdateWidget(AndroidTvRow old) {
+    super.didUpdateWidget(old);
+    if (!_row.hasPrimaryFocus) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _pass();
+    });
+  }
+
+  @override
+  void dispose() {
+    _row.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AndroidTvScope.of(context)
+      ? Focus(focusNode: _row, child: widget.child)
+      : widget.child;
+}
+
 /// An explicit editing lease: a TV IME can be visible without resizing Flutter.
 /// Navigation must stay with the editor until that keyboard has closed.
 class AndroidTvImeOwner extends StatefulWidget {
