@@ -3,17 +3,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readdir, writeFile, mkdir, readFile } from 'node:fs/promises';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
-import { limitsOf, memoryRecordLimits, recordLimits, recordsFileName, recordStep, recordsFull, recordsRoomBytes, recordsRoomCheckMs, recordsRoomSaidMs, recordsSettleEvery } from '../src/records.mjs';
+import { limitsOf, memoryRecordLimits, recordLimits, recordsFileName, recordStep, recordsFull, recordsRoomBytes, recordsRoomCheckMs, recordsRoomSaidMs, recordsCarried, recordsSettle, recordsSettleEvery } from '../src/records.mjs';
 import { safeClientDiagnosticReport, receiveClientDiagnostics, clientDiagnostics, clientDiagnosticCount, clientDiagnosticEvidence, expireClientDiagnostics } from '../src/client-diagnostics.mjs';
 import { recordHostEventHistory, hostEventHistory, hostEventCount, safeDiagnosticReport } from '../src/host-diagnostics.mjs';
 import { streamStatsSessions } from '../src/admin-monitoring.mjs';
 import { snapshotDatabase } from '../src/backup-database.mjs';
-import { pruneStep } from '../src/retention.mjs';
+import { pruneStep, RetentionSweeper, clientDiagnosticBatch } from '../src/retention.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
 
 const DAY = 86400000, operationId = '614c03e4-5595-4d77-a075-f6a61cfc4e8b';
@@ -380,10 +381,15 @@ test('A desktop\'s row says whether the batch holds evidence of that desktop, so
 
 // Finding 11: nothing said that the log is really carried over.
 // It is carried over by a thread of its own (records-settle-worker.mjs), so the thread that stores the records, which
-// also relays input, never waits for the disk: measured with uploads 8 ms apart, 16 and 5 of 3,000 took over 20 ms
-// (up to 293 ms) when the store did it itself, and none with the thread.
-const settled = store => new Promise(resolve => store.recordsSettler.worker.once('message', resolve));
-const carried = state => [state.error, state.busy, state.log - state.checkpointed];
+// also relays input, does not wait for the disk for it: measured with uploads 8 ms apart, 16 and 5 of 3,000 took over
+// 20 ms (up to 293 ms) when the store did it itself, and none with the thread.
+// The thread does not keep the process alive, so a wait for it needs something that does.
+const alive = async promise => { const timer = setInterval(() => {}, 1000); try { return await promise; } finally { clearInterval(timer); } };
+const settled = store => alive(new Promise(resolve => store.recordsSettler.worker.once('message', resolve)));
+// What the thread says of one carry-over: no error, nobody in its way, a log with pages in it (a connection on another
+// file, or on a file without a log, answers -1 and -1), and all of them in the file.
+const carried = state => [state.error, state.busy, state.log > 0, state.log - state.checkpointed];
+const whole = [undefined, 0, true, 0];
 test('The log of the records is carried over by a thread of its own after every eighth write and after each step of the sweep; the store never does it, and records in memory have neither', async t => {
   const f = await folder(t), now = Date.now();
   for (const memory of [false, true]) {
@@ -393,21 +399,20 @@ test('The log of the records is carried over by a thread of its own after every 
       for (let i = 1; i <= 2 * recordsSettleEvery; i++) {
         receiveClientDiagnostics(store, alice, batch('stats'), now);
         if (memory || i < recordsSettleEvery) assert.equal(store.recordsSettler, undefined, `no thread after ${i} uploads`);
-        else if (i % recordsSettleEvery === 0) assert.deepEqual(carried(await settled(store)), [undefined, 0, 0], `after ${i} uploads`);
+        else if (i % recordsSettleEvery === 0) { const state = await settled(store); assert.deepEqual([...carried(state), state.upTo], [...whole, i / recordsSettleEvery], `after ${i} uploads`); }
       }
       store.db.prepare('UPDATE records.client_diagnostics SET received_at=?').run(now - (recordLimits.days + 1) * DAY);
       assert.equal(pruneStep(store, now), true);
-      if (!memory) assert.deepEqual(carried(await settled(store)), [undefined, 0, 0], 'a step of the sweep asks for it at once');
+      if (!memory) { const state = await settled(store); assert.deepEqual([...carried(state), state.upTo], [...whole, 3], 'a step of the sweep asks for it at once'); }
       assert.equal(own(), 0, 'the store itself did not wait for the disk');
       assert.deepEqual(exec.mock.calls.filter(call => call.error !== undefined).map(call => String(call.error)), [], 'no statement of these failed');
-      exec.mock.restore();
-      if (!memory) { const state = store.db.prepare('PRAGMA records.wal_checkpoint(PASSIVE)').get(); assert.deepEqual([state.busy, state.log - state.checkpointed], [0, 0], 'nothing waits in the log'); }
-      else assert.equal(store.recordsSettler, undefined);
+      if (memory) assert.equal(store.recordsSettler, undefined);
+      else assert.equal(await recordsCarried(store), true, 'nothing asked is left');
     } finally { store.close(); }
   }
 });
 
-test('Without its thread the store carries the log over itself: when it is told to, and from the moment the thread has ended', async t => {
+test('Without its thread the store carries the log over itself: when it is told to, from the moment the thread has ended, and after a thread has answered with an error', async t => {
   const f = await folder(t), now = Date.now();
   let store = accounts(new Store(f.path, { records: f.records }));
   try {
@@ -415,38 +420,102 @@ test('Without its thread the store carries the log over itself: when it is told 
     const exec = t.mock.method(store.db, 'exec'), own = () => exec.mock.calls.filter(call => /records\.wal_checkpoint\(PASSIVE\)/.test(call.arguments[0])).length;
     for (let i = 1; i <= 2 * recordsSettleEvery; i++) { receiveClientDiagnostics(store, store.findUser('alice'), batch('stats'), now); assert.equal(own(), Math.floor(i / recordsSettleEvery), `after ${i} uploads`); }
     assert.equal(store.recordsSettler, undefined, 'no thread was started');
+    assert.equal(await recordsCarried(store), true, 'and nobody waits for one');
   } finally { store.close(); }
-  store = new Store(f.path, { records: f.records });
-  try {
-    const alice = store.findUser('alice');
-    for (let i = 0; i < recordsSettleEvery; i++) receiveClientDiagnostics(store, alice, batch('stats'), now);
-    assert.deepEqual(carried(await settled(store)), [undefined, 0, 0]);
-    const worker = store.recordsSettler.worker, ended = new Promise(resolve => worker.once('exit', resolve));
-    await worker.terminate(); await ended;
-    assert.equal(store.recordsSettler, null, 'the store knows that it is gone');
-    const exec = t.mock.method(store.db, 'exec'), own = () => exec.mock.calls.filter(call => /records\.wal_checkpoint\(PASSIVE\)/.test(call.arguments[0])).length;
-    for (let i = 1; i <= recordsSettleEvery; i++) receiveClientDiagnostics(store, alice, batch('stats'), now);
-    assert.equal(own(), 1, 'the store does it itself, and no second thread is started');
-    assert.equal(store.recordsSettler, null);
-    assert.equal(count(store, 'records.client_diagnostics'), 4 * recordsSettleEvery);
-  } finally { store.close(); }
+  for (const how of ['ended', 'error']) {
+    store = new Store(f.path, { records: f.records });
+    try {
+      const alice = store.findUser('alice');
+      for (let i = 0; i < recordsSettleEvery; i++) receiveClientDiagnostics(store, alice, batch('stats'), now);
+      assert.deepEqual(carried(await settled(store)), whole);
+      const thread = store.recordsSettler, worker = thread.worker, ended = alive(new Promise(resolve => worker.once('exit', resolve)));
+      // A sweep that waits for the thread at this moment goes on.
+      receiveClientDiagnostics(store, alice, batch('stats'), now); pruneStep(store, now + 40 * DAY);
+      const waiting = recordsCarried(store, 30000);
+      if (how === 'ended') await worker.terminate();
+      else worker.emit('message', { error: 'ERR_SQLITE_ERROR', upTo: thread.asked });
+      assert.equal(store.recordsSettler, null, 'the store knows that it is gone');
+      await waiting; await ended;
+      const exec = t.mock.method(store.db, 'exec'), own = () => exec.mock.calls.filter(call => /records\.wal_checkpoint\(PASSIVE\)/.test(call.arguments[0])).length;
+      for (let i = 1; i <= recordsSettleEvery; i++) receiveClientDiagnostics(store, alice, batch('stats'), now);
+      assert.ok(own() >= 1, 'the store does it itself');
+      assert.equal(store.recordsSettler, null, 'and no second thread is started');
+      exec.mock.restore();
+    } finally { store.close(); }
+  }
 });
 
 test('Closing the store ends the thread first: the log is whole in the file, the files are free at once, and a closed store starts none', async t => {
   const f = await folder(t), now = Date.now();
-  const store = accounts(new Store(f.path, { records: f.records })), alice = store.findUser('alice');
-  // Closed while the thread may still be at its first carry-over.
-  for (let i = 0; i < 3 * recordsSettleEvery; i++) receiveClientDiagnostics(store, alice, batch('stats'), now);
-  const worker = store.recordsSettler.worker, ended = new Promise(resolve => worker.once('exit', resolve));
-  const before = performance.now(); store.close(); const took = performance.now() - before;
-  assert.equal(store.recordsSettler, null);
-  for (const suffix of ['-wal', '-shm']) assert.equal(existsSync(f.records + suffix), false, 'the store was the last to close, so everything is in the file');
-  // Windows refuses to rename a file that a thread still holds open.
-  renameSync(f.records, f.records + '.moved'); renameSync(f.records + '.moved', f.records);
-  assert.ok(took < 1900, `closing took ${took.toFixed(0)} ms`);
-  await ended;
+  // Closed while the thread may still be at its first carry-over, with a request right before the close.
+  for (let round = 0; round < 6; round++) {
+    const store = round ? new Store(f.path, { records: f.records }) : accounts(new Store(f.path, { records: f.records })), alice = store.findUser('alice');
+    for (let i = 0; i < 3 * recordsSettleEvery; i++) receiveClientDiagnostics(store, alice, batch('stats'), now);
+    if (round % 2) await settled(store);
+    for (let i = 0; i < recordsSettleEvery; i++) receiveClientDiagnostics(store, alice, batch('stats'), now);
+    const worker = store.recordsSettler.worker, ended = alive(new Promise(resolve => worker.once('exit', resolve)));
+    const before = performance.now(); store.close(); const took = performance.now() - before;
+    assert.equal(store.recordsSettler, null);
+    for (const suffix of ['-wal', '-shm']) assert.equal(existsSync(f.records + suffix), false, 'the store was the last to close, so everything is in the file');
+    // Windows refuses to rename a file that a thread still holds open.
+    renameSync(f.records, f.records + '.moved'); renameSync(f.records + '.moved', f.records);
+    assert.ok(took < 1900, `closing took ${took.toFixed(0)} ms`);
+    await ended;
+    for (const suffix of ['-wal', '-shm']) assert.equal(existsSync(f.records + suffix), false, `round ${round}: the thread did not open the file again`);
+  }
   const again = new Store(f.path, { records: f.records });
-  try { assert.equal(count(again, 'records.client_diagnostics'), 3 * recordsSettleEvery); assert.equal(again.recordsSettler, undefined, 'a store that has not written starts no thread'); } finally { again.close(); }
+  try { assert.equal(count(again, 'records.client_diagnostics'), 6 * 4 * recordsSettleEvery); assert.equal(again.recordsSettler, undefined, 'a store that has not written starts none'); } finally { again.close(); }
+});
+
+// A sweep with much to delete went faster than the thread while no session ran: the log was never whole in the file
+// at the moment of a write, so SQLite never started it anew, and it grew for as long as the sweep went.
+test('The sweep waits for the thread between its steps: the log of a long sweep stays as small as one step, and a thread that does not answer holds a step back for the limit and no longer', async t => {
+  const f = await folder(t), now = Date.now();
+  const store = accounts(new Store(f.path, { records: f.records })), alice = store.findUser('alice');
+  try {
+    const insert = store.db.prepare('INSERT INTO records.client_diagnostics(user_id,received_at,run_id,sequence,report,evidence) VALUES(?,?,?,?,?,?)');
+    store.db.exec('BEGIN');
+    for (let i = 0; i < 4000; i++) { const report = { ...batch('stats'), pad: 'x'.repeat(2000) }; insert.run(alice.id, now - 31 * DAY, report.runId, report.sequence, JSON.stringify(report), 0); }
+    store.db.exec('COMMIT');
+    store.db.exec('PRAGMA records.wal_checkpoint(TRUNCATE)');
+    const exec = t.mock.method(store.db, 'exec'), own = () => exec.mock.calls.filter(call => /wal_checkpoint/.test(call.arguments[0])).length;
+    const log = () => statSync(f.records + '-wal').size;
+    let most = 0;
+    const sweeper = new RetentionSweeper({ store, idle: () => { most = Math.max(most, log()); return true; }, now: () => now });
+    const steps = await sweeper.sweep();
+    assert.equal(count(store, 'records.client_diagnostics'), 0);
+    assert.ok(steps >= 4000 / clientDiagnosticBatch, `${steps} steps`);
+    assert.equal(own(), 0, 'the store itself did not wait for the disk');
+    assert.deepEqual([...carried(store.recordsSettled), store.recordsSettled.upTo], [...whole, store.recordsSettler.asked], 'the last step is in the file as well');
+    // Each of the 125 steps writes about 100 pages; without the wait the log held all of them, 50 MB.
+    assert.ok(most < 4 * 1048576, `the log grew to ${most} bytes in ${steps} steps`);
+    // No answer: the thread is asked and says nothing.
+    t.mock.method(store.recordsSettler.worker, 'postMessage', () => {});
+    recordsSettle(store, true);
+    const before = performance.now();
+    assert.equal(await recordsCarried(store, 60), false);
+    const took = performance.now() - before;
+    assert.ok(took >= 50 && took < 2000, `waited ${took.toFixed(0)} ms`);
+    assert.equal(store.recordsSettler.waits.size, 0, 'nothing is left waiting');
+    t.mock.restoreAll();
+  } finally { store.close(); }
+});
+
+// The thread must not keep a process alive that has nothing else to do: a tool or a test that forgets to close.
+test('A process that wrote records and never closed its store ends by itself', async t => {
+  const f = await folder(t);
+  const script = `
+    import { Store } from ${JSON.stringify(new URL('../src/store.mjs', import.meta.url).href)};
+    import { receiveClientDiagnostics } from ${JSON.stringify(new URL('../src/client-diagnostics.mjs', import.meta.url).href)};
+    import { recordsCarried } from ${JSON.stringify(new URL('../src/records.mjs', import.meta.url).href)};
+    const store = new Store(${JSON.stringify(f.path)}, { records: ${JSON.stringify(f.records)} });
+    store.addUser({ name: 'alice', passwordHash: 'fixture' });
+    for (let i = 1; i <= 16; i++) receiveClientDiagnostics(store, store.findUser('alice'), { protocol: 'client-diagnostics-v1', runId: 'c'.repeat(32), sequence: i, version: '1.1.111', events: [{ time: new Date().toISOString(), event: 'inventory', values: { ok: true } }] });
+    console.log(await recordsCarried(store), store.recordsSettler ? 'thread' : 'none', store.recordsSettled?.upTo);
+  `;
+  const child = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.error, undefined, 'it ended before the limit');
+  assert.deepEqual([child.status, child.stdout.trim(), child.stderr.trim()], [0, 'true thread 2', '']);
 });
 
 // Finding 2: an error in the move left the Store's start, so the broker did not start at all, at every start.

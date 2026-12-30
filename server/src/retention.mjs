@@ -1,6 +1,6 @@
 import { boundClientDiagnostics, expireClientDiagnostics } from './client-diagnostics.mjs';
 import { expireHostEvents, dropOldestHostEvents } from './host-diagnostics.mjs';
-import { limitsOf, recordsFault, recordsSettle } from './records.mjs';
+import { limitsOf, recordsCarried, recordsFault, recordsSettle } from './records.mjs';
 import { usageRetentionMs, usageRowsKept } from './usage.mjs';
 import { noticeRetentionRules } from './notices.mjs';
 
@@ -86,10 +86,12 @@ export function pruneStep(store, now = Date.now()) {
 }
 
 // Hourly, while no remote session is running; after a day without such a
-// moment it runs anyway. Steps yield to the event loop between batches. A step
-// that deletes records takes about 20 ms with its log carried over, so while a
-// session is running the steps are a quarter of a second apart: a stream waits
-// for one of them at a time, never for one after another.
+// moment it runs anyway. Steps yield to the event loop between batches. The log
+// of a step that deleted records is carried over by the records' own thread
+// (about 20 ms), and the next step waits for that: steps that follow one another
+// faster than the thread carries them over let the log grow for as long as the
+// sweep goes (records.mjs recordsCarried). While a session is running the steps
+// are a quarter of a second apart as well.
 export class RetentionSweeper {
   constructor({ store, idle = () => true, intervalMs = 3600000, forceAfterMs = 86400000, busyPauseMs = 250, now = Date.now }) {
     Object.assign(this, { store, idle, intervalMs, forceAfterMs, busyPauseMs, now, timer: null, closed: false });
@@ -110,6 +112,7 @@ export class RetentionSweeper {
     try {
       while (!this.closed && pruneStep(this.store, this.now())) {
         steps++;
+        await recordsCarried(this.store);
         await new Promise(resolve => { if (this.idle()) setImmediate(resolve); else setTimeout(resolve, this.busyPauseMs).unref?.(); });
       }
     }

@@ -53,8 +53,10 @@ export const recordStep = 8;
 // Who carries it over: a thread of its own (records-settle-worker.mjs), started at the first time it is
 // needed. It waits for the disk twice, the log and then the file: 9 ms for those few pages on the
 // development PC, and 30 to 150 ms seven times in 40,000 uploads, in the thread that relays input and the
-// streams without UDP. The store only asks. Without that thread (it could not start, or it ended) the
-// store does it itself; `store.recordsSettleOwn = true` asks for that.
+// streams without UDP. The store only asks. What is left to the store's thread is one wait for the disk
+// when the log starts anew (SQLite writes its first page down), not the copying. Without that thread (it
+// could not start, it ended, or it answered with an error) the store does it itself;
+// `store.recordsSettleOwn = true` asks for that.
 export const recordsSettleEvery = 8;
 function settler(store) {
   if (store.recordsSettler !== undefined) return store.recordsSettler;
@@ -63,29 +65,58 @@ function settler(store) {
     const closed = new SharedArrayBuffer(4);
     // --no-warnings: the thread would say once more that SQLite is experimental.
     const worker = new Worker(new URL('./records-settle-worker.mjs', import.meta.url), { workerData: { path: store.recordsPath, closed }, execArgv: ['--no-warnings'] });
-    worker.unref();
-    const gone = () => { if (store.recordsSettler?.worker === worker) store.recordsSettler = null; };
-    worker.on('message', state => { store.recordsSettled = state; });
+    // asked, done: the number of the newest request, and the one the thread's last answer began with.
+    const thread = { worker, closed: new Int32Array(closed), asked: 0, done: 0, waits: new Set() };
+    const gone = () => { if (store.recordsSettler === thread) store.recordsSettler = null; release(thread); };
+    worker.on('message', state => {
+      store.recordsSettled = state;
+      // A thread that cannot do it (it cannot open the file, the disk refuses) is not asked again.
+      if (state.error !== undefined) { gone(); try { worker.postMessage('close'); } catch { /* ended already */ } return; }
+      thread.done = state.upTo;
+      for (const wait of [...thread.waits]) wait();
+    });
     worker.on('error', gone); worker.on('exit', gone);
-    store.recordsSettler = { worker, closed: new Int32Array(closed) };
+    // After the listeners: one for 'message' makes the thread keep the process alive again.
+    worker.unref();
+    store.recordsSettler = thread;
   } catch { /* the store does it itself */ }
   return store.recordsSettler;
 }
+// Nobody waits for a thread that is gone.
+function release(thread) { thread.done = Infinity; for (const wait of [...thread.waits]) wait(); }
 export function recordsSettle(store, now = false) {
   if (!store.recordsPath || store.recordsPath === ':memory:' || store.db.isTransaction) return;
   store.recordWrites = (store.recordWrites ?? 0) + 1;
   if (!now && store.recordWrites % recordsSettleEvery) return;
   const thread = store.recordsSettleOwn ? null : settler(store);
-  if (thread) { try { thread.worker.postMessage('settle'); return; } catch { store.recordsSettler = null; } }
+  if (thread) { try { thread.worker.postMessage(++thread.asked); return; } catch { store.recordsSettler = null; release(thread); } }
   try { store.db.exec('PRAGMA records.wal_checkpoint(PASSIVE)'); } catch { /* carried over at the next one, or by SQLite itself */ }
+}
+// What the sweep waits for between two of its steps: the thread has looked at everything asked of it so
+// far. A sweep with much to delete, whose steps follow one another while no session runs, is faster than
+// the thread. Then the log is never whole in the file at the moment of a write, SQLite never starts it
+// anew, and it grows for as long as the sweep goes (80 MB in 300 steps, measured). True at once without a
+// thread; false after `limitMs`, whatever the thread does, so that a sweep is slowed and never stopped.
+export function recordsCarried(store, limitMs = 2000) {
+  const thread = store.recordsSettler;
+  if (!thread || thread.done >= thread.asked) return Promise.resolve(true);
+  const upTo = thread.asked;
+  return new Promise(resolve => {
+    const end = value => { clearTimeout(timer); thread.waits.delete(wait); resolve(value); };
+    const wait = () => { if (thread.done >= upTo) end(true); };
+    const timer = setTimeout(() => end(false), limitMs);
+    thread.waits.add(wait);
+  });
 }
 // Before the store's connection closes. The thread closes its connection first and says so: the files are
 // free at once (a folder removed right after, on Windows), and the last connection SQLite closes, which
-// carries the whole log over, is the store's. Two seconds are what a carry-over in progress may take.
+// carries the whole log over, is the store's. Two seconds are what a carry-over in progress may take; a
+// thread that has not answered by then is ended as it is, and the log stays for the next start.
 export function recordsClose(store) {
   const thread = store.recordsSettler;
   store.recordsSettler = null;
   if (!thread) return;
+  release(thread);
   try { thread.worker.postMessage('close'); Atomics.wait(thread.closed, 0, 0, 2000); } catch { /* ended already */ }
   thread.worker.terminate().catch(() => {});
 }
@@ -154,8 +185,9 @@ function open(db, path) {
   db.prepare('ATTACH DATABASE ? AS records').run(path);
   try {
     // synchronous=NORMAL: a commit does not wait for the disk (the file stays whole after a power cut and may
-    // lose its last moments). 6,000 commits a day are these rows; none of them is worth a wait in the
-    // thread that also relays input and the streams without UDP.
+    // lose its last moments), but for the first one after the log has started anew, which waits once.
+    // 6,000 commits a day are these rows; none of them is worth a wait at each in the thread that also
+    // relays input and the streams without UDP.
     if (path !== ':memory:') db.exec('PRAGMA records.journal_mode=WAL; PRAGMA records.synchronous=NORMAL;');
     db.exec(schema);
     const off = db.prepare(sums).get();
