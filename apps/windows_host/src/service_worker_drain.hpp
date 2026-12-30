@@ -311,6 +311,8 @@ class JobListStartup {
  public:
   explicit JobListStartup(HANDLE job, HANDLE inner = nullptr) : jobs_{job, inner} {
     startup.StartupInfo.cb = sizeof(startup);
+    // No "a program is starting" cursor for the Host's own programs (secure_desktop_launch.hpp says why).
+    startup.StartupInfo.dwFlags = STARTF_FORCEOFFFEEDBACK;
     SIZE_T bytes = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
     storage_.resize(bytes);

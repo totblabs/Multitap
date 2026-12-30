@@ -279,6 +279,53 @@ struct Stay {
   std::array<double, numbers> of{};
 };
 
+// Whether an application hides the cursor, from what Windows says of it (GetCursorInfo) each time it is read. Windows puts the cursor away
+// while a pen or a finger is used. Windows 11 and Windows Server 2025 (26100) keep no picture of it then, and with the first mouse input that
+// follows the cursor reads as nobody's (not put away, no picture) until Windows has given it a picture again: that is exactly what an
+// application's own hiding reads as (ShowCursor(false), SetCursor(null)). Measured on 2026-12-31 on GitHub's Windows Server 2025: 4 to 7 ms
+// as a rule, 16 ms at most and 475 ms once in 148 with nothing else running; but for as long as Windows shows that a program is starting
+// (the cursor with the ring: up to seven seconds after a program was started that shows no window), 4.5 s at most in 102. Windows Server
+// 2022 keeps the picture and has no such moment. So after a pen a cursor without a picture is no hiding until it has been without one for
+// `backMs`, unless it was hidden as the pen came: an application that begins to hide it while the pen is used is told that much later.
+class CursorShown {
+ public:
+  // unknown: Windows does not say. away: put away for a pen or a finger. none: no picture, or one that is not shown. blank: a picture
+  // without a pixel. picture: shown.
+  enum class Reads : uint8_t { unknown, away, none, blank, picture };
+  static constexpr uint64_t backMs = 5000;
+  static constexpr uint64_t apartMs = 1000;  // readings further apart say nothing of each other: the next one is a first one
+  bool operator()(Reads reads, uint64_t nowMs) {
+    if (reads == Reads::unknown) return true;
+    if (read_ && nowMs - atMs_ > apartMs) { shown_ = true; pen_ = counts_ = false; withoutMs_ = 0; }
+    const uint64_t passed = read_ ? nowMs - atMs_ : 0;
+    read_ = true; atMs_ = nowMs;
+    switch (reads) {
+      case Reads::away:
+        pen_ = true; counts_ = false;
+        return true;
+      case Reads::none:
+        if (!pen_ || !shown_) { pen_ = counts_ = false; return shown_ = false; }
+        // The time between two such readings in a row: a pen that comes back in between does not begin it anew.
+        if (std::exchange(counts_, true)) withoutMs_ += passed;
+        if (withoutMs_ < backMs) return true;
+        pen_ = counts_ = false; withoutMs_ = 0;
+        return shown_ = false;
+      default:
+        pen_ = counts_ = false; withoutMs_ = 0;
+        return shown_ = reads == Reads::picture;
+    }
+  }
+  // Windows has given the cursor no picture yet after a pen, and that is not taken for hiding.
+  bool waits() const { return counts_; }
+
+ private:
+  bool read_ = false;
+  bool shown_ = true;    // by the last reading that settled it: a picture, or none that was a hiding
+  bool pen_ = false;     // a pen or a finger has been used since
+  bool counts_ = false;  // the last reading was one without a picture after it
+  uint64_t atMs_ = 0, withoutMs_ = 0;
+};
+
 class HeldPointer {
  public:
   struct Os {

@@ -280,7 +280,7 @@ inline Json runDriveMountHelperWithCreation(DWORD session,const std::string& com
   const auto executable = executablePath(); std::wstring line = L"\"" + executable + L"\" " + argument;
   HANDLE ownedJobs[]{physicalJob.value,job.value};if(physicalJob.value)winCheck(UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,ownedJobs,sizeof(ownedJobs),nullptr,nullptr),"Drive helper tracking job");
   STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof(startup); startup.lpAttributeList = list; wchar_t desktop[] = L"winsta0\\default"; startup.StartupInfo.lpDesktop = desktop;
-  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES; startup.StartupInfo.hStdInput = childIn.value; startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = childOut.value;
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK; startup.StartupInfo.hStdInput = childIn.value; startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = childOut.value;
   physicalCreation.requireLaunchAllowed();
   PROCESS_INFORMATION process{};
   winCheck(CreateProcessAsUserW(primary.value, executable.c_str(), line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, environment.value, std::filesystem::path(executable).parent_path().c_str(), &startup.StartupInfo, &process), "Start drive helper");

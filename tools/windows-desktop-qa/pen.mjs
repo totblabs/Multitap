@@ -29,6 +29,8 @@ const good = (value, ...tests) => { if (!tests.every(Boolean)) throw Error(JSON.
 // Windows' names: the pointer is in range, touches, its second button, was cancelled; the pen's side button, its other end, erasing.
 const inRange = 0x2, inContact = 0x4, second = 0x20, cancelled = 0x8000, barrelFlag = 1, inverted = 2, erasing = 4, penKind = 3;
 let W = 0, H = 0;
+// How often the beginning with the mouse held is tried in all (the first time with every stroke).
+const rounds = 6;
 const pen = (phase, x, y, extra = {}) => stream.send({ type: 'input', event: 'pen', phase, x: x / (W - 1), y: y / (H - 1), ...extra });
 const pads = rows => rows.filter(r => r.who === 'pad'), pens = rows => rows.filter(r => r.type === penKind);
 // What Windows made of a pen for a program that knows only a mouse: its buttons.
@@ -149,7 +151,18 @@ if (await open('worker')) {
 if (await open('helper', { pointer: 'hold' })) {
   const place = (px, py) => stream.send({ type: 'input', event: 'move', ...stream.at(px / (W - 1), py / (H - 1)) });
   const word = (what, limit, fits) => until(what, limit, () => stream.live() && stream.words?.length && fits(stream.words.at(-1)) && stream.words.at(-1), 5);
-  const places = async count => { const wrong = []; for (let n = 0; n < count; n++) { const px = 200 + n * 97 % (W - 400), py = 150 + n * 61 % (H - 300); place(px, py); await sleep(120); const v = await ask('at'); if (v.x !== px || v.y !== py) wrong.push({ wanted: [px, py], was: [v.x, v.y] }); } return { count, exact: count - wrong.length, ...(wrong.length ? { wrong: wrong.slice(0, 4) } : {}) }; };
+  // What Windows said of the cursor at each place (pen.ps1: flags, a picture, which of Windows' own, the window holds the mouse), in runs of the same; and
+  // the Host's words meanwhile, each with the milliseconds since the first place. Where Windows has no cursor at the last place (flags 0: on
+  // Windows 11 it has none for a while when the mouse follows a pen), the mouse goes on for up to eight seconds: awayMs is when it had one.
+  const runs = list => list.reduce((all, s) => { if (all.at(-1)?.[0] === s) all.at(-1)[1]++; else all.push([s, 1]); return all; }, []).map(([s, n]) => `${n}x${s}`).join(' ');
+  const places = async count => {
+    const wrong = [], cursors = [], from = stream.words?.length ?? 0, began = Number(process.hrtime.bigint()) / 1e6, before = (await ask('at')).cursor;
+    for (let n = 0; n < count; n++) { const px = 200 + n * 97 % (W - 400), py = 150 + n * 61 % (H - 300); place(px, py); await sleep(120); const v = await ask('at'); cursors.push((v.cursor ?? []).join('')); if (v.x !== px || v.y !== py) wrong.push({ wanted: [px, py], was: [v.x, v.y] }); }
+    const since = () => Math.round(Number(process.hrtime.bigint()) / 1e6 - began), away = cursors.some(c => c[0] === '0'); let awayMs = away && cursors.at(-1)[0] !== '0' ? cursors.findLastIndex(c => c[0] === '0') * 120 + 240 : null;
+    for (let n = count; away && awayMs === null && since() < 9500; n++) { place(200 + n * 97 % (W - 400), 150 + n * 61 % (H - 300)); await sleep(120); if (((await ask('at')).cursor ?? [])[0] !== 0) awayMs = since(); }
+    const said = (stream.words ?? []).slice(from).map(w => `${w.movement ? 'movement' : 'places'}@${Math.round(w.at - began)}`);
+    return { count, exact: count - wrong.length, cursorBefore: (before ?? []).join(''), cursors: runs(cursors), ...(away ? { awayMs: awayMs ?? 'over 9500' } : {}), ...(said.length ? { said } : {}), ...(wrong.length ? { wrong: wrong.slice(0, 4) } : {}) };
+  };
   if (await step('helper: the mouse is held', async () => {
     if (stream.answer.pointerHoldProtocol !== 'pointer-hold-v1') throw Error('not granted: ' + JSON.stringify(Object.keys(stream.answer)));
     stream.send({ type: 'pointer.hold', on: true }); const first = await word('the first word', 20_000, () => true); await sleep(1500);
@@ -161,6 +174,29 @@ if (await open('helper', { pointer: 'hold' })) {
     await step('helper: the mouse after the pen', async () => { await sleep(500); const v = await places(12), last = stream.words.at(-1); facts['helper words'] = stream.words.length; return good({ ...v, movement: last.movement }, v.exact >= v.count - 1, last.movement !== true); });
   }
   if (!stream.closed) await vanishes('helper');
+  // The same beginnings again, to count them: a connection that follows one whose pen vanished while it touched, with the mouse held from
+  // its start (in the run of 12-31 01:21 the pointer went 2.5 times too far there, once in five: the Host had taken the cursor for hidden);
+  // and in that connection, twice, the mouse after a pen that was let go while it touched. Each row says what Windows said of the cursor.
+  // Every other time the mouse comes as a tablet's does: a pen is used first, and the hold is asked for with the mouse's first place, so that
+  // the Host starts its helper for the mouse at that moment (a program that starts shows Windows' cursor with the ring unless it is started
+  // without, and Windows 11 has no cursor at all for as long when the mouse follows a pen: 4.5 s in the runs of 12-31 02:46).
+  for (let round = 2; round <= rounds; round++) {
+    if (!await open(`again ${round}`, { pointer: 'hold' })) break;
+    if (round % 2) await step(`again ${round}: the mouse comes with its hold after a pen`, async () => {
+      const at = [Math.round(W * 0.6), Math.round(H * 0.4)]; pen('hover', ...at); await sleep(60); pen('down', ...at, { pressure: 0.5 }); await sleep(80); pen('up', ...at); await sleep(60); pen('out', ...at); await sleep(400);
+      stream.send({ type: 'pointer.hold', on: true }); const v = await places(12), first = await word('the first word', 20_000, () => true), last = stream.words.at(-1);
+      return good({ wordMs: first.ms, ...v, movement: last.movement }, v.exact >= v.count - 1, last.movement !== true, !(stream.words ?? []).some(w => w.movement));
+    });
+    else await step(`again ${round}: the mouse is held`, async () => {
+      stream.send({ type: 'pointer.hold', on: true }); const first = await word('the first word', 20_000, () => true); await sleep(1500);
+      const v = await places(12); return good({ wordMs: first.ms, ...v }, v.exact >= v.count - 1);
+    });
+    for (let n = 1; n <= 2 && !stream.closed; n++) await step(`again ${round}: the mouse after a pen let go (${n})`, async () => {
+      const at = [Math.round(W * 0.6), Math.round(H * 0.6)]; pen('hover', ...at); await sleep(60); pen('down', ...at, { pressure: 0.5 }); await sleep(150); stream.send({ type: 'input.reset' }); await sleep(1200);
+      const v = await places(12), last = stream.words.at(-1); return good({ ...v, movement: last.movement }, v.exact >= v.count - 1, last.movement !== true);
+    });
+    if (stream.closed) break; await vanishes(`again ${round}`);
+  }
 }
 line.write('quit\n'); await step('signOut', signOut);
 console.log('facts ' + JSON.stringify(facts)); process.exit(steps.every(s => s.ok) ? 0 : 1);

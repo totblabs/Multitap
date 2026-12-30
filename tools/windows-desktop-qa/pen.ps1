@@ -19,6 +19,10 @@ public class ProbePen : Form {
   [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out Spot at);
+  [StructLayout(LayoutKind.Sequential)] struct CursorInfo { public int Size, Flags; public IntPtr Cursor; public Spot At; }
+  [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CursorInfo info);
+  [DllImport("user32.dll", EntryPoint = "LoadCursorW")] static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
+  [DllImport("user32.dll")] static extern IntPtr GetCapture();
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Spot at);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
@@ -39,6 +43,8 @@ public class ProbePen : Form {
   [DllImport("user32.dll", SetLastError = true)] static extern bool GetPointerInfo(uint id, out PointerInfo info);
   [DllImport("user32.dll", SetLastError = true)] static extern bool GetPointerPenInfo(uint id, out PenInfo info);
   [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+  static readonly int[] cursorsOfWindows = { 32512, 32650, 32631, 32513, 32514 };
+  static int Which(IntPtr cursor) { if (cursor != IntPtr.Zero) for (int i = 0; i < cursorsOfWindows.Length; i++) if (cursor == LoadCursor(IntPtr.Zero, new IntPtr(cursorsOfWindows[i]))) return i + 1; return 0; }
   public static void Aware() { SetProcessDpiAwarenessContext(new IntPtr(-4)); timeBeginPeriod(1); }
 
   static readonly object gate = new object(); static readonly List<string> events = new List<string>(); static long dropped;
@@ -104,8 +110,12 @@ public class ProbePen : Form {
   }
   protected override void OnActivated(EventArgs e) { base.OnActivated(e); if (own != IntPtr.Zero && !Above()) Up(); }
   string State() {
-    int top = 0, chosen = -1; Rectangle box = Rectangle.Empty; int line = 0; Invoke(new Action(() => { top = list.TopIndex; chosen = list.SelectedIndex; box = list.RectangleToScreen(list.ClientRectangle); line = list.ItemHeight; })); Spot at; GetCursorPos(out at);
-    return "\"now\":" + Stopwatch.GetTimestamp() + ",\"frequency\":" + Stopwatch.Frequency + ",\"x\":" + at.X + ",\"y\":" + at.Y + ",\"width\":" + GetSystemMetrics(0) + ",\"height\":" + GetSystemMetrics(1) + ",\"digitizer\":" + GetSystemMetrics(94) + ",\"list\":[" + box.Left + "," + box.Top + "," + box.Right + "," + box.Bottom + "],\"line\":" + line + ",\"top\":" + top + ",\"chosen\":" + chosen;
+    int top = 0, chosen = -1; Rectangle box = Rectangle.Empty; int line = 0; bool held = false; Invoke(new Action(() => { top = list.TopIndex; chosen = list.SelectedIndex; box = list.RectangleToScreen(list.ClientRectangle); line = list.ItemHeight; held = GetCapture() != IntPtr.Zero; })); Spot at; GetCursorPos(out at);
+    // Windows' own word of the cursor: flags (1 shown, 2 put away for a pen or a finger, 0 hidden), whether there is a picture, and which
+    // of Windows' own it is (1 the arrow, 2 the arrow with the ring of a program that starts, 3 the pen, 4 the text beam, 5 the ring; 0 another).
+    var cursor = new CursorInfo(); cursor.Size = Marshal.SizeOf(typeof(CursorInfo)); bool read = GetCursorInfo(ref cursor);
+    string said = "[" + (read ? cursor.Flags : -1) + "," + (cursor.Cursor != IntPtr.Zero ? 1 : 0) + "," + Which(cursor.Cursor) + "," + (held ? 1 : 0) + "]";
+    return "\"cursor\":" + said + ",\"now\":" + Stopwatch.GetTimestamp() + ",\"frequency\":" + Stopwatch.Frequency + ",\"x\":" + at.X + ",\"y\":" + at.Y + ",\"width\":" + GetSystemMetrics(0) + ",\"height\":" + GetSystemMetrics(1) + ",\"digitizer\":" + GetSystemMetrics(94) + ",\"list\":[" + box.Left + "," + box.Top + "," + box.Right + "," + box.Bottom + "],\"line\":" + line + ",\"top\":" + top + ",\"chosen\":" + chosen;
   }
   string Answer(string line) {
     var words = line.Split(' ');

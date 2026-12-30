@@ -46,22 +46,28 @@ inline bool blankCursor(const cursor::Shape& shape) {
   return true;
 }
 // Whether the desktop shows a cursor. Hidden means that an application hides it (none, or a picture without a pixel). A PC
-// without a mouse shows none by itself, and pen or touch input puts it away for a moment: neither is an application's doing.
+// without a mouse shows none by itself, and pen or touch input puts it away for a moment: neither is an application's doing,
+// nor is the moment after a pen in which Windows 11 has no picture for it yet (CursorShown).
 class WindowsShown {
  public:
-  bool operator()() {
+  bool operator()() { return rule_(reads(), GetTickCount64()); }
+
+ private:
+  CursorShown::Reads reads() {
+    using Reads = CursorShown::Reads;
     CURSORINFO info{sizeof(info)};
-    if (!GetCursorInfo(&info) || (info.flags & CURSOR_SUPPRESSED) || !GetSystemMetrics(SM_MOUSEPRESENT)) return true;
-    if (!(info.flags & CURSOR_SHOWING) || !info.hCursor) return false;
+    if (!GetCursorInfo(&info)) return Reads::unknown;
+    if (info.flags & CURSOR_SUPPRESSED) return Reads::away;
+    if (!GetSystemMetrics(SM_MOUSEPRESENT)) return Reads::unknown;
+    if (!(info.flags & CURSOR_SHOWING) || !info.hCursor) return Reads::none;
     if (info.hCursor != handle_) {
       handle_ = info.hCursor;
       const auto shape = cursor::extract(info.hCursor);
       blank_ = shape && blankCursor(*shape);
     }
-    return !blank_;
+    return blank_ ? Reads::blank : Reads::picture;
   }
-
- private:
+  CursorShown rule_;
   HCURSOR handle_ = nullptr;
   bool blank_ = false;
 };

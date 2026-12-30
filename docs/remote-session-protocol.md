@@ -1329,7 +1329,16 @@ may never be found in it. Such a report is waited for no longer than 30 ms after
 sent, and the next place goes to the mouse all the same. Nothing is learned then of how far
 a report goes on this PC.
 
-A hidden cursor is told after 30 ms, a cursor that is shown again after 6 ms. A
+A hidden cursor is told after 30 ms, a cursor that is shown again after 6 ms.
+A cursor that Windows has put away for a pen or a finger is not hidden. Windows 11
+and Windows Server 2025 keep no picture of it then, and have none for a moment
+when the mouse follows: a few milliseconds as a rule, and for as long as Windows
+shows that a program is starting (up to seven seconds). That reads as an
+application's hiding does, so after a pen a cursor without a picture is no
+hiding until it has been without one for 5 s, unless it was hidden as the pen
+came. An application that begins to hide its cursor while the pen is used is
+told that much later. The Host starts its own helpers without that sign of a
+starting program. A
 button that is down when the lock ends stays down until the client lets go of it.
 Where no injector can be started the answer is `device:false, movement:true`: the
 lock then works as relative-mouse-v1 alone does.

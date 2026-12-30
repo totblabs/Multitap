@@ -1339,6 +1339,79 @@ void ends() {
   p.hold(false, true); p.again(); require(w.told.size() == told + 1, "something was told after the end");
 }
 
+// What Windows says of the cursor, and whether an application hides it (CursorShown).
+void cursorRule() {
+  using R = CursorShown::Reads;
+  const uint64_t back = CursorShown::backMs, step = 8;
+  // The same reading every 8 ms, as the held pointer looks: whether every answer was the one wanted. `at` goes on.
+  uint64_t at = 0;
+  const auto reads = [&at, step](CursorShown& c, R what, uint64_t ms, bool wanted) { bool all = true; for (const uint64_t until = at + ms; at < until; at += step) all = c(what, at) == wanted && all; return all; };
+  require(back % step == 0 && back >= 2000, "the test's steps do not fit the wait");
+  {
+    // An application's hiding is told with the reading that shows it, and so is its end.
+    CursorShown c; at = 0;
+    require(reads(c, R::picture, 100, true) && reads(c, R::none, back * 3, false) && reads(c, R::blank, 100, false) && reads(c, R::picture, 100, true) && !c.waits(), "an application's hiding was not told at once");
+    require(!CursorShown()(R::none, 0), "a cursor that is none from the first reading was not taken for hidden");
+  }
+  {
+    // A pen puts it away; Windows 11 has no picture for it then, nor with the first mouse input after it, until it gives it one again.
+    CursorShown c; at = 0;
+    require(reads(c, R::picture, 100, true) && reads(c, R::away, 800, true) && !c.waits(), "a cursor put away for a pen was taken for hidden");
+    require(reads(c, R::none, back, true) && c.waits(), "the cursor that Windows had not given back yet was taken for hidden");
+    require(reads(c, R::picture, 100, true) && !c.waits() && reads(c, R::none, 100, false) && !c.waits(), "a hiding after the picture was back was waited for");
+    // The next pen has the whole wait again.
+    require(reads(c, R::picture, 100, true) && reads(c, R::away, 100, true) && reads(c, R::none, back, true) && c.waits(), "an earlier wait shortened the next one");
+  }
+  {
+    // An application that hid it while the pen was used is found when the wait is over, and stays found over the next pen.
+    CursorShown c; at = 0;
+    require(reads(c, R::picture, 100, true) && reads(c, R::away, 800, true) && reads(c, R::none, back, true) && !c(R::none, at) && !c.waits(), "a hiding that began under the pen was not told when the wait was over");
+    at += step; require(reads(c, R::none, 1000, false) && reads(c, R::away, 1000, true) && reads(c, R::none, 100, false) && !c.waits(), "a cursor hidden before the pen was waited for after it");
+  }
+  {
+    // Hidden before the pen: hidden after it at once. A picture without a pixel after it as well.
+    CursorShown c; at = 0;
+    require(reads(c, R::none, 100, false) && reads(c, R::away, 100, true) && reads(c, R::none, 100, false) && !c.waits(), "a game's hidden cursor was waited for after a pen");
+    CursorShown blank; at = 0;
+    require(reads(blank, R::picture, 100, true) && reads(blank, R::away, 100, true) && reads(blank, R::blank, 100, false) && reads(blank, R::none, 100, false), "a picture without a pixel after a pen was not taken for hidden");
+  }
+  {
+    // The pen comes back before the picture does: the time without a picture goes on from where it was.
+    CursorShown c; at = 0;
+    require(reads(c, R::picture, 100, true) && reads(c, R::away, 100, true) && reads(c, R::none, back - 800, true) && reads(c, R::away, 96, true) && !c.waits(), "the pen that came back was taken for a hiding");
+    require(reads(c, R::none, 808, true) && !c(R::none, at), "the wait began anew with the pen that came back");
+  }
+  {
+    // Where Windows says nothing for a moment nothing changes. Readings far apart say nothing of each other: a pen of long ago is not
+    // waited for, and neither is a hiding of long ago remembered. A pen from the first reading on: nothing was hidden.
+    CursorShown c; at = 0;
+    require(reads(c, R::picture, 100, true) && reads(c, R::away, 100, true) && reads(c, R::none, 400, true) && c(R::unknown, at) && c(R::unknown, at + step) && c.waits(), "a reading that says nothing changed the wait");
+    at += step * 2; require(reads(c, R::none, back - 400 - step * 2, true) && !c(R::none, at), "a reading that says nothing made the wait longer or shorter");
+    CursorShown old; at = 0;
+    require(reads(old, R::picture, 100, true) && reads(old, R::away, 100, true), "a pen was taken for hidden"); at += CursorShown::apartMs + step;
+    require(reads(old, R::none, 100, false), "a pen of long ago was waited for");
+    at += CursorShown::apartMs + step; require(reads(old, R::away, 100, true) && reads(old, R::none, 100, true) && old.waits(), "a hiding of long ago was remembered");
+    CursorShown first; at = 0;
+    require(reads(first, R::away, 100, true) && reads(first, R::none, back, true) && first.waits() && !first(R::none, at), "a pen from the first reading on was not waited for");
+  }
+  {
+    // With the pointer held: the mouse after a pen goes to its places, and nothing is told of movement, while Windows has no picture for
+    // a second; an application that hides it after that is seen as ever, and one that hid it under the pen when the wait is over.
+    Windows w; CursorShown rule; R now = R::picture;
+    auto os = w.os(); os.shown = [&] { return rule(now, w.now / 1000); };
+    HeldPointer p(std::move(os)); p.hold(true, false); wait(w, p, 50000);
+    now = R::away; wait(w, p, 500000);
+    now = R::none;
+    for (int i = 0; i < 8; ++i) { require(p.event(moveTo(300 + i * 97, 200 + i * 61)) == Do::plain, "a place after a pen was made a movement"); w.inject(300 + i * 97, 200 + i * 61); wait(w, p, 120000); }
+    require(!p.movement() && rule.waits() && std::none_of(w.told.begin(), w.told.end(), [](const Told& told) { return told.movement; }), "the mouse after a pen was taken for a game's");
+    now = R::picture; wait(w, p, 100000); require(!p.movement() && !rule.waits(), "the picture did not end the wait");
+    now = R::none; wait(w, p, 60000); require(p.movement() && w.told.back().movement, "a hiding after the picture was back was not seen");
+    now = R::picture; wait(w, p, 100000); now = R::away; wait(w, p, 300000); require(!p.movement(), "a pen was taken for a game");
+    now = R::none; wait(w, p, (back - 500) * 1000); require(!p.movement() && rule.waits(), "the wait ended early with the pointer held");
+    wait(w, p, 600000); require(p.movement() && !rule.waits() && w.told.back().movement, "a hiding that began under the pen was never told with the pointer held");
+  }
+}
+
 void bytes() {
   require(reportBytes({5, -2, 300, -1, 2}) == std::array<uint8_t, 7>{5, 0xFE, 0xFF, 0x2C, 0x01, 0xFF, 2}, "a report's bytes are wrong");
   require(reportBytes({0, 99999, -99999, 999, -999}) == std::array<uint8_t, 7>{0, 0xFF, 0x7F, 0x01, 0x80, 127, uint8_t(-127)}, "a report out of reach was not cut");
@@ -1353,7 +1426,7 @@ void bytes() {
 
 int main() {
   try {
-    bytes(); places(); curve(); clicks(); wheels(); hidden(); prompt(); putBack(); rooms(); without(); deaf(); starting(); order(); slow(); stalls(); busy(); overload(); asked(); unknownWay(); trembles(); standstill(); unread(); back(); dropped(); again(); watched(); dropsInjected(); ownPointer(); lockedIn(); mixed(); fineWheel(); records(); history(); taken(); ends(); blind();
+    bytes(); cursorRule(); places(); curve(); clicks(); wheels(); hidden(); prompt(); putBack(); rooms(); without(); deaf(); starting(); order(); slow(); stalls(); busy(); overload(); asked(); unknownWay(); trembles(); standstill(); unread(); back(); dropped(); again(); watched(); dropsInjected(); ownPointer(); lockedIn(); mixed(); fineWheel(); records(); history(); taken(); ends(); blind();
     std::cout << "held pointer: " << checks << " checks passed\n";
     return 0;
   } catch (const std::exception& error) {

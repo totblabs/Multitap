@@ -227,6 +227,9 @@ inline std::optional<Spawned> spawnSystemChild(const std::wstring& image, DWORD 
 
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
+  // STARTF_FORCEOFFFEEDBACK: no "a program is starting" cursor for a program of the Host that shows no window. Windows shows that
+  // cursor for up to seven seconds otherwise, and Windows 11 has no cursor at all for as long when the mouse then follows a pen.
+  startup.StartupInfo.dwFlags = STARTF_FORCEOFFFEEDBACK;
   std::wstring desktop = desktopName;
   startup.StartupInfo.lpDesktop = desktop.data();
   startup.lpAttributeList = attributes;
