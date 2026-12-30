@@ -25,6 +25,7 @@
 #include "background_video.hpp"
 #include "text_input.hpp"
 #include "touch_input.hpp"
+#include "pen_input.hpp"
 #include "caret_follow.hpp"
 #include "frame_pacer.hpp"
 #include "still_repaint.hpp"
@@ -224,11 +225,12 @@ class RemoteInput {
   using SigninEnterBatch = std::function<EnterBatchResult(std::array<INPUT,2>&)>;
   // touch-input-v1 contacts use their own backend (touch_input.hpp); an empty
   // one refuses every touch frame, so a substituted injector never reaches
-  // real touch injection by default.
-  explicit RemoteInput(Injector injector = [](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, bool automaticReleaseRetry = false,RemotePointerBounds bounds=remotePointerDesktopBounds,TouchInjectionBackend touch={},SigninEnterBatch signinEnter={}) : inject_(std::move(injector)),signinEnter_(std::move(signinEnter)),bounds_(std::move(bounds)),touch_(std::move(touch),bounds_,automaticReleaseRetry) {
+  // real touch injection by default. The same holds for the pen of
+  // pen-input-v1 (pen_input.hpp).
+  explicit RemoteInput(Injector injector = [](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, bool automaticReleaseRetry = false,RemotePointerBounds bounds=remotePointerDesktopBounds,TouchInjectionBackend touch={},SigninEnterBatch signinEnter={},PenInjectionBackend pen={}) : inject_(std::move(injector)),signinEnter_(std::move(signinEnter)),bounds_(std::move(bounds)),touch_(std::move(touch),bounds_,automaticReleaseRetry),pen_(std::move(pen),bounds_,automaticReleaseRetry) {
     if (automaticReleaseRetry) releaseWorker_ = std::thread([this] { retryReleases(); });
   }
-  explicit RemoteInput(bool automaticReleaseRetry) : RemoteInput([](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, automaticReleaseRetry, remotePointerDesktopBounds, nativeTouchInjection()) { numLock_ = [] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; }; }
+  explicit RemoteInput(bool automaticReleaseRetry) : RemoteInput([](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, automaticReleaseRetry, remotePointerDesktopBounds, nativeTouchInjection(), {}, nativePenInjection()) { numLock_ = [] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; }; }
   // How this desktop's NumLock is read. Without it the keypad is injected as it comes.
   void numLock(std::function<bool()> reader) { std::lock_guard lock(mutex_); numLock_ = std::move(reader); }
   ~RemoteInput() {
@@ -236,10 +238,11 @@ class RemoteInput {
     releaseWake_.notify_one();
     if (releaseWorker_.joinable()) releaseWorker_.join();
   }
-  // Releases keys and buttons, and cancels every held touch contact.
+  // Releases keys and buttons, cancels every held touch contact and takes the pen away.
   void reset() {
     { std::lock_guard lock(mutex_); resetLocked(); }
     touch_.release();
+    pen_.release();
   }
   void retry() { std::lock_guard lock(mutex_); if (releasePending_) resetLocked(); }
   size_t pending() { std::lock_guard lock(mutex_); return keys_.size() + buttons_.size() + size_t(textUnit_.has_value()); }
@@ -264,10 +267,11 @@ class RemoteInput {
   }
   // Another process injected this input (system_input.hpp). What it lets go of may have been pressed here, before
   // that process took over, or a moment after: it is let go of here too (a second release does nothing). A finger
-  // that was put down here cannot go on there, so it ends.
+  // that was put down here cannot go on there, so it ends, and so does a pen.
   void injectedElsewhere(const Json& message) {
     const auto kind = message.get("event").string();
     if (kind == "touch") { touch_.release(); return; }
+    if (kind == "pen") { pen_.release(); return; }
     const auto* down = std::get_if<bool>(&message.get("down").value);
     if (!down || *down) return;
     std::lock_guard lock(mutex_);
@@ -404,6 +408,25 @@ class RemoteInput {
   }
   size_t touchHeld() { return touch_.held(); }
   RemoteTouch::Stats touchStats() { return touch_.stats(); }
+  // pen-input-v1: one pen frame on the streamed source rectangle, validated
+  // as a whole first (pen_input.hpp).
+  bool pen(const Json& message) {
+    const auto frame = penInputFrame(message);
+    if (!frame) return false;
+    RECT target{};
+    {
+      std::lock_guard lock(mutex_);
+      if (releasePending_) resetLocked();
+      if (releasePending_) return false;
+      target = area_;
+      if (const auto at = touchInputPoint(frame->x, frame->y, area_)) aimed_ = *at;
+    }
+    return pen_.apply(*frame, target, std::chrono::steady_clock::now());
+  }
+  // Where the pen is for Windows; and its keep-alive, for an owner that runs no thread for it (system_input_entry.hpp).
+  RemotePen::Place penPlace() { return pen_.place(); }
+  void penTick() { pen_.tick(std::chrono::steady_clock::now()); }
+  RemotePen::Stats penStats() { return pen_.stats(); }
  private:
   static constexpr std::chrono::milliseconds holdLongest{2500};
   // True: a movement while the pointer is held, which nobody injects. A button or wheel returns once the hold is over.
@@ -455,7 +478,7 @@ class RemoteInput {
       lock.unlock(); retry(); lock.lock();
     }
   }
-  Injector inject_;SigninEnterBatch signinEnter_;bool enterTapAwaitingUp_=false;RemotePointerBounds bounds_; RemoteTouch touch_; bool releasePending_ = false; std::mutex mutex_; std::optional<POINT> aimed_; std::map<WORD, Key> keys_; std::set<std::string> buttons_; std::optional<WORD> textUnit_; RECT area_{};
+  Injector inject_;SigninEnterBatch signinEnter_;bool enterTapAwaitingUp_=false;RemotePointerBounds bounds_; RemoteTouch touch_; RemotePen pen_; bool releasePending_ = false; std::mutex mutex_; std::optional<POINT> aimed_; std::map<WORD, Key> keys_; std::set<std::string> buttons_; std::optional<WORD> textUnit_; RECT area_{};
   std::condition_variable releaseWake_; bool releaseClosing_ = false; std::thread releaseWorker_;
   std::function<bool()> numLock_; bool shiftLifted_ = false;
 };
@@ -470,9 +493,9 @@ class Agent {
 #ifdef MULTITAP_INPUT_LATENCY_TEST
   // The actual worker control/injection path with a substituted injector and
   // no capture: binds the session exactly as stream() does before capture.
-  Agent(Status status,AgentBridge::Send local,RemoteInput::Injector injector,RemotePointerBounds bounds,TouchInjectionBackend touch={})
-      :status_(std::move(status)),local_(std::move(local)),input_(std::move(injector),true,std::move(bounds),std::move(touch)){}
-  void inputLatencyTestStream(const Json& start,RECT area){stopStream();sessionId_=start.get("sessionId").string();inputLatency_.configure(start);configureCursor(start,area);configureCursorEcho(start);configureBackground(start);textInput_=textInputSessionRequested(start);touchInput_=touchInputSessionRequested(start);relativeMouse_=relativeMouseSessionRequested(start);input_.area(area);streamStop_=false;active_=true;stopped_=false;}
+  Agent(Status status,AgentBridge::Send local,RemoteInput::Injector injector,RemotePointerBounds bounds,TouchInjectionBackend touch={},PenInjectionBackend pen={})
+      :status_(std::move(status)),local_(std::move(local)),input_(std::move(injector),true,std::move(bounds),std::move(touch),{},std::move(pen)){}
+  void inputLatencyTestStream(const Json& start,RECT area){stopStream();sessionId_=start.get("sessionId").string();inputLatency_.configure(start);configureCursor(start,area);configureCursorEcho(start);configureBackground(start);textInput_=textInputSessionRequested(start);touchInput_=touchInputSessionRequested(start);penInput_=penInputSessionRequested(start);relativeMouse_=relativeMouseSessionRequested(start);input_.area(area);streamStop_=false;active_=true;stopped_=false;}
   // background-video-v1: whether the capture runs at the hidden pace, and whether the next picture is an IDR.
   bool backgroundTestHidden()const{return streamBackground_.load();}
   bool backgroundTestGranted()const{return backgroundGranted_.load();}
@@ -482,7 +505,9 @@ class Agent {
   const cursor::ComposeRequest& cursorTestCompose()const{return cursorCompose_;}
   bool textInputTestEnabled()const{return textInput_;}
   bool touchInputTestEnabled()const{return touchInput_;}
+  bool penInputTestEnabled()const{return penInput_;}
   size_t touchTestHeld(){return input_.touchHeld();}
+  RemotePen::Place penTestPlace(){return input_.penPlace();}
   InputLatencySession& inputLatencyTestState(){return inputLatency_;}
   cursor::InjectedPointer::Mark cursorTestMark()const{return cursorInput_.read();}
   bool cursorTestResend()const{return cursorResend_;}
@@ -846,6 +871,8 @@ class Agent {
   std::atomic<bool> textInput_{false};
   // touch-input-v1: likewise for `touch` frames (touch_input.hpp).
   std::atomic<bool> touchInput_{false};
+  // pen-input-v1: likewise for `pen` frames (pen_input.hpp).
+  std::atomic<bool> penInput_{false};
   // relative-mouse-v1: likewise for `moveRelative` (remote_pointer.hpp).
   std::atomic<bool> relativeMouse_{false};
   // caret-v1 (caret_follow.hpp): granted for the session, the client's current
@@ -858,7 +885,7 @@ class Agent {
   void markCursorInput(const Json& message){
     if(!cursorSeparated_)return;
     const auto event=message.get("event").string();
-    if(event!="move"&&event!="button"&&event!="wheel")return;
+    if(event!="move"&&event!="button"&&event!="wheel"&&event!="pen")return;
     const auto* x=std::get_if<double>(&message.get("x").value);const auto* y=std::get_if<double>(&message.get("y").value);
     if(!x||!y||!std::isfinite(*x)||!std::isfinite(*y)||*x<0||*x>1||*y<0||*y>1)return;
     RECT area{};{std::lock_guard lock(cursorAreaMutex_);area=cursorArea_;}const double width=double(area.right-area.left),height=double(area.bottom-area.top);if(width<2||height<2)return;
@@ -1331,7 +1358,7 @@ class Agent {
     // speaker-mute-v1 (speaker_mute.hpp): only the session worker's stream of a command carrying the broker's marker (a physical PC).
     const bool speakerMute=local_&&speakerMuteSessionRequested(control);
     // cursor-v1: only a session.start carrying the granted marker separates it.
-    configureCursor(control,source);textInput_=textInputSessionRequested(control);touchInput_=touchInputSessionRequested(control);relativeMouse_=relativeMouseSessionRequested(control);configureCaret(control,source);configureCursorEcho(control);configureBackground(control);const bool cursorSeparated=cursorSeparated_,cursorEchoAllowed=cursorSeparated&&cursorEchoGranted_;
+    configureCursor(control,source);textInput_=textInputSessionRequested(control);touchInput_=touchInputSessionRequested(control);penInput_=penInputSessionRequested(control);relativeMouse_=relativeMouseSessionRequested(control);configureCaret(control,source);configureCursorEcho(control);configureBackground(control);const bool cursorSeparated=cursorSeparated_,cursorEchoAllowed=cursorSeparated&&cursorEchoGranted_;
     streamStop_ = false; active_ = true; if (local_) stopped_ = false;
     capture_ = std::thread([this, maximumWidth, maximumHeight, fps, bitrate,source,sourceWidth,sourceHeight,device,audioRequested,audioOpusRequested,selectedCapture,epochFields,resized,session=sessionId_,rate,resumeBitrate,cursorSeparated,cursorEchoAllowed,viewportLimits,sizesV2,pixelBudget,sizeLimits,pixelCap,resizeStages,startBegan,speakerMute] {
       std::thread audio; std::atomic<bool> audioGo{false};
@@ -2183,8 +2210,10 @@ class Agent {
       else {
         // text-input-v1 text never moves the pointer and is never sampled;
         // touch-input-v1 frames neither (Windows draws no cursor for touch).
+        // pen-input-v1 frames are not sampled either, but Windows brings its
+        // pointer to the pen, so their place is marked like a movement's.
         const auto event = message.get("event").string();
-        const bool textEvent = event == "text", touchEvent = event == "touch";
+        const bool textEvent = event == "text", touchEvent = event == "touch", penEvent = event == "pen";
         // System input: the service already wrote this input to its SYSTEM injector (the marker); nothing is
         // injected here, the same grants decide whether it counts as injected.
         const auto* marker = std::get_if<bool>(&message.get(sysinput::workerMarker).value);
@@ -2194,8 +2223,8 @@ class Agent {
           input_.injectedElsewhere(message);
           if (event == "button" && std::holds_alternative<bool>(message.get("down").value)) { const auto button = message.get("button").string(); if (message.get("down").boolean()) systemButtons_.insert(button); else systemButtons_.erase(button); }
         }
-        const bool injected = viaSystem ? (textEvent ? textInput_.load() : touchEvent ? touchInput_.load() : (event != "moveRelative" || relativeMouse_))
-          : textEvent ? textInput_ && input_.text(message) : touchEvent ? touchInput_ && input_.touch(message) : (event != "moveRelative" || relativeMouse_) && input_.apply(message);
+        const bool injected = viaSystem ? (textEvent ? textInput_.load() : touchEvent ? touchInput_.load() : penEvent ? penInput_.load() : (event != "moveRelative" || relativeMouse_))
+          : textEvent ? textInput_ && input_.text(message) : touchEvent ? touchInput_ && input_.touch(message) : penEvent ? penInput_ && input_.pen(message) : (event != "moveRelative" || relativeMouse_) && input_.apply(message);
         if (injected) wakeCapture();
         if (injected && !textEvent) markCursorInput(message);
         // input-latency-v1: only an input that can change the picture by itself

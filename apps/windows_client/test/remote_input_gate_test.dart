@@ -580,6 +580,71 @@ void main() {
   );
 
   testWidgets(
+    'a pen that hovers or draws while a paste waits keeps one frame for each run, so the paste survives',
+    (tester) async {
+      Map<String, dynamic> pen(String phase, double x, {double? pressure}) => {
+        'type': 'input',
+        'event': 'pen',
+        'phase': phase,
+        'x': x,
+        'y': 0.5,
+        'pressure': ?pressure,
+      };
+      final f = InputFixture();
+      f.beginPaste();
+      final before = f.sent.length;
+      // A pen gives a frame up to every 8 ms while it hovers and more while
+      // it draws: 300 and 300 are some seconds.
+      for (var i = 0; i < 300; i++) {
+        f.gate.add(pen('hover', i / 1000));
+      }
+      f.gate.add(pen('down', 0.3, pressure: 0.4));
+      for (var i = 0; i < 300; i++) {
+        f.gate.add(pen('move', 0.3 + i / 1000, pressure: 0.5));
+      }
+      f.gate.add(pen('up', 0.6));
+      // Two that go down in a row are two: only a run of the same kind merges.
+      f.gate.add(pen('down', 0.6, pressure: 0.4));
+      f.gate.add(pen('down', 0.61, pressure: 0.4));
+      f.gate.add(pen('up', 0.61));
+      f.gate.add(pen('up', 0.62));
+      f.gate.add(pen('hover', 0.7));
+      f.gate.add(pen('out', 0.7));
+      f.gate.add(pen('out', 0.71));
+      f.gate.add(pen('cancel', 0.7));
+      f.gate.add(pen('cancel', 0.71));
+      // A mouse move between two hovers keeps them apart.
+      f.gate.add(pen('hover', 0.8));
+      f.gate.add({'type': 'input', 'event': 'move', 'x': 0.1, 'y': 0.1});
+      f.gate.add(pen('hover', 0.9));
+      expect(f.blocked, 0);
+      f.finish();
+      await tester.pump();
+      expect(f.blocked, 0);
+      expect(f.sent.sublist(before), [
+        key(0x11, true),
+        key(0x56, true),
+        pen('hover', 299 / 1000),
+        pen('down', 0.3, pressure: 0.4),
+        pen('move', 0.3 + 299 / 1000, pressure: 0.5),
+        pen('up', 0.6),
+        pen('down', 0.6, pressure: 0.4),
+        pen('down', 0.61, pressure: 0.4),
+        pen('up', 0.61),
+        pen('up', 0.62),
+        pen('hover', 0.7),
+        pen('out', 0.7),
+        pen('out', 0.71),
+        pen('cancel', 0.7),
+        pen('cancel', 0.71),
+        pen('hover', 0.8),
+        {'type': 'input', 'event': 'move', 'x': 0.1, 'y': 0.1},
+        pen('hover', 0.9),
+      ]);
+    },
+  );
+
+  testWidgets(
     'a new paste generation is never flushed by the old preparation result',
     (tester) async {
       final completions = [Completer<bool>(), Completer<bool>()],

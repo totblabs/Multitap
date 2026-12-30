@@ -13,7 +13,8 @@
 // (thumbnail-capture-v1; make-picture.sh: the clip's quarters the other way round, so that it is never taken for the stream).)
 // With PROBE_DRIVES=yes folders may be shared, and GET /drive/<stat|list>/<path> asks the app about the first of them.
 // With PROBE_POINTER=yes the desktop has a mouse of its own (pointer-host.mjs); POST /do/<game|desktop>: a program hides the cursor and takes
-// movement, or shows it again at a quarter from the left and three quarters down.
+// movement, or shows it again at a quarter from the left and three quarters down. POST /do/<pointer|nopointer> gives the desktop that mouse,
+// or takes it away again, while this runs: for the connections made from then on.
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
 import { createServer } from 'node:http';
@@ -95,6 +96,8 @@ const capabilities = { service: true, interactiveSession: true, streaming: true,
   dynamicResolution: true, viewportProvisioning: true, resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', viewportEncoderLimitsProtocol: 'separate-v1',
   streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
   keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1', ...(drives ? { driveProtocol: 'drive-v1', driveFs: true } : {}), ...(process.env.PROBE_POINTER === 'yes' ? pointerCapabilities : {}),
+  // The desktop takes a pen as a pen (pen-input-v1); PROBE_PEN=no is a Host that cannot, where the app's pen is a mouse.
+  ...(process.env.PROBE_PEN === 'no' ? {} : { penInputProtocol: 'pen-input-v1' }),
   monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
 // The runs that look at the monitoring: the Host's own word of its picture, and its screen as a small picture.
 const watched = process.env.PROBE_ROLE === 'admin', smallSize = [320, 180];
@@ -184,7 +187,8 @@ function received(from, d, binary) {
   if (m.type === 'input') {
     const e = m.event ?? 'none'; state.inputs[e] = (state.inputs[e] ?? 0) + 1; state.lastInputAt = Date.now();
     // The last 20 of each kind: a drag's moves must not push its press out.
-    if (e === 'button' || e === 'move') { const same = state.taps.filter(t => t.event === e); state.taps = [...state.taps.filter(t => same.length < 20 || t !== same[0]), { ...m, type: undefined, at: Date.now() }]; }
+    // (Of a pen the last 200: one step's whole stroke.)
+    if (e === 'button' || e === 'move' || e === 'pen') { const same = state.taps.filter(t => t.event === e); state.taps = [...state.taps.filter(t => same.length < (e === 'pen' ? 200 : 20) || t !== same[0]), { ...m, type: undefined, at: Date.now() }]; }
     if (e === 'wheel') state.wheel[m.horizontal ? 'x' : 'y'] += m.delta;
     if (e === 'text' || e === 'key') state.text = [...state.text.slice(-19), { ...m, type: undefined }];
     return;
@@ -194,7 +198,7 @@ function received(from, d, binary) {
   if (m.type === 'stream.decoder' || m.type === 'stream.feedback') return;
   say('HOST GOT', m.type, ...(m.type === 'session.start' || m.type === 'stream.resize' ? [JSON.stringify({ ...m, sessionId: undefined })] : []));
   if (m.type === 'session.start') {
-    stop(); desk = from; state.desktop = desks.indexOf(from); state.starts++; state.streaming = true; sessionId = m.sessionId;
+    stop(); desk = from; state.desktop = desks.indexOf(from); state.starts++; state.streaming = true; sessionId = m.sessionId; state.pen = m.penInputProtocol === 'pen-input-v1';
     const own = m.decoderLimits ?? {}; box = { ...own, maxWidth: Math.min(m.width, own.maxWidth ?? Infinity), maxHeight: Math.min(m.height, own.maxHeight ?? Infinity) };
     if (m.clipboardUrl) clipboard = new ClipboardHost(`ws://127.0.0.1:${port}${new URL(m.clipboardUrl).pathname}`, desk.token, say, state.drops, () => copied);
     if (m.cursorProtocol) { state.pointer = { negotiated: m.pointerHoldProtocol === 'pointer-hold-v1' }; pointer = new PointerHost(sessionId, send, b => { if (desk.host.readyState === 1) desk.host.send(b); }, state.pointer); }
@@ -247,6 +251,9 @@ const acts = {
   udpoff() { udpOff = true; wantKey = true; }, udpon() { udpOff = false; wantKey = true; },
   hold() { held = true; }, move() { held = false; },
   game() { pointer?.takes('movement'); }, desktop() { pointer?.takes('places', 0.25, 0.75); },
+  // What the Host can do goes with every heartbeat; the server takes the one that comes now as it takes the next.
+  pointer() { Object.assign(capabilities, pointerCapabilities); for (const one of desks) tell(one, { type: 'host.heartbeat', capabilities }); },
+  nopointer() { for (const name of Object.keys(pointerCapabilities)) delete capabilities[name]; for (const one of desks) tell(one, { type: 'host.heartbeat', capabilities }); },
   tone() { sound(500, 8000); }, longtone() { sound(7000, 8000); }, silentsound() { sound(10_000, 0); },
   second() { if (!desks[1].on) { desks[1].on = true; dial(desks[1]); } }, secondaway() { desks[1].on = false; desks[1].host?.close(); },
   async restart(away = 3000) {

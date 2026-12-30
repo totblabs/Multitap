@@ -22,8 +22,9 @@ and the security model the channels share. Details:
 | USB serial (CDC) | as USB devices (class 02h/0Ah) | in-box `usbser.sys` | UsbDk | `usbDevices` + `serialPorts` |
 | 마우스 잠금 (virtual USB mouse) | `usb-v1` | in-box HID mouse driver | made up by the client from Raw Input; no UsbDk | `usbDevices` |
 
-The Android app uses printing and, for 마우스 잠금 with a connected mouse, the
-virtual USB mouse; it does not share folders or physical USB devices.
+The Android app uses printing and, for 마우스 잠금 with a connected mouse in a
+session without pointer-hold-v1, the virtual USB mouse; it does not share
+folders or physical USB devices.
 
 ## What is not redirected, and why
 

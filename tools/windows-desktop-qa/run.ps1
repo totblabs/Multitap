@@ -175,6 +175,15 @@ try {
         $script:screen = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt'))
       }
     } }
+    # The pen (a Host that takes one, pen-input-v1): pen.ps1 is a window at the desktop that writes down what Windows gives it of a pen.
+    if (-not $Devices -and -not $From -and (Invoke-RestMethod "$control/state").host.capabilities.penInputProtocol) { $null = Step 'pen' {
+      Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)
+      $penned = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\pen.ps1`"", '-Port', '8185' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'pen-errors.txt'))
+      try { & node (Join-Path $here 'pen.mjs') $origin $control $Out 8185 | Write-Host; if ($LASTEXITCODE) { $exit = $LASTEXITCODE; try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log-pen.json') -Encoding UTF8 } catch { "no Host log: $_" }; throw "pen exit $exit" }; 'see pen.json' } finally {
+        if (-not $penned.WaitForExit(3000)) { Stop-Process -Id $penned.Id -Force }
+        $script:screen = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt'))
+      }
+    } }
     # The update while somebody watches: the stream may stop for a moment and must come back by itself.
     if ($From) {
       # From 1.1.110 on an update asked for at the server leaves the desktop's icon as its user left it: deleted here, or under another

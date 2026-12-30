@@ -218,6 +218,8 @@ class RemoteInputGate {
   /// paste, within a second. Only moves next to each other merge, so their
   /// order against buttons and keys stays. A relative move that cancels out
   /// is not sent at all: the relay refuses one of zero.
+  /// A pen (pen-input-v1) that hovers or goes on does the same: its frames
+  /// come as often, and the newest says all that the one before it did.
   bool _mergeMove(Map<String, dynamic> event) {
     if (_queue.isEmpty || event['type'] != 'input') return false;
     final last = _queue.last;
@@ -226,6 +228,14 @@ class RemoteInputGate {
     }
     if (event['event'] == 'move') {
       if (last['track'] != event['track']) return false;
+      _queue[_queue.length - 1] = Map.from(event);
+      return true;
+    }
+    if (event['event'] == 'pen') {
+      final phase = event['phase'];
+      if (phase != last['phase'] || (phase != 'hover' && phase != 'move')) {
+        return false;
+      }
       _queue[_queue.length - 1] = Map.from(event);
       return true;
     }

@@ -15,6 +15,7 @@ import 'package:multitap_client/android/android_application.dart';
 import 'package:multitap_client/android/android_cursor.dart';
 import 'package:multitap_client/android/android_keyboard.dart';
 import 'package:multitap_client/android/android_network.dart';
+import 'package:multitap_client/android/android_pen.dart';
 import 'package:multitap_client/android/android_reconnect.dart';
 import 'package:multitap_client/android/android_remote.dart';
 import 'package:multitap_client/android/android_session_keepalive.dart';
@@ -30,6 +31,7 @@ import 'package:multitap_client/data/drive_files.dart';
 import 'package:multitap_client/data/drive_session.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/initial_viewport.dart';
+import 'package:multitap_client/data/pen_input.dart';
 import 'package:multitap_client/data/stream_capacity.dart';
 import 'package:multitap_client/data/stream_size.dart';
 import 'package:multitap_client/models/stream_options.dart';
@@ -282,6 +284,8 @@ Future<_Harness> _open(
   bool textInput = false,
   // touch-input-v1 granted: 터치 mode sends real Windows touch.
   bool touchInput = false,
+  // pen-input-v1 granted: a pen is sent as a pen.
+  bool penInput = false,
   bool inputLatency = false,
   bool separatedCursor = false,
   bool horizontalWheel = false,
@@ -403,6 +407,7 @@ Future<_Harness> _open(
         otherAccountLast: h.afterOther,
         textInput: textInput,
         touchInput: touchInput,
+        penInput: penInput,
         inputLatency: inputLatency,
         streamSizeV2: streamSizeV2,
         displayScale: grantedScale == null ? null : scale,
@@ -7550,8 +7555,308 @@ void main() {
     expect(row['textUnits'], 2);
     expect(row['textInput'], true);
     expect(row['touchMode'], 1, reason: '포인터 is the default');
+    expect(row.keys.where((key) => key.startsWith('pen')), isEmpty);
     expect(row.values.every((v) => v is int || v is bool), true);
     await _close(tester);
+  });
+
+  group('A pen as a pen (pen-input-v1)', () {
+    const device = 81, pointer = 931;
+    // 30 degrees to the right, as Android says it: the lean and where the
+    // pen points (to the left).
+    const lean = 0.5235987755982988, pointsLeft = -1.5707963267948966;
+    Future<_Harness> openPen(WidgetTester tester, {bool routed = false}) async {
+      final h = await _open(
+        tester,
+        penInput: true,
+        routed: routed,
+        physical: const Size(2400, 1500),
+        devicePixelRatio: 2,
+      );
+      // An Android that says which way a pen leans (14).
+      await _penSignal(tester, const {
+        'type': 'ready',
+        'protocol': 'pen-signals-v1',
+        'api': 34,
+      });
+      return h;
+    }
+
+    List<Map<String, dynamic>> pens(_Harness h) => [
+      for (final m in h.inputs)
+        if (m['event'] == 'pen') m,
+    ];
+    Future<void> hover(WidgetTester tester, Offset at, int ms) =>
+        tester.sendEventToBinding(
+          PointerHoverEvent(
+            kind: PointerDeviceKind.stylus,
+            device: device,
+            position: at,
+            tilt: lean,
+            orientation: pointsLeft,
+            timeStamp: Duration(milliseconds: ms),
+          ),
+        );
+    Future<void> down(
+      WidgetTester tester,
+      Offset at,
+      int ms, {
+      int buttons = kPrimaryButton,
+    }) => tester.sendEventToBinding(
+      PointerDownEvent(
+        kind: PointerDeviceKind.stylus,
+        device: device,
+        pointer: pointer,
+        position: at,
+        buttons: buttons,
+        pressure: .5,
+        pressureMin: 0,
+        pressureMax: 1,
+        tilt: lean,
+        orientation: pointsLeft,
+        timeStamp: Duration(milliseconds: ms),
+      ),
+    );
+    Future<void> along(WidgetTester tester, Offset at, int ms) =>
+        tester.sendEventToBinding(
+          PointerMoveEvent(
+            kind: PointerDeviceKind.stylus,
+            device: device,
+            pointer: pointer,
+            position: at,
+            buttons: kPrimaryButton,
+            pressure: .75,
+            pressureMin: 0,
+            pressureMax: 1,
+            tilt: lean,
+            orientation: pointsLeft,
+            timeStamp: Duration(milliseconds: ms),
+          ),
+        );
+    Future<void> up(WidgetTester tester, Offset at, int ms) =>
+        tester.sendEventToBinding(
+          PointerUpEvent(
+            kind: PointerDeviceKind.stylus,
+            device: device,
+            pointer: pointer,
+            position: at,
+            tilt: lean,
+            orientation: pointsLeft,
+            timeStamp: Duration(milliseconds: ms),
+          ),
+        );
+    // The device's word that the pen left. It is said to be away a moment
+    // later ([wait]): a pen that goes down at once never left.
+    Future<void> away(WidgetTester tester, int ms, {bool wait = true}) async {
+      await _penSignal(tester, {
+        'type': 'exit',
+        'device': device,
+        'kind': 'stylus',
+        'timeMicros': ms * 1000,
+      });
+      if (wait) await tester.pump(AndroidPenInput.leaveWait);
+    }
+
+    testWidgets('Android lets the hover end before every contact: the pen '
+        'is not away between its hovering and its touch, nor between two '
+        'taps', (tester) async {
+      final h = await openPen(tester);
+      try {
+        await h.session.capture(true);
+        final at = tester.getCenter(_penPicture);
+        h.socket.sent.clear();
+        await hover(tester, at, 1);
+        await _penDrain(tester);
+        for (final ms in const [20, 220]) {
+          // As a real pen gives it: the hover's end and the down at one time.
+          await away(tester, ms, wait: false);
+          await down(tester, at, ms);
+          await _penDrain(tester);
+          await up(tester, at, ms + 60);
+          await _penDrain(tester);
+          await hover(tester, at, ms + 70);
+          await _penDrain(tester);
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(pens(h).map((f) => f['phase']), [
+          'hover',
+          'down',
+          'up',
+          'hover',
+          'down',
+          'up',
+          'hover',
+        ]);
+        await away(tester, 400, wait: false);
+        await _penDrain(tester);
+        expect(pens(h).last['phase'], 'hover', reason: 'not yet');
+        await tester.pump(AndroidPenInput.leaveWait);
+        await _penDrain(tester);
+        expect(pens(h).last['phase'], 'out');
+        expect(pens(h).where((f) => f['phase'] == 'out'), hasLength(1));
+        expect(h.inputs.where((m) => m['event'] != 'pen'), isEmpty);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('the pen is sent as it is: over the picture, down with its '
+        'pressure and lean, along, up and away, and nothing of it is a mouse', (
+      tester,
+    ) async {
+      final h = await openPen(tester);
+      try {
+        await h.session.capture(true);
+        expect(h.session.penInput, isTrue);
+        final at = tester.getCenter(_penPicture);
+        h.socket.sent.clear();
+        await hover(tester, at, 1);
+        await _penDrain(tester);
+        await down(tester, at, 20);
+        await _penDrain(tester);
+        await along(tester, at + const Offset(40, 0), 30);
+        await _penDrain(tester);
+        await up(tester, at + const Offset(40, 0), 40);
+        await _penDrain(tester);
+        await away(tester, 50);
+        await _penDrain(tester);
+        final frames = pens(h);
+        expect(frames.map((f) => f['phase']), [
+          'hover',
+          'down',
+          'move',
+          'up',
+          'out',
+        ]);
+        expect(h.inputs.where((m) => m['event'] != 'pen'), isEmpty);
+        // Exactly what the server takes: nothing is added on the way.
+        for (final frame in frames) {
+          expect(validPenInputMessage(frame), isTrue, reason: '$frame');
+        }
+        expect(frames[1]['x'], closeTo(.5, .001));
+        expect(frames[1]['y'], closeTo(.5, .001));
+        expect(frames[2]['x'], greaterThan(frames[1]['x'] as double));
+        expect(frames[1]['pressure'], closeTo(.5, 1e-9));
+        expect(frames[2]['pressure'], closeTo(.75, 1e-9));
+        expect(frames[0].containsKey('pressure'), isFalse);
+        expect(frames[3].containsKey('pressure'), isFalse);
+        for (final frame in frames) {
+          expect(frame['tiltX'], closeTo(30, .001), reason: '$frame');
+          expect(frame['tiltY'], closeTo(0, .001), reason: '$frame');
+          expect(frame.containsKey('barrel'), isFalse);
+          expect(frame.containsKey('eraser'), isFalse);
+        }
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('a pen over the picture takes nothing; its touch takes the '
+        'input, with the side button as the pen has it', (tester) async {
+      final h = await openPen(tester);
+      try {
+        await h.session.capture(true);
+        tester.binding.channelBuffers.push(
+          'multitap/remote/input',
+          const StandardMethodCodec().encodeSuccessEnvelope({
+            'lease': h.native.lease,
+            'type': 'capture.released',
+          }),
+          (_) {},
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(h.session.captured, isFalse);
+        final at = tester.getCenter(_penPicture), before = h.inputs.length;
+        await hover(tester, at, 1);
+        await _penDrain(tester);
+        expect(h.session.captured, isFalse);
+        expect(h.inputs.length, before);
+        await down(
+          tester,
+          at,
+          20,
+          buttons: kPrimaryButton | kPrimaryStylusButton,
+        );
+        await _penDrain(tester);
+        expect(h.session.captured, isTrue);
+        await up(tester, at, 30);
+        await _penDrain(tester);
+        await away(tester, 40);
+        await _penDrain(tester);
+        final frames = pens(h);
+        expect(frames.map((f) => f['phase']), ['down', 'up', 'out']);
+        expect(frames.first['barrel'], isTrue);
+        expect(
+          h.inputs.skip(before).where((m) => m['event'] != 'pen'),
+          isEmpty,
+        );
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('a pen that only moves above the picture is thinned, and its '
+        'touch still comes after the last of it', (tester) async {
+      final h = await openPen(tester);
+      try {
+        await h.session.capture(true);
+        final at = tester.getCenter(_penPicture);
+        h.socket.sent.clear();
+        for (var n = 0; n < 6; n++) {
+          await hover(tester, at + Offset(10.0 * n, 0), 1 + n);
+        }
+        // No time has passed: the touch itself brings the last place out.
+        await down(tester, at + const Offset(50, 0), 8);
+        await _penDrain(tester);
+        final frames = pens(h);
+        expect(frames.last['phase'], 'down');
+        final hovers = frames.where((f) => f['phase'] == 'hover').toList();
+        expect(hovers.length, inInclusiveRange(1, 2));
+        expect(hovers.last['x'], closeTo(frames.last['x'] as double, 1e-9));
+        await up(tester, at + const Offset(50, 0), 20);
+        await away(tester, 30);
+        await _penDrain(tester);
+        expect(pens(h).map((f) => f['phase']).toList().sublist(frames.length), [
+          'up',
+          'out',
+        ]);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('pen frames and strokes are counted, never places', (
+      tester,
+    ) async {
+      final h = await openPen(tester, routed: true);
+      await h.session.capture(true);
+      final at = tester.getCenter(_penPicture);
+      await hover(tester, at, 1);
+      await _penDrain(tester);
+      await down(tester, at, 20);
+      await along(tester, at + const Offset(40, 0), 30);
+      await up(tester, at + const Offset(40, 0), 40);
+      await _penDrain(tester);
+      await away(tester, 50);
+      await _penDrain(tester);
+      final sent = pens(h).length;
+      expect(sent, 5);
+      for (var n = 2; n <= 5; n++) {
+        h.socket.incoming.add(_video(16667 * n));
+        await tester.pump(const Duration(seconds: 1));
+      }
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '연결 끊기'));
+      await tester.pumpAndSettle();
+      final row = h.stats.first;
+      expect(row['penInput'], true);
+      expect(row['penFrames'], sent);
+      expect(row['penStrokes'], 1);
+      expect(row.values.every((v) => v is int || v is bool), true);
+      await _close(tester);
+    });
   });
 
   // --- ToTBDesk parity while typing, and the 화면 options ------------------

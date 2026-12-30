@@ -79,7 +79,8 @@ from the service to `SendInput` is the same as before (one pipe).
 
 What the injector takes is what the worker takes: keys, absolute moves,
 buttons, wheel, and by the session's own grants relative mouse (게임 마우스),
-text-input-v1 and touch-input-v1. Ctrl+Alt+Del stays refused by the same code
+text-input-v1, touch-input-v1 and pen-input-v1 (the pen device is then the
+injector's own). Ctrl+Alt+Del stays refused by the same code
 (`RemoteInput`). The stream's rectangle on the desktop comes from the worker
 (`worker.input.area`, sent at the start and after a mode change); positions are
 fractions of that rectangle and are refused when it is not inside the physical
@@ -205,7 +206,12 @@ client -> tunnel -> service: keeps the client's event, numbers it
   most 50 ms apart; the input desktop is checked for every input).
 * While the input desktop is not the user's (secure desktop, lock screen) the
   injector injects nothing. On the way back it releases what it held. The
-  secure-desktop helper's rules are unchanged.
+  secure-desktop helper's rules are unchanged. A client that was told
+  `movement:true` (pointer-hold-v1: a game hides its cursor) is told
+  `movement:false` as the other desktop takes the input, so that it sends
+  places again and a prompt can be pointed at; back on the user's desktop it is
+  told how the pointer stands there. The helper takes the pen frames of a
+  granted session as a mouse (pen-input-v1).
 * It has no capture, no encoder, no socket, and writes no policy value.
 * Only counts are recorded, never a key, a text or a position.
 
@@ -299,7 +305,8 @@ once.
 
 ## Not verified
 
-Touch injection from SYSTEM, the administrator case with prompts on the user's
+Touch injection from SYSTEM, a pen on a layout whose virtual screen does not
+start at the primary output's corner, the administrator case with prompts on the user's
 desktop, and the cost of the session observations on a real VM. On independent
 outputs under a secure desktop: two helpers at once, their duplications of two
 outputs, and input to them. The tests use

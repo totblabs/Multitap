@@ -3,7 +3,14 @@ import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 
-/// A basic absolute mouse fallback, not pressure, Windows Ink or an eraser.
+import '../data/pen_input.dart';
+
+/// The pen of the device. Where the session takes a pen (pen-input-v1) and
+/// the device says when the pen leaves, it is sent as a pen: where it is,
+/// whether it touches, how hard, how it leans, its side button and its eraser
+/// end. Windows makes taps, pans, drags and ink of that, as for a pen on a PC.
+/// Elsewhere it is a basic absolute mouse: the tip is the left button and the
+/// side button the right one.
 /// The outer view owns authorization, capture, ordered delivery and input.reset.
 class AndroidPenInput {
   AndroidPenInput({
@@ -11,12 +18,61 @@ class AndroidPenInput {
     required this.clamp,
     required this.send,
     required this.takeOver,
+    this.real,
   });
 
   final Offset? Function(Offset) project;
   final Offset Function(Offset) clamp;
   final void Function(Map<String, dynamic>) send;
   final VoidCallback takeOver;
+
+  /// Whether the session takes the pen as a pen now. Asked when a pen comes:
+  /// what began as a mouse ends as one.
+  final bool Function()? real;
+
+  /// A pen that rests gives no sample. The Host takes away a pen it hears
+  /// nothing of for 30 seconds, so one in range says so again this often.
+  static const stillHere = Duration(seconds: 5);
+
+  /// Android lets a pen leave right before every contact (a hover exit, then
+  /// the down), and a pen on a PC stays in range from one tap to the next. So
+  /// a hovering pen that leaves is said this much later, and not at all when
+  /// the same pen is back by then.
+  static const leaveWait = Duration(milliseconds: 40);
+
+  /// Which way a pen leans is sent from this Android on (14). On Android 12
+  /// a pen that leans to the right came as one that leans to the left (seen
+  /// with a pen of 30 degrees on the test phones of 12-30: right on 14 and
+  /// 16), and 13 was not looked at. Below it the pen is sent without a lean:
+  /// upright for Windows, as a pen that does not tell.
+  static const tiltFromApi = 34;
+  bool _leans = false;
+
+  /// The device's word that it says when a pen leaves, with its Android
+  /// version or (an older word) without.
+  static bool readySignal(Object? raw) =>
+      raw is Map &&
+      (raw.length == 2 || (raw.length == 3 && raw['api'] is int)) &&
+      raw['type'] == 'ready' &&
+      raw['protocol'] == 'pen-signals-v1';
+
+  /// The pen that left and is not yet said to be away, with the frame that
+  /// says it.
+  ({
+    int device,
+    PointerDeviceKind kind,
+    Map<String, dynamic> out,
+    Timer timer,
+  })?
+  _leaving;
+
+  /// This owner is sent as a pen; the Host has it in range; what its last
+  /// sample said beside the place.
+  bool _asPen = false, _inRange = false;
+  bool _barrelDown = false, _eraser = false;
+  double? _pressure;
+  ({double x, double y})? _tilt;
+  Timer? _alive;
   final _forwardedFingers = <int>{};
   final _ignoredFingers = <int>{};
   final _heldMice = <int, int>{}; // device -> contact pointer
@@ -24,6 +80,8 @@ class AndroidPenInput {
   int? _device, _pointer;
   PointerDeviceKind? _kind;
   int _time = -1, _retiredAt = -1, _buttons = 0;
+  // When the contact on the glass came down.
+  int _downAt = -1;
   int _revision = 0;
   // On capture loss a held side button must not become a fresh click just
   // because Android reports another hover sample for the same pen.
@@ -103,7 +161,10 @@ class AndroidPenInput {
           event is PointerDownEvent ||
           event is PointerScrollEvent ||
           (event is PointerMoveEvent && event.buttons != 0);
-      if (explicit) _tap = null;
+      if (explicit) {
+        _tap = null;
+        _left();
+      }
       if (active && explicit) {
         // Fence queued pen work first. These ups belong to the new pointer
         // epoch and must not be discarded along with the old queued work.
@@ -132,6 +193,7 @@ class AndroidPenInput {
         takeOver();
         release();
       }
+      _left();
       _tap = null;
       _forwardedFingers.add(event.pointer);
       return false;
@@ -271,8 +333,26 @@ class AndroidPenInput {
       _kind = event.kind;
       _anchor = point;
       _revision++;
+      // Without the device's word that the pen left it would stay in range
+      // on the desktop: such a pen stays a mouse.
+      _asPen = _nativeReady && (real?.call() ?? false);
+      final leaving = _leaving;
+      if (leaving != null &&
+          _asPen &&
+          leaving.device == event.device &&
+          leaving.kind == event.kind) {
+        // Back before it was said to be away: for the Host it never left.
+        leaving.timer.cancel();
+        _leaving = null;
+      } else {
+        _left();
+      }
     }
     _time = at;
+    if (_asPen) {
+      _realPen(event, down: down, hover: hover);
+      return;
+    }
     if (event is PointerCancelEvent ||
         event is PointerRemovedEvent ||
         event is PointerExitEvent) {
@@ -299,6 +379,7 @@ class AndroidPenInput {
       _anchor = _first ?? point;
       _pointer = event.pointer;
       _contacting = true;
+      _downAt = at;
     } else if (event is PointerUpEvent) {
       _still(event);
       if (_first == null) {
@@ -339,6 +420,116 @@ class AndroidPenInput {
     _update(desired);
     // Missing native exit support uses contact-only ownership/suppression.
     if (!_nativeReady && !_contacting) _retire();
+  }
+
+  /// The pen as a pen: every sample is where the pen is and what it does.
+  /// Nothing is held back or put elsewhere: a second tap lands where the pen
+  /// came down, and Windows decides whether the two are a double tap.
+  void _realPen(
+    PointerEvent event, {
+    required bool down,
+    required bool hover,
+  }) {
+    if (event is PointerCancelEvent ||
+        event is PointerRemovedEvent ||
+        event is PointerExitEvent) {
+      // Terminal metadata can omit position; never move to an invented zero.
+      _cancelOwner();
+      return;
+    }
+    if (down) {
+      final point = project(event.localPosition);
+      if (!_valid(point)) {
+        release();
+        return;
+      }
+      _anchor = point;
+      _pointer = event.pointer;
+      _contacting = true;
+      _downAt = event.timeStamp.inMicroseconds;
+      _frame(RemotePenPhase.down, event: event);
+    } else if (event is PointerUpEvent) {
+      _point(event.localPosition, anchored: true);
+      _contacting = false;
+      _frame(RemotePenPhase.up, event: event);
+    } else if (event is PointerMoveEvent || hover) {
+      if (!_point(event.localPosition, anchored: _contacting)) {
+        if (!_contacting) release();
+        return;
+      }
+      _frame(
+        _contacting ? RemotePenPhase.move : RemotePenPhase.hover,
+        event: event,
+      );
+    }
+  }
+
+  /// One frame at the pen's place. [event] is the sample it comes from; a
+  /// frame without one (the pen leaves, or says it is still there) repeats
+  /// what the last sample said. [later] keeps the frame for [leaveWait].
+  void _frame(RemotePenPhase phase, {PointerEvent? event, bool later = false}) {
+    final point = _anchor;
+    if (point == null) return;
+    if (event != null) {
+      _barrelDown = event.buttons & kPrimaryStylusButton != 0;
+      _eraser = event.kind == PointerDeviceKind.invertedStylus;
+      // An upright pen and one that does not tell look the same: no tilt,
+      // until this pen has leaned once. From then on upright is said too:
+      // the Host keeps the lean of the last frame that named one.
+      if (!_leans) {
+        _tilt = null;
+      } else if (event.tilt > 0) {
+        _tilt = penTilt(event.tilt, event.orientation);
+      } else if (_tilt != null) {
+        _tilt = (x: 0, y: 0);
+      }
+      final span = event.pressureMax - event.pressureMin;
+      _pressure = span > 0 && event.pressure.isFinite
+          ? ((event.pressure - event.pressureMin) / span).clamp(0.0, 1.0)
+          : null;
+    }
+    final touching =
+        phase == RemotePenPhase.down || phase == RemotePenPhase.move;
+    final message = penInputMessage(
+      RemotePenFrame(
+        phase: phase,
+        x: point.dx,
+        y: point.dy,
+        pressure: touching ? _pressure : null,
+        tiltX: _tilt?.x,
+        tiltY: _tilt?.y,
+        barrel: _barrelDown,
+        eraser: _eraser,
+      ),
+    );
+    if (message == null) return;
+    _inRange = phase != RemotePenPhase.out && phase != RemotePenPhase.cancel;
+    if (_inRange) {
+      _alive ??= Timer.periodic(stillHere, (_) {
+        if (!active || !_asPen || !_inRange) return;
+        _frame(_contacting ? RemotePenPhase.move : RemotePenPhase.hover);
+      });
+    }
+    if (later) {
+      _left();
+      _leaving = (
+        device: _device!,
+        kind: _kind!,
+        out: message,
+        timer: Timer(leaveWait, _left),
+      );
+      return;
+    }
+    send(message);
+  }
+
+  /// The pen that left is away now: said at once.
+  void _left() {
+    final leaving = _leaving;
+    if (leaving == null) return;
+    _leaving = null;
+    leaving.timer.cancel();
+    send(leaving.out);
   }
 
   static bool _barrel(PointerEvent event) =>
@@ -428,17 +619,33 @@ class AndroidPenInput {
     _contacting = false;
     _buttons = 0;
     _anchor = null;
+    _alive?.cancel();
+    _alive = null;
+    _asPen = _inRange = _barrelDown = _eraser = false;
+    _pressure = null;
+    _tilt = null;
   }
 
   /// Emit only this pen owner's ups; keep palm tombstones until Up/Cancel.
-  void release() {
-    if (_buttons != 0) _update(0);
+  /// A pen sent as a pen leaves: the Host lifts it first where it touches.
+  /// [later] is for a pen that may be back at once (see [leaveWait]).
+  void release({bool later = false}) {
+    if (_asPen) {
+      if (_inRange) _frame(RemotePenPhase.out, later: later);
+    } else if (_buttons != 0) {
+      _update(0);
+    }
     _retire();
   }
 
   void _cancelOwner() {
+    // A contact that ends here was not lifted by the hand: as a pen it is
+    // cancelled, so that it does not count as a tap.
+    final cancelled = _asPen && _contacting && _inRange;
+    final hovered = !_contacting;
     if (active) takeOver();
-    release();
+    if (cancelled && active) _frame(RemotePenPhase.cancel);
+    release(later: hovered);
   }
 
   /// Clear-only: the outer release owns the actual Host input.reset.
@@ -453,6 +660,9 @@ class AndroidPenInput {
       _blockedBarrel |= barrel;
     }
     _retire();
+    // The outer reset takes the pen away at the Host.
+    _leaving?.timer.cancel();
+    _leaving = null;
     _tap = null;
     _forwardedFingers.clear();
     _ignoredFingers.clear();
@@ -461,10 +671,10 @@ class AndroidPenInput {
 
   void signal(dynamic raw) {
     if (raw is! Map) return;
-    if (raw.length == 2 &&
-        raw['type'] == 'ready' &&
-        raw['protocol'] == 'pen-signals-v1') {
+    if (readySignal(raw)) {
       _nativeReady = true;
+      final api = raw['api'];
+      _leans = api is int && api >= tiltFromApi;
       return;
     }
     if (raw.length == 1 && raw['type'] == 'unavailable') {
@@ -488,6 +698,9 @@ class AndroidPenInput {
         time < _time) {
       return;
     }
+    // Android sends the hover exit right before the down. One that is heard
+    // after its down is not the contact's end.
+    if (_contacting && time <= _downAt) return;
     _time = time;
     _cancelOwner();
   }
@@ -500,10 +713,8 @@ class AndroidPenSignals {
   static const _codec = StandardMethodCodec();
   static const _method = MethodChannel(_name, _codec);
   static const _unavailable = <String, Object>{'type': 'unavailable'};
-  static const _ready = <String, Object>{
-    'type': 'ready',
-    'protocol': 'pen-signals-v1',
-  };
+  // The current subscription's word, as the device said it.
+  static Map<Object?, Object?> _ready = const {};
   static bool _wanted = false, _needsCancel = false, _isReady = false;
   static int _generation = 0;
   static Future<void> _serial = Future<void>.value();
@@ -538,10 +749,8 @@ class AndroidPenSignals {
       }
       try {
         final raw = _codec.decodeEnvelope(message);
-        if (raw is Map &&
-            raw.length == 2 &&
-            raw['type'] == 'ready' &&
-            raw['protocol'] == 'pen-signals-v1') {
+        if (AndroidPenInput.readySignal(raw)) {
+          _ready = Map<Object?, Object?>.of(raw as Map);
           _isReady = true;
         }
         _hub.add(raw);

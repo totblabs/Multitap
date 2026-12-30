@@ -47,6 +47,7 @@ import 'audio_stats.dart';
 import 'stream_observability.dart';
 import 'client_build_version.dart';
 import 'stream_telemetry.dart';
+import 'pen_input.dart';
 import 'touch_input.dart';
 import 'text_input.dart';
 import 'caret_follow.dart';
@@ -1874,6 +1875,10 @@ class RemoteSession extends ChangeNotifier {
   /// touch-input-v1 was granted: touch frames may be sent with [sendTouch]
   /// (independent outputs never; the broker does not grant it for them).
   bool get touchInput => connection.touchInput && _tracks == null;
+
+  /// pen-input-v1 was granted (independent outputs never): a pen frame
+  /// (pen_input.dart) given to [input] is sent. Elsewhere the pen is a mouse.
+  bool get penInput => connection.penInput && _tracks == null;
 
   /// relative-mouse-v1 was granted. Without cursor-v1 nothing says when the
   /// remote cursor is hidden, so nothing can start capture.
@@ -5127,6 +5132,17 @@ class RemoteSession extends ChangeNotifier {
     if (event['event'] == 'text' &&
         (!textInput ||
             !validTextInputMessage(event) ||
+            !captured ||
+            _closed ||
+            resizing ||
+            !_inputReady)) {
+      return;
+    }
+    // A pen frame only where it was granted, and exactly as the relay takes
+    // it: anything else there ends the session.
+    if (event['event'] == 'pen' &&
+        (!penInput ||
+            !validPenInputMessage(event) ||
             !captured ||
             _closed ||
             resizing ||

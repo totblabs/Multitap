@@ -142,6 +142,9 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   // Android direct touch (touch-input-v1): touch frames sent in the window
   // and the most contacts held at once (counts only, never positions).
   'touchFrames', 'touchContacts',
+  // The Android pen (pen-input-v1): pen frames sent in the window and the
+  // strokes among them (counts only, never positions).
+  'penFrames', 'penStrokes',
   // stream-size-v1 sessions: the encoded picture's scale of the source (per
   // mille), why it is below 1000 (0 none, 1 decoder size, 2 decoder rate,
   // 3 measured client decode load, 4 measured Host encoder load, 5
@@ -234,10 +237,10 @@ export const connectRateNumeric = ['rateDisplay', 'rateCeiling', 'rateCap', 'rat
 const numeric = new Set(['action', 'stage', 'monitors', 'width', 'height', 'error', 'elapsedMs', 'shares', 'mapped', 'requests', 'failedRequests', 'remembered', 'restored', ...streamStatsNumeric, ...streamStallNumeric, ...viewportStageNumeric, ...connectTimingNumeric, ...connectRateNumeric]);
 // gpuHardware: the client renders on a hardware GPU (false: WARP / basic render
 // driver); remoteSession: the client itself runs inside a Remote Desktop session.
-// textInput / touchInput: the session negotiated text-input-v1 /
-// touch-input-v1 (Android client). decoderPrestarted (streamReady, Windows
+// textInput / touchInput / penInput: the session negotiated text-input-v1 /
+// touch-input-v1 / pen-input-v1 (Android client). decoderPrestarted (streamReady, Windows
 // client): its decoder started before the stream info (decoder-prestart-v1).
-const boolean = new Set(['ok', 'active', 'pending', 'recovery', 'remote', 'running', 'online', 'changed', 'available', 'auto', 'gpuHardware', 'remoteSession', 'textInput', 'touchInput', 'decoderPrestarted',
+const boolean = new Set(['ok', 'active', 'pending', 'recovery', 'remote', 'running', 'online', 'changed', 'available', 'auto', 'gpuHardware', 'remoteSession', 'textInput', 'touchInput', 'penInput', 'decoderPrestarted',
   // audio-path-v1 flags (see streamStatsNumeric).
   'audioOutFloat', 'audioBufferFollows', 'audioFastTrack', 'audioMuted', 'audioOpusUnusable',
   // gamepad-v1: the session was granted (see streamStatsNumeric).

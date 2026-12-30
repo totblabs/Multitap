@@ -187,7 +187,7 @@ inline std::optional<std::string> trackReleaseMessage(const Json& client) {
   return trackInjectorMessage(released, std::nullopt);
 }
 
-struct Grants { bool relative = false, text = false, touch = false; };
+struct Grants { bool relative = false, text = false, touch = false, pen = false; };
 
 struct InjectorConfig {
   uint32_t session = 0;
@@ -213,6 +213,7 @@ struct InjectorIo {
   std::function<bool(const Json&)> inject;       // key, move, moveRelative, button, wheel
   std::function<bool(const Json&)> text;         // text-input-v1
   std::function<bool(const Json&)> touch;        // touch-input-v1
+  std::function<bool(const Json&)> pen;          // pen-input-v1; optional: without it a pen frame is dropped as not granted
   std::function<bool(const Json&)> area;         // the stream's rectangle changed
   std::function<void()> release;                 // let go of every key, button and contact this injector holds
   std::function<void()> ready;                   // optional, once: this thread is on the user's desktop and takes input from now on
@@ -232,6 +233,8 @@ inline constexpr uint64_t consoleCacheMs = 50;
 // desktop again after this long only.
 inline constexpr uint64_t selfCacheMs = 5;
 inline constexpr uint32_t idleWaitUs = 100000;
+// While a pen is down or in range the loop wakes this often to say it again (pen_input.hpp: every 50 ms).
+inline constexpr uint32_t penTickWaitUs = 25000;
 
 inline InjectorExit runSystemInput(const InjectorConfig& config, const InjectorIo& io) {
   if (!config.session || config.session == 0xffffffffu || config.userSid.empty() || !io.console || !io.self || !io.nowMs ||
@@ -289,6 +292,7 @@ inline InjectorExit runSystemInput(const InjectorConfig& config, const InjectorI
     bool granted = true, done = false;
     if (event == "text") { granted = config.grants.text; if (granted) done = io.text(*message); }
     else if (event == "touch") { granted = config.grants.touch; if (granted) done = io.touch(*message); }
+    else if (event == "pen") { granted = config.grants.pen && bool(io.pen); if (granted) done = io.pen(*message); }
     else if (event == "moveRelative") { granted = config.grants.relative; if (granted) done = io.inject(*message); }
     else if (event == "key" || event == "move" || event == "button" || event == "wheel") done = io.inject(*message);
     else granted = false;

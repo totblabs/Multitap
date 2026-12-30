@@ -212,6 +212,7 @@ For the sound device of a local PC, check Windows on that PC.
 | The mouse does not move in a game | Ask the administrator to check the Host's USB status. With **All monitors**, USB sharing permission for that user and desktop is needed too. |
 | Host USB status: **In use by another program** | See **Devices → Switch to Multitap** in Host settings. |
 | The cursor position is off | Update the server, Host and client to the latest version. |
+| The Android app says **Mouse not captured · used as a pointer** | The device did not hand the mouse to the app. You can go on using the mouse, and a press inside the screen with the mouse tries again. |
 
 Switching the controller can affect other programs' USB connections.
 Read the confirmation window before you go ahead.

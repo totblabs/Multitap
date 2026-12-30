@@ -29,6 +29,7 @@ import 'background_video.dart';
 import 'gamepad.dart';
 import 'text_input.dart';
 import 'display_scale.dart';
+import 'pen_input.dart';
 import 'touch_input.dart';
 import 'caret_follow.dart';
 import 'relative_mouse.dart'
@@ -724,6 +725,7 @@ class BrokerDesktop {
     this.displayScale = false,
     this.displayScaleOutputs = false,
     this.touchInput = false,
+    this.penInput = false,
     this.caret = false,
     this.drive = false,
     this.driveFs = false,
@@ -854,6 +856,10 @@ class BrokerDesktop {
   /// The host advertises touch-input-v1 (Windows touch contacts) through a
   /// broker that understands it; a released broker drops it.
   final bool touchInput;
+
+  /// The host advertises pen-input-v1 (a Windows pen) through a broker that
+  /// understands it; a released broker drops it.
+  final bool penInput;
 
   /// The host advertises caret-v1 (text caret position reports) through a
   /// broker that understands it; a released broker drops it.
@@ -1100,6 +1106,10 @@ class BrokerDesktop {
         ((data['host'] as Map?)?['capabilities']
             as Map?)?['touchInputProtocol'] ==
         touchInputProtocol,
+    penInput:
+        ((data['host'] as Map?)?['capabilities']
+            as Map?)?['penInputProtocol'] ==
+        penInputProtocol,
     caret:
         ((data['host'] as Map?)?['capabilities'] as Map?)?['caretProtocol'] ==
         caretProtocol,
@@ -1255,6 +1265,7 @@ class BrokerConnection {
     this.displayScale,
     this.displayScaleOutputs = false,
     this.touchInput = false,
+    this.penInput = false,
     this.caret = false,
     this.driveWebSocketUrl,
     this.driveFs = false,
@@ -1299,6 +1310,7 @@ class BrokerConnection {
     int? requestedDisplayScale,
     bool requestedDisplayScaleOutputs = false,
     bool requestedTouchInput = false,
+    bool requestedPenInput = false,
     bool requestedCaret = false,
     bool requestedDrive = false,
     bool requestedDriveFs = false,
@@ -1437,6 +1449,12 @@ class BrokerConnection {
         (data['touchInputProtocol'] != null &&
             (data['touchInputProtocol'] != touchInputProtocol ||
                 !requestedTouchInput ||
+                mode != 'stream' ||
+                trackMedia)) ||
+        // pen-input-v1: the same rule.
+        (data['penInputProtocol'] != null &&
+            (data['penInputProtocol'] != penInputProtocol ||
+                !requestedPenInput ||
                 mode != 'stream' ||
                 trackMedia)) ||
         // relative-mouse-v1: only on request, for a stream session; for
@@ -1719,6 +1737,7 @@ class BrokerConnection {
       displayScaleOutputs:
           data['displayScaleOutputsProtocol'] == displayScaleOutputsProtocol,
       touchInput: data['touchInputProtocol'] == touchInputProtocol,
+      penInput: data['penInputProtocol'] == penInputProtocol,
       caret: data['caretProtocol'] == caretProtocol,
       driveWebSocketUrl: drive,
       driveFs: driveFs == true,
@@ -1811,6 +1830,10 @@ class BrokerConnection {
   /// The broker granted touch-input-v1: touch frames may be sent as
   /// `{"type":"input","event":"touch"}` (see touch_input.dart).
   final bool touchInput;
+
+  /// The broker granted pen-input-v1: pen frames may be sent as
+  /// `{"type":"input","event":"pen"}` (see pen_input.dart).
+  final bool penInput;
 
   /// The broker granted caret-v1: "caret.watch" may be sent and "caret"
   /// reports arrive (see caret_follow.dart).
@@ -2335,6 +2358,7 @@ class HttpBrokerApi
     this.requestTextInput = false,
     this.requestDisplayScaleControl = false,
     this.requestTouchInput = false,
+    this.requestPenInput = false,
     this.requestGamepad = true,
     this.requestCaret = false,
     this.requestDrives = false,
@@ -2469,6 +2493,10 @@ class HttpBrokerApi
   /// a touch screen that sends touch contacts, e.g. Android's direct touch).
   /// Mouse-only clients never ask.
   final bool requestTouchInput;
+
+  /// Ask for pen-input-v1 where the inventory advertises it (a client that
+  /// sends its pen as a pen, the Android app). Others never ask.
+  final bool requestPenInput;
 
   /// Ask for gamepad-v1 where the inventory advertises it (both apps read
   /// the gamepads of their PC or phone).
@@ -2919,6 +2947,10 @@ class HttpBrokerApi
   Set<String> _touchInputDesktops = {};
   bool _touchInputAdvertised(String token, String desktopId) =>
       _inventoryToken == token && _touchInputDesktops.contains(desktopId);
+  // pen-input-v1: the same rule (a released broker rejects the field).
+  Set<String> _penInputDesktops = {};
+  bool _penInputAdvertised(String token, String desktopId) =>
+      _inventoryToken == token && _penInputDesktops.contains(desktopId);
   // caret-v1: the same rule (a released broker rejects the field).
   Set<String> _caretDesktops = {};
   bool _caretAdvertised(String token, String desktopId) =>
@@ -4034,7 +4066,8 @@ class HttpBrokerApi
   /// (error: 1 a question is open, 2 another is opening, 3 an automatic
   /// connection waits, 4 the desktop is not ready), 29 the app's screen stood
   /// still for elapsedMs (error: 1 the platform side, 2 the Flutter side),
-  /// 30-37 the remote view's own (AndroidRemoteView.onConnectStep).
+  /// 30-40 the remote view's own (AndroidRemoteView.onConnectStep; 38-40
+  /// are the held pointer's: asked, the Host's word, Android's answer).
   void recordConnectStep(
     String token,
     String? desktopId,
@@ -4510,6 +4543,10 @@ class HttpBrokerApi
         for (final desktop in desktops)
           if (desktop.touchInput) desktop.id,
       };
+      _penInputDesktops = {
+        for (final desktop in desktops)
+          if (desktop.penInput) desktop.id,
+      };
       _caretDesktops = {
         for (final desktop in desktops)
           if (desktop.caret) desktop.id,
@@ -4684,6 +4721,7 @@ class HttpBrokerApi
       _displayScaleDesktops = {};
       _displayScaleOutputsDesktops = {};
       _touchInputDesktops = {};
+      _penInputDesktops = {};
       _caretDesktops = {};
       _driveDesktops = {};
       _driveFsDesktops = {};
@@ -4857,6 +4895,11 @@ class HttpBrokerApi
         mode == 'stream' &&
         requestTouchInput &&
         _touchInputAdvertised(token, desktopId);
+    // pen-input-v1 likewise, only for a client that sends its pen as a pen.
+    var pen =
+        mode == 'stream' &&
+        requestPenInput &&
+        _penInputAdvertised(token, desktopId);
     // caret-v1 likewise, only for a client that follows the text caret.
     var caret =
         mode == 'stream' &&
@@ -4917,6 +4960,7 @@ class HttpBrokerApi
       if (scaleControl) 'displayScaleProtocol': displayScaleProtocol,
       'displayScale': ?scale,
       if (touch) 'touchInputProtocol': touchInputProtocol,
+      if (pen) 'penInputProtocol': penInputProtocol,
       if (caret) 'caretProtocol': caretProtocol,
       if (print) 'printProtocol': printProtocol,
       if (drive) 'driveProtocol': driveProtocol,
@@ -4966,6 +5010,7 @@ class HttpBrokerApi
           requestedDisplayScaleControl: scaleControl,
           requestedDisplayScale: scale,
           requestedTouchInput: touch,
+          requestedPenInput: pen,
           requestedCaret: caret,
           requestedDrive: drive,
           requestedDriveFs: driveFs,
@@ -5018,6 +5063,7 @@ class HttpBrokerApi
           requestedDisplayScaleControl: scaleControl,
           requestedDisplayScale: scale,
           requestedTouchInput: touch,
+          requestedPenInput: pen,
           requestedCaret: caret,
           requestedDrive: drive,
           requestedDriveFs: driveFs,
@@ -5070,6 +5116,7 @@ class HttpBrokerApi
       input.remove('displayScaleProtocol');
       input.remove('displayScale');
       input.remove('touchInputProtocol');
+      input.remove('penInputProtocol');
       input.remove('relativeMouseProtocol');
       input.remove('cursorEchoProtocol');
       input.remove('cursorComposeProtocol');
@@ -5093,6 +5140,7 @@ class HttpBrokerApi
       scaleControl = false;
       scale = null;
       touch = false;
+      pen = false;
       relativeMouse = false;
       cursorEcho = false;
       cursorCompose = false;
@@ -5222,6 +5270,7 @@ class HttpBrokerApi
     _displayScaleDesktops = {};
     _displayScaleOutputsDesktops = {};
     _touchInputDesktops = {};
+    _penInputDesktops = {};
     _caretDesktops = {};
     _driveDesktops = {};
     _driveFsDesktops = {};

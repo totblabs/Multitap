@@ -439,7 +439,9 @@ they are held in memory and not kept.
 ## Android: physical devices (not built)
 
 The Android app does not lend its own USB devices to the desktop. It uses
-usb-v1 only for 마우스 잠금's virtual mouse. Reading both sides showed that
+usb-v1 only for 마우스 잠금's virtual mouse, in a session without
+pointer-hold-v1 (with it the app has no 마우스 잠금, and the Host's own mouse
+carries the pointer). Reading both sides showed that
 the public USB host API (`android.hardware.usb`) cannot serve usb-v1
 correctly, so nothing was wired: no device is listed, asked for or claimed,
 and the manifest declares no USB host feature.

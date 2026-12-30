@@ -340,7 +340,7 @@ struct SystemInputLaunch {
 };
 inline std::optional<SystemInputLaunch> launchSystemInput(const std::wstring& image, DWORD consoleSession, HANDLE workerProcess,
                                                           const std::string& userSid, uint32_t grants) {
-  if (image.empty() || !consoleSession || consoleSession == 0xffffffffu || !workerProcess || userSid.rfind("S-1-", 0) != 0 || grants > 15) return {};
+  if (image.empty() || !consoleSession || consoleSession == 0xffffffffu || !workerProcess || userSid.rfind("S-1-", 0) != 0 || grants > 31) return {};
   try {
     if (WaitForSingleObject(workerProcess, 0) != WAIT_TIMEOUT) return {};
     SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};

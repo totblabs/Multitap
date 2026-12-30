@@ -375,6 +375,7 @@ request and the grant. Sections below give the details.
 | `pointer-hold-v1` | `pointerHoldProtocol` | `pointerHoldProtocol` | [held pointer](#held-pointer-pointer-hold-v1): 마우스 잠금 with the client's own pointer |
 | `text-input-v1` | `textInputProtocol` | `textInputProtocol` | [committed Unicode text](#text-input-text-input-v1) |
 | `touch-input-v1` | `touchInputProtocol` | `touchInputProtocol` | [Windows touch contacts](#touch-input-touch-input-v1) |
+| `pen-input-v1` | `penInputProtocol` | `penInputProtocol` | [a Windows pen](#pen-input-pen-input-v1) |
 | `caret-v1` | `caretProtocol` | `caretProtocol` | [text caret position](#caret-follow-caret-v1) |
 | `start-primary-v1` | `startPrimaryProtocol` | - (broker admission only) | a physical PC's [initial viewport](#initial-viewport-epoch-v1) with `'0'` not primary at rest |
 | `speaker-mute-v1` | `speakerMuteProtocol` | - (the broker adds `speakerMuteProtocol` to a physical PC's `session.start`) | [a physical PC's speakers are silent](#speaker-mute-speaker-mute-v1) while it is streamed |
@@ -1227,7 +1228,8 @@ part for applications that take movement; the rest of the time positions go on.
 
 ## Held pointer (pointer-hold-v1)
 
-For 마우스 잠금 on a single output. With movement alone (above) the desktop's
+For 마우스 잠금 on a single output, and for every mouse of the Android app
+there. With movement alone (above) the desktop's
 cursor has to be shown by the desktop, so it is as late as the picture, and it
 goes at the desktop's speed. With this grant the client keeps its own pointer,
 which is never late, and only holds it inside the picture. The Host brings the
@@ -1238,9 +1240,9 @@ injected input. Movement travels only while the application takes nothing else.
 **Negotiation.** Host capability and connect field
 `pointerHoldProtocol:'pointer-hold-v1'` (stream; malformed: 400
 `invalid_pointer_hold_protocol`). Granted only together with cursor-v1 and
-relative-mouse-v1, never for tracks. The Windows client asks for it only with
-cursor-compose-v1 as well, which it uses while movement travels. Missing on any
-side, 마우스 잠금 works by relative-mouse-v1 alone, as before.
+relative-mouse-v1, never for tracks. The Windows and Android clients ask for it
+only with cursor-compose-v1 as well, which they use while movement travels.
+Missing on any side, 마우스 잠금 works by relative-mouse-v1 alone, as before.
 
 **Request.** Client -> broker `{"type":"pointer.hold","on":true|false}`, exactly
 these fields; forwarded as `{type:'pointer.hold', sessionId, on}` in a granted
@@ -1342,6 +1344,43 @@ without a mouse) gets the client's arrow after 100 ms. The lock ends as it alway
 does (the key, another window in front, a pen or a finger, the end of the
 session), and then the pointer stays where it is. That a game may get nothing
 (`device:false` for 6 s) is told to the user once in a session.
+
+**Client on Android.** Nothing is turned on there: the app is the whole screen,
+so there is nothing to keep the pointer inside, and a granted session has no
+마우스 잠금 row and no key for it. The app says `pointer.hold on:true` at the
+first event of a mouse or a touchpad on the picture and leaves it on to the end
+of the session. While the Host says `movement:false` the mouse is Android's
+ordinary pointer and its places go as without the grant. On `movement:true` the
+app takes Android's pointer by itself (`requestPointerCapture`,
+cursor-compose-v1 on) and sends `moveRelative`, and `wheel` and `button` without
+a place; on `movement:false` it gives the pointer back, and places go again from
+the pointer's next movement. Not on the word alone: an application that only
+hides its cursor while it is typed in (Windows' "hide pointer while typing"), a
+film or a slide show shows it again at the mouse's first movement. So the app
+takes the pointer when the Host still says `movement:true` 200 ms after the
+mouse's first event that follows the word; until then the mouse's places go on,
+which the Host gives the application as movement. A captured mouse is still a
+mouse for the app although Android lists it as a relative one meanwhile
+(`SOURCE_MOUSE_RELATIVE`, a touchpad as `SOURCE_TOUCHPAD`). A captured touchpad says where its fingers are in
+its own units: one finger is turned into movement, two going the same way into
+the wheel, a short touch into a click; one that does not say how large it is
+cannot be read and is left an ordinary pointer. A button that is down over
+either change is neither let go of nor pressed again by it; one let go of while
+Android hands the pointer over is let go of with the mouse's next event.
+
+What ends a capture while the Host still says `movement:true`, and when it comes
+back: Back, until the next press on the picture; a finger or a pen on the
+picture, until the mouse is used again; a menu or a dialog of the app, a resize,
+a break or another app in front, as soon as the session has its input again;
+Android taking the pointer away, 250 ms later. After a break nothing is taken
+before the Host has said how the pointer stands again. Where Android does not
+give the pointer the mouse goes on with places, the user is told once in the
+session, and the app asks again after 1 s, each further time twice as long, at
+most 30 s, and at once with a press on the picture. The app's record has it as
+connection steps (`brokerRequest`): 38 the Host was asked, 39 each new word of
+the Host (`error` 1: `device`, plus 2: `movement`; the first twelve of a
+session), 40 Android's answer (`ok` once it was given; `error` 1 not given, 2 a
+touchpad that cannot be read; each once).
 
 **Places.** Over a picture of the desktop's own size every pixel of the picture
 is that pixel of the desktop: the client sends `p / (size - 1)` and the Host
@@ -1458,6 +1497,118 @@ client constructs `HttpBrokerApi(requestTouchInput: true)`.
 with other input and returns false (nothing sent) when not granted, invalid or
 when input is not accepted now. Diagnostics rows may carry `touchInput`,
 `touchFrames` and `touchContacts`; never positions.
+
+## Pen input (pen-input-v1)
+
+For single-output streams (one monitor or the `all` composite). A client whose
+screen has a pen (the Android app's S Pen) sends what the pen does instead of
+emulating a mouse; the Host injects it as a Windows pen. Windows then decides
+what a stroke means, as it does for a pen on a PC and for RDP's pen remoting:
+a drag pans, a drag after a rest or with the barrel button selects and drags,
+a tap clicks, a tap with the barrel button is a right click, and ink follows
+pressure and tilt. Mouse, key and touch input stay available.
+
+**Negotiation.** Host capability and connect field
+`penInputProtocol:'pen-input-v1'` (stream, no tracks; malformed: 400
+`invalid_pen_input_protocol`). A Host advertises it only on a Windows that has
+the pen injection calls (Windows 10 1809 and later).
+
+| Client | Host | Broker | Pen |
+|---|---|---|---|
+| released / Windows | any | any | never requested |
+| Android with pen-input-v1 | released | any | mouse emulation (not granted) |
+| Android with pen-input-v1 | pen-input-v1 | released | mouse emulation (capability stripped) |
+| Android with pen-input-v1 | pen-input-v1 | pen-input-v1 | a Windows pen |
+
+**Wire.** One pen, one message for each thing it does:
+
+```json
+{"type":"input","event":"pen","phase":"move","x":0.25,"y":0.5,
+ "pressure":0.6,"tiltX":12,"tiltY":-30,"barrel":true}
+```
+
+`phase` is `hover` (in range, not touching), `down`, `move`, `up` (a stroke;
+after `up` the pen is still in range), `out` (it left the range) or `cancel`
+(the stroke is abandoned and the pen is gone). `x`/`y` are 0..1 over the
+streamed source rectangle, the space of mouse input. Optional: `pressure`
+(0..1), `tiltX` and `tiltY` (both or neither, degrees -90..90, the lean to the
+right and towards the user as Windows counts it), `barrel` and `eraser`
+(true or false; left out means false). No other field. The relay ends the
+session with `invalid_input` for a pen frame in an ungranted session or any
+malformed frame, never adds a latency `sample`, drops frames like other
+injection while the output changes, and counts them in the input rate limit.
+Nothing comes back from the Host.
+
+A client may send `down` without a `hover` before it. While the pen stays in
+range and nothing changes, it says so again (`hover`, or `move` while down) at
+least every 30 s; the Android app does every 5 s.
+
+A pen stays in range from its hovering to its touch and from one tap to the
+next, as a pen on a PC does. Android ends the hover right before every contact
+(`ACTION_HOVER_EXIT`, then `ACTION_DOWN` at the same time), so the Android app
+sends the `out` of a hovering pen 40 ms after the pen left, and not at all
+when the same pen is back by then. A finger or a mouse button that begins in
+those 40 ms sends the `out` first. The Android app sends `tiltX`/`tiltY` from
+Android 14 on only: on Android 12 a pen that leans to the right came as one
+that leans to the left (test phones, 12-30), and 13 was not looked at.
+
+**Host.** Only a `session.start` carrying the marker accepts pen frames. The
+worker, or the stream's SYSTEM injector when it has the input
+([system-input.md](system-input.md)), validates the frame, maps the position
+onto the session's capture rectangle (pixel = round(x * (width - 1))) and
+injects through one synthetic pointer device
+(`CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)`,
+`InjectSyntheticPointerInput`), made at the first pen frame. That device counts
+pixels from the top left corner of the virtual screen, so the corner is
+subtracted.
+
+| Frame | Injected |
+|---|---|
+| `hover` | `INRANGE\|UPDATE` |
+| `down` | `INRANGE\|INCONTACT\|DOWN` |
+| `move` | `INRANGE\|INCONTACT\|UPDATE` |
+| `up` | `INRANGE\|UP`, after an `INCONTACT\|UPDATE` at the new place when it moved |
+| `out` | `INRANGE\|UP` first when down, then `UPDATE` without `INRANGE` |
+| `cancel`, `input.reset`, every stop path | when down the device is destroyed (below), else `UPDATE` without `INRANGE` at the last place |
+
+`barrel` is `PEN_FLAG_BARREL`; `eraser` is `PEN_FLAG_INVERTED`, with
+`PEN_FLAG_ERASER` while down. Pressure is sent only while down, as
+clamp(round(p * 1024), 1, 1024), so a stroke whose first frame measured 0 still
+draws. Pressure and tilt stay as the last frame that named them said, and are
+forgotten when the pen comes back after `out`, `cancel` or a release. A `down`
+or a `hover` while down means that the `up` between them was lost: the stroke
+is given up (below) and the frame is taken as that of a pen that comes back.
+`move`/`up` of a pen that is not down and `out`/`cancel` of a pen that is
+away are passed over.
+Windows lifts a pen that gets no frame for about half a second, so the Host
+repeats the last frame every 50 ms, and takes the pen away after 30 s without
+a client frame. `ERROR_NOT_READY` is tried again. Any other failure while the
+pen is not down destroys the device, and the next frame makes a new one, not
+sooner than 500 ms later.
+
+On the secure desktop (a UAC prompt) there is no pen: its helper takes the pen
+frames of a granted session as a mouse (`hover`/`move` a move, `down`/`up` the
+left button at that place, the right one with `barrel`, `out` a release,
+`cancel` a release in the corner), each through the helper's own allowlist and
+scope check, so the prompt can be pressed with the pen.
+
+A stroke is given up by destroying the device while its pen is down; the next
+pen frame makes a new one (under 2 ms). No frame can do it: Windows passed
+`POINTER_FLAG_CANCELED` on in no combination, the window got an ordinary lift
+and a pen that had not moved clicked. With the device gone the window gets its
+`UP` with `CANCELED` and no click follows; a stroke that had moved has begun
+its drag already, which then ends where it is. A failed injection while the
+pen is down gives the stroke up the same way.
+
+**Client API** (`lib/data/pen_input.dart`, `RemoteSession`). An Android client
+constructs `HttpBrokerApi(requestPenInput: true)`. `RemoteSession.penInput` is
+true when granted; a pen frame (`penInputMessage(RemotePenFrame)`) goes
+through `RemoteSession.input` in order with other input and is dropped when
+not granted, invalid or when input is not accepted now. Only a `down` takes
+the input for the view; other frames never do. Hover frames are thinned to one
+per 8 ms; frames of a stroke are all sent. Without the grant the app sends the
+pen as a mouse, as before. Diagnostics rows may carry `penInput`, `penFrames`
+and `penStrokes`; never positions.
 
 ## Caret follow (caret-v1)
 

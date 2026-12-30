@@ -2046,6 +2046,12 @@ abstract class AppLocalizations {
   /// **'설정 · 화질, 마우스 잠금, 입력 방식, 사용안내'**
   String get settingsPictureQualityMouse;
 
+  /// No description provided for @settingsPictureQualityInput.
+  ///
+  /// In ko, this message translates to:
+  /// **'설정 · 화질, 입력 방식, 사용안내'**
+  String get settingsPictureQualityInput;
+
   /// No description provided for @screenSizeAdjustingChooseShortcut.
   ///
   /// In ko, this message translates to:
@@ -19658,6 +19664,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'마우스를 데스크톱에 연결하는 중이에요'**
   String get androidMouseLockConnecting;
+
+  /// No description provided for @androidMouseNotTaken.
+  ///
+  /// In ko, this message translates to:
+  /// **'마우스를 잡지 못해 일반 포인터로 써요'**
+  String get androidMouseNotTaken;
 
   /// No description provided for @tileOpeningConsole.
   ///

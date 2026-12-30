@@ -71,7 +71,8 @@ struct World {
   InjectorView self{true, 1, true, true};
   uint64_t clock = 100000;
   std::deque<Json> inbox;
-  std::vector<std::string> injected, texts, touches;
+  std::vector<std::string> injected, texts, touches, pens;
+  bool penIo = true;
   int consoleReads = 0, selfReads = 0, attaches = 0, releases = 0, areas = 0, waits = 0;
   int received = 0, done = 0, dropped = 0, refused = 0, offDesktop = 0;
   bool attachWorks = true, injectWorks = true, stop = false;
@@ -92,6 +93,7 @@ struct World {
     io.inject = [this](const Json& message) { injected.push_back(message.get("event").string()); return injectWorks; };
     io.text = [this](const Json& message) { texts.push_back(message.get("text").string()); return true; };
     io.touch = [this](const Json&) { touches.push_back("touch"); return true; };
+    if (penIo) io.pen = [this](const Json& message) { pens.push_back(message.get("phase").string()); return true; };
     io.area = [this](const Json& message) { ++areas; return parseArea(message).has_value(); };
     io.release = [this] { ++releases; };
     io.stopped = [this] { return stop; };
@@ -107,23 +109,34 @@ Json input(const char* event, const char* more = "") { return JsonParser::parse(
 void injectorLoop() {
   // On the user's desktop every kind the client sends is injected, in order.
   {
-    World w; w.config.grants = {true, true, true};
+    World w; w.config.grants = {true, true, true, true};
     w.inbox = {input("key", ",\"vk\":65,\"down\":true"), input("move", ",\"x\":0.5,\"y\":0.5"), input("button", ",\"button\":\"left\",\"down\":true"), input("wheel", ",\"delta\":120"),
-               input("moveRelative", ",\"dx\":3,\"dy\":-2"), input("text", ",\"text\":\"a\""), input("touch", ",\"contacts\":[]"), input("key", ",\"vk\":65,\"down\":false")};
+               input("moveRelative", ",\"dx\":3,\"dy\":-2"), input("text", ",\"text\":\"a\""), input("touch", ",\"contacts\":[]"), input("pen", ",\"phase\":\"down\",\"x\":0.5,\"y\":0.5"),
+               input("key", ",\"vk\":65,\"down\":false")};
     const auto exit = runSystemInput(w.config, w.io());
     expect(exit == InjectorExit::transportClosed, "the injector ends when the service's pipe closes");
-    expect(w.injected == std::vector<std::string>({"key", "move", "button", "wheel", "moveRelative", "key"}) && w.texts.size() == 1 && w.touches.size() == 1, "keys, absolute and relative moves, buttons, wheel, text and touch are injected in order");
-    expect(w.received == 8 && w.done == 8 && w.dropped == 0 && w.refused == 0 && w.offDesktop == 0, "counts: all received, all injected");
+    expect(w.injected == std::vector<std::string>({"key", "move", "button", "wheel", "moveRelative", "key"}) && w.texts.size() == 1 && w.touches.size() == 1 && w.pens == std::vector<std::string>({"down"}), "keys, absolute and relative moves, buttons, wheel, text, touch and the pen are injected in order");
+    expect(w.received == 9 && w.done == 9 && w.dropped == 0 && w.refused == 0 && w.offDesktop == 0, "counts: all received, all injected");
     expect(w.attaches == 1 && w.releases == 1, "the thread joins the user's desktop once; held input is released at the end");
   }
   // The session's grants decide, exactly as in the worker.
   {
     World w;  // no grant
-    w.inbox = {input("moveRelative", ",\"dx\":3,\"dy\":1"), input("text", ",\"text\":\"a\""), input("touch"), input("key", ",\"vk\":65,\"down\":true"), input("clipboard"),
+    w.inbox = {input("moveRelative", ",\"dx\":3,\"dy\":1"), input("text", ",\"text\":\"a\""), input("touch"), input("pen", ",\"phase\":\"down\",\"x\":0.5,\"y\":0.5"), input("key", ",\"vk\":65,\"down\":true"), input("clipboard"),
                JsonParser::parse(R"({"type":"input.fence"})"), JsonParser::parse(R"({"type":"clip.packet","event":"key"})"), JsonParser::parse(R"({"event":"key"})")};
     (void)runSystemInput(w.config, w.io());
-    expect(w.injected == std::vector<std::string>({"key"}) && w.texts.empty() && w.touches.empty(), "relative mouse, text and touch need the session's grant; unknown kinds and types never pass");
-    expect(w.received == 8 && w.done == 1 && w.dropped == 7, "what the grants and the allowlist drop is counted as dropped");
+    expect(w.injected == std::vector<std::string>({"key"}) && w.texts.empty() && w.touches.empty() && w.pens.empty(), "relative mouse, text, touch and the pen need the session's grant; unknown kinds and types never pass");
+    expect(w.received == 9 && w.done == 1 && w.dropped == 8, "what the grants and the allowlist drop is counted as dropped");
+  }
+  // The touch grant is not the pen's, and an injector that has no pen drops a granted pen frame instead of guessing.
+  {
+    World touchOnly; touchOnly.config.grants = {false, false, true, false};
+    touchOnly.inbox = {input("pen", ",\"phase\":\"down\",\"x\":0.5,\"y\":0.5")};
+    (void)runSystemInput(touchOnly.config, touchOnly.io());
+    World bare; bare.config.grants = {false, false, false, true}; bare.penIo = false;
+    bare.inbox = {input("pen", ",\"phase\":\"down\",\"x\":0.5,\"y\":0.5")};
+    (void)runSystemInput(bare.config, bare.io());
+    expect(touchOnly.pens.empty() && touchOnly.dropped == 1 && bare.pens.empty() && bare.dropped == 1 && bare.done == 0, "a pen frame without the pen's grant, or without a pen in the injector, is dropped");
   }
   // An input the injector cannot place (malformed, outside the output) is refused, and counted.
   {
@@ -491,13 +504,15 @@ void reach() {
   GetModuleFileNameW(nullptr, image, MAX_PATH);
   expect(!secure::launchSystemInput(image, 1, GetCurrentProcess(), kUser, 0).has_value(), "no injector is started outside the SYSTEM service");
   expect(!secure::launchSystemInput(image, 0, GetCurrentProcess(), kUser, 0).has_value() && !secure::launchSystemInput(L"", 1, GetCurrentProcess(), kUser, 0).has_value() &&
-         !secure::launchSystemInput(image, 1, GetCurrentProcess(), "Everyone", 0).has_value() && !secure::launchSystemInput(image, 1, GetCurrentProcess(), kUser, 8).has_value(), "session 0, no image, no user and unknown grants are refused");
+         !secure::launchSystemInput(image, 1, GetCurrentProcess(), "Everyone", 0).has_value() && !secure::launchSystemInput(image, 1, GetCurrentProcess(), kUser, 32).has_value(), "session 0, no image, no user and unknown grants are refused");
   // The injector's command line.
   const auto parse = [](std::vector<const wchar_t*> args) { return secure::entry::parseInjectorCommand(int(args.size()), args.data()); };
   const auto ok = parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"5", L"--input", L"400", L"--worker", L"404", L"--status", L"408"});
   expect(ok && ok->session == 2 && ok->sid == kUser && ok->grants == 5 && ok->input == reinterpret_cast<HANDLE>(uintptr_t(400)) && ok->status == reinterpret_cast<HANDLE>(uintptr_t(408)), "the service's command line parses");
   expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"0", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"0", L"--input", L"400", L"--worker", L"404", L"--status", L"408"}), "session 0 is refused");
-  expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"16", L"--input", L"400", L"--worker", L"404", L"--status", L"408"}), "unknown grants are refused");
+  expect(!parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"32", L"--input", L"400", L"--worker", L"404", L"--status", L"408"}), "unknown grants are refused");
+  const auto drawn = parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"21", L"--input", L"400", L"--worker", L"404", L"--status", L"408"});
+  expect(drawn && drawn->grants == 21, "the pen's grant (bit 4) parses beside the others");
   const auto holds = parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"13", L"--input", L"400", L"--worker", L"404", L"--status", L"408", L"--reports", L"412"});
   expect(holds && holds->grants == 13 && holds->reports == reinterpret_cast<HANDLE>(uintptr_t(412)) && ok && !ok->reports, "the held pointer's grant comes with its pipe");
   const auto tells = parse({L"MultitapHost.exe", L"--system-input-v1", L"--session", L"2", L"--sid", L"S-1-5-21-1-2-3-1001", L"--grants", L"5", L"--input", L"400", L"--worker", L"404", L"--status", L"408", L"--ready", L"416"});

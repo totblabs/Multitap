@@ -424,6 +424,8 @@ HttpBrokerApi androidBrokerApi(
   requestPcLoginReplacement: true,
   requestStreamTakeoverContext: true,
   requestTouchInput: true,
+  // The S Pen as a pen where the Host takes one.
+  requestPenInput: true,
   requestCaret: true,
   // print-v1: documents printed in the VM go to Android's print dialog.
   requestPrint: true,

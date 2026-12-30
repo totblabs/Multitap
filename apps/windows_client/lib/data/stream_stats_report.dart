@@ -293,6 +293,12 @@ const streamStatsFields = <String>{
   'touchInput',
   'touchFrames',
   'touchContacts',
+  // The Android pen: whether the session negotiated pen-input-v1, pen frames
+  // sent in the window and the strokes among them (counts only, never
+  // positions).
+  'penInput',
+  'penFrames',
+  'penStrokes',
   // stream-size-v1: the Host's picture scale of the source (per mille), why
   // it is smaller (EncodeLimit code: 0 none, 1 decoder size, 2 decoder rate,
   // 3 client decode load, 4 Host encoder load, 5 administrator cap) and this

@@ -1361,6 +1361,10 @@ class AndroidInputCounters {
   int pinches = 0, keyboardOpens = 0, keyPresses = 0, mouseButtons = 0;
   int textCommits = 0, textUnits = 0, textKeyChars = 0, textDropped = 0;
 
+  /// The pen sent as a pen (pen-input-v1): its frames, and the times it was
+  /// put down among them.
+  int penFrames = 0, penStrokes = 0;
+
   void cue(AndroidTouchCue cue) {
     switch (cue) {
       case AndroidTouchCue.click:
@@ -1382,6 +1386,7 @@ class AndroidInputCounters {
   Map<String, Object> take({
     required AndroidTouchMode mode,
     required bool textInput,
+    bool penInput = false,
   }) {
     final values = <String, Object>{
       'touchMode': mode == AndroidTouchMode.trackpad ? 1 : 0,
@@ -1399,7 +1404,14 @@ class AndroidInputCounters {
       'keyPresses': keyPresses,
       'mouseButtons': mouseButtons,
       'textInput': textInput,
+      // Only where the session takes a pen: other rows stay as they were.
+      if (penInput) ...{
+        'penInput': true,
+        'penFrames': penFrames < 0 ? 0 : penFrames,
+        'penStrokes': penStrokes < 0 ? 0 : penStrokes,
+      },
     };
+    penFrames = penStrokes = 0;
     taps = touches = rightClicks = dragStarts = wheelSteps = 0;
     pinches = keyboardOpens = keyPresses = mouseButtons = 0;
     textCommits = textUnits = textKeyChars = textDropped = 0;

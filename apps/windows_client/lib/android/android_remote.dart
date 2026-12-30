@@ -55,6 +55,7 @@ import 'android_cursor.dart';
 import 'android_drive.dart';
 import 'android_folder_chooser.dart';
 import 'android_game_mouse.dart';
+import 'android_held_mouse.dart';
 import 'android_mouse.dart';
 import 'android_trackpad.dart';
 import 'android_input.dart';
@@ -198,6 +199,7 @@ class AndroidRemoteView extends StatefulWidget {
     this.maxBitrate,
     this.relativeMouseNative,
     this.usbGameMouseNative,
+    this.heldMouseNative,
     this.driveUnavailable,
     this.localPc = false,
     this.onConnectStep,
@@ -342,6 +344,11 @@ class AndroidRemoteView extends StatefulWidget {
   @visibleForTesting
   final UsbGameMouseNative? usbGameMouseNative;
 
+  /// Tests substitute Android's pointer capture of a session with
+  /// pointer-hold-v1 (android_held_mouse.dart).
+  @visibleForTesting
+  final HeldMouseNative? heldMouseNative;
+
   /// Why the desktop cannot take shared folders although this account may
   /// share them (the inventory's fixed code); null where it does not apply.
   final String? driveUnavailable;
@@ -354,8 +361,14 @@ class AndroidRemoteView extends StatefulWidget {
   /// tens: who asked, ones: 1 while preparing, 2 with a picture or an error;
   /// 90 the notification), 31 the keep-alive step done, 32 the first frame
   /// laid out, 33 the size planned, 35 the preparation failed, 36 it was
-  /// abandoned because the app left the front. The reason's hundreds are the
-  /// app's lifecycle state.
+  /// abandoned because the app left the front, 37 the app came to the front
+  /// (ok) or left it. With pointer-hold-v1 (AndroidHeldMouse.record): 38 the
+  /// Host was asked to hold the pointer at the mouse's first event (ok: the
+  /// request could be sent), 39 the Host's word (reason ones: 1 its USB mouse
+  /// carries the pointer, plus 2 the application takes movement), 40 Android
+  /// was asked for its pointer (ok: taken; reason ones: 1 refused, 2 a
+  /// touchpad that cannot be read). The reason's hundreds are the app's
+  /// lifecycle state.
   final void Function(int stage, bool ok, int reason)? onConnectStep;
 
   /// Tests substitute the folder engine (AndroidDrive.kt).
@@ -447,6 +460,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     clamp: (point) => _view?.normalizeClamped(point) ?? _touch.cursor,
     send: _penEvent,
     takeOver: _penTakeOver,
+    real: () => _session?.penInput ?? false,
   );
   late final AndroidTouchInput _touch = AndroidTouchInput(
     view: () => _view!,
@@ -488,6 +502,17 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     },
   );
   _SessionTouchContacts? _sessionContacts;
+  /// A hovering pen's frames (pen-input-v1), like mouse moves: at most one
+  /// every 8 ms, the latest. One that waited through a takeover is not sent.
+  (int, Map<String, dynamic>)? _penHover;
+  late final _penHovers = PointerMoveCoalescer(
+    send: (_, _) {
+      final held = _penHover;
+      _penHover = null;
+      if (held != null && held.$1 == _penPointerEpoch) _penFrame(held.$2);
+    },
+    interval: const Duration(milliseconds: 8),
+  );
   late final _moves = PointerMoveCoalescer(
     send: (x, y) => _deliver([
       {'type': 'input', 'event': 'move', 'x': x, 'y': y},
@@ -603,6 +628,27 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// which press (a discarded press forgets only itself).
   final _sideButtons =
       <String, ({RemoteSession session, Offset at, Object press})>{};
+
+  // With pointer-hold-v1 there is no 마우스 잠금 here: the mouse is always sent
+  // the way games take it. The Host is asked to hold the pointer at the
+  // mouse's first event, and while it says that the application takes
+  // movement the app has Android's pointer (android_held_mouse.dart).
+  late final AndroidHeldMouse _heldMouse = AndroidHeldMouse(
+    native: widget.heldMouseNative ?? ChannelHeldMouse(),
+    owned: _heldMouseOwned,
+    touchpad: () => AndroidApplication.touchpad,
+    carry: _heldMouseCarry,
+    send: _heldMouseButtons,
+    changed: _heldMouseChanged,
+    refused: _heldMouseRefused,
+    record: (stage, ok, reason) => _step(stage, ok: ok, reason: reason),
+  );
+
+  /// The session that was told that Android keeps its pointer.
+  RemoteSession? _heldMouseRefusalSaid;
+
+  /// The session whose connection is broken now, as [_heldMouse] last heard.
+  RemoteSession? _heldMouseBreak;
 
   @override
   void initState() {
@@ -962,6 +1008,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _gameMouse = false;
     });
     _syncRelativeMouse();
+    // Nothing of the session before counts for the held pointer either.
+    _heldMouse.reset();
+    _heldMouseBreak = null;
     await previous?.close();
     // Its shared folders ended with it and go on in the next session
     // (_watchDrive says where they cannot).
@@ -1169,6 +1218,11 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             usbFactory: androidUsbSession,
           );
       session.onBrokerNotices = widget.onBrokerNotices;
+      // pointer-hold-v1: the Host's word decides whether the mouse says
+      // places or movement.
+      session.onPointerStanding = (word) {
+        if (mounted && identical(session, _session)) _heldMouse.word(word);
+      };
       session.setAndroidForeground(_inFront);
       final actions = AndroidInputActions(
         ready: () =>
@@ -1361,6 +1415,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
     if (!captured) {
       _inputQueue.sentButtons.clear();
+      // The desktop let go of everything: the held pointer holds nothing.
+      _heldMouse.forget();
       // A status notification while a new press awaits capture must not
       // erase its owner. Its Up or Cancel can arrive before the reply.
       if (_wasCaptured ||
@@ -1384,6 +1440,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     setState(() {});
     // Input released, a resize or the end: the mouse comes back.
     _syncRelativeMouse();
+    _syncHeldMouse();
     if (session?.textureId != null &&
         !session!.closed &&
         !session.resizing &&
@@ -1936,11 +1993,32 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   /// Sends input messages in order, taking input capture first when needed
   /// (the same capture the Windows client takes on a click).
+  /// A press, of a button, a key or the pen.
+  static bool _presses(Map<String, dynamic> event) =>
+      event['down'] == true ||
+      (event['event'] == 'pen' && event['phase'] == 'down');
+
+  /// What lets go of one: nothing is claimed for it.
+  static bool _lifts(Map<String, dynamic> event) =>
+      event['down'] == false ||
+      (event['event'] == 'pen' &&
+          const {'up', 'out', 'cancel'}.contains(event['phase']));
+
+  /// [claims] is false for what goes on with something that began before (a
+  /// pen in range): it is sent while the input is held and never takes it.
   void _deliver(
     List<Map<String, dynamic>> events, {
     VoidCallback? onDiscarded,
+    bool claims = true,
   }) {
     final session = _session;
+    if (!claims &&
+        (session == null ||
+            _captureHold ||
+            (!session.captured && _inputQueue.pending == 0))) {
+      onDiscarded?.call();
+      return;
+    }
     if (events.isNotEmpty) _captureHold = false;
     if (session == null ||
         session.closed ||
@@ -1962,7 +2040,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     final revision = _pointerRevision;
     final pointerEpoch = _penPointerEpoch;
     final pointerBatch = events.any(
-      (event) => const {'move', 'button', 'wheel'}.contains(event['event']),
+      (event) =>
+          const {'move', 'button', 'wheel', 'pen'}.contains(event['event']),
     );
     bool current() =>
         _current(session, revision) &&
@@ -1978,7 +2057,11 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             // A past claim may have failed while this release was queued.
             // Do not try to acquire input just to lift an unsent button or
             // the key that went with it.
-            if (events.isNotEmpty && events.every((e) => e['down'] == false)) {
+            if (events.isNotEmpty && events.every(_lifts)) {
+              return;
+            }
+            if (!claims) {
+              onDiscarded?.call();
               return;
             }
             await session.capture(true);
@@ -2087,13 +2170,15 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   void _deliverPointer(
     List<Map<String, dynamic>> events, {
     VoidCallback? onDiscarded,
+    bool claims = true,
   }) {
-    final press = events.any((e) => e['down'] == true);
+    final press = events.any(_presses);
     final wheel = events.any((e) => e['event'] == 'wheel');
-    _deliver([
-      if (press || wheel) ..._holdKeys(press: press),
-      ...events,
-    ], onDiscarded: onDiscarded);
+    _deliver(
+      [if (press || wheel) ..._holdKeys(press: press), ...events],
+      onDiscarded: onDiscarded,
+      claims: claims,
+    );
     if (wheel && _held.isNotEmpty) {
       _scrolled?.cancel();
       _scrolled = Timer(_scrollRest, () {
@@ -2101,7 +2186,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         _letKeysGo();
       });
     }
-    if (events.any((e) => e['down'] == false)) _letKeysGo();
+    if (events.any(_lifts)) _letKeysGo();
   }
 
   /// Puts the lit keys of the key row down, those that are not yet.
@@ -2170,6 +2255,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       ..._counters.take(
         mode: _touch.mode,
         textInput: session?.textInput == true,
+        penInput: session?.penInput == true,
       ),
       if (session != null && session.displayScaleSupported)
         'displayScale': applied?.ok == true ? applied!.scale : 0,
@@ -2540,16 +2626,56 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     if (!_penReady) {
       return;
     }
+    // A pen sent as a pen (pen-input-v1) gives frames; one sent as a mouse
+    // gives moves and buttons.
+    final frame = event['event'] == 'pen';
+    final hovering = frame
+        ? event['phase'] == 'hover'
+        : event['event'] == 'move';
     // Still process proximity for palm rejection, without forwarding its
     // hover moves during a pan. Contact or a barrel button takes control.
-    if (_trackpad.panning && !_pen.contacting && event['event'] == 'move') {
+    if (_trackpad.panning && !_pen.contacting && hovering) {
       return;
     }
     _trackpad.reset();
     final point = Offset(event['x'] as double, event['y'] as double);
     _touch.cursor = point;
     _media?.cursorState.pointer(point);
-    _touchEvent(event);
+    if (!frame) {
+      _touchEvent(event);
+    } else if (hovering) {
+      _penHover = (_penPointerEpoch, event);
+      _penHovers.move(0, 0);
+    } else {
+      // In order: where the pen hovered last, then what it does.
+      _penHovers.flush();
+      _moves.flush();
+      _penFrame(event);
+    }
+  }
+
+  /// One frame of the pen on its way out. Only a pen put down takes the
+  /// input, as a press does; one that hovers or goes on is sent while the
+  /// input is held.
+  void _penFrame(Map<String, dynamic> frame) {
+    final phase = frame['phase'];
+    final down = phase == 'down';
+    if (down) {
+      // Text still being composed lands where the caret was, before the pen
+      // moves it.
+      _flushPending();
+      _counters.penStrokes++;
+    }
+    if (down || phase == 'up' || phase == 'cancel') _typing.commitRemote();
+    _counters.penFrames++;
+    _deliverPointer(
+      [frame],
+      claims: down,
+      onDiscarded: () {
+        _counters.penFrames--;
+        if (down) _counters.penStrokes--;
+      },
+    );
   }
 
   /// Retire only pointer producers. Independent queued keys/text and the
@@ -2709,12 +2835,24 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         _relativeMouse.capturing) {
       _relativeMouse.release();
     }
+    // With pointer-hold-v1 as well: the pointer is Android's again until the
+    // mouse is used, so that the hand on the glass reaches everything.
+    if (event is PointerDownEvent &&
+        session.pointerHold &&
+        (event.kind == PointerDeviceKind.touch ||
+            event.kind == PointerDeviceKind.stylus ||
+            event.kind == PointerDeviceKind.invertedStylus)) {
+      _heldMouse.touched();
+    }
     // Proximity is not an explicit request to retake input after F12/native
     // capture loss. A contact Down still uses the ordinary capture queue.
     if (event is PointerHoverEvent &&
         (event.kind == PointerDeviceKind.stylus ||
             event.kind == PointerDeviceKind.invertedStylus) &&
-        (_captureHold || !session.captured || _relativeMouse.capturing)) {
+        (_captureHold ||
+            !session.captured ||
+            _relativeMouse.capturing ||
+            _heldMouse.taken)) {
       _pen.observeBlockedHover(event);
       return;
     }
@@ -2734,7 +2872,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     if (event is PointerScrollEvent ||
         event.kind == PointerDeviceKind.mouse ||
         event.kind == PointerDeviceKind.trackpad) {
-      if (_gameMouseClick(event)) return;
+      if (session.pointerHold) {
+        // No 마우스 잠금 there: the Host's word alone decides.
+        if (_heldMouseEvent(session, event)) return;
+      } else if (_gameMouseClick(event)) {
+        return;
+      }
       _mouse(event);
       return;
     }
@@ -2814,7 +2957,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
     final sample = _hardwareMouse.update(event, view, captured: session.captured);
     if (sample == null) return;
-    final (:at, :changes) = sample;
+    final at = sample.at;
+    // A press that began while the app had Android's pointer (pointer-hold-v1)
+    // goes on here: the desktop holds that button already.
+    final changes = _heldMouse.adopt(sample.changes);
     _touch.cursor = at;
     _media?.cursorState.pointer(at);
     if (changes.isEmpty) {
@@ -2904,6 +3050,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       for (final event in _hardwareMouse.release()) {
         _touchEvent(event);
       }
+      _heldMouse.unplugged();
     }
     setState(() {
       _mousePresent = present;
@@ -3056,7 +3203,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     // The Host draws (or echoes) the VM's cursor exactly while the mouse is
     // held; nothing is sent where it was not granted.
     _session?.echoCursor(_relativeMouse.pinnedEngaged);
-    _session?.composeCursor(_relativeMouse.composedEngaged);
+    _session?.composeCursor(
+      _relativeMouse.composedEngaged || _heldMouse.taken,
+    );
     if (mounted) setState(() {});
   }
 
@@ -3073,6 +3222,122 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       '$gameMouseNotice\n$gameMouseInjectedNotice',
       duration: const Duration(seconds: 4),
     );
+  }
+
+  // --- pointer-hold-v1: the mouse always the way games take it ---------------
+
+  /// Said once in a session when Android does not give its pointer: the
+  /// mouse goes on as an ordinary pointer, which a game that takes movement
+  /// cannot be played with.
+  static String get heldMouseRefusedNotice => l10n.androidMouseNotTaken;
+
+  /// The session has the input and nothing but its picture is under the
+  /// mouse ([AndroidHeldMouse.owned]).
+  bool _heldMouseOwned() {
+    final session = _session;
+    return mounted &&
+        session != null &&
+        !session.closed &&
+        session.pointerHold &&
+        session.captured &&
+        !session.resizing &&
+        !session.resuming &&
+        session.frameReady &&
+        _inFront &&
+        !_menuOpen &&
+        !_closing &&
+        !_allowPop &&
+        ModalRoute.of(context)?.isCurrent != false;
+  }
+
+  void _syncHeldMouse() {
+    final session = _session;
+    // A break: the Host lets go of the pointer and of every button, and says
+    // how the pointer stands once it holds it again. Told once for each.
+    final broken = session != null && !session.closed && session.resuming
+        ? session
+        : null;
+    if (broken != null && !identical(broken, _heldMouseBreak)) {
+      _heldMouse.broken();
+    }
+    _heldMouseBreak = broken;
+    _heldMouse.sync();
+  }
+
+  /// A mouse's or a touchpad's event on the picture in a session with
+  /// pointer-hold-v1, before it goes on as an ordinary one. True: used up.
+  bool _heldMouseEvent(RemoteSession session, PointerEvent event) {
+    _heldMouse.seen(() => session.holdPointer(true));
+    if (event is PointerCancelEvent &&
+        _heldMouse.cancelled(_hardwareMouse.take)) {
+      // Android is giving its pointer to the app: the press goes on there,
+      // and no place of the ordinary pointer follows it.
+      _moves.discard();
+      return true;
+    }
+    _heldMouse.pointer(
+      press: event is PointerDownEvent,
+      buttons: switch (event) {
+        PointerDownEvent() || PointerMoveEvent() => event.buttons,
+        PointerUpEvent() || PointerHoverEvent() => 0,
+        // A wheel step, a cancel or a touchpad gesture says nothing of them.
+        _ => null,
+      },
+      contact: _touch.active || _pen.contacting,
+    );
+    return false;
+  }
+
+  /// [AndroidHeldMouse.carry]: what the ordinary pointer holds down goes on
+  /// in the capture, the side buttons too.
+  int _heldMouseCarry() {
+    var mask = _hardwareMouse.take();
+    final session = _session;
+    for (final (bit, name) in const [(8, 'x1'), (16, 'x2')]) {
+      final held = _sideButtons.remove(name);
+      if (held != null && identical(held.session, session)) mask |= bit;
+    }
+    return mask;
+  }
+
+  /// [AndroidHeldMouse.send]: buttons without a place, as a click of the
+  /// ordinary pointer goes (the key row's keys with it, text before it).
+  void _heldMouseButtons(List<Map<String, dynamic>> events) {
+    if (!mounted || _session == null) return;
+    if (events.any((e) => e['down'] == true)) {
+      _touch.flushPendingClick();
+      _flushPending();
+    }
+    _typing.commitRemote();
+    _counters.mouseButtons += events.length;
+    _moves.flush();
+    _deliverPointer(events);
+  }
+
+  void _heldMouseChanged() {
+    if (_heldMouse.taken) {
+      // Android's pointer stands still from here: no gesture and no place of
+      // it goes on.
+      _trackpad.reset();
+      _moves.discard();
+    }
+    // While the app has the pointer the desktop's cursor comes in the
+    // picture, where the application shows one at all.
+    _session?.composeCursor(
+      _relativeMouse.composedEngaged || _heldMouse.taken,
+    );
+    if (mounted) setState(() {});
+  }
+
+  void _heldMouseRefused() {
+    final session = _session;
+    if (!mounted ||
+        session == null ||
+        identical(session, _heldMouseRefusalSaid)) {
+      return;
+    }
+    _heldMouseRefusalSaid = session;
+    _notice(heldMouseRefusedNotice, duration: const Duration(seconds: 4));
   }
 
   // --- viewport -------------------------------------------------------------
@@ -4778,7 +5043,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   }
 
   /// 설정: the Windows 설정 panel itself, with what a phone has: 화질·소리,
-  /// 마우스 잠금 (where a mouse can be locked), 입력 방식 (Android's own, where
+  /// 마우스 잠금 (where a mouse can be locked, in a session without
+  /// pointer-hold-v1; with it the mouse is always sent the way games take it
+  /// and there is nothing to turn on), 입력 방식 (Android's own, where
   /// a Windows user would look for how the pointer works) and 사용안내.
   /// 툴바 열어 두기 does not apply: the three buttons are always there.
   Widget _morePanel(RemoteSession session) {
@@ -4796,7 +5063,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             qualitySummary:
                 '${preset?.label ?? l10n.custom} · ${_options.fps} fps',
             qualityKey: const Key('android-session-settings'),
-            mouseLock: _gameMouseOffered ? _gameMouse : null,
+            mouseLock: _gameMouseOffered && !session.pointerHold
+                ? _gameMouse
+                : null,
             mouseLockKey: const Key('android-session-game-mouse'),
             mouseLockHint: _gameMouse ? l10n.pressBackRelease : l10n.locksMouseInsideDesktop,
             mouseLockReason: _mousePresent ? null : l10n.availableWhenMouseConnected,
@@ -4972,7 +5241,14 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                 }
               : null,
         ),
-      panel('more', SessionTool.more, l10n.settingsPictureQualityMouse),
+      panel(
+        'more',
+        SessionTool.more,
+        // With pointer-hold-v1 설정 has no 마우스 잠금 row to name.
+        session.pointerHold
+            ? l10n.settingsPictureQualityInput
+            : l10n.settingsPictureQualityMouse,
+      ),
       // On Windows the other desktops have windows of their own (다음
       // 데스크톱); a phone shows one, so this leaves it for another.
       if (others.isNotEmpty)
@@ -5319,6 +5595,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _relativeMouse.release();
       return;
     }
+    // The same where the app took Android's pointer by itself
+    // (pointer-hold-v1): it is Android's again until the next press on the
+    // picture, so that the mouse reaches the menu.
+    if (_heldMouse.back()) return;
     if (_tvPanel != null) {
       _closeTvPanel();
       return;
@@ -5438,6 +5718,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _unbindPointerOrdering = null;
     _gameMouseNative.onMouse = null;
     _relativeMouse.dispose();
+    _heldMouse.dispose();
     _gameMouseUsb
       ?..removeListener(_gameMouseUsbChanged)
       ..dispose();
@@ -5445,6 +5726,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _retireMedia(_media, _session);
     _touch.dispose();
     _moves.dispose();
+    _penHovers.dispose();
     _cues.dispose();
     _hold.dispose();
     _field.removeListener(_typed);
@@ -5495,8 +5777,11 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
               textureId: shown.texture,
               filterQuality: sharp ? FilterQuality.none : FilterQuality.low,
             ),
-        // 마우스 잠금 with the cursor in the video: none drawn here.
-        if (cursor != null && !_relativeMouse.composedEngaged)
+        // 마우스 잠금 with the cursor in the video: none drawn here. Nor while
+        // the app has Android's pointer (pointer-hold-v1): the picture has it.
+        if (cursor != null &&
+            !_relativeMouse.composedEngaged &&
+            !_heldMouse.taken)
           AndroidCursorOverlay(
             cursor: cursor,
             sourceWidth: sourceWidth,

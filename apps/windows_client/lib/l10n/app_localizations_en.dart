@@ -1203,6 +1203,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Settings · picture quality, mouse lock, input mode, guide';
 
   @override
+  String get settingsPictureQualityInput =>
+      'Settings · picture quality, input mode, guide';
+
+  @override
   String get screenSizeAdjustingChooseShortcut =>
       'The screen size is adjusting. Choose the shortcut again when it\'s done.';
 
@@ -12251,6 +12255,9 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get androidMouseLockConnecting =>
       'Connecting the mouse to the desktop';
+
+  @override
+  String get androidMouseNotTaken => 'Mouse not captured · used as a pointer';
 
   @override
   String get tileOpeningConsole => 'Opening the Console';

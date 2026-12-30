@@ -31,7 +31,18 @@ import io.flutter.plugin.common.MethodChannel
  * "ok", "older" or "invalid"); native "send" (a frame for the relay) and
  * "confirmed" (a Host that reads ahead), as usb_game_mouse.dart expects.
  *
- * Main thread only. Touchpads deliver absolute positions under capture and
+ * "multitap/held-mouse" (pointer-hold-v1, where nothing is turned on and the
+ * mouse is always sent the way games take it; lib/android/android_held_mouse.dart):
+ * "take" asks Android for the pointer and answers "taken", "refused" (Android
+ * did not give it), "unfocused" (the window does not have the focus: not asked)
+ * or "busy" (another request waits: not asked); "letGo" gives it back. While
+ * taken, movement and the wheel go as moveRelative and a wheel without a place,
+ * and native "buttons" {mask} says the five buttons as they are: Dart answers
+ * for them (HeldMouse.kt). Native "lost" {reason}: the capture ended here
+ * ("focus" as above; "touchpad": a touchpad that does not say how large it is,
+ * which cannot be turned into movement).
+ *
+ * Main thread only. Under 마우스 잠금 touchpads deliver absolute positions and
  * move nothing; a finger or a pen on the screen ends capture in Dart.
  */
 class AndroidGameMouse internal constructor(
@@ -42,6 +53,7 @@ class AndroidGameMouse internal constructor(
     private val main = Handler(activity.mainLooper)
     private val relative = MethodChannel(engine.dartExecutor.binaryMessenger, "multitap/relative-mouse")
     private val usb = MethodChannel(engine.dartExecutor.binaryMessenger, "multitap/game-mouse-usb")
+    private val heldChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "multitap/held-mouse")
     private var device: GameMouseDevice? = null
     private var capture: GameMouseCapture? = null
     private var view: View? = null
@@ -53,10 +65,23 @@ class AndroidGameMouse internal constructor(
     private var mouse: Boolean? = null
     private val wake = Runnable { tick() }
     private val timeout = Runnable { answer(0) }
+    // pointer-hold-v1: the capture taken without anything turned on, its request, and what the
+    // mouse and a touchpad each hold down under it.
+    private var held: HeldMouseCapture? = null
+    private var heldPending: MethodChannel.Result? = null
+    private var heldView: View? = null
+    // The view of a take that was given up while Android had not answered it.
+    private var heldStray: View? = null
+    private var pad: HeldTouchpad? = null
+    private var padDevice = 0
+    private var mouseButtons = 0
+    private var padButtons = 0
+    private val heldTimeout = Runnable { heldAnswer("refused") }
 
     init {
         relative.setMethodCallHandler(::relativeCall)
         usb.setMethodCallHandler(::usbCall)
+        heldChannel.setMethodCallHandler(::heldCall)
     }
 
     private fun relativeCall(call: MethodCall, result: MethodChannel.Result) {
@@ -110,7 +135,7 @@ class AndroidGameMouse internal constructor(
     private fun engage(result: MethodChannel.Result) {
         val current = capture
         if (current != null) { result.success(if (current.usb) 2 else 1); return }
-        if (pending != null || !activity.hasWindowFocus()) { result.success(0); return }
+        if (pending != null || heldPending != null || held != null || !activity.hasWindowFocus()) { result.success(0); return }
         // Captured events go to the focused view: Flutter's own.
         val target = flutterView(activity.window.decorView)
         if (target == null) { result.success(0); return }
@@ -125,6 +150,18 @@ class AndroidGameMouse internal constructor(
 
     /** MainActivity.onPointerCaptureChanged. */
     fun captureChanged(has: Boolean) {
+        val stray = heldStray
+        heldStray = null
+        if (heldPending != null || held != null) {
+            if (has) heldGranted() else if (held != null) heldEnd("focus") else heldAnswer("refused")
+            return
+        }
+        if (has && stray != null && pending == null && capture == null) {
+            // Android answers a request that was given up before it answered: nobody would read
+            // that pointer or give it back, so it goes back at once.
+            stray.releasePointerCapture()
+            return
+        }
         if (has) granted()
         else if (capture != null) end("focus")
         else answer(0)
@@ -167,7 +204,131 @@ class AndroidGameMouse internal constructor(
         relative.invokeMethod("released", reason)
     }
 
+    private fun heldCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "take" -> take(result)
+            "letGo" -> {
+                heldAnswer("busy")
+                heldLetGo()
+                result.success(null)
+            }
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun take(result: MethodChannel.Result) {
+        if (held != null) { result.success("taken"); return }
+        if (heldPending != null || pending != null || capture != null) { result.success("busy"); return }
+        // Android gives the pointer only to the window that has the focus: asked again once it has.
+        if (!activity.hasWindowFocus()) { result.success("unfocused"); return }
+        val target = flutterView(activity.window.decorView)
+        if (target == null) { result.success("refused"); return }
+        if (!target.hasFocus()) target.requestFocus()
+        heldStray = null
+        heldPending = result
+        heldView = target
+        target.setOnCapturedPointerListener { _, event -> captured(event) }
+        target.requestPointerCapture()
+        main.postDelayed(heldTimeout, GRANT_MS)
+        if (target.hasPointerCapture()) heldGranted()
+    }
+
+    private fun heldGranted() {
+        if (heldPending == null) return
+        pad = null
+        mouseButtons = 0
+        padButtons = 0
+        held = HeldMouseCapture({ event -> media.pointerInput(event) }) { mask -> heldChannel.invokeMethod("buttons", mask) }
+        heldAnswer("taken")
+    }
+
+    /** Answers a waiting take; anything but "taken" lets go of what it took. */
+    private fun heldAnswer(answer: String) {
+        val result = heldPending ?: return
+        heldPending = null
+        main.removeCallbacks(heldTimeout)
+        if (answer != "taken") heldLetGo()
+        result.success(answer)
+    }
+
+    /** Gives the pointer back without telling Dart: movement that waits goes, the buttons stay Dart's. */
+    private fun heldLetGo() {
+        val was = held
+        if (was != null) {
+            main.removeCallbacks(wake)
+            was.end(nowUs())
+        }
+        held = null
+        pad = null
+        // Only the view a take of this kind took: 마우스 잠금's own capture is not this one's to end.
+        val target = heldView ?: return
+        heldView = null
+        target.setOnCapturedPointerListener(null)
+        // A request Android has not answered yet cannot be taken back (before Android 12 a release
+        // without the capture does nothing): its answer is seen to in captureChanged.
+        if (target.hasPointerCapture()) target.releasePointerCapture() else heldStray = target
+    }
+
+    /** The held capture ended here: Dart hears why. A request that still waited is answered instead. */
+    private fun heldEnd(reason: String) {
+        if (held == null) {
+            heldAnswer(if (reason == "focus") "unfocused" else "refused")
+            return
+        }
+        heldLetGo()
+        heldChannel.invokeMethod("lost", reason)
+    }
+
+    private fun heldInput(held: HeldMouseCapture, event: MotionEvent): Boolean {
+        if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+            touchpad(held, event)
+            return true
+        }
+        if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
+        // Android cancels what goes on as it takes the pointer back: that says nothing of the buttons.
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) return true
+        var dx = 0f; var dy = 0f; var wheel = 0f
+        when (event.actionMasked) {
+            // As in captured(): only the motion event's counts.
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {
+                dx = event.x; dy = event.y
+                for (i in 0 until event.historySize) { dx += event.getHistoricalX(i); dy += event.getHistoricalY(i) }
+            }
+            MotionEvent.ACTION_SCROLL -> wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        }
+        mouseButtons = event.buttonState and 0x1F
+        held.input(mouseButtons or padButtons, dx, dy, wheel, nowUs())
+        schedule()
+        return true
+    }
+
+    /** A touchpad under the held capture: where its fingers are, as the mouse a game takes (HeldTouchpad). */
+    private fun touchpad(held: HeldMouseCapture, event: MotionEvent) {
+        var pad = pad
+        if (pad == null || padDevice != event.deviceId) {
+            val device = event.device
+            val x = device?.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD)
+            val y = device?.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_TOUCHPAD)
+            // How far a finger went is known only from the pad's own word of its size. Without it the
+            // pointer goes back to Android, where the touchpad works.
+            if (x == null || y == null || !(x.resolution > 0f) || !(y.resolution > 0f)) {
+                heldEnd("touchpad")
+                return
+            }
+            pad = HeldTouchpad(x.resolution, y.resolution)
+            this.pad = pad
+            padDevice = event.deviceId
+        }
+        val fingers = List(event.pointerCount) { HeldTouchpad.Finger(event.getPointerId(it), event.getX(it), event.getY(it)) }
+        for (step in pad.next(event.actionMasked, event.actionIndex, event.eventTime, event.buttonState, fingers)) {
+            padButtons = step.buttons
+            held.input(mouseButtons or padButtons, step.dx, step.dy, step.wheel, nowUs())
+        }
+        schedule()
+    }
+
     private fun captured(event: MotionEvent): Boolean {
+        held?.let { return heldInput(it, event) }
         val capture = capture ?: return true
         // Under capture a mouse reports movement; a touchpad positions, which move nothing here.
         if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
@@ -191,6 +352,13 @@ class AndroidGameMouse internal constructor(
 
     private fun schedule() {
         main.removeCallbacks(wake)
+        val held = held
+        if (held != null) {
+            // Nothing to watch here but movement that waits for its turn.
+            val at = held.wake() ?: return
+            main.postDelayed(wake, ((at - nowUs() + 999) / 1000).coerceIn(0, TICK_MS))
+            return
+        }
         val capture = capture ?: return
         val at = capture.wake()
         val delay = if (at == null) TICK_MS else ((at - nowUs() + 999) / 1000).coerceIn(0, TICK_MS)
@@ -198,6 +366,12 @@ class AndroidGameMouse internal constructor(
     }
 
     private fun tick() {
+        val held = held
+        if (held != null) {
+            held.tick(nowUs())
+            schedule()
+            return
+        }
         val capture = capture ?: return
         if (!capture.tick(nowUs())) { end("lost"); return }
         schedule()
@@ -219,7 +393,10 @@ class AndroidGameMouse internal constructor(
     }
 
     /** The window lost focus or the app left the front. */
-    fun background() = end("focus")
+    fun background() {
+        end("focus")
+        heldEnd("focus")
+    }
 
     /** InputManager: a device came, went or changed. */
     fun devicesChanged() {
@@ -231,14 +408,18 @@ class AndroidGameMouse internal constructor(
     fun dispose() {
         answer(0)
         letGo()
+        heldAnswer("busy")
+        heldLetGo()
         device = null
         relative.setMethodCallHandler(null)
         usb.setMethodCallHandler(null)
+        heldChannel.setMethodCallHandler(null)
     }
 
     private fun mousePresent() = InputDevice.getDeviceIds().any { id ->
         val device = InputDevice.getDevice(id)
-        device != null && !device.isVirtual && device.supportsSource(InputDevice.SOURCE_MOUSE) &&
+        // Also the mouse this app has captured: Android gives it another source meanwhile.
+        device != null && !device.isVirtual && pointsOrIsCaptured(device.sources) &&
             (Build.VERSION.SDK_INT < 29 || device.isExternal)
     }
 

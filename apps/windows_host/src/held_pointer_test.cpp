@@ -368,6 +368,32 @@ void wheels() {
   require(!w.puts && !p.movement(), "a fine wheel's place was injected");
 }
 
+// A security prompt (the secure desktop) while a game hides its cursor: the client is told places for as long, so that it
+// gives its own pointer back and the prompt can be pointed at; back on the desktop it is told how the game stands.
+void prompt() {
+  Windows w; HeldPointer p(w.os()); p.hold(true, true);
+  (void)p.event(moveTo(1000, 700)); wait(w, p, 5000);
+  w.shown = false; wait(w, p, 60000);
+  require(w.told.size() == 2 && w.told[1].movement, "the client was not told that the cursor is hidden");
+  (void)p.event(button(1, true)); w.pass(1000);
+  require(w.buttons == 1, "the button was not pressed in the game");
+  p.pause(); w.pass(1000);
+  require(w.buttons == 0, "a button stayed down under the prompt");
+  require(w.told.size() == 3 && !w.told[2].movement && w.told[2].device == w.told[1].device && w.told[2].at == w.told[1].at && w.told[2].room == w.told[1].room,
+          "the client was not told places when the secure desktop took the input");
+  p.pause();
+  require(w.told.size() == 3, "told twice");
+  // Back on the desktop, the game as it was.
+  wait(w, p, 60000);
+  require(w.told.size() == 4 && w.told[3].movement, "the client was not told that the game still takes movement");
+  // The cursor shows: a prompt changes nothing for the client. Nor where nothing is held.
+  w.shown = true; wait(w, p, 60000);
+  const size_t before = w.told.size();
+  require(!w.told.back().movement, "the client was not told that the cursor shows");
+  p.pause(); require(w.told.size() == before, "places were told to a client that sends places");
+  p.hold(false, false); const size_t ended = w.told.size(); p.pause(); require(w.told.size() == ended, "told after the hold ended");
+}
+
 // A game hides the cursor: movement goes on, the client is told, and told again with the place when it shows.
 void hidden() {
   Windows w; HeldPointer p(w.os()); p.hold(true, true);
@@ -1327,7 +1353,7 @@ void bytes() {
 
 int main() {
   try {
-    bytes(); places(); curve(); clicks(); wheels(); hidden(); putBack(); rooms(); without(); deaf(); starting(); order(); slow(); stalls(); busy(); overload(); asked(); unknownWay(); trembles(); standstill(); unread(); back(); dropped(); again(); watched(); dropsInjected(); ownPointer(); lockedIn(); mixed(); fineWheel(); records(); history(); taken(); ends(); blind();
+    bytes(); places(); curve(); clicks(); wheels(); hidden(); prompt(); putBack(); rooms(); without(); deaf(); starting(); order(); slow(); stalls(); busy(); overload(); asked(); unknownWay(); trembles(); standstill(); unread(); back(); dropped(); again(); watched(); dropsInjected(); ownPointer(); lockedIn(); mixed(); fineWheel(); records(); history(); taken(); ends(); blind();
     std::cout << "held pointer: " << checks << " checks passed\n";
     return 0;
   } catch (const std::exception& error) {

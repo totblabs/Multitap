@@ -25,6 +25,7 @@
 #include "stream_priority.hpp"
 #include "system_input.hpp"
 #include "touch_input.hpp"
+#include "pen_input.hpp"
 #include "usb_virtual_mouse.hpp"
 
 namespace host::sysinput::entry {
@@ -81,7 +82,7 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
     InjectorConfig config;
     config.session = parsed->session;
     config.userSid = parsed->sid;
-    config.grants = {(parsed->grants & 1u) != 0, (parsed->grants & 2u) != 0, (parsed->grants & 4u) != 0};
+    config.grants = {(parsed->grants & 1u) != 0, (parsed->grants & 2u) != 0, (parsed->grants & 4u) != 0, (parsed->grants & 16u) != 0};
 
     secure::ipc::InputCounts counts;
     const auto publish = [&] { secure::ipc::writeInputCounts(view, counts); };
@@ -100,7 +101,9 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
       }
       return sent;
     };
-    RemoteInput injector(send, false, bounds, nativeTouchInjection());
+    // The pen (pen-input-v1) is said again by this loop (io.tick below), not by a thread of its own: every
+    // injection of this process comes from the one thread that joins the input desktop.
+    RemoteInput injector(send, false, bounds, nativeTouchInjection(), {}, nativePenInjection());
     // The keypad follows the client's NumLock here as in the worker.
     injector.numLock([] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; });
 
@@ -191,6 +194,7 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
       };
       io.text = [&](const Json& message) { pointer->behind(); return injector.text(message); };
       io.touch = [&](const Json& message) { pointer->behind(); return injector.touch(message); };
+      io.pen = [&](const Json& message) { pointer->behind(); return injector.pen(message); };
       io.area = [&](const Json& message) {
         const auto area = parseArea(message);
         if (!area) return false;
@@ -207,13 +211,19 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
           if (want) pointer->hold(want->on, want->device);
           return want.has_value();
         };
-        io.tick = [&] { return pointer->on() ? pointer->tick() : idleWaitUs; };
         io.away = [&] { pointer->pause(); };
       }
+      // Between two inputs: the held pointer's own work, and the pen said again while it is down or in range
+      // (Windows lifts a pen that gets no frame for about half a second).
+      io.tick = [&, held = parsed->reports != nullptr]() -> uint32_t {
+        uint32_t wait = held && pointer->on() ? pointer->tick() : idleWaitUs;
+        if (injector.penPlace() != RemotePen::Place::away) { injector.penTick(); wait = std::min<uint32_t>(wait, penTickWaitUs); }
+        return wait;
+      };
       io.ready = [&] { if (parsed->ready) SetEvent(ready.get()); };
       io.release = [&] {
         pointer->letGo();
-        for (int attempt = 0; attempt < 3 && (injector.pending() || injector.touchHeld()); ++attempt) {
+        for (int attempt = 0; attempt < 3 && (injector.pending() || injector.touchHeld() || injector.penPlace() != RemotePen::Place::away); ++attempt) {
           injector.reset();
           if (injector.pending()) Sleep(20);
         }

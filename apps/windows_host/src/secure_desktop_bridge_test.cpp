@@ -459,6 +459,41 @@ void helperLoop() {
     expect(world.injected == std::vector<std::string>({"key"}), "touch, relative mouse, clipboard, drive, fences and untyped events are dropped");
     expect(world.releases == 2, "input.reset releases held keys (and the end releases again)");
   }
+  // pen-input-v1: no pen is injected on this desktop. A pen frame is said as the mouse it stands for, so that a
+  // prompt can be pressed with the pen: its place moves the pointer, its tip is the left button, with the side
+  // button held as it comes down the right one, and a stroke that is given up is let go of in the corner.
+  {
+    FakeHelperWorld world;
+    world.steps = {CaptureStep::none};
+    const auto pen = [](const char* phase, const char* rest = "") {
+      return JsonParser::parse(std::string("{\"type\":\"input\",\"event\":\"pen\",\"phase\":\"") + phase + "\",\"x\":0.25,\"y\":0.5,\"pressure\":0.5" + rest + "}");
+    };
+    world.inputs = {pen("hover"), pen("down"), pen("move"), pen("up"), pen("up"), pen("down", ",\"barrel\":true"), pen("out"), pen("out"), pen("down"), pen("cancel"), pen("cancel"),
+                    pen("down"), JsonParser::parse(R"({"type":"input.reset"})"), pen("up"),
+                    JsonParser::parse(R"({"type":"input","event":"pen","phase":"down","x":2,"y":0.5})"), JsonParser::parse(R"({"type":"input","event":"pen","phase":"down","y":0.5})")};
+    std::vector<std::string> said;
+    auto io = world.io();
+    io.inject = [&](const Json& event) { said.push_back(host::jsonObject(event)); return true; };
+    (void)runSecureDesktopHelper(world.config, io);
+    const std::string at = ",\"type\":\"input\",\"x\":0.25,\"y\":0.5}";
+    const std::vector<std::string> wanted = {
+      "{\"event\":\"move\"" + at,                                                       // hover
+      "{\"button\":\"left\",\"down\":true,\"event\":\"button\"" + at,                 // down
+      "{\"event\":\"move\"" + at,                                                       // move
+      "{\"button\":\"left\",\"down\":false,\"event\":\"button\"" + at,                // up
+      "{\"event\":\"move\"" + at,                                                       // an up of a pen that is not down
+      "{\"button\":\"right\",\"down\":true,\"event\":\"button\"" + at,                // down with the side button
+      "{\"button\":\"right\",\"down\":false,\"event\":\"button\"" + at,               // out while down; the second out says nothing
+      "{\"button\":\"left\",\"down\":true,\"event\":\"button\"" + at,                 // down
+      "{\"event\":\"move\",\"type\":\"input\",\"x\":0,\"y\":0}",                        // cancel: to the corner
+      "{\"button\":\"left\",\"down\":false,\"event\":\"button\",\"type\":\"input\"}",  // and let go of there; the second cancel says nothing
+      "{\"button\":\"left\",\"down\":true,\"event\":\"button\"" + at,                 // down, then input.reset: the helper lets go by itself
+      "{\"event\":\"move\"" + at,                                                       // so the up after it lifts nothing
+    };
+    expect(said == wanted, "a pen frame was not said as the mouse it stands for");
+    if (said != wanted) for (const auto& one : said) std::cerr << "  " << one << '\n';
+    expect(world.releases == 2, "input.reset with the pen down releases what the helper holds (and the end releases again)");
+  }
   // Only a security prompt in front. Something else on the Winlogon
   // desktop (the Ctrl+Alt+Del options screen) gets no frame and no input, and the helper ends after the grace.
   {

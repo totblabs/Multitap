@@ -1146,6 +1146,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get settingsPictureQualityMouse => '설정 · 화질, 마우스 잠금, 입력 방식, 사용안내';
 
   @override
+  String get settingsPictureQualityInput => '설정 · 화질, 입력 방식, 사용안내';
+
+  @override
   String get screenSizeAdjustingChooseShortcut =>
       '화면 크기를 맞추는 중이에요. 끝난 뒤 단축키를 다시 선택하세요.';
 
@@ -11392,6 +11395,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get androidMouseLockConnecting => '마우스를 데스크톱에 연결하는 중이에요';
+
+  @override
+  String get androidMouseNotTaken => '마우스를 잡지 못해 일반 포인터로 써요';
 
   @override
   String get tileOpeningConsole => 'Console을 여는 중이에요';

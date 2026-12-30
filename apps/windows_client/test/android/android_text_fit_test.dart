@@ -108,6 +108,8 @@ void main() {
     _Fit('setLargestScaleWindowsAllows', 13, 296, sample: '150'),
     _Fit('mouseLockedInsideDesktopPress', 13, 296, sample: 'Documents'),
     _Fit('someGamesSuchAsLeague', 13, 296, sample: 'Documents'),
+    // pointer-hold-v1: Android did not give its pointer (said once).
+    _Fit('androidMouseNotTaken', 13, 296),
     _Fit('hostReceivesKoreanTextAs', 13, 296, sample: 'Documents'),
     _Fit('couldntSendInputWhileScreen', 13, 296, sample: 'Documents'),
     _Fit('desktopHasNoSoundDevice2', 12, 256, sample: 'Documents'),

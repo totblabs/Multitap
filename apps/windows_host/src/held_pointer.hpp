@@ -406,7 +406,13 @@ class HeldPointer {
   // What the client is told is meant for another rectangle now: once more.
   void again() { if (on_) { say_ = true; look(); } }
   // Another desktop takes the input now (the secure desktop): nothing stays pressed and nothing more is brought to a place.
-  void pause() { letGo(); rest_.reset(); forget(); settled_ = true; }
+  // A client that was told movement (a game hides its cursor) keeps its own pointer away and sends movement, which the
+  // prompt there does not take: it is told places for as long, so that the prompt can be pointed at. Back on the desktop
+  // the next look tells how the pointer stands there.
+  void pause() {
+    letGo(); rest_.reset(); forget(); settled_ = true;
+    if (on_ && os_.tell && told_ && told_->movement) { told_->movement = false; os_.tell(*told_); }
+  }
   // Every button this mouse holds, or held as it went, goes up.
   void letGo() {
     const uint8_t held = std::exchange(buttons_, uint8_t(0)), orphans = std::exchange(orphans_, uint8_t(0));

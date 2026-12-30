@@ -74,8 +74,8 @@ const sessionPattern = /^[0-9a-f-]{36}$/;
 // Cursor shapes not known to have reached the client: the newest ones, bounded.
 const maxShapes = 32, maxShapeBytes = 2 * 1024 * 1024;
 // Transport losses only. Everything a peer said or did on purpose ends the session.
-// An input that lets go of something: a lost one leaves a key, a button or a finger down at the desktop.
-export const letsGo = input => input?.type === 'input.reset' || (input?.type === 'input' && (input.down === false || input.event === 'touch'));
+// An input that lets go of something: a lost one leaves a key, a button, a finger or the pen down at the desktop.
+export const letsGo = input => input?.type === 'input.reset' || (input?.type === 'input' && (input.down === false || input.event === 'touch' || input.event === 'pen'));
 const hostLosses = new Set(['host_timeout', 'host_backpressure']);
 // host-redial-v1 (relay.mjs hostRedial): the detail of a channel that fell silent and gave way to its Host's new dial.
 export const hostRedialDetail = 'host_redial';

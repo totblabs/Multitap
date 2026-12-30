@@ -58,6 +58,21 @@ class AndroidMouseInput {
   /// The session released all input. No synthetic ups are due.
   void reset() => _press = null;
 
+  /// Android gave its pointer to the app while buttons were down
+  /// (pointer-hold-v1, android_held_mouse.dart): they stay down on the
+  /// desktop and the capture answers for them from here. Which ones, as the
+  /// native mask (left 1, right 2, middle 4).
+  int take() {
+    final press = _press;
+    reset();
+    return press == null
+        ? 0
+        : press.buttons &
+              (kPrimaryMouseButton |
+                  kSecondaryMouseButton |
+                  kMiddleMouseButton);
+  }
+
   /// Explicit pen takeover needs the old button releases at the last point.
   List<Map<String, dynamic>> release() {
     final press = _press;

@@ -174,7 +174,7 @@ class RecordWriter {
 
 // ---- system injector (system_input.hpp) ---------------------------------------
 // MultitapHost.exe --system-input-v1 --session N --sid S --grants B --input H --worker H --status H [--ready H] [--reports H]
-// grants: bit 0 relative mouse, bit 1 text-input-v1, bit 2 touch-input-v1, bit 3 pointer-hold-v1 (the
+// grants: bit 0 relative mouse, bit 1 text-input-v1, bit 2 touch-input-v1, bit 3 pointer-hold-v1, bit 4 pen-input-v1 (the
 // session's own grants, as the worker applies them). The handles are
 // inherited: the read end of the service's input pipe, a wait handle of the
 // stream's user worker, a 64-byte section for the counts, an event it sets once it takes input, and with bit 3 the write
@@ -210,7 +210,7 @@ inline std::optional<InjectorCommand> parseInjectorCommand(int argc, const wchar
     } else if (key == L"--grants") {
       wchar_t* end = nullptr;
       const unsigned long number = wcstoul(value, &end, 10);
-      if (!end || *end || end == value || number > 15) return {};
+      if (!end || *end || end == value || number > 31) return {};
       c.grants = uint32_t(number);
       haveGrants = true;
     } else if (key == L"--input") { c.input = handle(value);

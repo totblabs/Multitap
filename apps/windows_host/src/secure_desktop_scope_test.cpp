@@ -72,7 +72,7 @@ void helperMatrix() {
 
 void inputAllowlist() {
   for (const char* e : {"key", "move", "button", "wheel", "text"}) expect(inputEventAllowed(e), "allowed input event");
-  for (const char* e : {"touch", "moveRelative", "scrollbar", ""}) expect(!inputEventAllowed(e), "disallowed input event");
+  for (const char* e : {"touch", "pen", "moveRelative", "scrollbar", ""}) expect(!inputEventAllowed(e), "disallowed input event");
   expect(inputTypeAllowed("input") && inputTypeAllowed("input.reset"), "input and reset allowed");
   for (const char* t : {"input.fence", "input.direct", "clip.packet", "cursor.compose", "drive.packet", "usb.attach", ""}) expect(!inputTypeAllowed(t), "non-input types refused");
 }

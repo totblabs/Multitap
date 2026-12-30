@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.112 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.113 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -416,6 +416,13 @@ add_executable(MultitapHostTouchInputTest EXCLUDE_FROM_ALL src/touch_input_test.
 target_compile_definitions(MultitapHostTouchInputTest PRIVATE MULTITAP_INPUT_LATENCY_TEST MULTITAP_AGENT_PUBLICATION_TEST)
 target_link_libraries(MultitapHostTouchInputTest PRIVATE host_engine winhttp crypt32)
 target_compile_options(MultitapHostTouchInputTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# pen-input-v1: frame validation, the virtual screen corner, the injected pen frames of every phase,
+# keep-alive/release/failure rules, worker Agent gating, the hand-over and Session0 forwarding
+# (substituted pen device; no OS input).
+add_executable(MultitapHostPenInputTest EXCLUDE_FROM_ALL src/pen_input_test.cpp)
+target_compile_definitions(MultitapHostPenInputTest PRIVATE MULTITAP_INPUT_LATENCY_TEST MULTITAP_AGENT_PUBLICATION_TEST)
+target_link_libraries(MultitapHostPenInputTest PRIVATE host_engine winhttp crypt32)
+target_compile_options(MultitapHostPenInputTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # relative-mouse-v1: the INPUT of a movement, refusals, worker Agent gating and
 # Session0 forwarding (substituted injector; no OS input).
 add_executable(MultitapHostRelativeMouseTest EXCLUDE_FROM_ALL src/relative_mouse_test.cpp)

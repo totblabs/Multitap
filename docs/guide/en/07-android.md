@@ -135,7 +135,7 @@ Tap a row to open its panel in the same place, and tap **Back** at the top to re
 | **Connection quality** | Round-trip latency, screen frames, received video, resolution and video path. **Show connection stats** shows Host processing and **Processing on this device** (time spent decoding and so on). |
 | **Screen** | **Whole screen** and **Pan**, Windows **Scale** (five steps from 100 to 200%), **Resolution** (**Auto (recommended)**, **A bit sharper**, **Sharp** or a fixed size) |
 | **Shared folder** | Connects a folder on this device to the desktop. It appears only on connections that allow it. See [Shared folders](#shared-folders). |
-| **Settings** | **Picture quality**, **Mouse lock**, **Input mode** (including pointer speed), **Guide** |
+| **Settings** | **Picture quality**, **Input mode** (including pointer speed), **Guide** |
 | **Another desktop** | Your other desktops by name. Choose one and, after one question, this connection ends and the other one opens. A desktop you cannot connect to right now is listed with the reason. Not shown if you have only one desktop. |
 | **Disconnect** | Ends the connection. |
 
@@ -238,25 +238,27 @@ If you type Korean and get English letters, tap **Han/Eng** and check again.
 **Ctrl+Alt+Del** cannot be sent over streaming.
 Open Task Manager with `Ctrl+Shift+Esc`.
 
-## External mouse and mouse lock
+## External mouse
 
-When you connect an external mouse, you can control the desktop with it.
-**Mouse lock** is an option for programs that need relative mouse movement.
-New connections start with mouse lock off.
+When you connect an external mouse, you can control the desktop with it. There is nothing to turn on.
+In a game that hides its cursor and reads the mouse's movement, the app takes the mouse by itself once the mouse moves and sends its movement, and lets it go when the game shows its cursor again or a security prompt (UAC) appears.
 
-1. Connect an external mouse to the device.
-2. In **Menu → Settings**, turn on **Mouse lock**.
-3. To get the mouse back, use Android's **Back**.
+| To do this | Do this |
+| --- | --- |
+| Use the app's buttons during a game | Touch the screen with a finger, or press Android's **Back**. |
+| Go back to the game | After **Back**, press inside the screen with the mouse. After a finger, move the mouse. |
 
-If a virtual USB mouse cannot be connected, input may not work in some games.
-Ask your administrator to check your USB sharing permission and the Host's USB status.
+**Mouse not captured · used as a pointer** means the device did not hand the mouse to the app.
+You can go on using the mouse, but the view may not move in such a game.
+
+If the mouse does nothing in a game, ask your administrator to check the Host's USB status.
 
 ## External keyboard, pen and game controller
 
 | Device | What it does |
 | --- | --- |
 | Bluetooth or USB keyboard | Keys go straight to the desktop, including Ctrl, Alt and Windows combinations, F keys, the numeric keypad, and the **Han/Eng** and **Hanja** keys. Android's Back, Home and volume keys stay on the device. While the on-screen keyboard is open, typing goes through it instead. |
-| Pen | Works like a mouse. The tip is a left click and drag, the pen button a right click. Where the device supports it, the cursor follows the pen while it hovers. While the pen touches or is near the screen, finger touches are ignored. Pressure, Windows Ink and the eraser are not sent. |
+| Pen | It is a Windows pen. A tap clicks, a drag scrolls, a drag with the pen button selects, and a tap with the pen button is a right click. Holding the pen still and lifting it is a right click too. Drawing programs get pressure and the eraser, and the pen's tilt from devices with Android 14 or later. A security prompt (UAC) is pressed with the pen as with a mouse. Where the device supports it, the cursor follows the pen while it hovers. While the pen touches or is near the screen, finger touches are ignored. On a desktop whose Windows takes no pen it works like a mouse (the tip is a left click and drag, the pen button a right click). |
 | Game controller | On desktops whose Host supports it, it becomes a virtual controller on the desktop. During a connection the controller's B button is not used as Back. |
 
 ## Copy and paste, and printing

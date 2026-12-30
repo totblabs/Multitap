@@ -247,9 +247,10 @@ async function hears(event, count, act) {
 }
 const onlyMoved = /; heard 0; Android gave out: MOUSE HOVER_MOVE 0x0+(, MOUSE HOVER_MOVE 0x0+)*$/;
 const near = (a, b) => Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01;
-// One click of this button, down and up again where the pointer is.
+// One click of this button, down and up again where the pointer is. A pen that is sent as a pen takes the pointer along (Windows' cursor
+// follows a pen in range: tools/windows-desktop-qa/pen.mjs), so the pointer is where the last move or the last pen frame was.
 async function click(button, act) {
-  const [first, last] = await hears('button', 2, act), pointer = (await state()).taps.filter(t => t.event === 'move').at(-1), said = JSON.stringify({ pointer, first, last });
+  const [first, last] = await hears('button', 2, act), pointer = (await state()).taps.filter(t => t.event === 'move' || t.event === 'pen').at(-1), said = JSON.stringify({ pointer, first, last });
   if (first.button !== button || last.button !== button || !first.down || last.down) throw Error(`not one ${button} click: ${said}`); if (!pointer || !near(first, pointer) || !near(last, pointer)) throw Error('not where the pointer is: ' + said);
   return [first.x, first.y].map(v => +v.toFixed(3));
 }
@@ -345,7 +346,10 @@ const steps = {
         if (Math.sign(turned) !== Math.sign(y) || after.inputs.button !== before.inputs.button) throw Error(`two fingers ${way}: ${JSON.stringify({ turned, buttons: after.inputs.button - before.inputs.button })}`);
       }
       const [held] = await hears('button', 1, () => pad.send(down(1, [0, 5]), 150, [1, 272, 1], ...tremble(1, [0, 5], 200))), [left] = await hears('button', 1, () => pad.send(...slide(1, [0, 5], [0, -5], 300), 100, [1, 272, 0], 200, up(1), 300));
-      const dragged = (first, last) => { if (first.button !== 'left' || !first.down || last.button !== 'left' || last.down || near(first, last)) throw Error('not a drag: ' + JSON.stringify([first, last])); return [first, last].map(b => [b.x, b.y]); };
+      // A drag ends somewhere else than it began: by more than a few pixels. A hundredth of the picture (near) is too much to ask: for this
+      // stroke Android 14 and 16 move the pointer 0.9 to 3 hundredths, as the machine's timing has it (the runs of 12-30 and 12-31).
+      const moved = (a, b) => Math.abs(a.x - b.x) > 0.004 || Math.abs(a.y - b.y) > 0.004;
+      const dragged = (first, last) => { if (first.button !== 'left' || !first.down || last.button !== 'left' || last.down || !moved(first, last)) throw Error('not a drag: ' + JSON.stringify([first, last])); return [first, last].map(b => [b.x, b.y]); };
       seen.drag = dragged(held, left);
       // A tap whose finger comes back at once and moves on drags too. Android 14 has no such thing, and later ones once it is turned on.
       if (since('1.1.70') && Number(device.api) !== 34) {
@@ -372,18 +376,45 @@ const steps = {
     } finally { await mouse.unplug(); }
     return seen;
   },
-  // Two taps of a pen, the second a little beside the first: Windows takes them for a double click only at one place. Then the pen
+  // A pen. Where the desktop takes one (pen-input-v1) it hears the pen itself and no mouse button: over the picture (and not away before it
+  // goes down, although Android ends the hover before every contact), down with its
+  // pressure and lean, along, up; at rest, where the app says by itself that the pen is still there (Android says nothing of a pen that
+  // does not move, and the desktop takes a silent one away); down and up with the side button; away. Elsewhere the pen is a mouse: two
+  // taps, the second a little beside the first, are two at one place (Windows takes them for a double click only there). Then the pen
   // leaves, and a finger is one again.
   async pen() {
     if (!since('1.1.69')) return 'from 1.1.69'; if (!canPlug()) return 'Android has no such command before 12';
     const p = picture(); if (!p) throw Error('no picture'); const [w, h] = p.screen, at = (x, y) => [3, 0, Math.round(p.x + p.width / 2) + x, 3, 1, Math.round(p.y + p.height / 3) + y];
-    const pen = await plug('Multitap pen', [320, 330, 331], { props: [1], abs: { 0: [w - 1], 1: [h - 1], 24: [4095] } }), tip = [[1, 330, 1, 3, 24, 2000], 40, [1, 330, 0, 3, 24, 0]];
+    // Its lean: 0 to 180 with 90 upright, in degrees (Android's reading of an axis without a unit).
+    const pen = await plug('Multitap pen', [320, 330, 331], { props: [1], abs: { 0: [w - 1], 1: [h - 1], 24: [4095], 26: [180], 27: [180] } }), tip = [[1, 330, 1, 3, 24, 2000], 40, [1, 330, 0, 3, 24, 0]];
+    const finger = () => click('left', () => tap(Math.round(p.x + p.width * 3 / 4), Math.round(p.y + p.height / 4)));
     try {
+      if ((await state()).pen) {
+        const before = (await state()).inputs, restMs = 8000;
+        await pen.send([1, 320, 1, ...at(0, 0), 3, 26, 120, 3, 27, 90], 100, at(2, 1), 100, [1, 330, 1, 3, 24, 2000], ...Array.from({ length: 6 }, (_, i) => at(10 * (i + 1), 0)), [1, 330, 0, 3, 24, 0], restMs, [1, 331, 1], 60, ...tip, 60, [1, 331, 0], 60, [1, 320, 0], 300);
+        const frames = (await until('the pen away at the Host', 5000, async () => { const s = await state(), n = (s.inputs.pen ?? 0) - (before.pen ?? 0), all = s.taps.filter(t => t.event === 'pen').slice(-n); return n > 0 && all.at(-1).phase === 'out' && all; })).value;
+        const fail = why => { throw Error(`${why}: ${JSON.stringify(frames.map(f => ({ ...f, event: undefined, at: f.at - frames[0].at })))}`); };
+        if (!/^(hover )+down (move )+up (hover )+down (move )*up (hover )*out$/.test(frames.map(f => f.phase).join(' '))) fail('not a pen over the picture, down, along, up, at rest, down, up and away');
+        const downs = frames.flatMap((f, i) => f.phase === 'down' ? [i] : []), ups = frames.flatMap((f, i) => f.phase === 'up' ? [i] : []), [one, two] = downs.map(i => frames[i]), end = frames[ups[0]];
+        const first = frames.slice(downs[0], ups[0] + 1), second = frames.slice(downs[1], ups[1] + 1), rest = frames.slice(ups[0] + 1, downs[1]);
+        if (Math.abs(one.x - 0.5) > 0.01 || Math.abs(one.y - 1 / 3) > 0.01) fail('the pen went down somewhere else than where it was put');
+        if (Math.abs(end.x - one.x - 60 / p.width) > 0.01 || Math.abs(end.y - one.y) > 0.01) fail('the pen did not go 60 px to the right');
+        if (first.slice(0, -1).some(f => !(Math.abs(f.pressure - 2000 / 4095) < 0.02))) fail('not the pressure of the pen');
+        // Which way the pen leans goes from Android 14 on: on 12 a pen of 30 degrees to the right came as one to the left (the run of 12-30).
+        const leans = Number(device.api) >= 34;
+        if (leans ? first.slice(0, -1).some(f => !(Math.abs(f.tiltX - 30) <= 2 && Math.abs(f.tiltY) <= 2)) : frames.some(f => 'tiltX' in f || 'tiltY' in f)) fail(leans ? 'not the lean of the pen (30 degrees to the right)' : 'a lean of the pen below Android 14');
+        if (first.some(f => f.barrel || f.eraser) || second.some(f => f.barrel !== true || f.eraser)) fail('the side button is not on the second stroke only');
+        // The app's own word between the strokes: not what followed the pen's lifting at once, and not the side button's.
+        const still = rest.filter(f => !f.barrel && f.at - end.at > 4000 && f.at - end.at < restMs - 500);
+        if (!still.length) fail('nothing said of a pen that rests over the picture');
+        const after = (await state()).inputs; if ((after.button ?? 0) !== (before.button ?? 0)) fail('a mouse button beside the pen');
+        return { frames: frames.length, hovers: frames.filter(f => f.phase === 'hover').length, moves: first.length - 2, at: [one.x, one.y].map(v => +v.toFixed(3)), pressure: +one.pressure.toFixed(3), tilt: leans ? [one.tiltX, one.tiltY].map(v => +v.toFixed(1)) : 'not sent below Android 14', stillMs: still.map(f => f.at - end.at), finger: await finger() };
+      }
       const taps = await hears('button', 4, () => pen.send([1, 320, 1, ...at(0, 0)], 60, ...tip, 50, at(9, 6), 30, ...tip, 60, [1, 320, 0], 300)), [one] = taps, apartMs = taps[2].at - one.at;
       // Within half a second they are one double tap; a machine that was slower than that says nothing about the app.
       if (apartMs > 500) throw Error(`the two taps came ${apartMs} ms apart: too slow to tell`);
       if (taps.some((t, i) => t.button !== 'left' || t.down !== (i % 2 === 0) || t.x !== one.x || t.y !== one.y)) throw Error('not two taps at one place: ' + JSON.stringify(taps));
-      return { apartMs, at: [one.x, one.y], finger: await click('left', () => tap(Math.round(p.x + p.width * 3 / 4), Math.round(p.y + p.height / 4))) };
+      return { mouse: true, apartMs, at: [one.x, one.y], finger: await finger() };
     } finally { await pen.unplug(); }
   },
   // The desktop's sound beside the phone's own: a short one only lowers the phone's music, one that goes on pauses it, and Android has
@@ -561,6 +592,88 @@ const steps = {
       const p = await moving('on UDP', 8000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return { ms, over, ...p };
     } finally { sh('svc', 'wifi', 'enable'); await until('Wi-Fi again', 60_000, () => network() === 'WIFI').catch(() => null); }
   },
+  // pointer-hold-v1 on a desktop that has a mouse of its own (host.mjs says what a program there does with the pointer, as the Host does):
+  // nothing is turned on in the app. The Host is asked to hold the pointer at the mouse's first event and never by a finger; while a program
+  // takes places the mouse says places; while one takes movement (a game that hides its cursor) the app has Android's pointer by itself, once
+  // the mouse is used and the Host's word still stands (a program that only hides its cursor while it is typed in shows it then), and
+  // the mouse says movement, its buttons and wheel without a place; Back gives the pointer back until the next press on the picture; a
+  // touchpad under the capture moves too, or is left an ordinary pointer. The app's records of it are read from the server at the end.
+  // What a real game does with that mouse is not seen here.
+  async heldMouse() {
+    if (!since('1.1.76') && !only) return 'from 1.1.76'; if (!canPlug()) return 'Android has no such command before 12';
+    sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running()); await act('pointer');
+    const seen = {}, held = async () => (await state()).pointer ?? {}, said = async what => `${what}: ${JSON.stringify(await held())}; Android gave out: ${given()}`;
+    // The app says whether it has Android's pointer by asking for the cursor in the picture (on) or not (off).
+    const taken = (on, why) => until(`cursor.compose ${on} ${why}`, 8000, async () => (await held()).composes?.at(-1)?.on === on).catch(async e => { throw Error(await said(e.message)); });
+    const stroke = (dx, dy, n = 10) => Array(n).fill([[2, 0, dx, 2, 1, dy], 50]).flat(), press = key => [[1, key, 1], 80, [1, key, 0], 300];
+    const counts = async () => { const s = await state(); return { places: s.inputs.move ?? 0, movement: s.pointer.relative.count, x: s.pointer.relative.x, y: s.pointer.relative.y, wheel: s.wheel.y }; };
+    let mouse = null, pad = null;
+    try {
+      start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect();
+      const p = picture(); if (!p) throw Error('no picture');
+      if (!(await held()).negotiated) throw Error(await said('pointer-hold-v1 was not asked for, or not given'));
+      // A finger asks for nothing.
+      tap(Math.round(p.x + p.width * 3 / 4), Math.round(p.y + p.height / 4)); await sleep(2000);
+      if ((await held()).holds.length) throw Error(await said('the Host was asked to hold the pointer without a mouse'));
+      mouse = await plug('Multitap mouse', [272, 273, 274], { rel: [0, 1, 6, 8] });
+      // A program that takes places: the mouse is an ordinary pointer.
+      seen.places = (await hears('move', 1, () => mouse.send(...stroke(0, 4), 300))).map(m => [m.x, m.y]);
+      await until('the Host asked to hold the pointer', 5000, async () => (await held()).holds.length > 0).catch(async e => { throw Error(await said(e.message)); });
+      seen.click = await click('left', () => mouse.send(...press(272)));
+      let was = await counts(); if (was.movement) throw Error(await said('movement before any program took it'));
+      // A program hides the cursor and takes movement: the app takes Android's pointer, and nothing is asked of the person.
+      await act('game'); await sleep(1500);
+      if ((await held()).composes.some(c => c.on)) throw Error(await said('Android\'s pointer was taken on the Host\'s word alone, before the mouse was used'));
+      await mouse.send(...stroke(2, 0, 3), 50); seen.takenMs = (await taken(true, 'after the program took movement and the mouse moved')).ms; was = await counts();
+      await mouse.send(...stroke(3, -2, 20), 400); let now = await counts();
+      seen.movement = { reports: now.movement - was.movement, x: now.x - was.x, y: now.y - was.y, placesMeanwhile: now.places - was.places };
+      if (!(seen.movement.x > 0 && seen.movement.y < 0)) throw Error(await said('60 right and 40 up came as ' + JSON.stringify(seen.movement)));
+      if (seen.movement.placesMeanwhile) throw Error(await said(`${seen.movement.placesMeanwhile} places while the program took movement`));
+      for (const [button, key] of [['left', 272], ['right', 273]]) {
+        const [first, last] = await hears('button', 2, () => mouse.send(...press(key))), heard = JSON.stringify([first, last]);
+        if (first.button !== button || last.button !== button || !first.down || last.down) throw Error(`not one ${button} click under the capture: ${heard}`);
+        if ('x' in first || 'x' in last) throw Error(`a ${button} click with a place under the capture: ${heard}`);
+      }
+      was = await counts(); await mouse.send(...Array(3).fill([[2, 8, -1], 400]).flat(), 500); seen.threeNotches = +(((await counts()).wheel - was.wheel) / 120).toFixed(2);
+      if (seen.threeNotches !== -3) throw Error(await said('three notches towards the person under the capture came as ' + seen.threeNotches));
+      // The program shows its cursor again: the pointer is Android's, and places go from its next movement.
+      await act('desktop'); seen.givenBackMs = (await taken(false, 'after the program showed its cursor')).ms; was = await counts();
+      seen.placesAgain = (await hears('move', 1, () => mouse.send(...stroke(0, -4), 300))).map(m => [m.x, m.y]);
+      seen.clickAgain = await click('left', () => mouse.send(...press(272)));
+      now = await counts(); if (now.movement !== was.movement) throw Error(await said(`${now.movement - was.movement} movements while the program took places`));
+      // Taken again, and Back: the pointer is Android's until the next press on the picture, and the stream goes on.
+      await act('game'); await mouse.send(...stroke(2, 0, 3), 50); await taken(true, 'the second time'); const { stops, starts } = await state();
+      sh('input', 'keyevent', '4'); seen.backMs = (await taken(false, 'after Back')).ms;
+      seen.afterBack = (await hears('move', 1, () => mouse.send(...stroke(0, 4), 300))).length; await sleep(3000);
+      if ((await held()).composes.at(-1).on) throw Error(await said('taken again after Back without a press'));
+      const [first, last] = await hears('button', 2, () => mouse.send(...press(272)));
+      if (first.button !== 'left' || last.button !== 'left' || !first.down || last.down) throw Error('the press after Back did not reach the desktop as one click: ' + JSON.stringify([first, last]));
+      // Whether its release came before or after Android gave the pointer is Android's: with a place, or without.
+      seen.pressAfterBack = { downPlaced: 'x' in first, upPlaced: 'x' in last }; seen.takenByPressMs = (await taken(true, 'after the press on the picture')).ms;
+      const end = await state(); if (end.stops !== stops || end.starts !== starts) throw Error('Back ended the stream: ' + JSON.stringify({ stops: end.stops - stops, starts: end.starts - starts }));
+      await act('desktop'); await taken(false, 'at the end of the mouse');
+      // A touchpad (a keyboard cover's): under the capture it says where its fingers are, and the app makes movement of that. Where Android
+      // does not say how large the pad is, the app gives the pointer back and the pad goes on with places. Which of the two it was is in the
+      // result; a pad that moves nothing is the failure.
+      await mouse.unplug(); mouse = null; pad = await plug('Multitap touchpad', ...PAD);
+      const finger = () => [down(1, [0, -4]), 60, ...slide(1, [0, -4], [0, 4], 200), 100, up(1), 300];
+      await hears('move', 1, () => pad.send(...finger(), ...finger(), ...finger(), 200));
+      await act('game'); await pad.send(...finger(), 100); await taken(true, 'with the touchpad'); was = await counts();
+      await pad.send(...finger(), ...finger(), ...finger(), 400); now = await counts();
+      seen.touchpad = { movement: now.movement - was.movement, y: now.y - was.y, places: now.places - was.places, stillTaken: (await held()).composes.at(-1).on };
+      if (seen.touchpad.movement ? !(seen.touchpad.y > 0) || seen.touchpad.places > 0 : !seen.touchpad.places || seen.touchpad.stillTaken) throw Error(await said('the touchpad under the capture: ' + JSON.stringify(seen.touchpad)));
+      await act('desktop'); await taken(false, 'at the end');
+      seen.asked = (await held()).holds.map(h => h.on); seen.composes = (await held()).composes.map(c => c.on);
+      if (seen.asked.length !== 1 || !seen.asked[0]) throw Error(await said('not asked exactly once, to hold'));
+      // What the server has of it (connection steps 38 asked, 39 the Host's word, 40 Android's answer; the reason without its hundreds).
+      const rows = async () => (await (await fetch(control + '/events')).json()).filter(e => e.event === 'brokerRequest' && e.values?.stage >= 38 && e.values?.stage <= 40).map(e => [e.values.stage, e.values.ok, (e.values.error ?? 0) % 100]);
+      const has = (all, stage, ok, reason) => all.some(r => r[0] === stage && r[1] === ok && r[2] === reason);
+      await until('the records of it at the server', 30_000, async () => { const all = await rows(); return has(all, 38, true, 0) && has(all, 39, true, 1) && has(all, 39, true, 3) && has(all, 40, true, 0); })
+        .catch(async e => { throw Error(`${e.message}; the server has ${JSON.stringify(await rows())}`); });
+      seen.records = await rows();
+    } finally { await mouse?.unplug(); await pad?.unplug(); await act('nopointer'); }
+    return seen;
+  },
   // The same beginning, and a little later UDP goes through on the same network: the server's next grant, 30 s after the first, finds it.
   async udpAgain() {
     if (!since('1.1.68')) return 'from 1.1.68';
@@ -641,7 +754,7 @@ const steps = {
     // time, until it is one.
     const [wide, high] = sh('wm', 'size').match(/(\d+)x(\d+)\s*$/).slice(1).map(Number);
     const reach = async (...parts) => { for (let moves = 0; ; moves++) { try { return { ...await within(moves ? 4000 : 6000, ...parts), moves }; } catch (e) { if (moves >= 8) throw e; sh('input', 'swipe', ...[wide >> 1, Math.round(high * 0.7), wide >> 1, Math.round(high * 0.35), 500].map(String)); await sleep(900); } } };
-    const top = await shown('Signed in now [1-9]', 'Connected now \\d', 'Sign-ins today [2-9]', 'Connections today \\d', 'As of \\d\\d:\\d\\d:\\d\\d'); seen.openMs = top.ms; seen.top = top.label;
+    const top = await shown('Signed in now [1-9]', 'Connected now \\d', 'Sign-ins today ([2-9]|[1-9]\\d)', 'Connections today \\d', 'As of \\d\\d:\\d\\d:\\d\\d'); seen.openMs = top.ms; seen.top = top.label;
     // The account itself, marked as the one who looks, signed in from this Android app since a time.
     seen.person = (await shown('(^| )probe You Signed in(?! now)', 'Sign-in Since \\d\\d:\\d\\d', 'Android( \\d+\\.\\d+\\.\\d+)? · ')).label;
     if (has(/^Stream$/)) throw Error('the list behind the window is read along with it');

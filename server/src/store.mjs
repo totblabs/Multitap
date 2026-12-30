@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { ReusingDatabase } from './statement-reuse.mjs';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -112,7 +112,7 @@ export class Store {
   // every other store keeps them in memory.
   constructor(path, { records = ':memory:' } = {}) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(path);
+    this.db = new ReusingDatabase(path);
     // Whether each registered VM's Proxmox config enables the QEMU guest
     // agent (desktop id -> boolean), from the last registered-VM refresh.
     // Memory only: every refresh reads it again, so no schema change.

@@ -94,6 +94,74 @@ inline Denial observeScope(const HelperConfig& config, const HelperIo& io, Helpe
   return helperAllowed(config.session, config.userSid, console, self, now);
 }
 
+// A pen on the secure desktop (pen-input-v1). No pen is injected there (the
+// allowlist, secure_desktop_scope.hpp), and a client that was granted the pen sends nothing else
+// for it. So that a prompt can still be pressed with the pen, one pen frame is
+// said as the mouse the pen was before it was a pen: its place is the
+// pointer's, its tip the left button, and with the side button held as it
+// comes down the right one. A stroke that is given up is let go of in the
+// corner of the picture, where a prompt has nothing to press: a button let go
+// of outside the control it went down on presses nothing.
+class PenAsMouse {
+ public:
+  // The mouse inputs one "pen" input stands for, in their order. Empty: the
+  // frame says nothing here (malformed, or a lift of a pen that was not down).
+  std::vector<Json> events(const Json& pen) {
+    const auto phase = pen.get("phase").string();
+    const auto* x = std::get_if<double>(&pen.get("x").value);
+    const auto* y = std::get_if<double>(&pen.get("y").value);
+    if (!x || !y || !(*x >= 0 && *x <= 1) || !(*y >= 0 && *y <= 1)) return {};
+    std::vector<Json> said;
+    if (phase == "hover" || phase == "move") {
+      said.push_back(input("move", *x, *y));
+    } else if (phase == "down") {
+      // A second "down" without a lift between is the same press going on.
+      if (!button_.empty()) { said.push_back(input("move", *x, *y)); return said; }
+      button_ = pen.get("barrel").boolean() ? "right" : "left";
+      said.push_back(button(true, *x, *y));
+    } else if (phase == "up" || phase == "out") {
+      if (button_.empty()) { if (phase == "up") said.push_back(input("move", *x, *y)); return said; }
+      said.push_back(button(false, *x, *y));
+      button_.clear();
+    } else if (phase == "cancel") {
+      if (button_.empty()) return said;
+      said.push_back(input("move", 0, 0));
+      said.push_back(button(false));
+      button_.clear();
+    }
+    return said;
+  }
+  // input.reset: the helper lets go of every button it pressed by itself.
+  void reset() { button_.clear(); }
+  bool held() const { return !button_.empty(); }
+
+ private:
+  static Json input(const char* event, double x, double y) {
+    Json::Object fields;
+    fields["type"] = Json{std::string("input")};
+    fields["event"] = Json{std::string(event)};
+    fields["x"] = Json{x};
+    fields["y"] = Json{y};
+    return Json{std::move(fields)};
+  }
+  Json button(bool down) const {
+    Json::Object fields;
+    fields["type"] = Json{std::string("input")};
+    fields["event"] = Json{std::string("button")};
+    fields["button"] = Json{button_};
+    fields["down"] = Json{down};
+    return Json{std::move(fields)};
+  }
+  Json button(bool down, double x, double y) const {
+    Json said = button(down);
+    auto& fields = std::get<Json::Object>(said.value);
+    fields["x"] = Json{x};
+    fields["y"] = Json{y};
+    return said;
+  }
+  std::string button_;
+};
+
 inline HelperExit runSecureDesktopHelper(const HelperConfig& config, const HelperIo& io) {
   if (!config.session || config.session == 0xffffffffu || config.userSid.empty() ||
       !config.output.width || !config.output.height || !io.console || !io.self || !io.nowMs || !io.open ||
@@ -101,6 +169,7 @@ inline HelperExit runSecureDesktopHelper(const HelperConfig& config, const Helpe
     return HelperExit::badConfig;
 
   const auto finish = [&](HelperExit exit) { io.releaseKeys(); return exit; };
+  PenAsMouse penMouse;
   const auto note = [&](InputNote what) { if (io.note) io.note(what); };
   // The exit a denied scope means: a thread or input desktop that is not
   // Winlogon while everything else holds is the prompt closing.
@@ -154,12 +223,19 @@ inline HelperExit runSecureDesktopHelper(const HelperConfig& config, const Helpe
       note(InputNote::received);
       const auto type = event->get("type").string();
       if (!inputTypeAllowed(type)) { note(InputNote::dropped); continue; }
-      if (type == "input.reset") { io.releaseKeys(); continue; }
-      if (!inputEventAllowed(event->get("event").string())) { note(InputNote::dropped); continue; }
-      const auto before = gate(observeScope(config, io));
-      if (before == Gate::end) return finish(ending);
-      if (before == Gate::skip) { note(InputNote::dropped); continue; }
-      note(io.inject(*event) ? InputNote::injected : InputNote::refused);
+      if (type == "input.reset") { penMouse.reset(); io.releaseKeys(); continue; }
+      // pen-input-v1: a pen frame is said as the mouse it stands for here (PenAsMouse).
+      const bool pen = event->get("event").string() == "pen";
+      std::vector<Json> said;
+      if (pen) said = penMouse.events(*event); else said.push_back(*event);
+      if (said.empty()) { note(InputNote::dropped); continue; }
+      for (const auto& one : said) {
+        if (!inputEventAllowed(one.get("event").string())) { note(InputNote::dropped); continue; }
+        const auto before = gate(observeScope(config, io));
+        if (before == Gate::end) return finish(ending);
+        if (before == Gate::skip) { note(InputNote::dropped); continue; }
+        note(io.inject(one) ? InputNote::injected : InputNote::refused);
+      }
     }
 
     // One frame (a short wait inside, so input stays responsive).

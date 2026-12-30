@@ -18,7 +18,8 @@ internal class PenInputPlugin(messenger: BinaryMessenger) {
                 if (disposed) return
                 sink = events
                 // Adapter support only: this is never Windows/stream readiness.
-                events.success(mapOf("type" to "ready", "protocol" to PenInputPolicy.PROTOCOL))
+                // "api": below Android 14 the app sends no lean of the pen (android_pen.dart, tiltFromApi).
+                events.success(mapOf("type" to "ready", "protocol" to PenInputPolicy.PROTOCOL, "api" to Build.VERSION.SDK_INT))
             }
             override fun onCancel(arguments: Any?) { sink = null }
         })
