@@ -342,6 +342,31 @@ void main() {
         inside(t, find.byKey(const Key('monitoring-close')), size);
         inside(t, value('people'), size);
         await look('now');
+        // A window that is the whole screen already has nothing to enlarge;
+        // one inside the screen (a tablet, an open fold) has 크게 보기.
+        final whole = size.width / text < 640 || size.height / text < 520;
+        final large = find.byKey(const Key('monitoring-large'));
+        expect(large, whole ? findsNothing : findsOneWidget, reason: name);
+        if (!whole) {
+          inside(t, large, size);
+          final close = find.byKey(const Key('monitoring-close'));
+          final before = t.getRect(close).right;
+          await t.tap(large);
+          await t.pumpAndSettle();
+          // The whole screen, and on a tablet the three parts side by side.
+          expect(t.getRect(close).right, greaterThan(before + 20), reason: name);
+          expect(t.getRect(close).right, greaterThan(size.width - 40));
+          expect(
+            find.byKey(const Key('monitoring-board')),
+            name == 'tablet' ? findsOneWidget : findsNothing,
+            reason: name,
+          );
+          inside(t, find.byKey(const Key('monitoring-close')), size);
+          await look('now-large');
+          await t.tap(large);
+          await t.pumpAndSettle();
+          expect(t.getRect(close).right, before, reason: name);
+        }
         if (text == 1 && size.width == 360) {
           // One line under the list on a phone.
           await reach(t, find.byKey(const Key('monitoring-now-note')), 'now');

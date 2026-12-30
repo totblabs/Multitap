@@ -1002,6 +1002,37 @@ void main() {
       });
     });
 
+    test('today\'s line asked for while one is on its way: that one is shown, and one more follows', () {
+      fakeAsync((time) {
+        final api = FakeUsage();
+        final monitor = monitorOf(api, clock: () => usageNow().add(time.elapsed));
+        final gate = api.timelineGate = Completer<void>();
+        unawaited(monitor.readPulse());
+        time.flushMicrotasks();
+        expect(api.count('timeline'), 1);
+        // Somebody came and went meanwhile: asked for twice more. Nothing
+        // goes out beside the one on its way, and that one is not dropped.
+        unawaited(monitor.readPulse());
+        unawaited(monitor.readPulse());
+        time.flushMicrotasks();
+        expect(api.count('timeline'), 1);
+        expect(monitor.pulse.value, isNull);
+        api.timelineGate = null;
+        gate.complete();
+        time.flushMicrotasks();
+        expect(monitor.pulse.value, isNotNull);
+        // One more for what changed while it was out: one, not two.
+        expect(api.count('timeline'), 2);
+        time.elapse(const Duration(seconds: 1));
+        expect(api.count('timeline'), 2);
+        // Nothing is on its way now: the next one goes out at once.
+        unawaited(monitor.readPulse());
+        time.flushMicrotasks();
+        expect(api.count('timeline'), 3);
+        monitor.dispose();
+      });
+    });
+
     test('a server before it is asked for nothing it does not have', () {
       fakeAsync((time) {
         final api = FakeUsage()..level = 1;

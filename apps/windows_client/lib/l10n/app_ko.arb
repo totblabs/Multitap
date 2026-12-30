@@ -9033,6 +9033,8 @@
   },
   "usageNoRecordsPeriod": "이 기간에는 기록이 없어요.",
   "@usageNoRecordsPeriod": {},
+  "usageNoTimePeriod": "이 기간에는 연결 시간이 없어요.",
+  "@usageNoTimePeriod": {},
   "usageTruncated": "기록이 너무 많아 일부만 더했어요.\n기간을 줄여 보세요.",
   "@usageTruncated": {},
   "usageAwayNote": "연결 시간에는 자리를 비운 시간도 들어 있어요.",
@@ -9231,5 +9233,30 @@
       "day": {},
       "time": {}
     }
-  }
+  },
+  "usageLarger": "크게 보기",
+  "@usageLarger": {},
+  "usageSmaller": "작게 보기",
+  "@usageSmaller": {},
+  "usageNoDesktopInUse": "지금 접속 중인 데스크톱이 없어요.",
+  "@usageNoDesktopInUse": {},
+  "usageFeedTitle": "오늘 있었던 일",
+  "@usageFeedTitle": {},
+  "usageFeedEmpty": "오늘은 아직 아무 일도 없어요.",
+  "@usageFeedEmpty": {},
+  "usageFeedConnected": "{desktop} 연결",
+  "@usageFeedConnected": {
+    "placeholders": {
+      "desktop": {}
+    }
+  },
+  "usageFeedLeft": "{desktop} 연결 끝 · {time}",
+  "@usageFeedLeft": {
+    "placeholders": {
+      "desktop": {},
+      "time": {}
+    }
+  },
+  "usageFeedSignInEnded": "로그인 끝",
+  "@usageFeedSignInEnded": {}
 }

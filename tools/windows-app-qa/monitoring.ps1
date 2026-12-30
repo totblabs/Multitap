@@ -55,6 +55,7 @@ App-Step 'monitoringNow' {
   foreach ($tile in 'Connected now\s+1\b', 'Sign-ins today\s+[1-9]', 'Connections today\s+[1-9]', 'As of \d\d:\d\d:\d\d') { $null = Said "the window says $tile" 10 @($tile) }
   # The account itself, marked as the one who looks, connected to the desktop from a Windows app at this address since a time.
   $seen.person = Said 'the account, connected to the desktop' 10 @((Own 'probe'), (Own 'You'), (Own 'Connected' ' now'), (Own 'Probe desktop' ' \u00B7'), $windows, 'Since \d\d:\d\d')
+  $seen.personCard = Said 'the card of the account under the desktops' 10 @('^probe\s', (Own 'You'), (Own 'Connected' ' now'), (Own 'Sign-in'), $windows, 'Since \d\d:\d\d') -Without 'Probe desktop'
   if (@(Main-Words) -cmatch '^Stream$') { throw 'the list behind the window is read along with it' }
   # From 1.1.110 (a server from 1.2.124). How the picture runs, on the desktop's card: its size, and the pictures a second and the rate
   # as the Host says them once a second (the stand-in Host says what it really sent).
@@ -76,6 +77,39 @@ App-Step 'monitoringNow' {
   if ($small.width * 9 -lt $small.height * 14 -or $small.width * 9 -gt $small.height * 18) { throw "the picture on the card is $($small.width) by $($small.height): not a screen's shape" }
   Save-Screen 'monitoring-now'; $seen
 } -Needed
+# From 1.1.111. "Larger view" gives the window the whole of the app's own window: its button stands at that window's corner then.
+# In a wide window the people and what happened today stand beside the desktops, and the day's list has the start of this
+# connection with its time. "Smaller view" brings the first size back, where the steps after this one read the window.
+function Main-Place {
+  foreach ($id in App-Ids) {
+    $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
+    foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { if ($window.Current.Name -eq 'Multitap') { return $window.Current.BoundingRectangle } }
+  }
+}
+if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.111') { App-Step 'monitoringLarge' {
+  $seen = [ordered]@{}; $main = Main-Place; if (-not $main) { throw 'no main window' }; $seen.window = "$([int]$main.Width) by $([int]$main.Height)"
+  $small = Place-With @('^Larger view$'); if (-not $small) { throw 'the window has no "Larger view"' }
+  $at = Get-Date; $null = Click-Words $apps '^Larger view$' 10
+  $null = Wait-For 'the larger window' 10 { $r = Place-With @('^Smaller view$'); if ($r -and ($r.Y -lt $small.Y - 4 -or $r.X -gt $small.X + 4)) { $r } }
+  # (The window grows over a quarter of a second: read once more when it stands.)
+  Start-Sleep 1; $large = Place-With @('^Smaller view$'); if (-not $large) { throw 'the larger window lost its "Smaller view"' }; $seen.ms = [int]((Get-Date) - $at).TotalMilliseconds - 1000
+  $seen.button = "$([int]($large.X - $small.X)) to the right, $([int]($small.Y - $large.Y)) up"
+  $fromRight = [int](($main.X + $main.Width) - ($large.X + $large.Width)); $fromTop = [int]($large.Y - $main.Y); $seen.fromCorner = "$fromRight from the right, $fromTop from the top"
+  if ($fromRight -gt 140 -or $fromTop -gt 140) { throw "the larger window does not reach the corner of the app's window: its button is $($seen.fromCorner)" }
+  if (@(Main-Words) -cmatch '^Stream$') { throw 'the list behind the larger window is read along with it' }
+  $seen.figures = Said 'the card of the desktop in the larger window' 15 @((Own 'Probe desktop' ' \u00B7'), '\d{3,4}\u00D7\d{3,4} \u00B7 [1-9]\d*fps')
+  if ($main.Width -ge 1240) {
+    $seen.today = Said 'what happened today, beside the desktops' 15 @('^Today so far$')
+    $seen.began = Said 'the start of the connection in the list of the day' 40 @('^\d\d:\d\d\s+probe\s+Connected to Probe desktop$')
+    $seen.signedIn = Said 'the sign-in in the list of the day' 15 @('^\d\d:\d\d\s+probe\s+Sign-in \u00B7 Windows$')
+    # The people beside them: the account with its connection, in the narrow form of its card.
+    $seen.person = Said 'the account beside the desktops' 15 @('^probe\s', (Own 'You'), (Own 'Connected' ' now'), (Own 'Sign-in'), $windows, 'Since \d\d:\d\d') -Without 'Probe desktop'
+  } else { $seen.today = 'the window is too narrow for the three parts side by side' }
+  Save-Screen 'monitoring-large'
+  $null = Click-Words $apps '^Smaller view$' 10
+  $null = Wait-For 'the first size again' 10 { $r = Place-With @('^Larger view$'); if ($r -and [math]::Abs($r.X - $small.X) -le 2 -and [math]::Abs($r.Y - $small.Y) -le 2) { $r } }
+  $seen
+} }
 App-Step 'monitoringHistory' {
   $null = Click-Words $apps '^History$' 10; $seen = [ordered]@{}
   # Today's rows: the connection and the sign-in, both going on.

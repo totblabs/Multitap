@@ -947,7 +947,9 @@ class UsageMonitor extends ChangeNotifier {
   bool _closed = false, _active = true;
   Timer? _timer;
   int _historySequence = 0, _statsSequence = 0;
-  int _timelineSequence = 0, _pulseSequence = 0, _calendarSequence = 0;
+  int _timelineSequence = 0, _calendarSequence = 0;
+  Future<void>? _pulseFlight;
+  bool _pulseAgain = false;
   Future<void>? _liveReading;
   DateTime? _historyRead, _statsRead, _timelineRead, _pulseRead, _calendarRead;
   String? _calendarDay;
@@ -1166,16 +1168,45 @@ class UsageMonitor extends ChangeNotifier {
 
   /// Today's timeline for 지금. A failure keeps what was read; the chart
   /// then stands still, and the line under the header says why.
-  Future<void> readPulse() async {
-    if (_closed || !rich) return;
-    final sequence = ++_pulseSequence;
+  ///
+  /// One read at a time. Asked for while one is on its way, that one is not
+  /// thrown away (with a slow server and somebody coming or going all the
+  /// time no answer would ever be shown): it is shown, and one more follows
+  /// it for what changed meanwhile.
+  Future<void> readPulse() {
+    if (_closed || !rich) return Future<void>.value();
+    final flight = _pulseFlight;
+    if (flight != null) {
+      _pulseAgain = true;
+      return flight;
+    }
+    late final Future<void> mine;
+    mine = _pulseFlight = _readPulse().whenComplete(() {
+      if (identical(_pulseFlight, mine)) _pulseFlight = null;
+      if (_pulseAgain) {
+        _pulseAgain = false;
+        unawaited(readPulse());
+      }
+    });
+    return mine;
+  }
+
+  Future<void> _readPulse() async {
+    final day = today;
     _pulseRead = _clock();
     try {
-      final value = await _api.usageTimeline(_token, day: today);
-      if (_closed || sequence != _pulseSequence) return;
+      final value = await _api.usageTimeline(_token, day: day);
+      if (_closed) return;
+      // The server's day is another one than when this was asked (midnight
+      // passed, or its first answer named a day this device is not in):
+      // that line is not today's, and today's is read right after.
+      if (day != today) {
+        _pulseAgain = true;
+        return;
+      }
       pulse = UsageRead(value: value);
     } catch (error) {
-      if (_closed || sequence != _pulseSequence) return;
+      if (_closed) return;
       pulse = _failed(pulse, error);
     }
     _changed();

@@ -649,6 +649,8 @@ const steps = {
     // with its time, or that there was none), the day as a line per person, and the period in four numbers.
     const more = since('1.1.74');
     if (more) seen.atOnce = (await shown('At once today', '(None yet|Peak [1-9]\\d* · \\d\\d:\\d\\d)')).label;
+    // From 1.1.75: nobody is connected while the phone looks, and the place of the desktops' cards says so.
+    if (since('1.1.75')) seen.nobody = (await shown('^No desktop is in use right now\\.$')).label;
     shot('monitoring-now');
     await press(/^History$/); seen.history = (await shown('(^| )probe ', 'Sign-in · Android', '\\d\\d:\\d\\d ~ Now', 'Ongoing')).label; shot('monitoring-history');
     if (more) {

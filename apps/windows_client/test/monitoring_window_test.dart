@@ -16,6 +16,7 @@ import 'package:multitap_client/data/desktop_previews.dart';
 import 'package:multitap_client/l10n/l10n.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
 import 'package:multitap_client/ui/monitoring_charts.dart';
+import 'package:multitap_client/ui/monitoring_motion.dart';
 import 'package:multitap_client/ui/monitoring_window.dart';
 import 'package:multitap_client/ui/themed_app.dart';
 
@@ -108,6 +109,8 @@ void main() {
     Iterable<DesktopMachine> Function()? machines,
     DateTime Function()? clock,
     Duration Function()? elapsed,
+    // 크게 보기 when it opens; null: as it was left the last time.
+    bool? large = false,
   }) async {
     final usage = api ?? FakeUsage();
     // The steady count of time goes as the test's clock does, unless a test
@@ -146,6 +149,7 @@ void main() {
                       machines: machines,
                       clock: clock ?? usageNow,
                       elapsed: steady,
+                      large: large,
                     ),
                   ),
                   child: const Text('open'),
@@ -377,9 +381,13 @@ void main() {
     expect(text(t, value('people')), '1명');
     expect(text(t, value('connected')), '0개');
     expect(text(t, value('logins')), '8회');
-    // Nobody is connected: no cards and no name for them.
+    // Nobody is connected: no cards, and their place says so.
     expect(find.byKey(const Key('monitoring-wall')), findsNothing);
-    expect(find.text('접속 중인 데스크톱'), findsNothing);
+    expect(find.text('접속 중인 데스크톱'), findsOneWidget);
+    expect(
+      text(t, find.byKey(const Key('monitoring-wall-empty'))),
+      '지금 접속 중인 데스크톱이 없어요.',
+    );
     expect(person('lee'), findsNothing);
     expect(textIn(person('kim'), '로그인 중'), findsOneWidget);
     // 새로고침 asks at once.
@@ -606,6 +614,362 @@ void main() {
     previews.reads.clear();
     await t.pump(const Duration(minutes: 2));
     expect(previews.reads, isEmpty);
+  });
+
+  testWidgets('지금: few desktops share the row, one alone lies across it', (t) async {
+    final previews = FakePreviews()
+      ..offeredIds.addAll(['pve-149', 'pve-150'])
+      ..answers['pve-149'] = captured()
+      ..answers['pve-150'] = captured();
+    final machines = [machine('pve-149'), machine('pve-150')];
+    final api = await open(t, previews: previews, machines: () => machines);
+    // Two desktops: half of the row each.
+    final wall = t.getRect(find.byKey(const Key('monitoring-wall')));
+    final first = t.getRect(connection('pve-149'));
+    final second = t.getRect(connection('pve-150'));
+    expect(first.top, second.top);
+    expect(first.left, closeTo(wall.left, 2));
+    expect(first.width, closeTo((wall.width - 10) / 2, 2));
+    expect(second.right, closeTo(wall.right, 2));
+    // One alone: across the row, its screen at the left and the rest beside
+    // it, the running length large.
+    api.live = () => liveAnswer(
+      connections: [
+        connectionRow(
+          'kim',
+          'pve-149',
+          'TESTER',
+          at(8, 45),
+          address: '192.168.0.17',
+          screens: [
+            [2560, 1440],
+          ],
+          fps: 59.9,
+          kbps: 8400,
+        ),
+      ],
+    );
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    final alone = t.getRect(connection('pve-149'));
+    expect(alone.width, closeTo(wall.width, 3));
+    final shot = t.getRect(picture('pve-149'));
+    expect(shot.left, closeTo(alone.left, 2));
+    expect(shot.width, greaterThan(400));
+    expect(t.getRect(figures('pve-149')).left, greaterThan(shot.right));
+    expect(t.getRect(running('pve-149')).left, greaterThan(shot.right));
+    expect(text(t, running('pve-149')), '4:45:07');
+    expect(t.widget<Text>(running('pve-149')).style!.fontSize, 28);
+    expect(textIn(connection('pve-149'), '08:45부터'), findsOneWidget);
+    await monitoringPicture(t, boundary, 'win-now-one-ko');
+    // Nobody: the cards' place says so, and the people stay under it.
+    api.live = () => liveAnswer(connections: []);
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    expect(connection('pve-149'), findsNothing);
+    expect(find.byKey(const Key('monitoring-wall-empty')), findsOneWidget);
+    expect(person('kim'), findsOneWidget);
+    await monitoringPicture(t, boundary, 'win-now-none-ko');
+    await done(t);
+  });
+
+  testWidgets('지금: one desktop alone without pictures is a card of half the row', (t) async {
+    final api = FakeUsage()
+      ..live = () => liveAnswer(
+        connections: [connectionRow('kim', 'pve-149', 'TESTER', at(8, 45))],
+      );
+    await open(t, api: api);
+    final wall = t.getRect(find.byKey(const Key('monitoring-wall')));
+    expect(t.getRect(connection('pve-149')).width, closeTo((wall.width - 10) / 2, 2));
+    await done(t);
+  });
+
+  testWidgets('지금: the rate of the last answers is a small line on the card', (t) async {
+    final api = await open(t);
+    final line = find.byKey(const ValueKey('monitoring-rate-pve-149'));
+    Map<String, dynamic> answer(int second, {double? fps, int? kbps}) => liveAnswer(
+      checkedAt: at(13, 30, second: second),
+      connections: [
+        connectionRow(
+          'kim',
+          'pve-149',
+          'TESTER',
+          at(8, 45),
+          screens: [
+            [2560, 1440],
+          ],
+          fps: fps,
+          kbps: kbps,
+        ),
+      ],
+    );
+    // One answer is no line yet.
+    expect(line, findsNothing);
+    api.live = () => answer(12, fps: 60, kbps: 9100);
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    expect(t.widget<UsageSparkline>(line).values, [8400, 9100]);
+    // It stands beside the figures, on their line.
+    expect(t.getRect(line).left, greaterThan(t.getRect(figures('pve-149')).right));
+    expect(
+      t.getRect(line).center.dy,
+      closeTo(t.getRect(figures('pve-149')).center.dy, 4),
+    );
+    // A Host that says nothing for a while adds nothing.
+    api.live = () => answer(17);
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    expect(text(t, figures('pve-149')), '2560×1440');
+    expect(t.widget<UsageSparkline>(line).values, [8400, 9100]);
+    // No more than the last three minutes are kept.
+    for (var i = 0; i < 40; i++) {
+      api.live = () => answer(20, fps: 60, kbps: 5000 + i);
+      await t.pump(const Duration(seconds: 5));
+    }
+    await t.pumpAndSettle();
+    expect(t.widget<UsageSparkline>(line).values.length, 36);
+    expect(t.widget<UsageSparkline>(line).values.last, 5039);
+    // A connection that ended and came back begins anew.
+    api.live = () => liveAnswer(connections: []);
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    expect(line, findsNothing);
+    api.live = () => answer(30, fps: 60, kbps: 7000);
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    expect(connection('pve-149'), findsOneWidget);
+    expect(line, findsNothing);
+    await done(t);
+  });
+
+  testWidgets('크게 보기: the window takes the whole of the app\'s own, and opens so the next time', (
+    t,
+  ) async {
+    addTearDown(() => MonitoringWindow.largeLast = false);
+    await open(t, large: null);
+    final close = find.byKey(const Key('monitoring-close'));
+    final title = find.byKey(const Key('monitoring-title'));
+    final large = find.byKey(const Key('monitoring-large'));
+    expect(t.getRect(close).right, lessThan(1180));
+    expect(t.getRect(title).top, greaterThan(24));
+    expect(t.widget<IconButton>(large).tooltip, '크게 보기');
+    await t.tap(large);
+    // On its way the window is between the two sizes.
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 100));
+    expect(t.getRect(close).right, inExclusiveRange(1160, 1270));
+    await t.pumpAndSettle();
+    expect(t.getRect(close).right, greaterThan(1250));
+    expect(t.getRect(title).left, lessThan(100));
+    expect(t.getRect(title).top, lessThan(40));
+    expect(t.widget<IconButton>(large).tooltip, '작게 보기');
+    // 1280 wide has room for the board.
+    expect(find.byKey(const Key('monitoring-board')), findsOneWidget);
+    expect(person('kim'), findsOneWidget);
+    await monitoringPicture(t, boundary, 'win-large-1280-ko');
+    // Closed and opened again: as it was left.
+    await t.tap(close);
+    await t.pumpAndSettle();
+    expect(window, findsNothing);
+    await t.tap(find.byKey(const Key('open')));
+    await t.pumpAndSettle();
+    expect(t.getRect(close).right, greaterThan(1250));
+    await t.tap(large);
+    await t.pumpAndSettle();
+    expect(t.getRect(close).right, lessThan(1180));
+    expect(t.widget<IconButton>(large).tooltip, '크게 보기');
+    await done(t);
+  });
+
+  testWidgets('크게 보기 in a wide window: the desktops, the people and what happened today side by side', (
+    t,
+  ) async {
+    final previews = FakePreviews()
+      ..offeredIds.addAll(['pve-149', 'pve-150', 'pve-151'])
+      ..answers['pve-149'] = captured()
+      ..answers['pve-150'] = captured()
+      ..answers['pve-151'] = captured();
+    final machines = [machine('pve-149'), machine('pve-150'), machine('pve-151')];
+    final api = await open(
+      t,
+      size: const Size(1600, 900),
+      large: true,
+      previews: previews,
+      machines: () => machines,
+    );
+    expect(find.byKey(const Key('monitoring-board')), findsOneWidget);
+    // The people stand beside the cards, not under them, and nothing of the
+    // board has to be scrolled to.
+    final wall = t.getRect(find.byKey(const Key('monitoring-wall')));
+    expect(t.getRect(person('kim')).left, greaterThan(wall.right));
+    expect(t.getRect(person('kim')).top, lessThan(300));
+    // What happened today, the newest first: who, and what in a few words.
+    final feed = find.byKey(const Key('monitoring-feed'));
+    expect(find.text('오늘 있었던 일'), findsOneWidget);
+    expect(t.getRect(feed).left, greaterThan(wall.right));
+    double top(String words) => t.getRect(textIn(feed, words).first).top;
+    expect(textIn(feed, '개발 VM 연결'), findsOneWidget);
+    expect(textIn(feed, '디자인 VM 연결 끝 · 42분'), findsOneWidget);
+    expect(textIn(feed, '디자인 VM 연결'), findsOneWidget);
+    expect(textIn(feed, 'TESTER 연결'), findsOneWidget);
+    // Nine things happened today (the list builds what is near the screen).
+    expect(t.widget<ListView>(feed).semanticChildCount, 9);
+    expect(textIn(feed, '로그인 · Android'), findsOneWidget);
+    expect(textIn(feed, '로그인 · Windows'), findsNWidgets(2));
+    expect(top('개발 VM 연결'), lessThan(top('로그인 · Android')));
+    expect(top('로그인 · Android'), lessThan(top('디자인 VM 연결 끝 · 42분')));
+    expect(top('디자인 VM 연결 끝 · 42분'), lessThan(top('디자인 VM 연결')));
+    expect(top('디자인 VM 연결'), lessThan(top('TESTER 연결')));
+    expect(textIn(feed, '13:29'), findsOneWidget);
+    expect(textIn(feed, '11:47'), findsOneWidget);
+    await monitoringPicture(t, boundary, 'win-board-ko');
+    // Further down: how the first sign-in of the day ended.
+    final feedList = find.descendant(of: feed, matching: find.byType(Scrollable)).first;
+    await t.scrollUntilVisible(textIn(feed, '08:25'), 60, scrollable: feedList);
+    await t.pumpAndSettle();
+    expect(textIn(feed, '자동 로그아웃'), findsOneWidget);
+    expect(top('TESTER 연결'), lessThan(top('자동 로그아웃')));
+    t.state<ScrollableState>(feedList).position.jumpTo(0);
+    await t.pumpAndSettle();
+    // Somebody connects: today's line and what happened are read at once,
+    // not at their next half minute.
+    final before = api.count('timeline');
+    api.days[usageToday] = [
+      connectionEvent('lee', 'pve-151', '디자인 VM', at(13, 30), live: true, minutes: 0),
+      ...todayEvents(),
+    ];
+    api.live = () => liveAnswer(
+      checkedAt: at(13, 30, second: 12),
+      todayConnections: 6,
+      connections: [
+        connectionRow('kim', 'pve-149', 'TESTER', at(8, 45)),
+        connectionRow('admin', 'pve-150', '개발 VM', at(13, 29)),
+        connectionRow('lee', 'pve-151', '디자인 VM', at(13, 30)),
+      ],
+    );
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    expect(api.count('timeline'), before + 1);
+    expect(textIn(feed, '디자인 VM 연결'), findsNWidgets(2));
+    expect(top('디자인 VM 연결'), lessThan(top('개발 VM 연결')));
+    expect(connection('pve-151'), findsOneWidget);
+    // The other tabs take the room as well.
+    await tab(t, 'stats');
+    expect(t.getRect(find.byKey(const Key('monitoring-heat'))).right, greaterThan(1500));
+    await monitoringPicture(t, boundary, 'win-board-stats-ko');
+    await tab(t, 'history');
+    await monitoringPicture(t, boundary, 'win-board-history-ko');
+    // 작게 보기: the window again, 지금 in one column.
+    await tab(t, 'now');
+    await t.tap(find.byKey(const Key('monitoring-large')));
+    await t.pumpAndSettle();
+    expect(find.byKey(const Key('monitoring-board')), findsNothing);
+    expect(find.byKey(const Key('monitoring-feed')), findsNothing);
+    await done(t);
+  });
+
+  testWidgets('크게 보기 on a day with nothing: every part says so in its own room', (t) async {
+    final api = FakeUsage(days: {usageToday: []})
+      ..live = () => liveAnswer(logins: [], connections: [], todayLogins: 0, todayConnections: 0);
+    await open(t, api: api, size: const Size(1600, 900), large: true);
+    expect(find.byKey(const Key('monitoring-board')), findsOneWidget);
+    expect(text(t, find.byKey(const Key('monitoring-wall-empty'))), '지금 접속 중인 데스크톱이 없어요.');
+    expect(text(t, find.byKey(const Key('monitoring-feed-empty'))), '오늘은 아직 아무 일도 없어요.');
+    expect(text(t, find.byKey(const Key('monitoring-empty'))), '지금 로그인한 사람이 없어요.');
+    await monitoringPicture(t, boundary, 'win-board-empty-ko');
+    await done(t);
+  });
+
+  testWidgets('크게 보기 with a server before 1.2.124: the window grows, the three parts do not come', (
+    t,
+  ) async {
+    final api = await open(
+      t,
+      api: FakeUsage()..level = 1,
+      size: const Size(1600, 900),
+      large: true,
+    );
+    // That server has no line of today: nothing would ever fill the third
+    // part, so the window keeps its one column.
+    expect(t.getRect(find.byKey(const Key('monitoring-close'))).right, greaterThan(1550));
+    expect(find.byKey(const Key('monitoring-board')), findsNothing);
+    expect(find.byKey(const Key('monitoring-feed')), findsNothing);
+    expect(find.byKey(const Key('monitoring-feed-empty')), findsNothing);
+    expect(find.byKey(const Key('monitoring-loading')), findsNothing);
+    expect(api.count('timeline'), 0);
+    expect(textIn(connection('pve-149'), 'TESTER'), findsOneWidget);
+    expect(person('kim'), findsOneWidget);
+    await monitoringPicture(t, boundary, 'win-large-level1-ko');
+    await done(t);
+  });
+
+  testWidgets('a row comes in with its list; one scrolled to later is simply there', (
+    t,
+  ) async {
+    final api = FakeUsage(
+      days: {
+        usageToday: [for (var i = 0; i < 40; i++) loginEvent('kim', at(10, i))],
+      },
+    );
+    await open(t, api: api, size: const Size(760, 560));
+    Finder moving(int row) => find.descendant(
+      of: find.byKey(ValueKey('enter-event-$row')),
+      matching: find.byType(Opacity),
+    );
+    await t.tap(find.byKey(const Key('monitoring-tab-history')));
+    for (var i = 0; i < 20 && find.byKey(const ValueKey('enter-event-2')).evaluate().isEmpty; i++) {
+      await t.pump(const Duration(milliseconds: 16));
+    }
+    // The list is new: its rows are on their way in, one after another.
+    expect(moving(2), findsOneWidget);
+    await t.pumpAndSettle();
+    expect(moving(2), findsNothing);
+    final built = find.byType(UsageEnter).evaluate().length;
+    // Further down: rows that were not built before. They do not wait and
+    // fade in under the hand.
+    await t.drag(find.byKey(const ValueKey('enter-event-2')), const Offset(0, -420));
+    await t.pump();
+    final later = [
+      for (var row = 0; row < 40; row++)
+        if (find.byKey(ValueKey('enter-event-$row')).evaluate().isNotEmpty) row,
+    ];
+    expect(later.last, greaterThan(built - 1), reason: 'no new row was built: $later');
+    expect(later.last, lessThan(14), reason: 'the rows meant are those below 14: $later');
+    for (final row in later) {
+      expect(moving(row), findsNothing, reason: 'row $row');
+    }
+    await t.pumpAndSettle();
+    await done(t);
+  });
+
+  testWidgets('통계: a period with sign-ins only has no connection time, and the chart says that', (
+    t,
+  ) async {
+    // kim signed in twice and connected to nothing.
+    final api = FakeUsage()
+      ..summary = (days) {
+        final none = List<int>.filled(days, 0);
+        return summaryAnswer(days)
+          ..['totals'] = (rankRow(minutes: none, logins: 2)..remove('account'))
+          ..['users'] = [rankRow(account: 'kim', minutes: none, logins: 2)]
+          ..['desktops'] = <Map<String, dynamic>>[];
+      };
+    await open(t, api: api, size: const Size(760, 560), scale: 1.7);
+    await tab(t, 'stats');
+    final charts = t.widgetList<UsageBars>(find.byType(UsageBars)).toList();
+    expect(charts, isNotEmpty);
+    for (final chart in charts) {
+      expect(chart.empty, '이 기간에는 연결 시간이 없어요.');
+      expect(chart.values.every((value) => value == 0), isTrue);
+    }
+    // The row of who only signed in stands under it: "no records" would be
+    // wrong there.
+    await reach(t, rank('kim'), 'stats');
+    expect(find.text('이 기간에는 기록이 없어요.'), findsNothing);
+    await t.ensureVisible(find.byType(UsageBars).first);
+    await t.pumpAndSettle();
+    await monitoringPicture(t, boundary, 'win-stats-no-time-ko');
+    await done(t);
   });
 
   testWidgets('nobody signed in is said in one line', (t) async {
@@ -1361,13 +1725,20 @@ void main() {
   });
 
   for (final language in [AppLanguage.ko, AppLanguage.en]) {
-    for (final (name, size, scale, mode) in const [
-      ('wide', Size(1440, 900), 1.0, ThemeMode.light),
-      ('wide-dark', Size(1440, 900), 1.0, ThemeMode.dark),
-      ('small', Size(760, 560), 1.0, ThemeMode.light),
-      ('narrow', Size(600, 720), 1.0, ThemeMode.dark),
-      ('large-text', Size(1280, 800), 2.0, ThemeMode.light),
-      ('small-large-text', Size(760, 560), 1.6, ThemeMode.light),
+    for (final (name, size, scale, mode, large) in const [
+      ('wide', Size(1440, 900), 1.0, ThemeMode.light, false),
+      ('wide-dark', Size(1440, 900), 1.0, ThemeMode.dark, false),
+      ('small', Size(760, 560), 1.0, ThemeMode.light, false),
+      ('narrow', Size(600, 720), 1.0, ThemeMode.dark, false),
+      ('large-text', Size(1280, 800), 2.0, ThemeMode.light, false),
+      ('small-large-text', Size(760, 560), 1.6, ThemeMode.light, false),
+      // 크게 보기: a board, a board on a large screen, and windows with no
+      // room for one.
+      ('board', Size(1600, 900), 1.0, ThemeMode.light, true),
+      ('board-dark', Size(1920, 1080), 1.0, ThemeMode.dark, true),
+      ('board-large-text', Size(1920, 1080), 1.5, ThemeMode.light, true),
+      ('large-1000', Size(1000, 700), 1.0, ThemeMode.light, true),
+      ('large-short', Size(1400, 600), 1.3, ThemeMode.dark, true),
     ]) {
       testWidgets('every tab fits the window: $name, ${language.name}', (
         t,
@@ -1382,10 +1753,18 @@ void main() {
           size: size,
           scale: scale,
           mode: mode,
+          large: large,
           previews: previews,
           machines: () => [machine('pve-149'), machine('pve-150')],
         );
         final screen = Offset.zero & size;
+        // 크게 보기 is a board where the window is wide, and where it is not
+        // (or too short for lists of their own) the tab as it is.
+        expect(
+          find.byKey(const Key('monitoring-board')),
+          name.startsWith('board') ? findsOneWidget : findsNothing,
+          reason: name,
+        );
         Future<void> look(String what) async {
           expect(t.takeException(), isNull, reason: what);
           await monitoringPicture(t, boundary, 'fit-$name-${language.name}-$what');

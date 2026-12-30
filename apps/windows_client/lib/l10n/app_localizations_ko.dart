@@ -12194,6 +12194,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get usageNoRecordsPeriod => '이 기간에는 기록이 없어요.';
 
   @override
+  String get usageNoTimePeriod => '이 기간에는 연결 시간이 없어요.';
+
+  @override
   String get usageTruncated => '기록이 너무 많아 일부만 더했어요.\n기간을 줄여 보세요.';
 
   @override
@@ -12414,4 +12417,32 @@ class AppLocalizationsKo extends AppLocalizations {
   String usageDayValue(Object day, Object time) {
     return '$day · $time';
   }
+
+  @override
+  String get usageLarger => '크게 보기';
+
+  @override
+  String get usageSmaller => '작게 보기';
+
+  @override
+  String get usageNoDesktopInUse => '지금 접속 중인 데스크톱이 없어요.';
+
+  @override
+  String get usageFeedTitle => '오늘 있었던 일';
+
+  @override
+  String get usageFeedEmpty => '오늘은 아직 아무 일도 없어요.';
+
+  @override
+  String usageFeedConnected(Object desktop) {
+    return '$desktop 연결';
+  }
+
+  @override
+  String usageFeedLeft(Object desktop, Object time) {
+    return '$desktop 연결 끝 · $time';
+  }
+
+  @override
+  String get usageFeedSignInEnded => '로그인 끝';
 }

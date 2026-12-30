@@ -21057,6 +21057,12 @@ abstract class AppLocalizations {
   /// **'이 기간에는 기록이 없어요.'**
   String get usageNoRecordsPeriod;
 
+  /// No description provided for @usageNoTimePeriod.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 기간에는 연결 시간이 없어요.'**
+  String get usageNoTimePeriod;
+
   /// No description provided for @usageTruncated.
   ///
   /// In ko, this message translates to:
@@ -21440,6 +21446,54 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'{day} · {time}'**
   String usageDayValue(Object day, Object time);
+
+  /// No description provided for @usageLarger.
+  ///
+  /// In ko, this message translates to:
+  /// **'크게 보기'**
+  String get usageLarger;
+
+  /// No description provided for @usageSmaller.
+  ///
+  /// In ko, this message translates to:
+  /// **'작게 보기'**
+  String get usageSmaller;
+
+  /// No description provided for @usageNoDesktopInUse.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 접속 중인 데스크톱이 없어요.'**
+  String get usageNoDesktopInUse;
+
+  /// No description provided for @usageFeedTitle.
+  ///
+  /// In ko, this message translates to:
+  /// **'오늘 있었던 일'**
+  String get usageFeedTitle;
+
+  /// No description provided for @usageFeedEmpty.
+  ///
+  /// In ko, this message translates to:
+  /// **'오늘은 아직 아무 일도 없어요.'**
+  String get usageFeedEmpty;
+
+  /// No description provided for @usageFeedConnected.
+  ///
+  /// In ko, this message translates to:
+  /// **'{desktop} 연결'**
+  String usageFeedConnected(Object desktop);
+
+  /// No description provided for @usageFeedLeft.
+  ///
+  /// In ko, this message translates to:
+  /// **'{desktop} 연결 끝 · {time}'**
+  String usageFeedLeft(Object desktop, Object time);
+
+  /// No description provided for @usageFeedSignInEnded.
+  ///
+  /// In ko, this message translates to:
+  /// **'로그인 끝'**
+  String get usageFeedSignInEnded;
 }
 
 class _AppLocalizationsDelegate

@@ -3487,6 +3487,7 @@
   "usageByDay": "Connection time by day",
   "usageDayBar": "{day} · {time} · Connections {connections}",
   "usageNoRecordsPeriod": "No records in this period.",
+  "usageNoTimePeriod": "No connection time in this period.",
   "usageTruncated": "Too many records, so only some were added up.\nTry a shorter period.",
   "usageAwayNote": "Connection time includes time away.",
   "usageZoneNote": "Days follow the server time zone ({zone}).",
@@ -3550,5 +3551,13 @@
   "usageLastWeeks": "Last {weeks} weeks",
   "usageMonths": "Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sep,Oct,Nov,Dec",
   "usageDesktopsUsed": "Desktops used",
-  "usageDayValue": "{day} · {time}"
+  "usageDayValue": "{day} · {time}",
+  "usageLarger": "Larger view",
+  "usageSmaller": "Smaller view",
+  "usageNoDesktopInUse": "No desktop is in use right now.",
+  "usageFeedTitle": "Today so far",
+  "usageFeedEmpty": "Nothing yet today.",
+  "usageFeedConnected": "Connected to {desktop}",
+  "usageFeedLeft": "Disconnected from {desktop} · {time}",
+  "usageFeedSignInEnded": "Sign-in ended"
 }

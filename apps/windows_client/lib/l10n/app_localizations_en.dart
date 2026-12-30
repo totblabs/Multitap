@@ -13100,6 +13100,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get usageNoRecordsPeriod => 'No records in this period.';
 
   @override
+  String get usageNoTimePeriod => 'No connection time in this period.';
+
+  @override
   String get usageTruncated =>
       'Too many records, so only some were added up.\nTry a shorter period.';
 
@@ -13327,4 +13330,32 @@ class AppLocalizationsEn extends AppLocalizations {
   String usageDayValue(Object day, Object time) {
     return '$day · $time';
   }
+
+  @override
+  String get usageLarger => 'Larger view';
+
+  @override
+  String get usageSmaller => 'Smaller view';
+
+  @override
+  String get usageNoDesktopInUse => 'No desktop is in use right now.';
+
+  @override
+  String get usageFeedTitle => 'Today so far';
+
+  @override
+  String get usageFeedEmpty => 'Nothing yet today.';
+
+  @override
+  String usageFeedConnected(Object desktop) {
+    return 'Connected to $desktop';
+  }
+
+  @override
+  String usageFeedLeft(Object desktop, Object time) {
+    return 'Disconnected from $desktop · $time';
+  }
+
+  @override
+  String get usageFeedSignInEnded => 'Sign-in ended';
 }

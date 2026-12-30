@@ -243,9 +243,11 @@ double _width(String text, TextStyle style, TextScaler scaler) {
 /// round length (a quarter of an hour … days) with at most three lines.
 (int, int) usageScale(int most) {
   const minute = 60000;
+  // From a minute on: a day with a few minutes on it is not drawn against
+  // a quarter of an hour.
   const steps = [
-    5, 10, 15, 30, 60, 120, 180, 240, 360, 480, 720, 1440, 2880, 4320, 7200,
-    14400, 28800, 43200,
+    1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 480, 720, 1440, 2880, 4320,
+    7200, 14400, 28800, 43200,
   ];
   if (most <= 0) return (60 * minute, 30 * minute);
   for (final step in steps) {
@@ -258,7 +260,10 @@ double _width(String text, TextStyle style, TextScaler scaler) {
 
 /// Columns on one baseline: connected time of each day (or hour), with at
 /// most three quiet lines that name the scale. With [over], a part of each
-/// column is the one row that is looked at (the rest steps back).
+/// column is the one row that is looked at (the rest steps back). Every
+/// column has its place drawn, so a period with little in it still reads as
+/// a row of days; the tallest says its length ([value]), and a period with
+/// nothing says so ([empty]).
 class UsageBars extends StatelessWidget {
   const UsageBars({
     super.key,
@@ -269,7 +274,15 @@ class UsageBars extends StatelessWidget {
     this.over,
     this.height = 132,
     this.label,
+    this.value,
+    this.empty,
   });
+
+  /// The tallest column's length in words ("2시간 10분"), over it.
+  final String Function(int ms)? value;
+
+  /// What stands in the chart when no column holds anything.
+  final String? empty;
 
   /// Milliseconds per column.
   final List<int> values;
@@ -296,6 +309,8 @@ class UsageBars extends StatelessWidget {
       over: over,
       labels: labels,
       scale: scale,
+      value: value,
+      empty: empty,
       colors: UsageChartColors(p),
       p: p,
       scaler: scaler,
@@ -319,6 +334,8 @@ class _BarsPainter extends CustomPainter {
     required this.over,
     required this.labels,
     required this.scale,
+    required this.value,
+    required this.empty,
     required this.colors,
     required this.p,
     required this.scaler,
@@ -329,6 +346,8 @@ class _BarsPainter extends CustomPainter {
   final List<int>? over;
   final List<String?> labels;
   final String Function(int ms) scale;
+  final String Function(int ms)? value;
+  final String? empty;
   final UsageChartColors colors;
   final AppPalette p;
   final TextScaler scaler;
@@ -349,7 +368,8 @@ class _BarsPainter extends CustomPainter {
     }
     return Rect.fromLTRB(
       gutter + 8,
-      6,
+      // Room for the tallest column's words over it.
+      value == null ? 6 : scaler.scale(11) + 10,
       size.width,
       size.height - scaler.scale(11) - 8,
     );
@@ -406,6 +426,23 @@ class _BarsPainter extends CustomPainter {
           Paint()..color = p.hover,
         );
       }
+      // Each column's place, one step off the surface.
+      final place = Paint()..color = p.quiet.withValues(alpha: p.dark ? .5 : .6);
+      for (var i = 0; i < count; i++) {
+        canvas.drawRRect(
+          RRect.fromRectAndCorners(
+            Rect.fromLTWH(
+              plot.left + slot * i + (slot - width) / 2,
+              plot.top,
+              width,
+              plot.height,
+            ),
+            topLeft: radius,
+            topRight: radius,
+          ),
+          place,
+        );
+      }
       for (var i = 0; i < count; i++) {
         final left = plot.left + slot * i + (slot - width) / 2;
         void column(int value, Color color) {
@@ -430,6 +467,56 @@ class _BarsPainter extends CustomPainter {
         if (chosen != null && i < chosen.length) {
           column(math.min(chosen[i], values[i]), colors.accent);
         }
+      }
+      // The tallest column says its length (the pointer's bubble says any
+      // column's, and stands where these words would).
+      final most = values.fold<int>(0, math.max);
+      if (value case final words? when most > 0 && hovered == null) {
+        final at = values.indexOf(most);
+        final style = _tabular(
+          uiText(
+            size: 11,
+            weight: FontWeight.w600,
+            color: p.ink2.withValues(alpha: grown.clamp(0.0, 1.0)),
+          ),
+        );
+        final text = words(most);
+        final wide = _width(text, style, scaler);
+        final tall = math.max(2.0, plot.height * most / top * grown);
+        _text(
+          canvas,
+          text,
+          style,
+          Offset(
+            (plot.left + slot * (at + .5) - wide / 2)
+                .clamp(plot.left, math.max(plot.left, plot.right - wide))
+                .toDouble(),
+            plot.bottom - tall - scaler.scale(11) - 6,
+          ),
+          scaler: scaler,
+        );
+      } else if (empty case final text? when most <= 0) {
+        // Across the middle of the plot, between the foot and the line
+        // above it (an empty scale has its one line half way up, which
+        // would go through the words), and cut with "…" where it is longer.
+        final painter = TextPainter(
+          text: TextSpan(
+            text: text,
+            style: uiText(size: 12, color: p.faintText),
+          ),
+          textDirection: TextDirection.ltr,
+          textScaler: scaler,
+          maxLines: 1,
+          ellipsis: '…',
+        )..layout(maxWidth: math.max(0, plot.width));
+        painter.paint(
+          canvas,
+          Offset(
+            plot.center.dx - painter.width / 2,
+            plot.bottom - plot.height / 4 - painter.height / 2,
+          ),
+        );
+        painter.dispose();
       }
       var free = double.negativeInfinity;
       for (var i = 0; i < count && i < labels.length; i++) {
@@ -458,6 +545,7 @@ class _BarsPainter extends CustomPainter {
   bool shouldRepaint(_BarsPainter old) =>
       old.values != values ||
       old.over != over ||
+      old.empty != empty ||
       old.hovered != hovered ||
       old.grown != grown ||
       old.p.dark != p.dark ||
@@ -1267,7 +1355,13 @@ class UsageCountText extends StatelessWidget {
       return Text('—', key: textKey, maxLines: 1, style: style);
     }
     if (MediaQuery.disableAnimationsOf(context)) {
-      return Text(format(value), key: textKey, maxLines: 1, style: style);
+      return Text(
+        format(value),
+        key: textKey,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: style,
+      );
     }
     return TweenAnimationBuilder<double>(
       tween: Tween(end: value.toDouble()),
@@ -1279,6 +1373,7 @@ class UsageCountText extends StatelessWidget {
         key: textKey,
         semanticsLabel: format(value),
         maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: style,
       ),
     );
