@@ -25,8 +25,10 @@ const fail = code => { throw new BackupError(code); };
 // and two-step sign-in factors.
 export const backupIncludedTables = Object.freeze(['users', 'desktops', 'desktop_groups', 'assignments', 'hosts', 'host_requests', 'local_pc_approvals', 'pc_wake', 'settings', 'audit_events', 'usage_logins', 'usage_connections', 'account_mfa', 'mfa_recovery_codes']);
 // Rows that stay: live sign-ins and their tokens, one-time enrolment codes,
-// power operations in flight, sign-in lockout counters and the short-lived
-// diagnostic reports of clients and Hosts (7 days, up to tens of megabytes).
+// power operations in flight, sign-in lockout counters and the diagnostic
+// reports of clients and Hosts. Those are kept 30 days in a file of their own
+// (records.mjs) that a snapshot does not read at all; the tables of the same
+// names here hold only what a broker before 1.2.126 left.
 // Notices (공지, notices.mjs) stay too: they were said to the people signed in
 // to that server at that time, and a restored server must not show them again.
 export const backupExcludedTables = Object.freeze(['sessions', 'session_activity', 'session_end_reasons', 'host_enrollments', 'power_tasks', 'mfa_failure_budgets', 'client_diagnostics', 'host_diagnostics', 'host_diagnostic_events', 'notices', 'notice_recipients', 'notice_deliveries']);

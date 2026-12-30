@@ -17,6 +17,9 @@ test('every audit event recorded in server/src has a name', async () => {
   }
   // Console relay events reach audit() through a variable (console-relay.mjs).
   for (const name of ['console_granted', 'console_ready', 'console_ended', 'console_taken_over']) names.add(name);
+  // What became of the records file at a start reaches audit() through a variable (records.mjs).
+  for (const name of ['records_file_replaced', 'records_file_unavailable', 'records_move_failed']) names.add(name);
+  for (const name of ['records_disk_low', 'records_file_damaged']) assert.ok(names.has(name), name);
   // A save of the access settings on a Docker Compose install records through the hook http.mjs gives it (self-access.mjs record()).
   const selfAccess = await readFile(new URL('self-access.mjs', source), 'utf8');
   for (const call of selfAccess.matchAll(/\bthis\.record\('([a-z][a-z0-9_]*)'/g)) names.add(call[1]);
@@ -47,6 +50,18 @@ test('a Console that the server closed after an hour without input, or because P
   const silent = row('console_proxmox_silent');
   assert.deepEqual([silent.failure, silent.code, causeCell(silent)], [false, 'console_proxmox_silent', 'Proxmox가 30초 넘게 응답하지 않아 닫음']);
   const plain = row('console_transport_closed'); assert.deepEqual([plain.detail, plain.code], [[], undefined]);
+});
+
+test('what became of the app and Host records is a failure with its reason in 기록, by the server', async () => {
+  const { auditEntry, causeCell } = await import('../admin/js/timeline.js');
+  const ko = (await import('../admin/i18n/ko.js')).default;
+  const row = (event, subject) => auditEntry({ id: 9, created_at: Date.now(), event, actor: 'server', subject }, new Map(), new Map());
+  for (const [event, subject, key] of [['records_file_replaced', '11', 'timeline.recordsFileReplaced'], ['records_file_unavailable', 'EACCES', 'timeline.recordsFileUnavailable'], ['records_disk_low', '1073741824', 'timeline.recordsDiskLow'],
+    ['records_file_damaged', '11', 'timeline.recordsFileDamaged'], ['records_move_failed', '13', 'timeline.recordsMoveFailed']]) {
+    const entry = row(event, subject);
+    assert.deepEqual([entry.failure, entry.actor, causeCell(entry)], [true, '서버', ko[key]], event);
+    assert.notEqual(causeCell(entry), ko['labels.108']);
+  }
 });
 
 test('an unknown event still shows its code rather than nothing', () => {

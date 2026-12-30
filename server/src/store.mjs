@@ -12,6 +12,7 @@ import { pcSessionPolicy, pcLoginReplaced, replacedSessionsPerUser, replacedSess
 import { clientDiagnosticEvidenceSql } from './client-diagnostics.mjs';
 import { sessionAccessSchema } from './session-access-store.mjs';
 import { installUsage, noteLoginEnd } from './usage.mjs';
+import { installRecords } from './records.mjs';
 import { installNotices } from './notices.mjs';
 import { hostMachineTag } from './same-pc.mjs';
 import { latestAudit } from './audit-log.mjs';
@@ -107,7 +108,9 @@ const verifiedMachineUuid = value => typeof value === 'string' &&
 const sameMachineTag = (id, uuid) => { const tag = hostMachineTag(id, uuid); return tag ? { hostMachineTag: tag } : {}; };
 
 export class Store {
-  constructor(path) {
+  // `records`: the file of the app reports and Host events (records.mjs). Only the broker itself names one;
+  // every other store keeps them in memory.
+  constructor(path, { records = ':memory:' } = {}) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
     // Whether each registered VM's Proxmox config enables the QEMU guest
@@ -454,6 +457,7 @@ export class Store {
       }
     }
     if (path !== ':memory:') chmodSync(path, 0o600);
+    installRecords(this, path === ':memory:' ? ':memory:' : records);
   }
   close() { this.db.close(); }
   transaction(action) {

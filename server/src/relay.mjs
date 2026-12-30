@@ -15,7 +15,8 @@ import { TrackStream, requestedTracks, tracksSupported, parseTrackPacket, trackP
 import { profileTracksProtocol, requestedProfileTracks, profileTracksCapability, profileTracksSupported } from './profile-tracks.mjs';
 import { validHostResources, freshHostResources, hostResourcesProtocol } from './host-resources.mjs';
 import { validThumbnailPrivacy, observeThumbnailPrivacy, freshThumbnailPrivacy } from './thumbnail-privacy.mjs';
-import { diagnosticsProtocol, safeDiagnosticReport, recordHostEventHistory, hostEventHistory, hostEventHistoryLimit, hostEventHistoryMs } from './host-diagnostics.mjs';
+import { diagnosticsProtocol, safeDiagnosticReport, recordHostEventHistory, hostEventHistory } from './host-diagnostics.mjs';
+import { limitsOf } from './records.mjs';
 import { SessionStop, sessionStopProtocol, clientStopReason } from './session-stop.mjs';
 import { ConsolePreparation, consoleReasons } from './console-preparation.mjs';
 import { QemuConsolePreparation, qemuConsoleProtocol, legacyQemuConsoleProtocol } from './qemu-console-preparation.mjs';
@@ -439,7 +440,7 @@ export class Relay {
     let events = [];
     try { events = row ? hostEventHistory(this.store, row.id) : []; } catch { /* Optional history; the latest report still stands. */ }
     return { supported: !!(connected && host.capabilities?.diagnosticsSupported), connected, receivedAt: report ? new Date(row.received_at).toISOString() : null, stale: !report || !connected || Date.now() - row.received_at > 90000, report,
-      history: { retentionDays: hostEventHistoryMs / 86400000, limit: hostEventHistoryLimit, events } };
+      history: { retentionDays: limitsOf(this.store).days, limit: limitsOf(this.store).hostShown, events } };
   }
   requestDiagnostics(desktopId) {
     const host = this.hosts.get(desktopId);

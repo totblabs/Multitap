@@ -99,7 +99,7 @@ function quality(ctx) {
             button(t('common.91'), () => show(key), 'secondary small', null, { 'aria-label': t('common.131', { title: head.title }), 'data-focus': 'perf-open-' + key })),
           metricRow(head.s));
       })) : emptyState(stats.length ? t('monitor.33') : t('monitor.34'), stats.length ? t('monitor.35') : t('monitor.36'), { iconName: 'activity', compact: true }),
-      el('p', { class: 'field-hint' }, t('monitor.38', { value: statsEntry?.limit ?? 480, value2: statsEntry?.truncated ? t('monitor.37') : '' }))]), detail];
+      el('p', { class: 'field-hint' }, t('monitor.38', { days: statsEntry?.retentionDays ?? 30, value: statsEntry?.limit ?? 480, value2: statsEntry?.truncated ? t('monitor.37') : '' }))]), detail];
 }
 
 // 관리 작업: what administrators and the server did (the audit trail), of the chosen days, a page (200) at a time from

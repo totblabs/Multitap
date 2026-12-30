@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { configuration, revertUnloadableSelfAccess } from './config.mjs';
 import { Store } from './store.mjs';
+import { recordsFileName } from './records.mjs';
 import { buildServer, VERSION } from './http.mjs';
 import { Vault } from './vault.mjs';
 import { selectServerUpdate } from './docker-update-check.mjs';
@@ -61,7 +62,7 @@ function shutdown(code = 0) {
 const selfAccess = config.selfAccess ? SelfAccess.from(config, { load: () => configuration(), exit: () => { if (server?.listening) shutdown(selfAccessRestartCode); else process.exit(selfAccessRestartCode); } }) : null;
 await selfAccess?.initialize();
 try {
-  store = new Store(join(config.dataDir, 'broker.sqlite'));
+  store = new Store(join(config.dataDir, 'broker.sqlite'), { records: join(config.dataDir, recordsFileName) });
   const vault = Vault.open(join(config.dataDir, 'vault.key'));
   // tls-expiry-v1: the listeners' own certificates, filled in as they load below.
   const presented = [], certificates = new CertificateMonitor({ store, listeners: presented, origin: monitoredOrigin(config),

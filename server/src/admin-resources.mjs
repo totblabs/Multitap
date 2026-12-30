@@ -277,7 +277,7 @@ export class ServerResources {
   sizes() {
     return this.dataDir ? this.cached(this.size, this.dataSizeTtlMs, async () => {
       const data = await this.sizeOf(this.dataDir);
-      return { data, update: this.deploymentKind === 'docker' && this.downloadDir ? await updateSpace(this.downloadDir, data).catch(() => null) : null };
+      return { data, update: this.deploymentKind === 'docker' && this.downloadDir ? await updateSpace(this.downloadDir, data, this.dataDir).catch(() => null) : null };
     }) : Promise.resolve(null);
   }
   async dataBytes() { return (await this.sizes())?.data ?? null; }

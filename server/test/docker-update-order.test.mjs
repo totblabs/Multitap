@@ -18,6 +18,8 @@ const env = ['MULTITAP_SERVER_ADDRESS=192.0.2.20', 'MULTITAP_PUBLISH_PORT=0.0.0.
 const machine = t => {
   const m = commandMachine(t, { version: VERSION, env, prefix: 'multitap-update-order-' });
   mkdirSync(join(m.volume, 'downloads')); writeFileSync(join(m.volume, 'broker.sqlite'), 'accounts'); writeFileSync(join(m.volume, 'downloads', 'releases.json'), '[]'); writeFileSync(join(m.volume, 'downloads', 'Multitap-1.0.0-windows-x64.exe'), 'MZ');
+  // records-file-v1: what the apps and Hosts report, in a file of its own beside the database.
+  writeFileSync(join(m.volume, 'records.sqlite'), 'records'); writeFileSync(join(m.volume, 'records.sqlite-wal'), 'their log');
   return m;
 };
 const files = m => ['.env', 'compose.yaml'].map(name => readFileSync(join(m.opt, name), 'utf8'));
@@ -45,6 +47,8 @@ test('everything but the copy and the start happens beside the running server; t
   const names = gunzipSync(readFileSync(join(m.opt, 'backups', copy))).toString('latin1');
   for (const name of ['./broker.sqlite', './downloads/releases.json']) assert.ok(names.includes(name), name);
   assert.doesNotMatch(names, /\.exe/);
+  assert.doesNotMatch(names, /records\.sqlite/, 'the records are not copied while no server answers');
+  assert.equal(readFileSync(join(m.volume, 'records.sqlite'), 'utf8'), 'records', 'and they are where they were');
 });
 
 test('what fails while the old server still runs leaves it alone; a release that does not know the staging copies its installers itself', { skip }, t => {

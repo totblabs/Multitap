@@ -123,7 +123,7 @@ export function backfillUsage(store, now = Date.now()) {
   for (const entry of finished) insertLogin.run(entry.userId, entry.startedAt, entry.endedAt, entry.reason, entry.endedAt === null ? 0 : 1);
 
   const sessions = new Map();
-  for (const batch of db.prepare('SELECT user_id,received_at,report FROM client_diagnostics WHERE received_at>=? ORDER BY id DESC LIMIT 4096').iterate(now - 7 * 86400000)) {
+  for (const batch of db.prepare('SELECT user_id,received_at,report FROM main.client_diagnostics WHERE received_at>=? ORDER BY id DESC LIMIT 4096').iterate(now - 7 * 86400000)) {
     let report; try { report = safeClientDiagnosticReport(JSON.parse(batch.report)); } catch { report = null; }
     if (!report) continue;
     for (const event of report.events) {

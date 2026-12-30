@@ -1,6 +1,7 @@
 import { observabilityDiagnosticBounds } from './stream-observability.mjs';
 import { HttpError } from './errors.mjs';
 import { maxUdpRelays } from './udp-media.mjs';
+import { evidenceEventSql, limitsOf, recordRetentionMs, recordStep, recordsFault, recordsFull, recordsSettle } from './records.mjs';
 
 const events = new Set(['appStarted', 'signIn', 'inventory', 'streamStart', 'streamReady', 'streamEnd', 'viewportRequest', 'viewportResult', 'displayConfigure', 'brokerRequest', 'updateCheck', 'updateResult', 'updateDownload', 'streamStats',
   // Clipboard channel and transfer outcomes (fixed codes, no content).
@@ -307,36 +308,47 @@ for (const code of ['drive_not_found', 'drive_exists', 'drive_not_empty', 'drive
 export const hostEndDetails = ['host_frame_invalid', 'host_message_too_large', 'host_text_invalid', 'host_message_fragmented', 'host_transport_error', 'host_service_stopping', 'host_protocol_rejected', 'host_closing', 'host_redial'];
 for (const code of hostEndDetails) codes.add(code);
 const time = value => typeof value === 'string' && value.length <= 32 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}(?:\d{3})?Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 23) === value.slice(0, 23);
-export const clientDiagnosticRetentionMs = 7 * 86400000;
-// Raised with clientDiagnosticNewestKept so older evidence keeps its 512 rows.
-export const clientDiagnosticBatchesPerUser = 1024, clientDiagnosticBatchesTotal = 4096;
-// Keep the existing hard row bounds. Routine successful inventory polling must
-// not displace connection, update, display or failure evidence within them.
+// Kept 30 days, 131,072 batches per account and 524,288 in all (records.mjs has the limits and says where the
+// rows are stored: records.client_diagnostics, a file of its own since 1.2.126).
+// Within those bounds routine successful inventory polling must
+// not displace connection, update, display or failure evidence.
 // Periodic streaming statistics are routine too: a long session's windows
 // must not displace connection, update, display or failure evidence.
 // A batch's kind is stored once as `evidence` (1: holds anything but routine
 // polling/statistics). Ranking every row through json_each on each upload cost
 // ~18 ms of event loop per upload at 4096 rows; this SQL form only fills rows an
 // older broker wrote (store.mjs).
-export const clientDiagnosticEvidenceSql = `CASE WHEN EXISTS (SELECT 1 FROM json_each(report,'$.events') event WHERE json_type(event.value,'$.code') IS NOT NULL OR NOT (json_extract(event.value,'$.event') IN ('streamStats','streamStall') OR (json_extract(event.value,'$.event')='inventory' AND json_extract(event.value,'$.values.ok') IS 1))) THEN 1 ELSE 0 END`;
+export const clientDiagnosticEvidenceSql = `CASE WHEN EXISTS (SELECT 1 FROM json_each(report,'$.events') event WHERE ${evidenceEventSql('event.value')}) THEN 1 ELSE 0 END`;
 // The newest batches stay whatever they hold: ranked by kind alone, a statistics
 // window lost to a full account's older evidence the moment it arrived. A PC and a
 // phone on one account fill 128 in under an hour (the phone's windows
-// are gone before they can be read); 384 is a few hours of both.
-export const clientDiagnosticNewestKept = 384;
+// are gone before they can be read); 384 (recordLimits.clientNewest) is a few hours of both.
 const routineInventory = event => !Object.hasOwn(event, 'code') && (event.event === 'streamStats' || event.event === 'streamStall' || event.event === 'inventory' && event.values.ok === true);
 export const clientDiagnosticEvidence = report => report.events.some(event => !routineInventory(event)) ? 1 : 0;
 
+// How many batches one account (userId) or all (null) have: read from the counts the triggers keep,
+// never counted over the rows (10 ms for one account at 65,000 batches).
+export function clientDiagnosticCount(store, userId = null) {
+  return userId === null ? store.db.prepare('SELECT coalesce(sum(batches),0) n FROM records.client_diagnostic_counts').get().n
+    : store.db.prepare('SELECT batches n FROM records.client_diagnostic_counts WHERE user_id=?').get(userId)?.n ?? 0;
+}
 // Keeps `limit` batches of one account (userId) or of all (null): the newest
-// clientDiagnosticNewestKept whatever they hold, then evidence before routine
+// recordLimits.clientNewest whatever they hold, then evidence before routine
 // rows, newer before older. Deletes at most `most` rows per call, so an excess
 // left by anything else is worked off in small steps (retention.mjs).
-export function boundClientDiagnostics(store, userId, limit, most = 64) {
-  const scope = userId === null ? '' : 'WHERE user_id=?', args = userId === null ? [] : [userId];
-  const excess = Math.min(most, store.db.prepare(`SELECT count(*) n FROM client_diagnostics ${scope}`).get(...args).n - limit);
+// Each statement is told its index: the newest of an account are found through (user_id), the rows to go
+// through (user_id,evidence) or (evidence), in which the rows of one kind lie oldest first.
+export function boundClientDiagnostics(store, userId, limit, most = recordStep) {
+  const one = userId !== null, args = one ? [userId] : [];
+  const excess = Math.min(most, clientDiagnosticCount(store, userId) - limit);
   if (excess <= 0) return 0;
-  const boundary = store.db.prepare(`SELECT id FROM client_diagnostics ${scope} ORDER BY id DESC LIMIT 1 OFFSET ${clientDiagnosticNewestKept - 1}`).get(...args).id;
-  return Number(store.db.prepare(`DELETE FROM client_diagnostics WHERE id IN (SELECT id FROM client_diagnostics ${scope ? scope + ' AND' : 'WHERE'} id<? ORDER BY evidence,id LIMIT ?)`).run(...args, boundary, excess).changes);
+  const boundary = store.db.prepare(`SELECT id FROM records.client_diagnostics ${one ? 'INDEXED BY client_diagnostics_user WHERE user_id=?' : ''} ORDER BY id DESC LIMIT 1 OFFSET ${limitsOf(store).clientNewest - 1}`).get(...args)?.id;
+  if (boundary === undefined) return 0;
+  return Number(store.db.prepare(`DELETE FROM records.client_diagnostics WHERE id IN (SELECT id FROM records.client_diagnostics INDEXED BY ${one ? 'client_diagnostics_user_evidence WHERE user_id=? AND' : 'client_diagnostics_evidence WHERE'} id<? ORDER BY evidence,id LIMIT ?)`).run(...args, boundary, excess).changes);
+}
+// Batches past their time, the oldest first and at most `most` in one statement.
+export function expireClientDiagnostics(store, now, most = recordStep) {
+  return Number(store.db.prepare('DELETE FROM records.client_diagnostics WHERE id IN (SELECT id FROM records.client_diagnostics INDEXED BY client_diagnostics_received WHERE received_at<? ORDER BY received_at LIMIT ?)').run(now - recordRetentionMs(store), most).changes);
 }
 
 // Projection, rather than arbitrary log text. Reports remain client assertions,
@@ -370,28 +382,34 @@ export function receiveClientDiagnostics(store, user, input, now = Date.now()) {
   for (const row of report.events) {
     if (row.desktopId && !store.assignedDesktop(user.id, row.desktopId)) throw new HttpError(404, 'desktop_not_found');
   }
-  store.transaction(() => {
-    store.db.prepare('DELETE FROM client_diagnostics WHERE received_at<?').run(now - clientDiagnosticRetentionMs);
-    store.db.prepare('INSERT INTO client_diagnostics(user_id,received_at,run_id,sequence,report,evidence) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,run_id,sequence) DO NOTHING').run(user.id, now, report.runId, report.sequence, JSON.stringify(report), clientDiagnosticEvidence(report));
-    // ≤16 KB per batch: 1024 per account (128 filled in ~12 h of use and pushed
-    // out the evidence of earlier failures), 4096 in total (≤64 MB).
-    boundClientDiagnostics(store, user.id, clientDiagnosticBatchesPerUser);
-    boundClientDiagnostics(store, null, clientDiagnosticBatchesTotal);
-  });
+  try { store.transaction(() => {
+    const limits = limitsOf(store);
+    expireClientDiagnostics(store, now);
+    const added = store.db.prepare('INSERT INTO records.client_diagnostics(user_id,received_at,run_id,sequence,report,evidence) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,run_id,sequence) DO NOTHING').run(user.id, now, report.runId, report.sequence, JSON.stringify(report), clientDiagnosticEvidence(report)).changes;
+    boundClientDiagnostics(store, user.id, limits.clientPerUser);
+    boundClientDiagnostics(store, null, limits.clientTotal);
+    // records-room-v1: on a disk that is nearly full a new batch takes the place of an old one.
+    if (added && recordsFull(store, now)) boundClientDiagnostics(store, null, clientDiagnosticCount(store) - 1, 1);
+  }); } catch (error) { recordsFault(store, error, now); throw error; }
+  recordsSettle(store);
   return { accepted: true, protocol: report.protocol, runId: report.runId, sequence: report.sequence, streamStatsProtocol, streamStallProtocol };
 }
 
 export function clientDiagnostics(store, desktopId = null, now = Date.now()) {
   // Generic application records are visible only in the global administrator
-  // view, never attributed to whichever VM happens to be open. A stored batch
-  // names its VM as "desktopId":"<id>" (JSON.stringify of the projection), so
-  // instr() skips other VMs' batches before they are parsed.
-  const shown = 128, vm = desktopId === null ? '' : ' AND instr(d.report,?)>0';
-  const args = [now - clientDiagnosticRetentionMs, ...(desktopId === null ? [] : [`"desktopId":${JSON.stringify(desktopId)}`])];
+  // view, never attributed to whichever VM happens to be open. Which desktops a
+  // batch is about is written beside it when it is stored
+  // (records.client_diagnostic_desktops), so one desktop's batches are read by
+  // an index. Each statement is told its index and the order of its tables: the
+  // rows come newest first without a sort, and reading stops at the 128 shown.
+  const shown = 128, since = now - recordRetentionMs(store);
+  const batches = evidenceOnly => desktopId === null
+    ? store.db.prepare(`SELECT d.id,d.received_at,d.report,u.username FROM records.client_diagnostics d ${evidenceOnly ? 'INDEXED BY client_diagnostics_evidence' : 'NOT INDEXED'} CROSS JOIN users u ON u.id=d.user_id WHERE d.received_at>=?${evidenceOnly ? ' AND d.evidence=1' : ''} ORDER BY d.id DESC`).iterate(since)
+    : store.db.prepare(`SELECT d.id,d.received_at,d.report,u.username FROM records.client_diagnostic_desktops k ${evidenceOnly ? 'INDEXED BY client_diagnostic_desktops_evidence' : 'NOT INDEXED'} CROSS JOIN records.client_diagnostics d ON d.id=k.batch_id CROSS JOIN users u ON u.id=d.user_id WHERE k.desktop_id=?${evidenceOnly ? ' AND k.evidence=1' : ''} AND d.received_at>=? ORDER BY k.batch_id DESC`).iterate(desktopId, since);
   // Events newest first (batches newest first, each batch's events last first);
   // read lazily, so a poll parses only the batches it shows.
   function* events(evidenceOnly) {
-    for (const batch of store.db.prepare(`SELECT d.id,d.received_at,d.report,u.username FROM client_diagnostics d JOIN users u ON u.id=d.user_id WHERE d.received_at>=?${evidenceOnly ? ' AND d.evidence=1' : ''}${vm} ORDER BY d.id DESC`).iterate(...args)) {
+    for (const batch of batches(evidenceOnly)) {
       const report = safeClientDiagnosticReport(JSON.parse(batch.report));
       if (!report) continue;
       for (let index = report.events.length - 1; index >= 0; index--) {
@@ -407,5 +425,5 @@ export function clientDiagnostics(store, desktopId = null, now = Date.now()) {
   const selected = new Map();
   for (const entry of events(true)) { if (selected.size === shown) break; if (!routineInventory(entry.row)) selected.set(entry.key, entry.row); }
   for (const entry of events(false)) { if (selected.size === shown) break; if (!selected.has(entry.key)) selected.set(entry.key, entry.row); }
-  return { protocol: 'client-diagnostics-v1', retentionDays: 7, events: [...selected].sort((a, b) => b[0] - a[0]).map(([, row]) => row) };
+  return { protocol: 'client-diagnostics-v1', retentionDays: limitsOf(store).days, events: [...selected].sort((a, b) => b[0] - a[0]).map(([, row]) => row) };
 }

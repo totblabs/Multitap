@@ -94,8 +94,8 @@ export async function loadAdmin(t, suffix, user, inventory, { origin = 'https://
     const payload = path === '/session' ? { user, csrfToken: 'fixture-csrf', ...onboarding } : path === '/inventory' ? inventory : path === '/proxmox/status' ? { proxmox: inventory.proxmox, ...onboarding }
       : path === '/proxmox/sync' ? { state: 'ok', proxmox: inventory.proxmox, count: inventory.desktops.length, ...onboarding }
       : path === '/sessions' ? { sessions: monitor.sessions ?? [], checkedAt: new Date().toISOString() } : path === '/hosts' ? { hosts: monitor.hosts ?? inventory.fixtureHosts ?? [], checkedAt: new Date().toISOString() }
-      : path === '/stream-stats' ? { protocol: 'stream-stats-v1', retentionDays: 7, limit: 480, truncated: false, sessions: monitor.streamStats ?? [] }
-      : path === '/client-diagnostics' ? { protocol: 'client-diagnostics-v1', retentionDays: 7, events: monitor.clientEvents ?? [] }
+      : path === '/stream-stats' ? { protocol: 'stream-stats-v1', retentionDays: 30, limit: 480, truncated: false, sessions: monitor.streamStats ?? [] }
+      : path === '/client-diagnostics' ? { protocol: 'client-diagnostics-v1', retentionDays: 30, events: monitor.clientEvents ?? [] }
       : path === '/hosts/requests' ? { requests: monitor.requests ?? [], pendingCount: (monitor.requests ?? []).length }
       : path === '/host-updates' ? inventory.hostUpdates ?? { latest: null, desktops: {} } : batchResult || { ok: true };
     return ok(payload);

@@ -2,6 +2,7 @@ import { safeHostEncoderDiagnostic } from './encoder-diagnostics.mjs';
 // Deliberately independent of capability/readiness validation. These are
 // untrusted host observations for administrators, never authority to connect.
 import { consoleReasons } from './console-preparation.mjs';
+import { limitsOf, recordRetentionMs, recordStep, recordsFault, recordsFull, recordsSettle } from './records.mjs';
 export const diagnosticsProtocol = 'host-diagnostics-v1';
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const phases = new Set(['unknown', 'empty', 'starting', 'stable', 'changing', 'stopped', 'recovery']);
@@ -130,8 +131,10 @@ export function safeHostEvent(row) {
 
 // Rolling history of Host events: a report carries only the Host's newest few,
 // so each accepted report's events are merged per Host, once each (same time,
-// event and values), newest 500 for 7 days. Administrator evidence only.
-export const hostEventHistoryLimit = 500, hostEventHistoryMs = 7 * 86400000;
+// event and values). Kept 30 days and 65,536 for each Host; a Host's view shows
+// its newest 500 (records.mjs has the limits and says where the rows are stored:
+// records.host_diagnostic_events, a file of its own since 1.2.126).
+// Administrator evidence only.
 // A Host's history on this broker starts with the registration it came from.
 // The Host keeps its own log on the PC and each report carries its newest
 // few events, so a machine whose Host was deleted and added again would
@@ -150,7 +153,7 @@ export function hostHistorySince(store, hostId) {
 const before = (event, since) => since !== null && !(Date.parse(event.time) >= since);
 const canonicalEvent = event => JSON.stringify({ time: event.time, event: event.event, values: Object.fromEntries(Object.entries(event.values).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) });
 // windows-stop-v1: Windows stopped without shutting down (it froze, showed a blue screen or lost power) and the Host
-// says so after the next start. The history above is gone after 7 days, so each stop is also an audit event, which
+// says so after the next start. The history above is gone after 30 days, so each stop is also an audit event, which
 // stays 180 days: which desktop stops, how often and why. A Host before 1.1.86 says it with hostAction 275 (stage 1,
 // cause 3) and knows no reason. A later one adds hostAction 286 with what Windows recorded, and only that one counts.
 // Not an event older than a day: a Host sends its newest few events again after the history let go of them.
@@ -164,25 +167,43 @@ export function windowsStopSubject(event, version) {
   return [v.runSeconds ?? '', reason, reason === 'bugcheck' ? '0x' + v.win32.toString(16).toUpperCase() : '', v.graphicsVendor ?? '', v.graphicsDevice ?? '', v.graphicsDriver ?? ''].join(':');
 }
 export function recordHostEventHistory(store, hostId, report, now = Date.now()) {
-  store.transaction(() => {
-    const insert = store.db.prepare('INSERT INTO host_diagnostic_events(host_id,received_at,version,row) VALUES(?,?,?,?) ON CONFLICT(host_id,row) DO NOTHING');
+  try { store.transaction(() => {
+    const insert = store.db.prepare('INSERT INTO records.host_diagnostic_events(host_id,received_at,version,row) VALUES(?,?,?,?) ON CONFLICT(host_id,row) DO NOTHING');
     const since = hostHistorySince(store, hostId);
+    let added = 0;
     for (const event of report.events) {
       if (before(event, since) || !insert.run(hostId, now, report.version, canonicalEvent(event)).changes) continue;
+      added++;
       const stop = windowsStopSubject(event, report.version);
       if (stop === null || Math.abs(now - Date.parse(event.time)) > stopAuditMs) continue;
       if (store.db.prepare("SELECT count(*) n FROM audit_events WHERE event='windows_stopped' AND actor=? AND created_at>?").get(hostId, now - 3600000).n >= stopsPerHour) continue;
       store.audit('windows_stopped', hostId, `${store.db.prepare('SELECT desktop_id FROM hosts WHERE id=?').get(hostId)?.desktop_id ?? ''}:${stop}`, now);
     }
-    store.db.prepare('DELETE FROM host_diagnostic_events WHERE received_at<?').run(now - hostEventHistoryMs);
-    store.db.prepare(`DELETE FROM host_diagnostic_events WHERE host_id=? AND id NOT IN (SELECT id FROM host_diagnostic_events WHERE host_id=? ORDER BY id DESC LIMIT ${hostEventHistoryLimit})`).run(hostId, hostId);
-  });
+    expireHostEvents(store, now);
+    const limits = limitsOf(store), have = hostEventCount(store, hostId);
+    // records-room-v1: on a disk that is nearly full a new event takes the place of an old one of this Host,
+    // down to the newest the view shows.
+    const kept = recordsFull(store, now) ? Math.max(limits.hostShown, have - added) : limits.hostEvents;
+    dropOldestHostEvents(store, hostId, have - kept);
+  }); } catch (error) { recordsFault(store, error, now); throw error; }
+  recordsSettle(store);
+}
+// How many events a Host has: read from the count the triggers keep.
+export const hostEventCount = (store, hostId) => store.db.prepare('SELECT events n FROM records.host_diagnostic_event_counts WHERE host_id=?').get(hostId)?.n ?? 0;
+// A Host's oldest `excess` events, at most `most` in one statement; the retention sweep takes the rest.
+export function dropOldestHostEvents(store, hostId, excess, most = recordStep) {
+  if (!(excess > 0)) return 0;
+  return Number(store.db.prepare('DELETE FROM records.host_diagnostic_events WHERE id IN (SELECT id FROM records.host_diagnostic_events INDEXED BY host_diagnostic_events_host WHERE host_id=? ORDER BY id LIMIT ?)').run(hostId, Math.min(most, excess)).changes);
+}
+// Events past their time, the oldest first and at most `most` in one statement.
+export function expireHostEvents(store, now, most = recordStep) {
+  return Number(store.db.prepare('DELETE FROM records.host_diagnostic_events WHERE id IN (SELECT id FROM records.host_diagnostic_events INDEXED BY host_diagnostic_events_received WHERE received_at<? ORDER BY received_at LIMIT ?)').run(now - recordRetentionMs(store), most).changes);
 }
 // Newest first, each re-projected like a report's events. Rows stored before
 // the start above was kept (a broker up to 1.1.13) are not shown either.
 export function hostEventHistory(store, hostId, now = Date.now()) {
   const events = [], since = hostHistorySince(store, hostId);
-  for (const row of store.db.prepare(`SELECT received_at,version,row FROM host_diagnostic_events WHERE host_id=? AND received_at>=? ORDER BY id DESC LIMIT ${hostEventHistoryLimit}`).all(hostId, now - hostEventHistoryMs)) {
+  for (const row of store.db.prepare('SELECT received_at,version,row FROM records.host_diagnostic_events INDEXED BY host_diagnostic_events_host WHERE host_id=? AND received_at>=? ORDER BY id DESC LIMIT ?').all(hostId, now - recordRetentionMs(store), limitsOf(store).hostShown)) {
     let event = null; try { event = safeHostEvent(JSON.parse(row.row)); } catch { /* A damaged row is skipped. */ }
     if (event && !before(event, since) && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(row.version)) events.push({ ...event, version: row.version, receivedAt: new Date(row.received_at).toISOString() });
   }

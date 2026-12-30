@@ -4,7 +4,8 @@
 // (admin/js/timeline.js auditEntry). test/admin-audit-log.test.mjs compares both sides.
 const failures = ['mfa_failed', 'mfa_locked', 'backup_reauthentication_failed', 'backup_restore_failed', 'backup_restore_access_failed', 'login_failed', 'power_failed', 'power_no_graphics', 'pc_power_refused', 'pc_power_timeout',
   'pc_wake_failed', 'pc_awake_failed', 'pc_wake_timeout', 'host_update_failed', 'host_update_rejected', 'host_auto_update_stopped', 'server_auto_update_stopped', 'host_update_unknown', 'host_update_expired',
-  'host_request_rejected', 'host_channel_closed', 'windows_stopped', 'host_machine_changed', 'session_resume_expired', 'stream_console_identity_refused'];
+  'host_request_rejected', 'host_channel_closed', 'windows_stopped', 'host_machine_changed', 'session_resume_expired', 'stream_console_identity_refused',
+  'records_file_replaced', 'records_file_unavailable', 'records_disk_low', 'records_file_damaged', 'records_move_failed'];
 const failed = `(event IN (${failures.map(event => `'${event}'`).join(',')}) OR (event='display_completed' AND subject NOT LIKE '%:succeeded')
   OR (event='registered_hosts_refreshed' AND subject LIKE '%:%' AND subject NOT LIKE '%:0'))`;
 

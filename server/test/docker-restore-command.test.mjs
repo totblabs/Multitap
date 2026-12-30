@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
@@ -130,7 +130,7 @@ test('a multitap backup copy with anything but plain files and folders (here a h
   const unpack = script.slice(script.indexOf('put_volume() {'), script.indexOf('\n}\n', script.indexOf('put_volume() {')));
   assert.ok(unpack.includes('--user "$BROKER_UID:$BROKER_GID" --cap-drop ALL --security-opt no-new-privileges --entrypoint tar'), unpack);
   assert.ok(unpack.includes('"x$(packed "$1")f" - -C /data --no-same-owner --no-same-permissions'), unpack);
-  assert.match(unpack, /^put_volume\(\) \{ # put_volume <file> <keep\|back\|whole>\n  local empty unpack=\(\)\n  plain_copy "\$1" \|\|/, 'the copy is checked first');
+  assert.match(unpack, /^put_volume\(\) \{ # put_volume <file> <keep\|back\|whole>\n  local empty unpack=\(\) records=''\n  plain_copy "\$1" \|\|/, 'the copy is checked first');
   assert.doesNotMatch(script, /--numeric-owner/);
 });
 
@@ -198,6 +198,9 @@ test('a copy made before an update carries no installer files and still goes bac
   const downloads = join(m.volume, 'downloads');
   writeFileSync(join(downloads, 'releases.json'), '[{"listed":"at the time of the copy"}]'); writeFileSync(join(downloads, 'Multitap-1.0.0-android-arm64-v8a.apk'), 'apk of the earlier release');
   writeFileSync(join(downloads, 'MultitapClient.exe.receipt.json'), '{"receipt":1}');
+  // records-file-v1: the records of the apps and Hosts are a file of their own, and no part of such a copy.
+  const records = join(m.volume, 'records.sqlite');
+  writeFileSync(records, 'records at the time of the copy');
   // The copy `multitap update` makes (the update itself fails here: the new release never answers).
   const updated = m.run(['update', '9.9.9'], { FAKE_BROKEN_RELEASE: '9.9.9' });
   assert.equal(updated.status, 1); assert.match(updated.out, /9\.9\.9 did not start\. Went back to/);
@@ -206,14 +209,18 @@ test('a copy made before an update carries no installer files and still goes bac
   const listed = spawnSync(bash, ['-c', 'tar tzf "$1"', 'tar', posix(join(m.opt, 'backups', copy))], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean);
   assert.ok(listed.includes('./downloads/releases.json') && listed.includes('./downloads/MultitapClient.exe.receipt.json') && listed.includes('./broker.sqlite') && listed.includes('./vault.key'), listed.join());
   assert.deepEqual(listed.filter(name => /\.(exe|apk)$/.test(name)), [], 'no installer file in the copy');
+  assert.deepEqual(listed.filter(name => name.includes('records.sqlite')), [], 'no records in the copy');
+  writeFileSync(records, 'records of now'); writeFileSync(records + '-wal', 'their log');
   // The newer release had already added its own files and listed them.
   writeFileSync(join(downloads, 'releases.json'), '[{"listed":"by the newer release"}]'); writeFileSync(join(downloads, 'Multitap-9.9.9-windows-x64.exe'), 'client of the newer release');
   const restored = m.run(['restore', posix(join(m.opt, 'backups', copy)), '--yes']);
   assert.equal(restored.status, 0, restored.out);
   assert.match(restored.out, /A copy made before an update or a restore: it carries no app or Host setup files\./);
+  assert.match(restored.out, /It carries no records sent by the apps and the Hosts \(30 days of them\) either\. The ones on this server stay\./);
   assert.equal(readFileSync(join(downloads, 'releases.json'), 'utf8'), '[{"listed":"at the time of the copy"}]');
   for (const [name, text] of [['MultitapClient.exe', 'client of B'], ['Multitap-1.0.0-android-arm64-v8a.apk', 'apk of the earlier release'], ['Multitap-9.9.9-windows-x64.exe', 'client of the newer release']]) assert.equal(readFileSync(join(downloads, name), 'utf8'), text, name);
   assert.equal(files(m.volume)['broker.sqlite'], m.original['broker.sqlite']);
+  assert.equal(readFileSync(records, 'utf8'), 'records of now', 'the records stay as the server has them'); assert.equal(readFileSync(records + '-wal', 'utf8'), 'their log');
   // The same copy as it is while it has not been made small: a full disk leaves it so.
   const plain = join(m.root, copy.slice(0, -3)), small = readFileSync(join(m.opt, 'backups', copy)), wanted = files(m.volume);
   writeFileSync(plain, gunzipSync(small)); writeFileSync(join(downloads, 'releases.json'), '[]'); writeFileSync(join(m.volume, 'vault.key'), 'x'.repeat(32));
@@ -222,5 +229,24 @@ test('a copy made before an update carries no installer files and still goes bac
   // A copy someone asked for holds everything.
   assert.equal(m.run(['backup']).status, 0);
   const [whole] = m.backups().filter(name => /^multitap-data-[0-9.]+-\d{8}-\d{6}\.tar\.gz$/.test(name));
-  assert.ok(spawnSync(bash, ['-c', 'tar tzf "$1"', 'tar', posix(join(m.opt, 'backups', whole))], { encoding: 'utf8' }).stdout.includes('./downloads/MultitapClient.exe\n'));
+  const everything = spawnSync(bash, ['-c', 'tar tzf "$1"', 'tar', posix(join(m.opt, 'backups', whole))], { encoding: 'utf8' }).stdout;
+  for (const name of ['./downloads/MultitapClient.exe', './records.sqlite', './records.sqlite-wal']) assert.ok(everything.includes(name + '\n'), name);
+  // Such a copy carries the records, so it replaces them, with the files beside them.
+  writeFileSync(records, 'records of later'); writeFileSync(records + '-shm', 'beside them');
+  const whole2 = m.run(['restore', posix(join(m.opt, 'backups', whole)), '--yes']);
+  assert.equal(whole2.status, 0, whole2.out);
+  assert.equal(readFileSync(records, 'utf8'), 'records of now'); assert.equal(readFileSync(records + '-wal', 'utf8'), 'their log'); assert.equal(existsSync(records + '-shm'), false);
+  assert.doesNotMatch(whole2.out, /It carries no records sent by the apps/);
+  // A copy somebody packed by hand names its files without "./". It carries the records all the same: they are replaced
+  // with the files beside them, and no log of other records stays next to them.
+  const byHand = join(m.root, 'multitap-data-1.0.51-20261110-090000.tar.gz');
+  writeFileSync(records, 'records packed by hand'); rmSync(records + '-wal');
+  const packed = spawnSync(bash, ['-c', 'cd "$1" && tar czf "$2" *', 'tar', posix(m.volume), posix(byHand)], { encoding: 'utf8' });
+  assert.equal(packed.status, 0, packed.stderr);
+  const named = spawnSync(bash, ['-c', 'tar tzf "$1"', 'tar', posix(byHand)], { encoding: 'utf8' }).stdout.split('\n');
+  assert.ok(named.includes('records.sqlite') && !named.includes('./records.sqlite'), named.join());
+  writeFileSync(records, 'records of much later'); writeFileSync(records + '-wal', 'a log of other records');
+  const third = m.run(['restore', posix(byHand), '--yes']);
+  assert.equal(third.status, 0, third.out);
+  assert.equal(readFileSync(records, 'utf8'), 'records packed by hand'); assert.equal(existsSync(records + '-wal'), false, 'no log of other records beside them');
 });

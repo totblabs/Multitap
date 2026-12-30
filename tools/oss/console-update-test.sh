@@ -392,6 +392,18 @@ NO_COLOR=1 multitap status >"$work/status.out" 2>&1 || { cat "$work/status.out" 
 grep -q "$newest is running and answering" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not see $newest answering"; }
 grep -q "$origin (primary)" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not show $origin as the primary address"; }
 if [ -n "$extra" ]; then grep -q "$extra" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not show the address saved in the console"; }; fi
+# This checkout's server keeps what the apps and the Hosts report in a file of its own (records.sqlite), and this
+# checkout's command leaves that file where it is: after the update it is still in the data volume, and the copy made
+# while no server ran does not hold it (deploy/docker/multitap copy_ready, put_volume).
+if [ "$SERVER" = checkout ] && [ "$COMMAND" = checkout ]; then
+  compose exec -T broker test -s /var/lib/multitap/records.sqlite </dev/null || fail "the records file is not in the data volume after the update"
+  copy=$(ls -t "$DIR"/backups/multitap-data-*-before-update.tar* 2>/dev/null | head -n 1)
+  [ -n "$copy" ] || fail "the update left no copy of the data"
+  tar -tf "$copy" >"$work/copy.list" 2>/dev/null || fail "the copy of the data cannot be read: $copy"
+  grep -qxF ./broker.sqlite "$work/copy.list" || fail "the copy of the data holds no broker.sqlite"
+  if grep -q '^\./records\.sqlite' "$work/copy.list"; then fail "the copy made while no server ran holds the records file"; fi
+  say "the records file is still in the data volume and not in the copy of the update ($(wc -l <"$work/copy.list") names, $(wc -c <"$copy") bytes)"
+fi
 say "what the update printed on the machine:"
 sed 's/^/    /' "$DIR/console/last-update.log" | cut -c1-200
 saved='addresses from the install'; [ -z "$extra" ] || saved="saved addresses: $SAVED_ADDRESSES"

@@ -1,16 +1,21 @@
-import { clientDiagnosticRetentionMs, clientDiagnosticBatchesPerUser, clientDiagnosticBatchesTotal, boundClientDiagnostics } from './client-diagnostics.mjs';
-import { hostEventHistoryMs } from './host-diagnostics.mjs';
+import { boundClientDiagnostics, expireClientDiagnostics } from './client-diagnostics.mjs';
+import { expireHostEvents, dropOldestHostEvents } from './host-diagnostics.mjs';
+import { limitsOf, recordsFault, recordsSettle } from './records.mjs';
 import { usageRetentionMs, usageRowsKept } from './usage.mjs';
 import { noticeRetentionRules } from './notices.mjs';
 
 // Retention of the broker's diagnostic and audit tables. Every limit keeps at
 // least what the administrator console says it shows.
-// - client_diagnostics: 7 days; 1024 batches per account and 4096 in all,
-//   enforced on each upload (client-diagnostics.mjs) and finished here.
+// - records.client_diagnostics: 30 days; 131,072 batches per account and
+//   524,288 in all (records.mjs), enforced a few rows at a time on each upload
+//   (client-diagnostics.mjs) and finished here. Batches of an account that is
+//   gone are never shown and go here: the records are a file of their own, so
+//   they are not deleted with the account at once.
 // - host_diagnostics: the latest report of each enrolled Host, whatever its age
 //   (the console shows it as stale); a revoked Host's report is never shown.
-// - host_diagnostic_events: 7 days and 500 per Host (host-diagnostics.mjs); a
-//   revoked Host's history is never shown.
+// - records.host_diagnostic_events: 30 days and 65,536 per Host
+//   (host-diagnostics.mjs); the history of a Host that is revoked or gone is
+//   never shown and goes here.
 // - audit_events: 180 days and at most 500,000 rows; the newest 100 (관리 기록
 //   in the console) always stay.
 // - usage_logins, usage_connections (모니터링, usage.mjs): 2 years
@@ -23,20 +28,39 @@ export const auditRetentionMs = 180 * 86400000, auditRowsKept = 500000, auditNew
 // One step deletes at most this many rows from one table. Client batches are up
 // to 16 KB each, so they go 32 at a time (p95 ~2 ms per step at 100k rows).
 export const retentionBatch = 500, clientDiagnosticBatch = 32;
+// Host events of the records file go 64 at a time: a month of them is many more rows than the 7 days were.
+export const hostEventBatch = 64;
 
 // Ids below this one may go: everything but the newest auditNewestKept rows.
 const auditCutoff = store => store.db.prepare(`SELECT id FROM audit_events ORDER BY id DESC LIMIT 1 OFFSET ${auditNewestKept - 1}`).get()?.id ?? 0;
+// A rule of the records file. Should it fail (a damaged file, a full disk), the sweep goes on to the tables after
+// it: sign-in, audit and usage rows must not pile up because the records cannot be read. A damaged file is marked
+// for the next start (records.mjs recordsFault).
+const ofRecords = rule => (store, now) => { try { return rule(store, now); } catch (error) { recordsFault(store, error, now); return 0; } };
 const rules = [
   (store, now) => store.pruneReplacedSessions(now, retentionBatch),
-  (store, now) => store.db.prepare('DELETE FROM client_diagnostics WHERE id IN (SELECT id FROM client_diagnostics WHERE received_at<? LIMIT ?)').run(now - clientDiagnosticRetentionMs, clientDiagnosticBatch).changes,
-  store => boundClientDiagnostics(store, null, clientDiagnosticBatchesTotal, clientDiagnosticBatch),
+  ...[(store, now) => expireClientDiagnostics(store, now, clientDiagnosticBatch),
+  store => boundClientDiagnostics(store, null, limitsOf(store).clientTotal, clientDiagnosticBatch),
+  // Who is over a limit, and whose account or Host is gone, is read from the small tables of counts
+  // (records.mjs), never by going through the rows.
   store => {
-    const over = store.db.prepare('SELECT user_id FROM client_diagnostics GROUP BY user_id HAVING count(*)>? LIMIT 1').get(clientDiagnosticBatchesPerUser);
-    return over ? boundClientDiagnostics(store, over.user_id, clientDiagnosticBatchesPerUser, clientDiagnosticBatch) : 0;
+    const limit = limitsOf(store).clientPerUser, over = store.db.prepare('SELECT user_id FROM records.client_diagnostic_counts WHERE batches>? LIMIT 1').get(limit);
+    return over ? boundClientDiagnostics(store, over.user_id, limit, clientDiagnosticBatch) : 0;
   },
+  store => {
+    const gone = store.db.prepare('SELECT c.user_id FROM records.client_diagnostic_counts c WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id=c.user_id) LIMIT 1').get();
+    return gone ? store.db.prepare('DELETE FROM records.client_diagnostics WHERE id IN (SELECT id FROM records.client_diagnostics INDEXED BY client_diagnostics_user WHERE user_id=? LIMIT ?)').run(gone.user_id, clientDiagnosticBatch).changes : 0;
+  }].map(ofRecords),
   store => store.db.prepare('DELETE FROM host_diagnostics WHERE host_id IN (SELECT d.host_id FROM host_diagnostics d JOIN hosts h ON h.id=d.host_id WHERE h.revoked=1 LIMIT ?)').run(retentionBatch).changes,
-  (store, now) => store.db.prepare('DELETE FROM host_diagnostic_events WHERE id IN (SELECT id FROM host_diagnostic_events WHERE received_at<? LIMIT ?)').run(now - hostEventHistoryMs, retentionBatch).changes,
-  store => store.db.prepare('DELETE FROM host_diagnostic_events WHERE id IN (SELECT e.id FROM host_diagnostic_events e JOIN hosts h ON h.id=e.host_id WHERE h.revoked=1 LIMIT ?)').run(retentionBatch).changes,
+  ...[(store, now) => expireHostEvents(store, now, hostEventBatch),
+  store => {
+    const limit = limitsOf(store).hostEvents, over = store.db.prepare('SELECT host_id,events FROM records.host_diagnostic_event_counts WHERE events>? LIMIT 1').get(limit);
+    return over ? dropOldestHostEvents(store, over.host_id, over.events - limit, hostEventBatch) : 0;
+  },
+  store => {
+    const gone = store.db.prepare('SELECT c.host_id,c.events FROM records.host_diagnostic_event_counts c WHERE NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id=c.host_id AND h.revoked=0) LIMIT 1').get();
+    return gone ? dropOldestHostEvents(store, gone.host_id, gone.events, hostEventBatch) : 0;
+  }].map(ofRecords),
   (store, now) => store.db.prepare('DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events WHERE created_at<? AND id<? LIMIT ?)').run(now - auditRetentionMs, auditCutoff(store), retentionBatch).changes,
   (store, now) => store.db.prepare('DELETE FROM usage_logins WHERE id IN (SELECT id FROM usage_logins WHERE started_at<? AND token_hash IS NULL LIMIT ?)').run(now - usageRetentionMs, retentionBatch).changes,
   (store, now) => store.db.prepare('DELETE FROM usage_connections WHERE id IN (SELECT id FROM usage_connections WHERE started_at<? AND ended_at IS NOT NULL LIMIT ?)').run(now - usageRetentionMs, retentionBatch).changes,
@@ -57,15 +81,18 @@ const rules = [
 // Deletes one small batch from the first table that has expired rows; false
 // once nothing is left to delete.
 export function pruneStep(store, now = Date.now()) {
-  for (const rule of rules) if (Number(rule(store, now)) > 0) return true;
+  for (const rule of rules) if (Number(rule(store, now)) > 0) { recordsSettle(store, true); return true; }
   return false;
 }
 
 // Hourly, while no remote session is running; after a day without such a
-// moment it runs anyway. Steps yield to the event loop between batches.
+// moment it runs anyway. Steps yield to the event loop between batches. A step
+// that deletes records takes about 20 ms with its log carried over, so while a
+// session is running the steps are a quarter of a second apart: a stream waits
+// for one of them at a time, never for one after another.
 export class RetentionSweeper {
-  constructor({ store, idle = () => true, intervalMs = 3600000, forceAfterMs = 86400000, now = Date.now }) {
-    Object.assign(this, { store, idle, intervalMs, forceAfterMs, now, timer: null, closed: false });
+  constructor({ store, idle = () => true, intervalMs = 3600000, forceAfterMs = 86400000, busyPauseMs = 250, now = Date.now }) {
+    Object.assign(this, { store, idle, intervalMs, forceAfterMs, busyPauseMs, now, timer: null, closed: false });
     this.lastSweep = now();
   }
   start() { this.schedule(); return this; }
@@ -80,7 +107,12 @@ export class RetentionSweeper {
   }
   async sweep() {
     let steps = 0;
-    try { while (!this.closed && pruneStep(this.store, this.now())) { steps++; await new Promise(resolve => setImmediate(resolve)); } }
+    try {
+      while (!this.closed && pruneStep(this.store, this.now())) {
+        steps++;
+        await new Promise(resolve => { if (this.idle()) setImmediate(resolve); else setTimeout(resolve, this.busyPauseMs).unref?.(); });
+      }
+    }
     catch { /* The rows stay for the next sweep. */ }
     this.lastSweep = this.now();
     return steps;

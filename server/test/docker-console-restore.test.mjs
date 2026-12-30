@@ -74,6 +74,8 @@ function machine(t) {
   for (const name of ['downloads', 'access']) mkdirSync(join(m.volume, name));
   writeFileSync(join(m.volume, 'downloads', 'MultitapClient.exe'), 'client of B'); writeFileSync(join(m.volume, 'downloads', 'releases.json'), '[]');
   writeFileSync(join(m.volume, 'access', 'policy.json'), 'the addresses of B');
+  // records-file-v1: the records of the apps and Hosts, in a file of their own that no restore copies or replaces.
+  writeFileSync(join(m.volume, 'records.sqlite'), 'records of B'); writeFileSync(join(m.volume, 'records.sqlite-wal'), 'their log');
   const db = new DatabaseSync(join(a, 'broker.sqlite'), { readOnly: true }), schemaVersion = db.prepare('PRAGMA user_version').get().user_version; db.close();
   const database = readFileSync(join(a, 'broker.sqlite')), vault = readFileSync(join(a, 'vault.key'));
   // What the server leaves: the two files in its staging folder on the volume, and the request.
@@ -97,7 +99,7 @@ function machine(t) {
   const cutOff = (operationId = randomUUID()) => {
     const copy = `multitap-data-${VERSION}-20261227-101500-before-restore.tar`;
     const whole = dataOf(m.volume);
-    shell('tar --format=posix -cf "$1" --anchored "--exclude=./downloads/*.exe" -C "$2" .', posix(join(m.opt, 'backups', copy)), posix(m.volume));
+    shell('tar --format=posix -cf "$1" --anchored "--exclude=./downloads/*.exe" "--exclude=./records.sqlite*" -C "$2" .', posix(join(m.opt, 'backups', copy)), posix(m.volume));
     copyFileSync(join(a, 'broker.sqlite'), join(m.volume, 'broker.sqlite')); writeFileSync(join(m.volume, 'vault.key'), '');
     writeFileSync(marker, `${operationId} ${copy} 2026-12-27T01:15:00Z\n`); server('stopped');
     return { operationId, copy, whole };
@@ -114,7 +116,7 @@ test('a restore the console asked for: the data is the backup\'s, the rest of th
   assert.equal(existsSync(m.request), false, 'the request is taken'); assert.equal(existsSync(m.marker), false); assert.equal(runs(m), 'running');
   // Replaced: the database and the vault key. Kept: the addresses and the download files.
   assert.deepEqual(readFileSync(join(m.volume, 'vault.key')), m.vault); assert.deepEqual(readFileSync(join(m.volume, 'broker.sqlite')), m.database);
-  for (const name of ['access/policy.json', 'downloads/MultitapClient.exe', 'downloads/releases.json']) assert.equal(files(m.volume)[name], before[name], name);
+  for (const name of ['access/policy.json', 'downloads/MultitapClient.exe', 'downloads/releases.json', 'records.sqlite', 'records.sqlite-wal']) assert.equal(files(m.volume)[name], before[name], name);
   // First the files are looked at beside the running server, then it stops, then all of its data is copied and on the disk, then they go in.
   const at = text => { const index = ran.calls.search(text); assert.ok(index >= 0, text + '\n' + ran.calls); return index; };
   const order = [/ console-check /, /^compose stop broker$/m, /^sync .*-before-restore\.tar\.part$/m, / console-apply /, /^compose start broker$/m].map(at);
@@ -126,7 +128,7 @@ test('a restore the console asked for: the data is the backup\'s, the rest of th
   assert.match(copy, /^multitap-data-[0-9.]+-\d{8}-\d{6}-before-restore\.tar\.gz$/); assert.deepEqual(more, []);
   const unpacked = join(m.root, 'unpacked'); mkdirSync(unpacked);
   shell('tar xzf "$1" -C "$2"', posix(join(m.opt, 'backups', copy)), posix(unpacked));
-  assert.deepEqual(Object.keys(before).filter(name => !(name in files(unpacked))), ['downloads/MultitapClient.exe'], 'all of the data, without the app\'s setup file');
+  assert.deepEqual(Object.keys(before).filter(name => !(name in files(unpacked))).sort(), ['downloads/MultitapClient.exe', 'records.sqlite', 'records.sqlite-wal'], 'all of the data, without the app\'s setup file and the records');
   for (const [name, hash] of Object.entries(dataOf(unpacked))) assert.equal(hash, before[name], name);
   assert.match(m.log(), /Restored\. Server [0-9.]+ is answering\./);
   // Nothing is left to do.

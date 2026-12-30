@@ -194,9 +194,9 @@ const state = () => {
   return { version: VERSION, host: host ? { connected: true, version: host.version, capabilities: host.capabilities } : { connected: false },
     sessions: [...server.relay.sessions.values()].map(s => ({ id: s.id, attached: !!s.ws, ready: s.streamReady === true })),
     events: store.db.prepare('SELECT event,subject,created_at FROM audit_events ORDER BY created_at').all(),
-    hostRows: store.db.prepare("SELECT row FROM host_diagnostic_events ORDER BY received_at").all().map(r => JSON.parse(r.row)) };
+    hostRows: store.db.prepare("SELECT row FROM records.host_diagnostic_events ORDER BY received_at").all().map(r => JSON.parse(r.row)) };
 };
-const events = () => store.db.prepare('SELECT report FROM client_diagnostics ORDER BY received_at').all().flatMap(r => { try { return JSON.parse(r.report).events ?? []; } catch { return []; } });
+const events = () => store.db.prepare('SELECT report FROM records.client_diagnostics ORDER BY received_at').all().flatMap(r => { try { return JSON.parse(r.report).events ?? []; } catch { return []; } });
 createServer(async (q, r) => {
   const answer = (status, value) => { r.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); r.end(JSON.stringify(value)); };
   try {

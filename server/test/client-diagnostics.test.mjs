@@ -6,8 +6,14 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
-import { safeClientDiagnosticReport, receiveClientDiagnostics, clientDiagnostics, clientDiagnosticEvidence, clientDiagnosticRetentionMs, clientDiagnosticBatchesPerUser as PER, clientDiagnosticBatchesTotal as TOTAL, clientDiagnosticNewestKept as KEPT, viewportStageNumeric, connectTimingNumeric, connectRateNumeric } from '../src/client-diagnostics.mjs';
+import { safeClientDiagnosticReport, receiveClientDiagnostics, clientDiagnostics, clientDiagnosticEvidence, viewportStageNumeric, connectTimingNumeric, connectRateNumeric } from '../src/client-diagnostics.mjs';
 
+import { recordLimits, recordStep } from '../src/records.mjs';
+import { pruneStep } from '../src/retention.mjs';
+
+// The rules are tried at a small size: the real limits (131,072 for an account, 524,288 in all) are too many to fill here.
+const PER = 1024, TOTAL = 4096, KEPT = recordLimits.clientNewest, clientDiagnosticRetentionMs = recordLimits.days * 86400000;
+const small = store => { store.recordLimits = { clientPerUser: PER, clientTotal: TOTAL }; return store; };
 const operationId = '614c03e4-5595-4d77-a075-f6a61cfc4e8b';
 const report = () => ({ protocol: 'client-diagnostics-v1', runId: 'a'.repeat(32), sequence: 1, version: '0.4.38+52', events: [{ time: new Date().toISOString(), event: 'displayConfigure', desktopId: 'pve-149', operationId, requestId: operationId, mode: 'stream', code: 'display_configuration_failed', values: { ok: false, action: 1, monitors: 2, elapsedMs: 7354 } }] });
 
@@ -151,21 +157,24 @@ function accounts(store) {
   store.syncProxmox([{vmid:149,node:'fixture',name:'TESTER',status:'running'},{vmid:170,node:'fixture',name:'OTHER',status:'running'}],'fixture');store.assign('alice','pve-149');store.assign('bob','pve-170');
 }
 test('Diagnostic storage is idempotent, assignment gated, bounded and expires without granting host readiness', () => {
-  const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'), bob=store.findUser('bob'), now=Date.now();
+  const store=small(new Store(':memory:'));accounts(store);const alice=store.findUser('alice'), bob=store.findUser('bob'), now=Date.now();
   try {
     const raw=report();receiveClientDiagnostics(store,alice,raw,now);receiveClientDiagnostics(store,alice,raw,now+1);
-    assert.equal(store.db.prepare('SELECT count(*) n FROM client_diagnostics').get().n,1);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,1);
     assert.throws(()=>receiveClientDiagnostics(store,bob,raw),e=>e.status===404);
     assert.equal(clientDiagnostics(store,'pve-149').events[0].account,'alice');assert.equal(clientDiagnostics(store,'pve-170').events.length,0);
     const generic=report();generic.sequence=2;delete generic.events[0].desktopId;receiveClientDiagnostics(store,alice,generic,now);
     assert.equal(clientDiagnostics(store).events.length,2);assert.equal(clientDiagnostics(store,'pve-149').events.length,1);
     for(let i=3;i<=PER+22;i++){const r=report();r.sequence=i;receiveClientDiagnostics(store,alice,r,now);}
-    assert.equal(store.db.prepare('SELECT count(*) n FROM client_diagnostics').get().n,PER);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,PER);
     for(let u=0;u<5;u++) {store.addUser({name:'bounded'+u,passwordHash:'fixture'});const user=store.findUser('bounded'+u);for(let i=1;i<=PER;i++){const r=report();r.sequence=i;delete r.events[0].desktopId;receiveClientDiagnostics(store,user,r,now);}}
-    assert.equal(store.db.prepare('SELECT count(*) n FROM client_diagnostics').get().n,TOTAL);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,TOTAL);
     assert.equal(clientDiagnostics(store,null,now+clientDiagnosticRetentionMs+1).events.length,0);
     const fresh=report();fresh.sequence=PER+23;receiveClientDiagnostics(store,alice,fresh,now+clientDiagnosticRetentionMs+1);
-    assert.equal(store.db.prepare('SELECT count(*) n FROM client_diagnostics').get().n,1);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,TOTAL-recordStep+1,'one upload deletes only a few of the batches past their time');
+    assert.equal(clientDiagnostics(store,null,now+clientDiagnosticRetentionMs+1).events.length,1,'what is past its time is not shown');
+    while(pruneStep(store,now+clientDiagnosticRetentionMs+1));
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,1,'the sweep takes the rest');
     assert.equal(store.db.prepare('SELECT count(*) n FROM hosts').get().n,0);
     store.revoke('alice','pve-149');fresh.sequence=PER+24;assert.throws(()=>receiveClientDiagnostics(store,alice,fresh),e=>e.status===404);
   } finally {store.close();}
@@ -192,37 +201,39 @@ function inventoryReport(sequence,{failed=false,mixed=false}={}) {
 }
 
 test('Routine inventory reports cannot evict VM failures from per-account diagnostic retention',()=>{
-  const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'),now=Date.now();
+  const store=small(new Store(':memory:'));accounts(store);const alice=store.findUser('alice'),now=Date.now();
   try {
     receiveClientDiagnostics(store,alice,report(),now);
     receiveClientDiagnostics(store,alice,inventoryReport(2,{failed:true}),now+1);
     receiveClientDiagnostics(store,alice,inventoryReport(3,{mixed:true}),now+2);
     for(let sequence=4;sequence<=PER+52;sequence++)receiveClientDiagnostics(store,alice,inventoryReport(sequence),now+sequence);
-    assert.equal(store.db.prepare('SELECT count(*) n FROM client_diagnostics').get().n,PER);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,PER);
     const rows=clientDiagnostics(store).events;
     assert.equal(rows.length,128);
     assert.ok(rows.every((row,index)=>index===0||Date.parse(rows[index-1].receivedAt)>=Date.parse(row.receivedAt)));
     assert.ok(rows.some(e=>e.operationId===operationId&&e.code==='display_configuration_failed'));
     assert.ok(rows.some(e=>e.code==='capture_failed'));
     assert.ok(rows.some(e=>e.event==='inventory'&&e.code==='network_error'));
-    assert.ok(store.db.prepare('SELECT 1 FROM client_diagnostics WHERE sequence=?').get(PER+52));
+    assert.ok(store.db.prepare('SELECT 1 FROM records.client_diagnostics WHERE sequence=?').get(PER+52));
     assert.equal(clientDiagnostics(store,'pve-170').events.length,0);
   } finally {store.close();}
 });
 
 test('Global inventory churn preserves activity within the same strict diagnostic row and expiry bounds',()=>{
-  const store=new Store(':memory:');accounts(store);const now=Date.now();
+  const store=small(new Store(':memory:'));accounts(store);const now=Date.now();
   try {
     receiveClientDiagnostics(store,store.findUser('alice'),report(),now);
     for(let i=0;i<5;i++){
       const name='polling'+i;store.addUser({name,passwordHash:'fixture'});const user=store.findUser(name);
       for(let sequence=1;sequence<=PER;sequence++)receiveClientDiagnostics(store,user,inventoryReport(sequence),now+1);
     }
-    assert.equal(store.db.prepare('SELECT count(*) n FROM client_diagnostics').get().n,TOTAL);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,TOTAL);
     assert.ok(clientDiagnostics(store,'pve-149').events.some(e=>e.operationId===operationId));
     assert.equal(clientDiagnostics(store,null,now+clientDiagnosticRetentionMs+2).events.length,0);
     const fresh=report();fresh.sequence=2;receiveClientDiagnostics(store,store.findUser('alice'),fresh,now+clientDiagnosticRetentionMs+2);
-    assert.equal(store.db.prepare('SELECT count(*) n FROM client_diagnostics').get().n,1);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,TOTAL-recordStep+1);
+    while(pruneStep(store,now+clientDiagnosticRetentionMs+2));
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,1);
   } finally {store.close();}
 });
 function statsReport(sequence) {
@@ -236,11 +247,11 @@ function statsReport(sequence) {
 }
 
 test('a full account still keeps its newest statistics windows, without giving up older evidence to them',()=>{
-  const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'),now=Date.now();
+  const store=small(new Store(':memory:'));accounts(store);const alice=store.findUser('alice'),now=Date.now();
   try {
     for(let sequence=1;sequence<=PER;sequence++){const r=report();r.sequence=sequence;receiveClientDiagnostics(store,alice,r,now);}
     receiveClientDiagnostics(store,alice,statsReport(PER+1),now);
-    const kinds=()=>store.db.prepare('SELECT report FROM client_diagnostics').all().map(r=>JSON.parse(r.report).events[0].event);
+    const kinds=()=>store.db.prepare('SELECT report FROM records.client_diagnostics').all().map(r=>JSON.parse(r.report).events[0].event);
     assert.equal(kinds().filter(k=>k==='streamStats').length,1,'the window that just arrived is there');
     for(let sequence=PER+2;sequence<=PER+1+KEPT*2;sequence++)receiveClientDiagnostics(store,alice,statsReport(sequence),now);
     assert.equal(kinds().length,PER);
@@ -305,7 +316,7 @@ test('direct-present-v1: what went straight to Windows is kept inside its bounds
 });
 
 test('stream-stats-v1 rows keep only integer/boolean fields, are acknowledged, and stay routine in retention',()=>{
-  const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'),now=Date.now();
+  const store=small(new Store(':memory:'));accounts(store);const alice=store.findUser('alice'),now=Date.now();
   try {
     const ack=receiveClientDiagnostics(store,alice,statsReport(1),now);
     assert.equal(ack.streamStatsProtocol,'stream-stats-v1');
@@ -335,7 +346,7 @@ test('stream-stats-v1 rows keep only integer/boolean fields, are acknowledged, a
     // A long session's windows are evicted before a failure, like inventory polling.
     const failure=report();failure.sequence=1000;receiveClientDiagnostics(store,alice,failure,now);
     for(let sequence=2;sequence<=PER+72;sequence++)receiveClientDiagnostics(store,alice,statsReport(sequence),now+sequence);
-    assert.equal(store.db.prepare('SELECT count(*) n FROM client_diagnostics').get().n,PER);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,PER);
     const rows=clientDiagnostics(store,'pve-149').events;
     assert.ok(rows.some(e=>e.code==='display_configuration_failed'));
     assert.ok(rows.some(e=>e.event==='streamStats'&&e.sequence===PER+72));
@@ -354,7 +365,7 @@ test('Production HTTP accepts authenticated uploads, restricts administrator rea
   assert.equal((await f.call(path)).status,405);
   assert.equal((await f.call(path,{method:'POST',data:{...report(),secret:'x'.repeat(16385)}})).status,413);
   f.store.logout(tokenHash(f.client));assert.equal((await f.call(path,{method:'POST',data:report()})).status,401);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM client_diagnostics').get().n,1);
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM records.client_diagnostics').get().n,1);
 });
 test('Production HTTP bounds uploads per authenticated account',async t=>{
   const f=await fixture(t);for(let i=1;i<=60;i++){const r=report();r.sequence=i;assert.equal((await f.call('/api/v1/client/diagnostics',{method:'POST',data:r})).status,202);}
@@ -383,7 +394,7 @@ test('udp-media-v1 probe fields are kept inside their bounds; a value past a bou
 });
 
 test('client-load fields (tenths of a percent) are kept; unknown integer fields are dropped without rejecting the report',()=>{
-  const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'),now=Date.now();
+  const store=small(new Store(':memory:'));accounts(store);const alice=store.findUser('alice'),now=Date.now();
   try {
     const sent=statsReport(1);
     Object.assign(sent.events[0].values,{appCpuPct10:123,systemCpuPct10:341,gpuDecodePct10:80,gpu3dPct10:0,videoGapMaxMs:208,appCpuPctFuture:7,appCpuPct10Text:'12'});
@@ -397,7 +408,7 @@ test('client-load fields (tenths of a percent) are kept; unknown integer fields 
 });
 
 test('stream-stall-v1 rows survive upload with their fixed fields, are acknowledged, and stay routine in retention',()=>{
-  const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'),now=Date.now();
+  const store=small(new Store(':memory:'));accounts(store);const alice=store.findUser('alice'),now=Date.now();
   const stall={stallKind:1,stallMs:1029,stallKey:1,stallQueue:8,stallQueueMax:8,stallOffers:3,stallFull:5,stallDecodes:2,stallDecodeMaxUs:18000,stallPending:1,stallSkipped:0,stallWaitMs:0,stallPart:5,stallPartMs:940,stallCpuMs:16,
     stallPtsGapMs:16,hostChangeLateMs:21,stallArrivalMs:612,stallUdpLost:0,stallUdpKeys:2,stallUdpWaits:1,stallUdpSkips:1,stallUdpNacks:4,stallUdpFallbacks:0,udpActivePath:1,
     hostWindows:2,hostEncodeGapMs:40,hostCaptureGapMs:35,hostWaitMs:12,hostCaptureMs:3,hostConvertMs:2,hostEncodeMs:9,hostKeyFrames:2,hostKeyRequests:2,hostBitrateSteps:1,hostTargetMinKbps:18000,
@@ -425,7 +436,7 @@ test('stream-stall-v1 rows survive upload with their fixed fields, are acknowled
   } finally {store.close();}
 });
 test('connect-timing-v1: a first streamReady keeps its connection stages; anything else is dropped without rejecting the row',()=>{
-  const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'),now=Date.now();
+  const store=small(new Store(':memory:'));accounts(store);const alice=store.findUser('alice'),now=Date.now();
   try {
     const sent=report();
     const stages={windowMs:312,loadMs:48,retireMs:0,refreshMs:61,presentMs:35,outputsMs:2,viewportMs:17,connectMs:84,dialMs:96,infoMs:640,decoderMs:71,keyFrameMs:38,firstFrameMs:22,hostAdmitMs:3,hostWorkerMs:180,hostDisplayMs:240,hostMediaMs:120};

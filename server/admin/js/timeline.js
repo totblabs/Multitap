@@ -15,6 +15,8 @@ const settingNames = { proxmox: t('timeline.3'), proxmox_sync: t('timeline.4'), 
 
 // Why the server itself closed an open Console (server/src/console-relay.mjs); the other ends of a Console have no words here.
 const consoleEnds = { console_idle: t('timeline.consoleIdle'), console_proxmox_silent: t('timeline.consoleProxmoxSilent') };
+const recordsEvents = { records_file_replaced: t('timeline.recordsFileReplaced'), records_file_unavailable: t('timeline.recordsFileUnavailable'), records_disk_low: t('timeline.recordsDiskLow'),
+  records_file_damaged: t('timeline.recordsFileDamaged'), records_move_failed: t('timeline.recordsMoveFailed') };
 export function auditEntry(e, usersById, desktopsById) {
   const entry = { key: 'audit:' + e.id, time: e.created_at, source: 'audit', event: e.event, title: eventLabel(e.event), detail: [], failure: auditFailures.has(e.event), desktopId: null, userId: null, account: null, routine: routineAudit(e) };
   const actor = usersById.get(e.actor);
@@ -56,6 +58,8 @@ export function auditEntry(e, usersById, desktopsById) {
   else if (['server_access_outside_started', 'server_access_outside_confirmed', 'server_access_outside_expired', 'server_access_rolled_back'].includes(e.event) && rest.length && rest.join(':')) entry.detail.push(rest.join(':'));
   // The backup dialog asked for the administrator's password again and it was wrong (server/src/admin-http.mjs): the
   // record has no subject, its event is its reason.
+  // server/src/records.mjs: what became of the app and Host records (the subject is SQLite's code or the byte limit).
+  else if (own(recordsEvents, e.event)) { entry.code = e.event; entry.codeLabel = recordsEvents[e.event]; }
   else if (e.event === 'backup_reauthentication_failed') { entry.code = 'current_password_incorrect'; entry.codeLabel = t('timeline.backupPasswordWrong'); }
   // desktopId:code (server/src/pc-power.mjs): why no wake packet left, the system's error code (EPERM...) or unknown.
   else if (e.event === 'pc_wake_failed' && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(rest[0] ?? '')) { entry.code = rest[0]; entry.codeLabel = rest[0] === 'unknown' ? t('timeline.wakeFailedUnknown') : rest[0] === 'NO_LAN_SENDER' ? t('timeline.wakeFailedNoLan') : rest[0] === 'RELAY_NO_ANSWER' ? t('timeline.wakeFailedRelayNoAnswer') : rest[0].startsWith('RELAY_') ? t('timeline.wakeFailedRelay', { code: rest[0].slice(6).toLowerCase() }) : t('timeline.wakeFailedCode', { code: rest[0] }); }

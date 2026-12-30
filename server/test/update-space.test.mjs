@@ -43,6 +43,17 @@ test('an update needs its image, the setup files once more and two copies of the
   assert.equal(await updateSpace(join(root, 'none'), whole), null);
 });
 
+test('the records are no part of the copy an update makes, so they need no room twice', async t => {
+  const { root, downloads } = data(t), list = Buffer.byteLength(JSON.stringify(listed));
+  const file = (name, size) => { writeFileSync(join(root, name), ''); truncateSync(join(root, name), size); };
+  file('records.sqlite', 30 * MB); file('records.sqlite-wal', 4 * MB); file('records.sqlite-shm', 32768); file('records.sqlite.damaged-1767000000000', 2 * MB);
+  const whole = await dataSize(root);
+  assert.equal(whole, (kept + 7 + 36) * MB + 32768 + list, 'the size of the data says what is on the disk');
+  assert.deepEqual(await updateSpace(downloads, whole, root), { neededBytes: rest + 3 * 11 * MB + 2 * (7 * MB + list), installerBytes: kept * MB });
+  const server = new ServerResources({ dataDir: root, downloadDir: downloads, deploymentKind: 'docker', statfs: async () => ({ bavail: 1, bsize: 1, blocks: 1, bfree: 1 }) });
+  assert.equal((await server.updateSpace())?.neededBytes, rest + 3 * 11 * MB + 2 * (7 * MB + list));
+});
+
 test('the command reads the same two numbers from a container of the image, in KB', t => {
   const { root } = data(t), cli = fileURLToPath(new URL('../src/update-space-cli.mjs', import.meta.url)), run = folder => spawnSync(process.execPath, [cli, folder], { encoding: 'utf8' });
   const said = run(root), list = Buffer.byteLength(JSON.stringify(listed));

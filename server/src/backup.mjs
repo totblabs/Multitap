@@ -136,8 +136,9 @@ export class BackupService {
     const id = identifier(), work = this.path('work-' + id), output = this.path('export-' + id + '.mtbk');
     try {
       const pages = this.store.db.prepare('PRAGMA page_count').get().page_count * this.store.db.prepare('PRAGMA page_size').get().page_size;
-      // The diagnostics that do not travel are at most a few tens of megabytes;
-      // a database far over the bound cannot fit and is not even copied.
+      // What does not travel is small (the records of the apps and Hosts are a
+      // file of their own, records.mjs); a database far over the bound cannot fit
+      // and is not even copied.
       if (pages > backupMaxDatabaseBytes * 2) throw new BackupError('backup_too_large');
       const free = await this.space(this.directory);
       if (Number(free.bavail) * Number(free.bsize) < pages * 3 + 64 * 1024 * 1024) throw new HttpError(507, 'backup_disk_space');

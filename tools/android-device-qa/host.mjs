@@ -215,7 +215,7 @@ function received(from, d, binary) {
 dial(desks[0]);
 
 function events() {
-  const rows = store.db.prepare('SELECT report FROM client_diagnostics ORDER BY received_at').all();
+  const rows = store.db.prepare('SELECT report FROM records.client_diagnostics ORDER BY received_at').all();
   return rows.flatMap(r => { try { const j = JSON.parse(r.report); return (j.events ?? []).map(e => ({ platform: j.platform, ...e })); } catch { return []; } });
 }
 // What was copied on the desktop (phone-save-v1): a folder with a large and an empty file and one beside it, or one picture.

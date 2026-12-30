@@ -8,8 +8,11 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
-import { safeDiagnosticReport, recordHostEventHistory, windowsStopSubject, hostEventHistory, hostEventHistoryLimit, hostEventHistoryMs, hostHistorySince, hostHistoryRequestWindowMs, hostHistoryClockToleranceMs } from '../src/host-diagnostics.mjs';
+import { safeDiagnosticReport, recordHostEventHistory, windowsStopSubject, hostEventHistory, hostEventCount, hostHistorySince, hostHistoryRequestWindowMs, hostHistoryClockToleranceMs } from '../src/host-diagnostics.mjs';
 import { clientEntry, desktopHostList, hostEntries } from '../admin/js/timeline.js';
+import { recordLimits, recordStep } from '../src/records.mjs';
+import { pruneStep } from '../src/retention.mjs';
+const hostEventHistoryMs = recordLimits.days * 86400000;
 
 // Event times just before the fixtures register: a Host's history starts with its registration (hostHistorySince).
 const started = Date.now(), at = ms => new Date(started + ms).toISOString();
@@ -45,24 +48,34 @@ test('Each report merges into its Host history once per event, whatever the fiel
   } finally { store.close(); }
 });
 
-test('History is bounded: the newest 500 per Host and 7 days', () => {
-  const store = new Store(':memory:');
+test('History is bounded: a limit kept for each Host, the newest 500 shown, and 30 days', () => {
+  // Tried at a small size: the real limit is 65,536 events for each Host (records.mjs).
+  const store = new Store(':memory:'); store.recordLimits = { hostEvents: 520 };
   try {
+    assert.equal(recordLimits.hostShown, 500);
     const [host, other] = enrolled(store, [149, 170]), now = Date.now();
     recordHostEventHistory(store, other, report([event(1)]), now);
     for (let batch = 0; batch < 66; batch++) recordHostEventHistory(store, host, report(Array.from({ length: 8 }, (_, i) => event(batch * 8 + i))), now);
-    const count = id => store.db.prepare('SELECT count(*) AS n FROM host_diagnostic_events WHERE host_id=?').get(id).n;
-    assert.equal(count(host), hostEventHistoryLimit);
+    const count = id => store.db.prepare('SELECT count(*) AS n FROM records.host_diagnostic_events WHERE host_id=?').get(id).n;
+    assert.equal(count(host), 520, 'what is kept');
+    assert.equal(hostEventCount(store, host), 520, 'the kept count says the same');
+    assert.equal(store.db.prepare('SELECT min(id) first FROM records.host_diagnostic_events WHERE host_id=?').get(host).first, 10, 'the oldest 8 went');
     const kept = hostEventHistory(store, host, now);
-    assert.equal(kept.length, 500);
+    assert.equal(kept.length, 500, 'what is shown');
     assert.equal(kept[0].values.items, 527, 'the newest stays');
-    assert.equal(kept.at(-1).values.items, 28, 'the oldest 28 went');
+    assert.equal(kept.at(-1).values.items, 28, 'the newest 500 of the 528');
     assert.equal(count(other), 1, "one Host's volume never evicts another's");
-    // Older than 7 days: hidden at once, deleted on the next merge.
-    assert.equal(hostEventHistory(store, other, now + hostEventHistoryMs + 1).length, 0);
-    recordHostEventHistory(store, host, report([event(9999)]), now + hostEventHistoryMs + 1);
+    // Older than 30 days: hidden at once; a merge deletes a few of them, the sweep the rest.
+    const later = now + hostEventHistoryMs + 1;
+    assert.equal(hostEventHistory(store, other, later).length, 0);
+    assert.equal(hostEventHistory(store, host, later).length, 0);
+    recordHostEventHistory(store, host, report([event(9999)]), later);
+    assert.equal(count(host) + count(other), 521 - recordStep + 1, 'one merge deletes only a few of the events past their time');
+    assert.equal(hostEventHistory(store, host, later).length, 1);
+    while (pruneStep(store, later));
     assert.equal(count(other), 0);
     assert.equal(count(host), 1);
+    assert.equal(hostEventCount(store, other), 0);
   } finally { store.close(); }
 });
 
@@ -71,7 +84,7 @@ test('Stored rows are re-projected on read: unknown fields and damaged rows neve
   try {
     const [host] = enrolled(store, [149]), now = Date.now();
     recordHostEventHistory(store, host, report([event(1)]), now);
-    const insert = store.db.prepare('INSERT INTO host_diagnostic_events(host_id,received_at,version,row) VALUES(?,?,?,?)');
+    const insert = store.db.prepare('INSERT INTO records.host_diagnostic_events(host_id,received_at,version,row) VALUES(?,?,?,?)');
     insert.run(host, now, '0.2.146', JSON.stringify({ time: at(2), event: 'hostAction', values: { action: 253, ok: false, token: 'DO_NOT_SEND', name: 'secret.txt' } }));
     insert.run(host, now, '0.2.146', '{not json');
     insert.run(host, now, 'DO_NOT_SEND', JSON.stringify(event(3)));
@@ -108,7 +121,7 @@ test('Accepted reports reach the administrator diagnostics view as history besid
   const view = await api();
   assert.equal(view.status, 200);
   assert.deepEqual(view.body.report.events.map(row => row.time), [at(2), at(3)], 'the latest report stays as it came');
-  assert.equal(view.body.history.retentionDays, 7);assert.equal(view.body.history.limit, 500);
+  assert.equal(view.body.history.retentionDays, 30);assert.equal(view.body.history.limit, 500);
   assert.deepEqual(view.body.history.events.map(row => row.time), [at(3), at(2), at(1)]);
   assert.equal(JSON.stringify(view.body).includes('DO_NOT_SEND'), false);
   assert.equal((await api('alice')).status, 401, 'administrators only');
@@ -148,7 +161,7 @@ test('A Host added again starts its history with the request it was approved fro
     recordHostEventHistory(store, host, report([old(1000), old(1), fresh(0), fresh(5)]), now);
     assert.deepEqual(hostEventHistory(store, host, now).map(row => row.values.items), [1005, 1000], 'only events since the request');
     // A row an older broker stored from the earlier registration is not shown either.
-    store.db.prepare('INSERT INTO host_diagnostic_events(host_id,received_at,version,row) VALUES(?,?,?,?)').run(host, now, '0.2.146', JSON.stringify(old(7)));
+    store.db.prepare('INSERT INTO records.host_diagnostic_events(host_id,received_at,version,row) VALUES(?,?,?,?)').run(host, now, '0.2.146', JSON.stringify(old(7)));
     assert.deepEqual(hostEventHistory(store, host, now).map(row => row.values.items), [1005, 1000]);
   } finally { store.close(); }
 });
@@ -226,7 +239,7 @@ test('Other ends, old events and a removed Host are no stop of Windows', () => {
   const store = new Store(':memory:');
   try {
     const [host] = enrolled(store, [184]), now = Date.now() + 9 * 86400000;
-    // The history let go of it after 7 days and the Host's report still carries it: not a second stop.
+    // An event of eight days ago that the Host's report still carries: not a stop of now.
     recordHostEventHistory(store, host, report([{ time: new Date(now - 8 * 86400000).toISOString(), event: 'hostAction', values: { action: 275, stage: 1, cause: 3, runSeconds: 5 } }], '1.1.85'), now);
     assert.deepEqual(stops(store), []);
   } finally { store.close(); }

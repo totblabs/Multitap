@@ -389,6 +389,10 @@ export const eventNames = { user_created: t('labels.eventNames.user_created'), u
   // that address, time up), and a save that was put back after its restart.
   server_access_outside_started: t('labels.eventNames.server_access_outside_started'), server_access_outside_confirmed: t('labels.eventNames.server_access_outside_confirmed'),
   server_access_outside_expired: t('labels.eventNames.server_access_outside_expired'), server_access_rolled_back: t('labels.eventNames.server_access_rolled_back'),
+  // server/src/records.mjs (records-file-v1): the file of app and Host records was damaged and put aside, could not be
+  // opened, or its disk has less than 1 GiB free (records-room-v1).
+  records_file_replaced: t('labels.eventNames.records_file_replaced'), records_file_unavailable: t('labels.eventNames.records_file_unavailable'), records_disk_low: t('labels.eventNames.records_disk_low'),
+  records_file_damaged: t('labels.eventNames.records_file_damaged'), records_move_failed: t('labels.eventNames.records_move_failed'),
   vm_audio_added: t('labels.eventNames.vm_audio_added'), vm_audio_unknown: t('labels.eventNames.vm_audio_unknown'),
   // server/src/certificate-expiry.mjs: the presented TLS certificate reached 14 or 3 days before expiry.
   tls_certificate_expiring: t('labels.eventNames.tls_certificate_expiring'),
@@ -408,7 +412,7 @@ export function windowsStopDetail([run, reason, code, vendor, , driver]) {
   if (name) detail.push(t('labels.windowsStop.graphics', { name: vendor === '4318' && /^\d{5,9}$/.test(driver ?? '') ? `${name} ${driver.slice(-5, -2)}.${driver.slice(-2)}` : name }));
   return detail;
 }
-export const auditFailures = new Set(['mfa_failed', 'mfa_locked', 'backup_reauthentication_failed', 'backup_restore_failed', 'backup_restore_access_failed', 'login_failed', 'power_failed', 'power_no_graphics', 'pc_power_refused', 'pc_power_timeout', 'pc_wake_failed', 'pc_awake_failed', 'pc_wake_timeout', 'host_update_failed', 'host_update_rejected', 'host_auto_update_stopped', 'server_auto_update_stopped', 'host_update_unknown', 'host_update_expired', 'host_request_rejected', 'host_channel_closed', 'windows_stopped', 'host_machine_changed', 'session_resume_expired', 'stream_console_identity_refused']);
+export const auditFailures = new Set(['records_file_replaced', 'records_file_unavailable', 'records_disk_low', 'records_file_damaged', 'records_move_failed', 'mfa_failed', 'mfa_locked', 'backup_reauthentication_failed', 'backup_restore_failed', 'backup_restore_access_failed', 'login_failed', 'power_failed', 'power_no_graphics', 'pc_power_refused', 'pc_power_timeout', 'pc_wake_failed', 'pc_awake_failed', 'pc_wake_timeout', 'host_update_failed', 'host_update_rejected', 'host_auto_update_stopped', 'server_auto_update_stopped', 'host_update_unknown', 'host_update_expired', 'host_request_rejected', 'host_channel_closed', 'windows_stopped', 'host_machine_changed', 'session_resume_expired', 'stream_console_identity_refused']);
 // Why a stream went on without the Proxmox display check, or was refused (the fixed codes above).
 export const consoleProofCodeText = Object.fromEntries(['console_vga_other', 'console_gpu_primary', 'console_qemu_args', 'console_vga_default', 'console_config_other',
   'proxmox_not_configured', 'proxmox_unreachable', 'proxmox_timeout', 'proxmox_permission_denied', 'proxmox_certificate_error', 'proxmox_request_failed',

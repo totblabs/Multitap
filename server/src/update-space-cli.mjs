@@ -12,6 +12,6 @@ import { dataSize } from './admin-resources.mjs';
 import { updateSpace } from './update-space.mjs';
 
 const data = resolve(process.argv[2] ?? ''), kb = bytes => Math.ceil(bytes / 1024);
-const space = await dataSize(data, { maxMs: 20000 }).then(bytes => updateSpace(join(data, 'downloads'), bytes)).catch(() => null);
+const space = await dataSize(data, { maxMs: 20000 }).then(bytes => updateSpace(join(data, 'downloads'), bytes, data)).catch(() => null);
 if (space) console.log(`needed=${kb(space.neededBytes)}\ninstallers=${kb(space.installerBytes)}`);
 else process.exitCode = 1;

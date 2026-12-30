@@ -1,6 +1,7 @@
 import { WebSocket } from 'ws';
 import { safeDiagnosticReport } from './host-diagnostics.mjs';
-import { safeClientDiagnosticReport, clientDiagnosticRetentionMs, streamStatsProtocol } from './client-diagnostics.mjs';
+import { safeClientDiagnosticReport, streamStatsProtocol } from './client-diagnostics.mjs';
+import { limitsOf, recordRetentionMs } from './records.mjs';
 import { availableDesktopSql } from './local-pc.mjs';
 
 // Read-only administrator views for the console's monitoring pages. They
@@ -52,7 +53,7 @@ export function enrolledHosts(store, relay, now = Date.now()) {
 // Streaming statistics windows grouped by session, newest sessions first and
 // windows in time order. Bounded to the newest `limit` windows overall.
 export function streamStatsSessions(store, now = Date.now(), limit = 480) {
-  const batches = store.db.prepare('SELECT d.received_at,d.report,u.username FROM client_diagnostics d JOIN users u ON u.id=d.user_id WHERE d.received_at>=? ORDER BY d.id DESC LIMIT 512').all(now - clientDiagnosticRetentionMs);
+  const batches = store.db.prepare('SELECT d.received_at,d.report,u.username FROM records.client_diagnostics d NOT INDEXED CROSS JOIN users u ON u.id=d.user_id WHERE d.received_at>=? ORDER BY d.id DESC LIMIT 512').all(now - recordRetentionMs(store));
   const rows = [];
   for (const batch of batches) {
     let report; try { report = safeClientDiagnosticReport(JSON.parse(batch.report)); } catch { report = null; }
@@ -69,5 +70,5 @@ export function streamStatsSessions(store, now = Date.now(), limit = 480) {
     groups.get(row.key).windows.push({ time: row.time, receivedAt: row.receivedAt, values: row.values });
   }
   const sessions = [...groups.values()].map(group => ({ ...group, windows: group.windows.reverse() }));
-  return { protocol: streamStatsProtocol, retentionDays: 7, limit, truncated: rows.length > limit, sessions };
+  return { protocol: streamStatsProtocol, retentionDays: limitsOf(store).days, limit, truncated: rows.length > limit, sessions };
 }

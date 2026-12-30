@@ -77,9 +77,10 @@ export function commandMachine(t, { version, env = [], prefix = 'multitap-docker
   const read = name => { try { return readFileSync(join(fake, name), 'utf8'); } catch (error) { if (error.code === 'ENOENT') return ''; throw error; } };
   const run = (args, extra = {}) => {
     // A command that hangs is ended with everything it started: node's own limit ends only the first bash, and what is
-    // left goes on using the machine (12-25: for almost two hours). Status 124 is that end.
+    // left goes on using the machine (12-25: for almost two hours). Status 124 is that end. Five minutes: the longest command
+    // (a wait of 95 rounds for a server that never answers) took over 100 s on a busy Windows PC (12-30), where a new process is slow.
     // FAKE_STDOUT: a file that takes what the command prints (/dev/full takes nothing, like a terminal that has been closed).
-    const result = spawnSync(bash, ['-c', 'PATH="$FAKE_BIN:$PATH"; [ -z "${FAKE_STDOUT:-}" ] || exec > "$FAKE_STDOUT"; exec timeout -k 5 100 bash "$SCRIPT" "$@"', 'multitap', ...args], { encoding: 'utf8', input: '', timeout: 120000,
+    const result = spawnSync(bash, ['-c', 'PATH="$FAKE_BIN:$PATH"; [ -z "${FAKE_STDOUT:-}" ] || exec > "$FAKE_STDOUT"; exec timeout -k 5 300 bash "$SCRIPT" "$@"', 'multitap', ...args], { encoding: 'utf8', input: '', timeout: 320000,
       env: { ...process.env, LANG: 'C.UTF-8', NO_COLOR: '1', MULTITAP_LOCAL: '1', MULTITAP_DIR: posix(opt), MULTITAP_UNIT_DIR: posix(units), FAKE_ROOT: posix(fake), FAKE_APP: posix(serverDir), FAKE_BIN: posix(bin), SCRIPT: posix(script), NODE: posix(process.execPath), FAKE_VERSION: version, ...extra } });
     return { status: result.status, out: result.stdout + result.stderr, calls: read('calls'), curl: read('curl-calls'), systemctl: read('systemctl-calls'), state: read('state').trim() };
   };

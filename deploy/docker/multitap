@@ -588,6 +588,11 @@ backup() {
 # copy that nobody waits for any more cannot get the name of a whole one.
 # Before it says that it is ready it looks for room: for the copy as it is and
 # the small one beside it.
+# The records (records.sqlite: what the apps report and each Host's events, 30
+# days of them, a few hundred megabytes) are not in this copy: copying them
+# would be most of the time in which no server answers, and they are no part of
+# what a server needs to be as it was. They stay in the volume where they are
+# (put_volume).
 # A restore in the admin console makes its copy the same way, under a name it has
 # chosen before. That one may have to go back after a power cut: it is on the
 # disk before it gets its whole name, and it stays as it was written until the
@@ -604,7 +609,7 @@ copy_ready() { # copy_ready <release whose image makes the copy> [<a restore's c
   install -d -m 0700 "$DIR/backups" || return 1
   docker run --rm --network none --user 0 --entrypoint sh -v "$(volume):/data:ro" -v "$DIR/backups:/out" "$(image):$1" -c '
     empty() { : > "$1" && chmod 600 "$1"; } # before anything is in it: the copy holds the vault key
-    need=$(cd "$2" && du -sk "--exclude=./downloads/*.exe" "--exclude=./downloads/*.apk" . 2>/dev/null | cut -f 1)
+    need=$(cd "$2" && du -sk "--exclude=./downloads/*.exe" "--exclude=./downloads/*.apk" "--exclude=./records.sqlite*" . 2>/dev/null | cut -f 1)
     free=$(df -Pk "${1%/*}" 2>/dev/null | tail -n 1 | tr -s " " | cut -d " " -f 4)
     # What is not a number says nothing about the room.
     case "$need:$free" in :*|*:|*[!0-9:]*) ;; *) [ "$free" -gt "$((need * 2 + 10240))" ] || exit 1 ;; esac
@@ -612,7 +617,7 @@ copy_ready() { # copy_ready <release whose image makes the copy> [<a restore's c
     empty "$1.ready" || exit 1
     while [ -e "$1.ready" ]; do sleep 0.005; left=$((left - 1)); [ "$left" -gt 0 ] || rm -f "$1.ready"; done
     [ -e "$1.part" ] || exit 1
-    if ! tar --format=posix -cf "$1.part" --anchored "--exclude=./downloads/*.exe" "--exclude=./downloads/*.apk" -C "$2" . ||
+    if ! tar --format=posix -cf "$1.part" --anchored "--exclude=./downloads/*.exe" "--exclude=./downloads/*.apk" "--exclude=./records.sqlite*" -C "$2" . ||
        { [ "$3" = restore ] && ! sync "$1.part"; } || ! mv "$1.part" "$1"; then rm -f "$1.part"; exit 1; fi
     [ "$3" != restore ] || exit 0
     sleep 3
@@ -764,13 +769,19 @@ plain_copy() { # plain_copy <file>
 #    update does not carry them (save_volume): the ones its list names are
 #    there, or the server takes them out of the list at its start. A copy that
 #    does carry them writes its own over them.
+# `back` and `keep` also leave the records (records.sqlite and the files beside
+# it) where they are when the copy carries none: a copy made before an update or
+# a restore does not (copy_ready). A copy that does carry them (`multitap
+# backup`) replaces them, with the files beside them.
+carries_records() { local names; names=$(tar "t$(packed "$1")f" "$1" 2>/dev/null) && grep -qxE '(\./)?records\.sqlite' <<< "$names"; }
 put_volume() { # put_volume <file> <keep|back|whole>
-  local empty unpack=()
+  local empty unpack=() records=''
   plain_copy "$1" || { warn "$(t "이 복사본에는 보통 파일과 폴더가 아닌 것이 있어요." "This copy holds something other than plain files and folders.")"; return 1; }
+  carries_records "$1" || records=" ! -path '/data/records.sqlite*'"
   if [ "$2" = back ]; then
-    empty="find /data -mindepth 1 ! -path /data/downloads ! -path '/data/downloads/*.exe' ! -path '/data/downloads/*.apk' -delete"
+    empty="find /data -mindepth 1 ! -path /data/downloads ! -path '/data/downloads/*.exe' ! -path '/data/downloads/*.apk'$records -delete"
   elif [ "$2" = keep ]; then
-    empty="find /data -mindepth 1 ! -path /data/access ! -path '/data/access/*' ! -path /data/downloads ! -path '/data/downloads/*.exe' ! -path '/data/downloads/*.apk' -delete"
+    empty="find /data -mindepth 1 ! -path /data/access ! -path '/data/access/*' ! -path /data/downloads ! -path '/data/downloads/*.exe' ! -path '/data/downloads/*.apk'$records -delete"
     unpack=(--anchored --exclude=./access --exclude=access)
   else
     empty='find /data -mindepth 1 -delete'
@@ -909,6 +920,9 @@ restore() {
     note "$(t "데이터 볼륨 전체가 그때로 돌아가요. 접속 주소는 이 서버의 지금 것 그대로예요." "The whole data volume goes back to that time. The addresses stay as this server has them now.")"
     if ! grep -qE '(^|/)downloads/[^/]+\.(exe|apk)$' <<< "$list"; then
       note "$(t "업데이트나 복원 전에 만든 복사본이라 앱·Host 설치 파일은 들어 있지 않아요. 서버에 있는 파일을 그대로 써요." "A copy made before an update or a restore: it carries no app or Host setup files. The ones on this server stay in use.")"
+    fi
+    if ! grep -qxE '(\./)?records\.sqlite' <<< "$list"; then
+      note "$(t "앱과 Host가 보낸 기록(30일 치)도 들어 있지 않아요. 서버에 있는 기록을 그대로 둬요." "It carries no records sent by the apps and the Hosts (30 days of them) either. The ones on this server stay.")"
     fi
   fi
   note "$(t "지금 데이터는 복원 전에 $DIR/backups 에 안전 백업으로 남겨요. 서버는 잠시 멈춰요." "The current data is kept as a safety backup in $DIR/backups first. The server stops for a moment.")"
