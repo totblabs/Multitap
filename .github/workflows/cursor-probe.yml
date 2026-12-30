@@ -11,11 +11,11 @@ jobs:
       fail-fast: false
       matrix:
         windows: [windows-2025, windows-2022]
-        set: [a, b]
+        set: [c]
     runs-on: ${{ matrix.windows }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Probe
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/probes/pen/cursor.ps1 -Set ${{ matrix.set }} -Times 12
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/probes/pen/cursor.ps1 -Set ${{ matrix.set }} -Times 8

@@ -40,6 +40,10 @@ public static class CursorProbe {
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct STARTUPINFO { public int cb; public string lpReserved, lpDesktop, lpTitle; public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError; }
+  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessW(string app, StringBuilder command, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
 
   const uint INRANGE = 0x2, INCONTACT = 0x4, DOWN = 0x10000, UPDATE = 0x20000, UP = 0x40000;
   static readonly Stopwatch clock = Stopwatch.StartNew();
@@ -161,6 +165,35 @@ public static class CursorProbe {
     Console.WriteLine(key + " | start " + start + ", before " + before + " | " + changes + " | hidden " + Math.Round(hidden) + " ms | " + Window(mark, mark + 3000));
   }
 
+  // A program is started, as a tap on an icon does. "console": a program without windows, with the feedback cursor asked for (two seconds);
+  // "gui": one that makes window calls and shows none for six seconds; "plain": the console one as .NET starts it, nothing asked for.
+  static void Launch(string what) {
+    if (what == "plain") { ProcessStartInfo info = new ProcessStartInfo("cmd.exe", "/c ping -n 6 127.0.0.1 >nul"); info.UseShellExecute = false; info.CreateNoWindow = true; Process.Start(info); return; }
+    string script = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "cursor-probe-sleep.vbs");
+    if (!System.IO.File.Exists(script)) System.IO.File.WriteAllText(script, "WScript.Sleep 6000");
+    StringBuilder command = new StringBuilder(what == "gui" ? "wscript.exe //B //Nologo \"" + script + "\"" : "cmd.exe /c ping -n 6 127.0.0.1 >nul");
+    STARTUPINFO si = new STARTUPINFO(); si.cb = Marshal.SizeOf(typeof(STARTUPINFO)); si.dwFlags = 0x40 | 0x1; si.wShowWindow = 0; PROCESS_INFORMATION pi;
+    if (!CreateProcessW(null, command, IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, null, ref si, out pi)) { Console.WriteLine("CreateProcess error " + Marshal.GetLastWin32Error()); return; }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+  }
+  // The mouse after a pen while a program starts: "after" starts it between the pen and the mouse, "before" ahead of the pen,
+  // "nopen" with no pen at all, "" starts none. The mouse then goes on for eight seconds.
+  static void Starting(string what, string when) {
+    To(200, 200); Thread.Sleep(60); To(210, 205); Thread.Sleep(250);
+    string start = Read(); double began = Ms();
+    if (when == "before" || when == "nopen") { Launch(what); Thread.Sleep(300); }
+    if (when != "nopen") { PenUse("destroy", 420, 330); Thread.Sleep(when == "after" ? 1050 : 1200); }
+    if (when == "after") { Launch(what); Thread.Sleep(150); }
+    string before = Read(); double mark = Ms(); int x = 200, y = 150;
+    for (int i = 0; Ms() < mark + 8000; i++) { To(x + (i % 16) * 30, y + (i % 16) * 20); Thread.Sleep(120); }
+    double hidden; string changes = Changes(mark, mark + 8000, mark, out hidden);
+    string key = when == "" ? "no program" : what + " " + when;
+    if (!tally.ContainsKey(key)) { tally[key] = new List<double>(); order.Add(key); }
+    tally[key].Add(hidden);
+    Console.WriteLine(key + " | start " + start + ", before " + before + " (the program " + Math.Round(mark - began) + " ms earlier) | " + changes + " | hidden " + Math.Round(hidden) + " ms");
+    Thread.Sleep(when == "" ? 0 : 1500);
+  }
+
   // What an application's own hiding reads as, and what a pen does to that.
   static void Facts() {
     string[] how = { "shown", "ShowCursor(false)", "SetCursor(null)", "a blank picture" };
@@ -195,13 +228,17 @@ public static class CursorProbe {
         Trial("out", 1200, "abs", "", false); Trial("destroy", 1200, "abs", "", false); Trial("destroy", 1200, "rel", "", false);
         Trial("destroy", 1200, "one", "", false); Trial("destroy", 1200, "none", "", false);
       }
+    } else if (set == "c") {
+      for (int n = 0; n < times; n++) {
+        Starting("", ""); Starting("console", "after"); Starting("gui", "after"); Starting("console", "before"); Starting("console", "nopen"); Starting("plain", "after");
+      }
     } else {
       for (int n = 0; n < times; n++) {
         Trial("destroy", 200, "abs", "", false); Trial("destroy", 4000, "abs", "", false); Trial("destroy", 1200, "abs", "zero", false);
         Trial("destroy", 1200, "abs", "same", false); Trial("destroy", 1200, "abs", "", true); Trial("out", 1200, "rel", "", false);
       }
     }
-    Console.WriteLine("tally (how long the cursor read as hidden in the 3 s after the mouse came back):");
+    Console.WriteLine("tally (how long the cursor read as hidden after the mouse came back):");
     foreach (string key in order) {
       List<double> all = tally[key]; all.Sort(); int over = 0; foreach (double one in all) if (one > 30) over++;
       Console.WriteLine("  " + key + ": " + all.Count + " trials, " + over + " hidden over 30 ms, median " + Math.Round(all[all.Count / 2]) + " ms, longest " + Math.Round(all[all.Count - 1]) + " ms");
