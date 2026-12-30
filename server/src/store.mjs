@@ -12,7 +12,7 @@ import { pcSessionPolicy, pcLoginReplaced, replacedSessionsPerUser, replacedSess
 import { clientDiagnosticEvidenceSql } from './client-diagnostics.mjs';
 import { sessionAccessSchema } from './session-access-store.mjs';
 import { installUsage, noteLoginEnd } from './usage.mjs';
-import { installRecords } from './records.mjs';
+import { installRecords, recordsClose } from './records.mjs';
 import { installNotices } from './notices.mjs';
 import { hostMachineTag } from './same-pc.mjs';
 import { latestAudit } from './audit-log.mjs';
@@ -459,7 +459,7 @@ export class Store {
     if (path !== ':memory:') chmodSync(path, 0o600);
     installRecords(this, path === ':memory:' ? ':memory:' : records);
   }
-  close() { this.db.close(); }
+  close() { recordsClose(this); this.db.close(); }
   transaction(action) {
     if (this.db.isTransaction) {
       const value = action();

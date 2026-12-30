@@ -25,6 +25,7 @@
 //   restore and account commands) gets an empty one in memory and never moves a row.
 import { chmodSync, readFileSync, readdirSync, renameSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 
 export const recordsFileName = 'records.sqlite';
 // Kept 30 days. An account that streams three desktops all day sends about 2,400 batches a day
@@ -48,12 +49,45 @@ export const recordStep = 8;
 // inside whichever upload happens to be the one (80 ms measured, and 90 to 600 ms after many deletes);
 // a few pages at a time it was 10 ms. Called after the transaction has ended, never inside one. The
 // sweep, which deletes many rows in a step, asks for it after each step (`now`).
+//
+// Who carries it over: a thread of its own (records-settle-worker.mjs), started at the first time it is
+// needed. It waits for the disk twice, the log and then the file: 9 ms for those few pages on the
+// development PC, and 30 to 150 ms seven times in 40,000 uploads, in the thread that relays input and the
+// streams without UDP. The store only asks. Without that thread (it could not start, or it ended) the
+// store does it itself; `store.recordsSettleOwn = true` asks for that.
 export const recordsSettleEvery = 8;
+function settler(store) {
+  if (store.recordsSettler !== undefined) return store.recordsSettler;
+  store.recordsSettler = null;
+  try {
+    const closed = new SharedArrayBuffer(4);
+    // --no-warnings: the thread would say once more that SQLite is experimental.
+    const worker = new Worker(new URL('./records-settle-worker.mjs', import.meta.url), { workerData: { path: store.recordsPath, closed }, execArgv: ['--no-warnings'] });
+    worker.unref();
+    const gone = () => { if (store.recordsSettler?.worker === worker) store.recordsSettler = null; };
+    worker.on('message', state => { store.recordsSettled = state; });
+    worker.on('error', gone); worker.on('exit', gone);
+    store.recordsSettler = { worker, closed: new Int32Array(closed) };
+  } catch { /* the store does it itself */ }
+  return store.recordsSettler;
+}
 export function recordsSettle(store, now = false) {
   if (!store.recordsPath || store.recordsPath === ':memory:' || store.db.isTransaction) return;
   store.recordWrites = (store.recordWrites ?? 0) + 1;
   if (!now && store.recordWrites % recordsSettleEvery) return;
+  const thread = store.recordsSettleOwn ? null : settler(store);
+  if (thread) { try { thread.worker.postMessage('settle'); return; } catch { store.recordsSettler = null; } }
   try { store.db.exec('PRAGMA records.wal_checkpoint(PASSIVE)'); } catch { /* carried over at the next one, or by SQLite itself */ }
+}
+// Before the store's connection closes. The thread closes its connection first and says so: the files are
+// free at once (a folder removed right after, on Windows), and the last connection SQLite closes, which
+// carries the whole log over, is the store's. Two seconds are what a carry-over in progress may take.
+export function recordsClose(store) {
+  const thread = store.recordsSettler;
+  store.recordsSettler = null;
+  if (!thread) return;
+  try { thread.worker.postMessage('close'); Atomics.wait(thread.closed, 0, 0, 2000); } catch { /* ended already */ }
+  thread.worker.terminate().catch(() => {});
 }
 
 // Is this event (a JSON object, as SQL text) anything but routine polling and statistics? The same rule as
@@ -121,7 +155,7 @@ function open(db, path) {
   try {
     // synchronous=NORMAL: a commit does not wait for the disk (the file stays whole after a power cut and may
     // lose its last moments). 6,000 commits a day are these rows; none of them is worth a wait in the
-    // process that also relays the streams.
+    // thread that also relays input and the streams without UDP.
     if (path !== ':memory:') db.exec('PRAGMA records.journal_mode=WAL; PRAGMA records.synchronous=NORMAL;');
     db.exec(schema);
     const off = db.prepare(sums).get();
