@@ -81,6 +81,10 @@ on:
         description: With stops, minutes of mixed use before each stop; 0 is one short stream at most
         type: number
         default: 0
+      browsers:
+        description: Also drag with the pen's side button in Microsoft Edge and Naver Whale (Whale is downloaded from its maker)
+        type: boolean
+        default: false
       windows:
         description: The Windows it runs on
         type: choice
@@ -92,7 +96,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}-${{ inputs.ask }}-${{ inputs.via }}-${{ inputs.stops || 0 }}-${{ inputs.heap || false }}-${{ inputs.use || 0 }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}-${{ inputs.ask }}-${{ inputs.via }}-${{ inputs.stops || 0 }}-${{ inputs.heap || false }}-${{ inputs.use || 0 }}-${{ inputs.browsers || false }}
   cancel-in-progress: true
 
 jobs:
@@ -112,7 +116,7 @@ jobs:
           [[ "$DRAFT" =~ ^[a-z0-9][a-z0-9.-]{0,60}$ ]]
           gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
           gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app
-          gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern multitap-release-input.json --dir installer
+          gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern multitap-release-input.json --dir installer || echo "a trial without the release input: only runs that start from no earlier Host"
           ls -lR installer; sha256sum installer/*.exe installer/app/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -164,6 +168,17 @@ jobs:
           Expand-Archive $file $folder; $inf = @(Get-ChildItem $folder -Recurse -Filter *.inf); $inf.FullName; if ($inf.Count -ne 1) { throw "$($inf.Count) drivers" }
           $signed = Get-ChildItem $inf[0].DirectoryName -Filter *.cat | Get-AuthenticodeSignature; "$($signed.Status) $($signed.SignerCertificate.Subject)"; if ($signed.Status -ne 'Valid') { throw 'its signature is not valid here' }
           "QUESTION=$($inf[0].FullName)" >> $env:GITHUB_ENV
+      - name: Naver Whale
+        if: inputs.browsers
+        shell: powershell
+        run: |
+          curl.exe -fL --max-time 240 -o $env:RUNNER_TEMP\whale.exe -w "%{size_download} bytes in %{time_total} s`n" https://installer-whale.pstatic.net/downloads/sa_installers/WhaleSetupX64.exe
+          if ($LASTEXITCODE) { throw "download $LASTEXITCODE" }
+          $signed = Get-AuthenticodeSignature $env:RUNNER_TEMP\whale.exe; "$($signed.Status) $($signed.SignerCertificate.Subject)"; if ($signed.Status -ne 'Valid') { throw 'its signature is not valid here' }
+          $p = Start-Process $env:RUNNER_TEMP\whale.exe -ArgumentList '/silent' -PassThru; if (-not $p.WaitForExit(120000)) { 'the installer is still there' }
+          Get-Process whale -ErrorAction SilentlyContinue | Stop-Process -Force
+          $exe = @("$env:ProgramFiles\Naver\Naver Whale\Application\whale.exe", "$env:LOCALAPPDATA\Naver\Naver Whale\Application\whale.exe" | Where-Object { Test-Path $_ })[0]; if (-not $exe) { throw 'not installed' }
+          "BROWSERS=$exe,${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - name: The server's packages
         shell: pwsh
         run: cd server; npm ci --ignore-scripts --no-audit --no-fund
@@ -190,6 +205,7 @@ jobs:
           $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName; if ("$env:ASK" -ne 'false') { $more.Catalog = (Resolve-Path installer\multitap-release-input.json).Path; $more.Via = "$env:VIA" } }
           if (Test-Path before) { $more.Before = (Get-ChildItem before -Filter *.exe).FullName }
           if ($env:APP -eq 'true') { $more.App = (Get-ChildItem installer\app -Filter *.exe).FullName; $more.Devices = "$env:DEVICES" }
+          if ($env:BROWSERS) { $more.Browsers = $env:BROWSERS }
           & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -SoakOnly "$env:ONLY" -RemoveAfter ([int]$env:WAIT) -AppRounds ([Math]::Min(500, [int]$env:ROUNDS)) -Stops ([Math]::Min(300, [int]$env:STOPS)) -StopsHeap:($env:HEAP -eq 'true') -StopsMinutes ([Math]::Min(60, [double]$env:USE))
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

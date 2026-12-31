@@ -343,6 +343,75 @@ void handedOver() {
   require(input.penPlace() == Place::away, "reset() left the pen down");
 }
 
+// pen-button-drag-v1: over a program that does not select with the side button its drag is the left mouse button's, its tap stays the pen's,
+// and a pen that touches nothing is the mouse there.
+void buttonDrag() {
+  Fake fake; std::vector<INPUT> mouse; bool asMouse = true; LONG start = 10; std::vector<POINT> asked;
+  RemoteInput input([&mouse](INPUT& value) -> UINT { mouse.push_back(value); return 1; }, false, [] { return screen; }, {}, {}, fake.backend());
+  input.area(screen);
+  const auto send = [&input](const char* phase, double x, double y, const std::string& extra = "") { return input.pen(JsonParser::parse(pen(phase, x, y, extra))); };
+  const std::string held = ",\"pressure\":0.5,\"barrel\":true";
+  const auto x = [](const INPUT& value) { return std::lround(double(value.mi.dx) * 1920 / 65536); };
+  constexpr DWORD placed = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+  const auto went = [&](LONG where) { return mouse.back().mi.dwFlags == placed && std::abs(x(mouse.back()) - where) <= 1; };
+  const auto pressed = [&](const INPUT& value, LONG where) { return (value.mi.dwFlags & MOUSEEVENTF_LEFTDOWN) && (value.mi.dwFlags & placed) == placed && std::abs(x(value) - where) <= 1; };
+  const auto letGo = [&](LONG where) { return (mouse.back().mi.dwFlags & MOUSEEVENTF_LEFTUP) && std::abs(x(mouse.back()) - where) <= 1 && !input.buttonHeld(); };
+  // Without anyone who tells programs apart a pen is a pen.
+  require(send("hover", 0.5, 0.5) && send("down", 0.5, 0.5, held) && fake.last().pointerInfo.pointerFlags == downFlags && fake.last().penFlags == PEN_FLAG_BARREL && send("up", 0.5, 0.5) && send("out", 0.5, 0.5) && mouse.empty(), "A pen with its button without the rule");
+  input.penButton([&](POINT at) { asked.push_back(at); return asMouse ? start : 0; });
+  // A pen that touches nothing moves the mouse and is no pen for Windows.
+  auto frames = fake.count();
+  require(send("hover", 0.4, 0.5) && mouse.size() == 1 && went(768) && asked.size() == 1 && asked[0].x == 768 && asked[0].y == 540 && fake.count() == frames && input.penPlace() == Place::away, "The hovering pen was not the mouse");
+  // The strokes above were the pen's own; a release that waits for them is looked at further down.
+  std::this_thread::sleep_for(penMouseRest);
+  // The drag: nothing until it has gone far enough, then the left button is down where the pen came down. No word of the pen in it.
+  require(send("hover", 0.5, 0.5, ",\"barrel\":true") && send("down", 0.5, 0.5, held) && mouse.size() == 3 && went(960) && !input.buttonHeld(), "The drag did not wait");
+  require(send("move", 0.504, 0.5, held) && mouse.size() == 3, "A hand that is not still was a drag");
+  require(send("move", 0.55, 0.5, held) && mouse.size() == 5 && pressed(mouse[3], 960) && went(1055) && input.buttonHeld(), "The drag did not begin where the pen came down");
+  require(send("move", 0.6, 0.5) && mouse.size() == 6 && send("up", 0.6, 0.5) && mouse.size() == 7 && letGo(1151) && !input.pending() && fake.count() == frames, "The drag's end, also with the button let go on the way");
+  require(send("hover", 0.6, 0.5) && mouse.size() == 8 && went(1151) && fake.count() == frames, "The pen after the drag");
+  // A tap with the button: the pen's own, at the place it came down; the pen that hovers on is taken away for the mouse.
+  require(send("down", 0.5, 0.5, held) && send("move", 0.501, 0.501, held) && fake.count() == frames && send("up", 0.502, 0.5) && mouse.size() == 9 && fake.count() == frames + 3, "A tap with the button");
+  require(fake.at(frames).pointerInfo.pointerFlags == hoverFlags && fake.at(frames + 1).pointerInfo.pointerFlags == downFlags && fake.at(frames + 1).penFlags == PEN_FLAG_BARREL && fake.at(frames + 1).pointerInfo.ptPixelLocation.x == 960 && fake.last().pointerInfo.pointerFlags == upFlags && fake.last().pointerInfo.ptPixelLocation.x == 960, "The tap was not the pen's with its button");
+  require(send("hover", 0.6, 0.5) && fake.count() == frames + 4 && fake.last().pointerInfo.pointerFlags == outFlags && input.penPlace() == Place::away && went(1151), "The pen did not leave for the mouse");
+  // A short drag right after the pen's own word lets go only once the program listens to the mouse again; later it lets go at once.
+  const auto tapped = std::chrono::steady_clock::now();
+  require(send("down", 0.5, 0.5, held) && send("move", 0.6, 0.5, held) && input.buttonHeld() && std::chrono::steady_clock::now() - tapped < penMouseRest / 2 && send("up", 0.6, 0.5) && letGo(1151), "A drag right after a tap");
+  require(mouse[mouse.size() - 2].mi.dwFlags == placed && std::abs(x(mouse[mouse.size() - 2]) - 1150) <= 1 && mouse[mouse.size() - 2].mi.dx != mouse.back().mi.dx, "No movement before the late release");
+  const auto waited = std::chrono::steady_clock::now() - tapped; require(waited >= penMouseRest - std::chrono::milliseconds(60) && waited < penMouseRest + std::chrono::milliseconds(1500), "The release did not wait for the program");
+  const auto again = std::chrono::steady_clock::now(); require(send("down", 0.5, 0.5, held) && send("move", 0.6, 0.5, held) && send("up", 0.6, 0.5) && letGo(1151) && std::chrono::steady_clock::now() - again < penMouseRest / 2, "A later drag waited, too");
+  // Movements that all came too early and a pen that then rested before it was lifted: a release alone would select nothing.
+  require(send("down", 0.7, 0.5, ",\"pressure\":0.5") && send("up", 0.7, 0.5) && send("hover", 0.5, 0.5) && send("down", 0.5, 0.5, held) && send("move", 0.6, 0.5, held), "The early drag");
+  std::this_thread::sleep_for(penMouseRest + std::chrono::milliseconds(50));
+  auto count = mouse.size(); require(send("move", 0.6, 0.5, held) && send("up", 0.6, 0.5) && mouse.size() == count + 3 && std::abs(x(mouse[count + 1]) - 1150) <= 1 && letGo(1151), "A late release without a movement the program heard");
+  // Ended from elsewhere while the release waits: let go at once, and nothing after it.
+  require(send("down", 0.7, 0.5, ",\"pressure\":0.5") && send("up", 0.7, 0.5) && send("hover", 0.5, 0.5) && send("down", 0.5, 0.5, held) && send("move", 0.6, 0.5, held) && input.strokeHeld(), "The drag before the wait");
+  { std::thread other([&input] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); input.reset(); }); count = mouse.size(); require(send("up", 0.6, 0.5), "The lift"); other.join(); }
+  require(mouse.size() == count + 1 && !input.buttonHeld() && !input.strokeHeld() && (mouse.back().mi.dwFlags & MOUSEEVENTF_LEFTUP), "A reset during the wait");
+  // The hovering pen goes away: it had been the mouse, so Windows hears nothing of it.
+  frames = fake.count(); count = mouse.size(); require(send("hover", 0.5, 0.5) && send("out", 0.5, 0.5) && fake.count() == frames && mouse.size() == count + 1, "The pen that went away");
+  // A stroke that waits is one to be ended, too.
+  require(send("down", 0.5, 0.5, held) && input.strokeHeld() && !input.pending() && input.penPlace() == Place::away, "The waiting stroke is not told"); input.reset(); require(!input.strokeHeld() && send("up", 0.5, 0.5) && fake.count() == frames, "A reset left the wait");
+  // Without the button, with the eraser, with the button pressed only later, or over another program: the pen as it is.
+  auto before = asked.size(), clicks = mouse.size();
+  require(send("down", 0.5, 0.5, ",\"pressure\":0.5") && fake.last().pointerInfo.pointerFlags == downFlags && send("move", 0.7, 0.5, held) && fake.last().pointerInfo.pointerFlags == moveFlags && send("up", 0.7, 0.5) &&
+          send("hover", 0.5, 0.5, ",\"eraser\":true") && fake.last().pointerInfo.pointerFlags == hoverFlags && send("down", 0.5, 0.5, held + ",\"eraser\":true") && fake.last().pointerInfo.pointerFlags == downFlags && send("up", 0.5, 0.5) && asked.size() == before, "A stroke that is none of the rule's");
+  asMouse = false; require(send("hover", 0.5, 0.5) && fake.last().pointerInfo.pointerFlags == hoverFlags && send("down", 0.5, 0.5, held) && fake.last().pointerInfo.pointerFlags == downFlags && send("move", 0.7, 0.5, held) && send("up", 0.7, 0.5, held) && asked.size() == before + 2 && mouse.size() == clicks, "Over another program"); asMouse = true;
+  // A window on a finer screen asks for more of a movement before it is a drag.
+  start = 20; require(send("down", 0.5, 0.5, held) && send("move", 0.507, 0.5, held) && !input.buttonHeld() && send("move", 0.512, 0.5, held) && input.buttonHeld() && send("up", 0.512, 0.5) && letGo(983), "The distance a window asks for"); start = 10;
+  // A lift that got lost, a stroke given up, a reset, another process: the button never stays down.
+  const auto drag = [&] { return send("down", 0.5, 0.5, held) && send("move", 0.6, 0.5, held) && input.buttonHeld(); };
+  clicks = mouse.size(); require(drag() && send("hover", 0.2, 0.5) && mouse.size() == clicks + 5 && !input.buttonHeld() && (mouse[clicks + 3].mi.dwFlags & MOUSEEVENTF_LEFTUP) && std::abs(x(mouse[clicks + 3]) - 1151) <= 1 && went(384), "A lost lift");
+  require(drag() && send("cancel", 0.6, 0.5) && letGo(1151) && input.penPlace() == Place::away, "A drag given up");
+  frames = fake.count(); clicks = mouse.size(); require(send("down", 0.5, 0.5, held) && send("cancel", 0.5, 0.5) && send("up", 0.5, 0.5) && mouse.size() == clicks + 1 && went(960) && fake.count() == frames, "A wait given up clicked");
+  // The pen's own stroke whose lift got lost is given up, not lifted: that would be a tap.
+  require(send("down", 0.5, 0.5, ",\"pressure\":0.5") && send("hover", 0.3, 0.5) && fake.last().pointerInfo.pointerFlags == cancelFlags && input.penPlace() == Place::away && went(576), "The pen's lost lift");
+  require(drag(), "The drag before the reset"); input.reset(); require(!input.pending() && !input.buttonHeld() && (mouse.back().mi.dwFlags & MOUSEEVENTF_LEFTUP), "reset() left the button down");
+  clicks = mouse.size(); require(send("move", 0.7, 0.5, held) && send("up", 0.7, 0.5) && mouse.size() == clicks, "A stroke that a reset had ended went on");
+  require(drag(), "The drag before the hand-over"); input.injectedElsewhere(JsonParser::parse(pen("move", 0.1, 0.9)));
+  require(letGo(960), "The button after the hand-over");
+}
+
 struct Bridge final : AgentBridge {
   std::vector<Json> controls;
   void start(const Json&, Send) override {}
@@ -364,7 +433,7 @@ void serviceForwarding() {
 
 int main() {
   const struct { const char* name; void (*run)(); } cases[] = {{"validation", validation}, {"phases", phases}, {"origin", origin}, {"sequencing", sequencing}, {"attributes", attributes},
-                                                                {"keep-alive", keepAlive}, {"failures", failures}, {"session-gating", sessionGating}, {"handed-over", handedOver},
+                                                                {"keep-alive", keepAlive}, {"failures", failures}, {"session-gating", sessionGating}, {"handed-over", handedOver}, {"button-drag", buttonDrag},
                                                                 {"service-forwarding", serviceForwarding}};
   unsigned passed = 0, failed = 0;
   for (const auto& value : cases) try { value.run(); ++passed; } catch (const std::exception& error) { ++failed; std::cerr << value.name << ": " << error.what() << '\n'; }

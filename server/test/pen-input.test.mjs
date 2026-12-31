@@ -247,6 +247,6 @@ test('A Host with both grants both; each frame keeps its own rules', async t => 
 
 test('Pen diagnostics pass the client diagnostics projection; positions never do', () => {
   const report = safeClientDiagnosticReport({ protocol: 'client-diagnostics-v1', runId: 'c'.repeat(32), sequence: 1, version: null,
-    events: [{ event: 'streamStats', time: '2026-12-30T12:00:00.000Z', values: { samples: 10, penInput: true, penFrames: 480, penStrokes: 3, penX: 0.5, penPressure: 0.7, futureField: 7 } }] });
-  assert.deepEqual(report.events[0].values, { samples: 10, penInput: true, penFrames: 480, penStrokes: 3 });
+    events: [{ event: 'streamStats', time: '2026-12-30T12:00:00.000Z', values: { samples: 10, penInput: true, penFrames: 480, penStrokes: 3, penButtonStrokes: 2, penButtonLate: 1, systemKeys: 1, penX: 0.5, penPressure: 0.7, futureField: 7 } }] });
+  assert.deepEqual(report.events[0].values, { samples: 10, penInput: true, penFrames: 480, penStrokes: 3, penButtonStrokes: 2, penButtonLate: 1, systemKeys: 1 });
 });

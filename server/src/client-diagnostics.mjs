@@ -142,9 +142,13 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   // Android direct touch (touch-input-v1): touch frames sent in the window
   // and the most contacts held at once (counts only, never positions).
   'touchFrames', 'touchContacts',
-  // The Android pen (pen-input-v1): pen frames sent in the window and the
-  // strokes among them (counts only, never positions).
-  'penFrames', 'penStrokes',
+  // The Android pen (pen-input-v1): pen frames sent in the window, the
+  // strokes among them, those that began with the side button and those it was
+  // pressed in later (counts only, never positions).
+  'penFrames', 'penStrokes', 'penButtonStrokes', 'penButtonLate',
+  // Who lets an Android device's desktop have the keys Android acts on itself
+  // (Alt+Tab, the Windows key): 0 nobody, 1 Android, 2 Samsung, 3 both.
+  'systemKeys',
   // stream-size-v1 sessions: the encoded picture's scale of the source (per
   // mille), why it is below 1000 (0 none, 1 decoder size, 2 decoder rate,
   // 3 measured client decode load, 4 measured Host encoder load, 5

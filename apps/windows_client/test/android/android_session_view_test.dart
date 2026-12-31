@@ -7618,22 +7618,26 @@ void main() {
         timeStamp: Duration(milliseconds: ms),
       ),
     );
-    Future<void> along(WidgetTester tester, Offset at, int ms) =>
-        tester.sendEventToBinding(
-          PointerMoveEvent(
-            kind: PointerDeviceKind.stylus,
-            device: device,
-            pointer: pointer,
-            position: at,
-            buttons: kPrimaryButton,
-            pressure: .75,
-            pressureMin: 0,
-            pressureMax: 1,
-            tilt: lean,
-            orientation: pointsLeft,
-            timeStamp: Duration(milliseconds: ms),
-          ),
-        );
+    Future<void> along(
+      WidgetTester tester,
+      Offset at,
+      int ms, {
+      int buttons = kPrimaryButton,
+    }) => tester.sendEventToBinding(
+      PointerMoveEvent(
+        kind: PointerDeviceKind.stylus,
+        device: device,
+        pointer: pointer,
+        position: at,
+        buttons: buttons,
+        pressure: .75,
+        pressureMin: 0,
+        pressureMax: 1,
+        tilt: lean,
+        orientation: pointsLeft,
+        timeStamp: Duration(milliseconds: ms),
+      ),
+    );
     Future<void> up(WidgetTester tester, Offset at, int ms) =>
         tester.sendEventToBinding(
           PointerUpEvent(
@@ -7831,6 +7835,7 @@ void main() {
       tester,
     ) async {
       final h = await openPen(tester, routed: true);
+      h.native.audio = const {'systemKeys': 1};
       await h.session.capture(true);
       final at = tester.getCenter(_penPicture);
       await hover(tester, at, 1);
@@ -7841,8 +7846,21 @@ void main() {
       await _penDrain(tester);
       await away(tester, 50);
       await _penDrain(tester);
+      expect(pens(h).length, 5);
+      // With the side button, and with it pressed only on the way.
+      const held = kPrimaryButton | kPrimaryStylusButton;
+      await down(tester, at, 1000, buttons: held);
+      await along(tester, at + const Offset(40, 0), 1010, buttons: held);
+      await up(tester, at + const Offset(40, 0), 1020);
+      await _penDrain(tester);
+      await down(tester, at, 2000);
+      await along(tester, at + const Offset(20, 0), 2010, buttons: held);
+      await along(tester, at + const Offset(40, 0), 2020, buttons: held);
+      await up(tester, at + const Offset(40, 0), 2030);
+      await _penDrain(tester);
+      await away(tester, 2040);
+      await _penDrain(tester);
       final sent = pens(h).length;
-      expect(sent, 5);
       for (var n = 2; n <= 5; n++) {
         h.socket.incoming.add(_video(16667 * n));
         await tester.pump(const Duration(seconds: 1));
@@ -7854,7 +7872,11 @@ void main() {
       final row = h.stats.first;
       expect(row['penInput'], true);
       expect(row['penFrames'], sent);
-      expect(row['penStrokes'], 1);
+      expect(row['penStrokes'], 3);
+      expect(row['penButtonStrokes'], 1);
+      expect(row['penButtonLate'], 1);
+      // Who lets the desktop have Alt+Tab and the Windows key (the engine's word).
+      expect(row['systemKeys'], 1);
       expect(row.values.every((v) => v is int || v is bool), true);
       await _close(tester);
     });

@@ -130,6 +130,46 @@ inline std::optional<PenInput> penInputFrame(const Json& message) {
   return pen;
 }
 
+// pen-button-drag-v1: how far (desktop pixels, either way) a stroke that began
+// here with the side button held goes before it is a drag, which the window
+// then gets as one with the left mouse button; 0: the stroke stays the pen's.
+// A hand that taps is never quite still, and a tap stays a right click. Windows
+// hands a program the side button as a right button, and programs select with
+// it: Explorer, edit controls, Chrome and Edge do. Naver Whale does not: its
+// mouse gestures, on unless they are turned off, take it for Back, Forward and
+// the page's ends, and without them it selects nothing (measured with Whale
+// 5.41 on Windows Server 2025, 12-31, tools/probes/pen/browser-drag.ps1, where
+// the same drag with the left button selected).
+// Asked for every frame of a pen that hovers, so the last window's answer is kept.
+inline LONG penButtonDragStart(POINT at) {
+  struct Asked { HWND window = nullptr; DWORD process = 0; bool takes = false; };
+  thread_local Asked last;
+  const HWND window = WindowFromPoint(at);
+  DWORD process = 0;
+  if (!window || !GetWindowThreadProcessId(window, &process) || !process) return 0;
+  if (window != last.window || process != last.process) {
+    last = Asked{};
+    if (const HANDLE opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process)) {
+      wchar_t path[1024]; DWORD size = DWORD(std::size(path));
+      const bool named = QueryFullProcessImageNameW(opened, 0, path, &size) != FALSE;
+      CloseHandle(opened);
+      const std::wstring image(path, named ? size : 0);
+      const auto name = image.find_last_of(L'\\');
+      last = Asked{window, process, _wcsicmp(image.c_str() + (name == std::wstring::npos ? 0 : name + 1), L"whale.exe") == 0};
+    }
+  }
+  if (!last.takes) return 0;
+  const UINT dpi = GetDpiForWindow(window);
+  return MulDiv(10, int(dpi ? dpi : USER_DEFAULT_SCREEN_DPI), USER_DEFAULT_SCREEN_DPI);
+}
+
+// For half a second after a pen's last word Chromium takes the mouse's moves
+// and releases for ones Windows made out of the pen's and passes them over; a
+// press gets through (Whale 5.41 and Edge 159 on Windows Server 2022 and 2025,
+// 12-31, tools/probes/pen/pen-then-mouse.ps1: nothing of 500 ms, all from 520
+// on, and a release alone selects nothing without a movement before it).
+inline constexpr std::chrono::milliseconds penMouseRest{560};
+
 // The injection calls, substitutable so tests emit no OS input. open: the
 // synthetic pen device (false: this Windows has none, or refused it); inject:
 // one frame, returning 0 or the Win32 error; origin: the top left corner of
@@ -298,6 +338,8 @@ class RemotePen {
   // Gives a stroke up and takes the pen out of range (input.reset and every stop path).
   void release() { std::lock_guard lock(mutex_); releaseLocked(); }
   Place place() { std::lock_guard lock(mutex_); return place_; }
+  // When Windows was last told anything of this pen; long ago when it never was.
+  TimePoint lastSaid() { std::lock_guard lock(mutex_); return lastInjected_; }
   bool held() { std::lock_guard lock(mutex_); return place_ == Place::down; }
   Stats stats() { std::lock_guard lock(mutex_); return stats_; }
 
@@ -359,14 +401,14 @@ class RemotePen {
   void giveUpLocked() {
     ++stats_.givenUp;
     try { backend_.drop(); } catch (...) {}
-    opened_ = false;
+    opened_ = false; lastInjected_ = std::chrono::steady_clock::now();  // Windows says the cancelled lift itself
   }
   void releaseLocked() {
     if (place_ != Place::away && backend_ && opened_) {
       if (place_ == Place::down) giveUpLocked();
       // Best effort: after a desktop switch or a display change Windows has
       // taken the pen away already and may refuse this frame.
-      else { ++stats_.injections; (void)backend_.inject(frame(POINTER_FLAG_UPDATE, false)); }
+      else { ++stats_.injections; (void)backend_.inject(frame(POINTER_FLAG_UPDATE, false)); lastInjected_ = std::chrono::steady_clock::now(); }
     }
     place_ = Place::away;
   }

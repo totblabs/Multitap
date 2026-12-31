@@ -16,7 +16,7 @@ on:
         type: string
         default: ''
       apis:
-        description: Android API levels
+        description: Android API levels ("36.1" with quotes; the shortcut steps do not find the app in its launcher yet, leave them out there)
         type: string
         default: '[28, 31, 34, 36]'
       steps:

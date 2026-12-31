@@ -127,7 +127,8 @@ class HelperLink final : public ServiceHelper {
   }
 
  private:
-  static constexpr DWORD sendTimeoutMs = 150, orderlyExitMs = 500;
+  // orderlyExitMs: longer than the helper may wait before it lets a button go (penMouseRest, pen_input.hpp).
+  static constexpr DWORD sendTimeoutMs = 150, orderlyExitMs = 1000;
   std::mutex mutex_;
   WinHandle job_, process_, input_;
   WinHandle writeEvent_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};  // one event for every write of this link

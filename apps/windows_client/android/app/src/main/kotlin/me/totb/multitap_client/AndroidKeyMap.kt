@@ -10,8 +10,9 @@ import android.view.KeyEvent
  * KANA/EISU) reach the remote, whose own IME composes Hangul. Android
  * Back/Home/volume and keys without a Windows meaning stay local (null).
  *
- * Android's window manager keeps some events from the app: the Meta (Win)
- * key's own down and up always, Alt's release after Alt+Tab opened Recents.
+ * Unless AndroidSystemKeys holds them, Android's window manager keeps some
+ * events from the app: the Meta (Win) key's own down and up always, Alt's
+ * release after Alt+Tab opened Recents.
  * So before every other key the modifiers its metaState reports are made true
  * on the remote: one missing is pressed for that key only (Win+E arrives as E
  * with META_META_ON) and released after it; one no longer held is released.

@@ -297,7 +297,16 @@ While the remote view has focus, the Windows client captures ordinary Windows
 shortcuts, including the Windows key and Alt+Tab, and gives them back on
 focus loss with `input.reset`, so the Host releases every pressed key and
 button. Ctrl+Alt+Shift+F12 releases the local capture; Ctrl+Alt+Del stays with
-the local PC. The Host's worker injects with the signed-in user's token (for
+the local PC. The Android app gets every key Android gives it from a real
+keyboard; those Android acts on itself (Alt+Tab, combinations with the Windows
+key) it asks for while the desktop has the keyboard and gives back with the
+capture (system-keys-v1, `AndroidSystemKeys.kt`): with
+`WindowManager.LayoutParams.setKeyboardCaptureEnabled` and the permission
+`CAPTURE_KEYBOARD` from Android 16 QPR2 (API 36.1) on, and on Samsung devices
+of any version the Windows key with Samsung's
+`SemWindowManager.requestMetaKeyEvent`, too. The diagnostics field `systemKeys`
+says which were taken (0 none, 1 Android, 2 Samsung, 3 both). Android keeps
+the combination Win+H, its way home, even then (36.1 and 37.0). The Host's worker injects with the signed-in user's token (for
 an administrator, the linked elevated token), so elevated windows such as Task
 Manager accept input; the secure desktop (UAC prompt, Ctrl+Alt+Del screen) is
 never a target of ordinary injected input.
@@ -1620,6 +1629,26 @@ a client frame. `ERROR_NOT_READY` is tried again. Any other failure while the
 pen is not down destroys the device, and the next frame makes a new one, not
 sooner than 500 ms later.
 
+**The side button over Naver Whale (pen-button-drag-v1).** Windows hands a
+program a stroke with the side button as one of the right button, and Explorer,
+edit controls, Chrome and Edge select with it. Whale does not: with its mouse
+gestures (on unless they are turned off) the stroke is Back, Forward or the
+page's end, and without them nothing (`tools/probes/pen/browser-drag.ps1`,
+Whale 5.41). So a stroke that begins with `barrel` over a window of
+`whale.exe` waits. Once it is 10 pixels (at 100% scale, more with the
+window's) away from its start, either way, it is the left mouse button's:
+pressed at the start, moved, released where the pen lifts or is given up.
+Lifted before that, it is the pen's tap with the button, a right click.
+
+Chromium passes over the mouse's moves and releases, not its presses, for
+500 ms after a pen's last word, and a release that no move came before selects
+nothing (`tools/probes/pen/pen-then-mouse.ps1`, Whale 5.41 and Edge 159). So
+over Whale a pen that only hovers is the mouse as well, and Windows hears
+nothing of a pen before such a drag. A drag that ends within 560 ms of the
+pen's last word all the same (a tap or a scroll just before it) lets go only
+then, after a move of one pixel. The eraser, every stroke that began without
+the button, and everything over another program stay the pen's.
+
 On the secure desktop (a UAC prompt) there is no pen: its helper takes the pen
 frames of a granted session as a mouse (`hover`/`move` a move, `down`/`up` the
 left button at that place, the right one with `barrel`, `out` a release,
@@ -1641,8 +1670,9 @@ through `RemoteSession.input` in order with other input and is dropped when
 not granted, invalid or when input is not accepted now. Only a `down` takes
 the input for the view; other frames never do. Hover frames are thinned to one
 per 8 ms; frames of a stroke are all sent. Without the grant the app sends the
-pen as a mouse, as before. Diagnostics rows may carry `penInput`, `penFrames`
-and `penStrokes`; never positions.
+pen as a mouse, as before. Diagnostics rows may carry `penInput`, `penFrames`,
+`penStrokes`, `penButtonStrokes` (strokes that began with the side button) and
+`penButtonLate` (the button was pressed in later); never positions.
 
 ## Caret follow (caret-v1)
 

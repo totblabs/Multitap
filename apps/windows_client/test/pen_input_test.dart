@@ -142,7 +142,14 @@ void main() {
     }
     // Diagnostics carry counts only.
     expect(
-      streamStatsFields.containsAll(['penInput', 'penFrames', 'penStrokes']),
+      streamStatsFields.containsAll([
+        'penInput',
+        'penFrames',
+        'penStrokes',
+        'penButtonStrokes',
+        'penButtonLate',
+        'systemKeys',
+      ]),
       isTrue,
     );
   });

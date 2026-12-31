@@ -2258,6 +2258,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         textInput: session?.textInput == true,
         penInput: session?.penInput == true,
       ),
+      // system-keys-v1: how this device lets the desktop have Alt+Tab and the
+      // Windows key (AndroidSystemKeys.code).
+      if (_media?.diagnostics['systemKeys'] case final int way) 'systemKeys': way,
       if (session != null && session.displayScaleSupported)
         'displayScale': applied?.ok == true ? applied!.scale : 0,
       'displayScaleWanted': ?wanted,
@@ -2655,17 +2658,25 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
   }
 
+  /// The pen went down without its side button, which was not pressed since.
+  bool _penPlainStroke = false;
+
   /// One frame of the pen on its way out. Only a pen put down takes the
   /// input, as a press does; one that hovers or goes on is sent while the
   /// input is held.
   void _penFrame(Map<String, dynamic> frame) {
     final phase = frame['phase'];
-    final down = phase == 'down';
+    final down = phase == 'down', button = frame['barrel'] == true;
     if (down) {
       // Text still being composed lands where the caret was, before the pen
       // moves it.
       _flushPending();
       _counters.penStrokes++;
+      if (button) _counters.penButtonStrokes++;
+      _penPlainStroke = !button;
+    } else if (phase == 'move' && button && _penPlainStroke) {
+      _penPlainStroke = false;
+      _counters.penButtonLate++;
     }
     if (down || phase == 'up' || phase == 'cancel') _typing.commitRemote();
     _counters.penFrames++;
@@ -2675,6 +2686,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       onDiscarded: () {
         _counters.penFrames--;
         if (down) _counters.penStrokes--;
+        if (down && button) _counters.penButtonStrokes--;
       },
     );
   }

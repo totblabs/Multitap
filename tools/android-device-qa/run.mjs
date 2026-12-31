@@ -598,6 +598,48 @@ const steps = {
       const p = await moving('on UDP', 8000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return { ms, over, ...p };
     } finally { sh('svc', 'wifi', 'enable'); await until('Wi-Fi again', 60_000, () => network() === 'WIFI').catch(() => null); }
   },
+  // system-keys-v1: a real keyboard as Android sees it. What is typed reaches the desktop key by key; from Android 16 QPR2 (36.1) on Alt+Tab and
+  // the Windows key too, while the desktop has the keyboard, and Android has them back once the app let go of it (Ctrl+Alt+Shift+F12). Before
+  // that Alt+Tab and the Windows key are Android's. The volume keys are always the phone's, and so is Win+H (Android's own way home, also
+  // while an app has the keyboard; 36.1 and 37.0, 12-31).
+  async keyboard() {
+    if (!since('1.1.78') && !only) return 'from 1.1.78'; if (!canPlug()) return 'Android has no such command before 12';
+    sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running()); await act('pointer');
+    const full = Number(sh('getprop', 'ro.build.version.sdk_full').trim()) || Number(device.api), own = full >= 36.1, seen = { full, own }; let board = null, touch;
+    const K = { esc: 1, tab: 15, w: 17, e: 18, r: 19, i: 23, ctrl: 29, a: 30, s: 31, d: 32, l: 38, shift: 42, c: 46, v: 47, n: 49, alt: 56, space: 57, f4: 62, f12: 88, left: 105, volume: 114, hangeul: 122, hanja: 123, win: 125 };
+    const keys = async before => { const s = await state(), n = (s.inputs.key ?? 0) - before; return n ? s.text.filter(m => m.event === 'key').slice(-n).map(m => (m.down ? '+' : '-') + m.vk.toString(16).toUpperCase()).join(' ') : ''; };
+    const press = names => board.send(...names.flatMap(n => [[1, K[n], 1], 60]), ...[...names].reverse().flatMap(n => [[1, K[n], 0], 60]));
+    // What Android opened over the app goes away first: its notifications, or its list of apps, which stays in front of an app that is started.
+    const back = async () => { if (!front()) { sh('cmd', 'statusbar', 'collapse'); await sleep(1000); } if (!front()) { sh('input', 'keyevent', 'KEYCODE_HOME'); await sleep(1000); } start(); await until('the app in front again', 10_000, front); await sleep(1500); await touch(); };
+    // One chord: exactly these keys at the desktop, nothing more of it half a second later, and the app still in front.
+    const chord = async (expected, ...names) => {
+      const before = (await state()).inputs.key ?? 0; await press(names);
+      if (expected) await until(names.join('+'), 5000, async () => (await keys(before)).length >= expected.length).catch(() => null);
+      await sleep(500); const heard = await keys(before), here = front();
+      if (heard !== expected || !here) throw Error(`${names.join('+')} came as "${heard}", not "${expected}"${here ? '' : '; the app is not in front any more'}`); return heard;
+    };
+    try {
+      start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect();
+      const p = picture(); if (!p) throw Error('no picture');
+      board = await plug('Multitap keyboard', Array.from({ length: 127 }, (_, i) => i + 1), {}); await sleep(1000);
+      touch = () => hears('button', 2, async () => tap(Math.round(p.x + p.width / 2), Math.round(p.y + p.height / 2))); await touch();
+      seen.typed = {}; const plain = [['+41 -41', 'a'], ['+A0 +57 -57 -A0', 'shift', 'w'], ['+A2 +43 -43 -A2', 'ctrl', 'c'], ['+15 -15', 'hangeul'], ['+19 -19', 'hanja'], ['+A4 +73 -73 -A4', 'alt', 'f4'], ['+A2 +1B -1B -A2', 'ctrl', 'esc'], ['', 'volume']];
+      const system = [['+A4 +9 -9 -A4', 'alt', 'tab'], ['+5B -5B', 'win'], ['+5B +9 -9 -5B', 'win', 'tab'], ['+5B +44 -44 -5B', 'win', 'd'], ['+5B +45 -45 -5B', 'win', 'e'], ['+5B +52 -52 -5B', 'win', 'r'], ['+5B +49 -49 -5B', 'win', 'i'], ['+5B +56 -56 -5B', 'win', 'v'], ['+5B +4E -4E -5B', 'win', 'n'], ['+5B +4C -4C -5B', 'win', 'l'], ['+5B +20 -20 -5B', 'win', 'space'], ['+5B +25 -25 -5B', 'win', 'left'], ['+5B +A0 +53 -53 -A0 -5B', 'win', 'shift', 's']];
+      // All of them, also after one that did not arrive as typed.
+      const wrong = [];
+      for (const [expected, ...names] of [...plain, ...own ? system : []]) try { seen.typed[names.join('+')] = await chord(expected, ...names); } catch (e) { wrong.push(e.message); if (!front()) await back(); }
+      if (wrong.length) throw Error(wrong.join(' | '));
+      // Let go: nothing of the keyboard reaches the desktop until it is touched again.
+      const { stops, starts } = await state(); await press(['ctrl', 'alt', 'shift', 'f12']); await sleep(800); await chord('', 'a');
+      const before = (await state()).inputs.key ?? 0; // Win+N, which the desktop got above, is Android's notifications again.
+      await press(own ? ['win', 'n'] : ['alt', 'tab']); await sleep(1500); seen.afterLettingGo = { appInFront: front(), heard: await keys(before) };
+      if (seen.afterLettingGo.heard) throw Error('the desktop still got keys after the app let go of the keyboard: ' + seen.afterLettingGo.heard);
+      if (own && seen.afterLettingGo.appInFront) throw Error('Win+N did nothing on Android after the app let go of the keyboard: the keys are not Android\'s again');
+      await back(); seen.again = await chord('+41 -41', 'a'); if (own) await chord('+A4 +9 -9 -A4', 'alt', 'tab');
+      const end = await state(); if (end.stops !== stops || end.starts !== starts) throw Error('the stream did not go on: ' + JSON.stringify({ stops: end.stops - stops, starts: end.starts - starts }));
+      return seen;
+    } finally { await board?.unplug().catch(() => null); }
+  },
   // pointer-hold-v1 on a desktop that has a mouse of its own (host.mjs says what a program there does with the pointer, as the Host does):
   // nothing is turned on in the app. The Host is asked to hold the pointer at the mouse's first event and never by a finger; while a program
   // takes places the mouse says places; while one takes movement (a game that hides its cursor) the app has Android's pointer by itself, once
@@ -895,6 +937,7 @@ for (const [name, run] of Object.entries(steps)) {
   row.ms = Date.now() - at;
   if (!row.ok && !alive()) { row.error = 'the emulator itself ended (not the app): ' + row.error; stopped = 'the emulator ended'; }
   try { writeFileSync(join(out, `${String(result.length).padStart(2, '0')}-${name}.png`), adb('exec-out', 'screencap', '-p')); } catch { /* the step says what went wrong */ }
+  if (!row.ok && !stopped && row.running && !row.front) start(); // what this step left in front is not the next one's failure
   say(row.ok ? 'PASS' : 'FAIL', name, JSON.stringify(row.value ?? row.error)); if (!row.ok && row.labels) say('     on the screen:', JSON.stringify(row.labels));
   if (!row.ok && ['install', 'open', 'server', 'signIn', 'connect'].includes(name)) stopped = `${name} failed`;
 }

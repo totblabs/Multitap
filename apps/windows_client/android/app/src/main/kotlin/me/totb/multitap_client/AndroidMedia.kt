@@ -109,6 +109,10 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     private var sizeStartPending = false // admitted metadata owner, not released by observer cancellation
     private val lease get() = ownership.current
     @Volatile private var captured = false
+    /** Whether the desktop has this device's keyboard now (main thread): the keys Android keeps come with it (AndroidSystemKeys). */
+    var onCapture: ((Boolean) -> Unit)? = null
+    /** Any thread. AndroidSystemKeys.code, for the diagnostics. */
+    @Volatile var systemKeys: (() -> Int)? = null
     private var captures = 0L // every capture and release (main thread)
     private val keyMap = AndroidKeyMap() // main thread
     @Volatile private var disposed = false
@@ -423,6 +427,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
                 captures++
                 // Either way the remote starts with no key held (Dart sends input.reset).
                 keyMap.release()
+                onCapture?.invoke(captured)
                 result.success(captured)
             }
             "stats" -> {
@@ -884,7 +889,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
      */
     private fun environmentStats(): Map<String, Any?> {
         val lock = wifi ?: return emptyMap()
-        return mapOf("wifiLock" to lock.stat, "wifiLockRefused" to lock.refused,
+        return mapOf("wifiLock" to lock.stat, "wifiLockRefused" to lock.refused, "systemKeys" to systemKeys?.invoke(),
             "thermalStatus" to thermal?.watch?.status, "thermalStatusMax" to thermal?.watch?.highest) +
             // 선명하게 (SharpPicture.kt): what was planned and how often the automatic size was used instead.
             SharpPictures.stats.values()
@@ -1421,6 +1426,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
         sendKeys(keyMap.release())
         captured = false
         captures++
+        onCapture?.invoke(false)
         sink?.success(mapOf("type" to "capture.released", "lease" to lease))
     }
 

@@ -13,6 +13,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- system-keys-v1: Alt+Tab and the Windows key of a real keyboard go to the
+         desktop while it has the keyboard (AndroidSystemKeys.kt; Android 16
+         QPR2 and later, unknown before). Never outside this app's window. -->
+    <uses-permission android:name="android.permission.CAPTURE_KEYBOARD" />
     <!-- Shared folders where Android's folder picker cannot open (its app is
          turned off, or a TV has none): this app shows its own folder list,
          which needs all-files access (Android 11+). Asked for only when the

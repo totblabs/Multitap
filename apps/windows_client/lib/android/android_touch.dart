@@ -1365,6 +1365,11 @@ class AndroidInputCounters {
   /// put down among them.
   int penFrames = 0, penStrokes = 0;
 
+  /// The strokes that began with the pen's side button held (Windows selects
+  /// with them), and those it was pressed in only afterwards (Windows has
+  /// begun to scroll by then).
+  int penButtonStrokes = 0, penButtonLate = 0;
+
   void cue(AndroidTouchCue cue) {
     switch (cue) {
       case AndroidTouchCue.click:
@@ -1409,9 +1414,11 @@ class AndroidInputCounters {
         'penInput': true,
         'penFrames': penFrames < 0 ? 0 : penFrames,
         'penStrokes': penStrokes < 0 ? 0 : penStrokes,
+        'penButtonStrokes': penButtonStrokes < 0 ? 0 : penButtonStrokes,
+        'penButtonLate': penButtonLate,
       },
     };
-    penFrames = penStrokes = 0;
+    penFrames = penStrokes = penButtonStrokes = penButtonLate = 0;
     taps = touches = rightClicks = dragStarts = wheelSteps = 0;
     pinches = keyboardOpens = keyPresses = mouseButtons = 0;
     textCommits = textUnits = textKeyChars = textDropped = 0;

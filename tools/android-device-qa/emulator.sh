@@ -22,6 +22,12 @@ package="system-images;android-$api;$image;x86_64"
 (yes 2>/dev/null || true) | sdkmanager --licenses > /dev/null
 sdkmanager --install emulator platform-tools "$package" > "$out/sdkmanager.log" 2>&1 || { tail -20 "$out/sdkmanager.log"; exit 1; }
 echo no | avdmanager create avd --force --name probe --package "$package" --device pixel_6 > "$out/avdmanager.log" 2>&1
+# The avdmanager on GitHub's machines (12.0) cannot read a number like 36.1 and writes target=android-0. The emulator then leaves out what such an
+# Android needs, and every program that reads the screen ends, Android's own among them ("!rcEnc->featureInfo()->hasReadColorBufferDma", 12-31).
+grep -H '^target=' "$ANDROID_AVD_HOME/probe.ini" "$ANDROID_AVD_HOME/probe.avd/config.ini" >> "$out/avdmanager.log" || true
+for f in "$ANDROID_AVD_HOME/probe.ini" "$ANDROID_AVD_HOME/probe.avd/config.ini"; do sed -i '/^target=/d' "$f"; echo "target=android-$api" >> "$f"; done
+# From Android 36.1 on nothing can be installed in the space an emulator gets by itself ("not enough space", 12-31).
+echo 'disk.dataPartition.size=8G' >> "$ANDROID_AVD_HOME/probe.avd/config.ini"
 ulimit -c unlimited; sudo sysctl -q -w kernel.core_pattern=/tmp/core.%e.%p || true
 emulator -avd probe -no-window -no-audio -no-boot-anim -no-snapshot -gpu "$GPU" $args -memory 4096 -cores 4 > "$out/emulator.log" 2>&1 &
 emulator=$!

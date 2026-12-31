@@ -147,6 +147,7 @@ class MainActivity : FlutterActivity() {
         media?.releaseInput()
     }
     private var media: AndroidMedia? = null
+    private val systemKeys by lazy { AndroidSystemKeys(this) }
     private var gameMouse: AndroidGameMouse? = null
     // gamepad-v1: this phone's game controllers for the session (AndroidGamepad.kt).
     private var gamepad: AndroidGamepad? = null
@@ -287,6 +288,9 @@ class MainActivity : FlutterActivity() {
         val udpMedia = AndroidUdp(engine)
         udp = udpMedia
         media = AndroidMedia(this, engine, udpMedia.gate)
+        // system-keys-v1: Alt+Tab and the Windows key are the desktop's while it has the keyboard. A television's remote keeps its keys.
+        media?.onCapture = { systemKeys.capture(it && !AndroidTv.isTelevision(this)) }
+        media?.systemKeys = { systemKeys.code }
         udpMedia.trackGate = { binding -> media?.trackGate(binding) }
         // 게임 마우스: pointer capture feeds the virtual USB mouse or moveRelative.
         gameMouse?.dispose()
