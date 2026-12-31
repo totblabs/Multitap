@@ -45,13 +45,16 @@ class CatalogMaintenance {
  public:
   using Commit = std::function<bool()>;
   using Runner = std::function<CatalogOutcome(const std::shared_ptr<CatalogOperation>&, const Commit&)>;
-  explicit CatalogMaintenance(Runner runner) : runner_(std::move(runner)) {}
+  // `needed`: is the display driver the one this list of modes belongs to? The first install puts the present driver in while the service
+  // runs already: up to 1.1.118 the service, started without one, still went through the old driver's list, was refused, and said
+  // "mode_catalog_failed" until its next start. A phone took that for a check under way and never connected (2026-12-31).
+  explicit CatalogMaintenance(Runner runner, std::function<bool()> needed = {}) : runner_(std::move(runner)), needed_(std::move(needed)) {}
   ~CatalogMaintenance() { shutdown(); }
   std::shared_ptr<CatalogActivity> reserveSession() { return reserve(false); }
   std::shared_ptr<CatalogActivity> reserveTopology() { return reserve(true); }
   bool busy() const { std::lock_guard lock(state_->mutex); return bool(state_->operation); }
   std::string reason() const {
-    std::lock_guard lock(state_->mutex); return state_->operation ? "host_maintenance" : state_->result.reason;
+    const bool needed = this->needed(); std::lock_guard lock(state_->mutex); return state_->operation ? "host_maintenance" : needed ? state_->result.reason : "";
   }
   CatalogOutcome result() const { std::lock_guard lock(state_->mutex); return state_->result; }
   bool changed() { return state_->changed.exchange(false); }
@@ -65,7 +68,7 @@ class CatalogMaintenance {
   // process-lifetime no-op; an attempted failure never auto-repeats revision 1.
   bool consider(DWORD session, bool eligible) {
     std::lock_guard launch(launchMutex_);
-    if (!eligible || !session || session == 0xffffffff) return false;
+    if (!eligible || !session || session == 0xffffffff || !needed()) return false;
     std::shared_ptr<CatalogOperation> operation;
     {
       std::lock_guard lock(state_->mutex);
@@ -109,7 +112,8 @@ class CatalogMaintenance {
     if (worker_.joinable()) { if (busy()) worker_.detach(); else worker_.join(); }
   }
  private:
-  std::shared_ptr<CatalogSharedState> state_ = std::make_shared<CatalogSharedState>(); Runner runner_; std::thread worker_;std::mutex launchMutex_;
+  std::shared_ptr<CatalogSharedState> state_ = std::make_shared<CatalogSharedState>(); Runner runner_; std::function<bool()> needed_; std::thread worker_;std::mutex launchMutex_;
+  bool needed() const { return !needed_ || needed_(); }
   std::shared_ptr<CatalogActivity> reserve(bool topology) {
     std::lock_guard lock(state_->mutex); if (state_->stopping || state_->operation || state_->topologies || (topology && state_->sessions)) return {};
     auto lease = std::make_shared<CatalogActivity>(state_, topology); if (topology) ++state_->topologies; else ++state_->sessions; return lease;

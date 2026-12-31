@@ -18,6 +18,15 @@ void eligibilityAndNoop(){
   require(manager.consider(1,true),"Fresh eligible console probe did not schedule");await([&]{return !manager.busy();},"Read-only no-op never completed");
   require(checks==1&&!applies&&manager.result().phase==CatalogPhase::Ready,"An already-ready catalog performed an apply");manager.cancel();require(!manager.consider(1,true)&&checks==1,"Ready catalog was applied repeatedly");
 }
+// The first install: the service started without a display driver, and the present one, which needs no list of modes, comes while it runs.
+void presentDriverComesLater(){
+  std::atomic<bool> old{true};std::atomic<int> checks{0};const auto latch=std::make_shared<Latch>();
+  CatalogMaintenance manager([&,latch](const auto& operation,const auto&){++checks;enterAndWait(latch,operation);return CatalogOutcome{CatalogPhase::Failed,"mode_catalog_failed"};},[&]{return old.load();});
+  old=false;require(!manager.consider(1,true)&&!checks&&manager.reason().empty(),"The old driver's list was looked at under the present driver");
+  old=true;require(manager.consider(1,true),"The old driver's list was not looked at");await([&]{return entered(latch);},"Maintenance worker did not start");
+  old=false;require(manager.reason()=="host_maintenance","A look under way was not told");release(latch);await([&]{return !manager.busy();},"Maintenance never ended");
+  require(manager.result().phase==CatalogPhase::Failed&&manager.reason().empty(),"The old driver's failure was told of the present one");old=true;require(manager.reason()=="mode_catalog_failed","The old driver's own failure was lost");
+}
 void asynchronousBusyAndCancellation(){
   const auto latch=std::make_shared<Latch>();std::atomic<int> commits{0};CatalogMaintenance manager([latch,&commits](const auto& operation,const auto& commit){enterAndWait(latch,operation);if(commit())++commits;return CatalogOutcome{CatalogPhase::Ready,""};});
   require(manager.consider(3,true),"Pending catalog did not reserve");await([&]{return entered(latch);},"Maintenance worker did not start");
@@ -111,4 +120,4 @@ void shutdownClosesGateBeforeProbeTeardown(){
   manager.shutdown();require(!manager.consider(10,true)&&!manager.reserveSession()&&!manager.reserveTopology()&&calls==1,"Repeated shutdown/destructor reopened the stopping gate");
 }
 }
-int wmain(int argc,wchar_t** argv){try{if(argc==2&&std::wstring(argv[1])==L"--catalog-silent"){Sleep(30000);return 0;}require(argc==1,"Unknown catalog QA argument");eligibilityAndNoop();asynchronousBusyAndCancellation();committedFailureAndDeferredRetry();resultProofs();realPipeTransactions();ownedJobCancellation();boundedShutdownLifetime();shutdownClosesGateBeforeProbeTeardown();std::cout<<"{\"kind\":\"service-catalog-maintenance-qa\",\"groups\":8,\"realPipeTransactions\":9,\"actualOwnedQaJobCancelled\":true,\"activeStreamRdpTopologyExcluded\":true,\"busySessionRejectionBeforeTransport\":true,\"readOnlyProbeSeparated\":true,\"generationAndOneAttemptPolicy\":true,\"shutdownLifetimeBounded\":true,\"shutdownGateBeforeProbeTeardown\":true,\"helperCallsAreInjected\":true,\"actualCatalogOrDriverChanged\":false,\"installedServiceChanged\":false,\"registryChanged\":false}\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}
+int wmain(int argc,wchar_t** argv){try{if(argc==2&&std::wstring(argv[1])==L"--catalog-silent"){Sleep(30000);return 0;}require(argc==1,"Unknown catalog QA argument");eligibilityAndNoop();presentDriverComesLater();asynchronousBusyAndCancellation();committedFailureAndDeferredRetry();resultProofs();realPipeTransactions();ownedJobCancellation();boundedShutdownLifetime();shutdownClosesGateBeforeProbeTeardown();std::cout<<"{\"kind\":\"service-catalog-maintenance-qa\",\"groups\":8,\"realPipeTransactions\":9,\"actualOwnedQaJobCancelled\":true,\"activeStreamRdpTopologyExcluded\":true,\"busySessionRejectionBeforeTransport\":true,\"readOnlyProbeSeparated\":true,\"generationAndOneAttemptPolicy\":true,\"shutdownLifetimeBounded\":true,\"shutdownGateBeforeProbeTeardown\":true,\"helperCallsAreInjected\":true,\"actualCatalogOrDriverChanged\":false,\"installedServiceChanged\":false,\"registryChanged\":false}\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

@@ -3910,7 +3910,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     }
   };
 #endif
-  try { if constexpr(signin::signinBackendCompiled){if(!qaService)try{signinRuntime=std::make_shared<signin::broker::SigninBridge>(nativeDisplay,serviceStopEvent);}catch(...){ /* Optional capability stays unavailable; ordinary Host startup continues. */ }} WSADATA data{}; if (WSAStartup(MAKEWORD(2,2), &data)) throw std::runtime_error("Socket initialization failed");if(!qaService){brokerStatusServer=std::make_unique<BrokerStatusServer>(brokerStatus);if(!nativeDisplaySelected())catalogMaintenance=std::make_unique<CatalogMaintenance>(runServiceCatalog);}
+  try { if constexpr(signin::signinBackendCompiled){if(!qaService)try{signinRuntime=std::make_shared<signin::broker::SigninBridge>(nativeDisplay,serviceStopEvent);}catch(...){ /* Optional capability stays unavailable; ordinary Host startup continues. */ }} WSADATA data{}; if (WSAStartup(MAKEWORD(2,2), &data)) throw std::runtime_error("Socket initialization failed");if(!qaService){brokerStatusServer=std::make_unique<BrokerStatusServer>(brokerStatus);if(!nativeDisplaySelected())catalogMaintenance=std::make_unique<CatalogMaintenance>(runServiceCatalog,[]{return !nativeDisplaySelected();});}
 #ifdef MULTITAP_NATIVE_DISPLAY
     if(!qaService)resetServer=std::make_unique<NativeRecoveryResetServer>([&](HANDLE pipe,const Json& request){std::lock_guard lock(bridgeLifetime);return performNativeRecoveryReset(pipe,request,bridge.get(),nativeDisplay);},nativeResetClientAllowed);
 #endif
