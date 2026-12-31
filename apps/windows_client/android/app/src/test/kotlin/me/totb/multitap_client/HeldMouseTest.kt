@@ -43,6 +43,36 @@ class HeldMouseTest {
         assertEquals(false, pointsOrIsCaptured(InputDevice.SOURCE_CLASS_POINTER))
     }
 
+    @Test fun oneMouseDoesNotLetGoOfAnothersButton() {
+        val mice = MiceButtons()
+        assertEquals(PRIMARY, mice.said(3, PRIMARY))
+        // Another one is moved, and presses too.
+        assertEquals(PRIMARY, mice.said(4, 0))
+        assertEquals(PRIMARY or SECONDARY, mice.said(4, SECONDARY))
+        assertEquals(SECONDARY, mice.said(3, 0))
+        assertEquals(PRIMARY or SECONDARY or BACK, mice.said(3, PRIMARY or BACK or 0x20))
+        // One that held nothing goes: nothing to say. One in a press goes: its buttons go with it.
+        mice.said(5, 0)
+        assertEquals(false, mice.only(setOf(3, 4)))
+        assertEquals(true, mice.only(setOf(4)))
+        assertEquals(SECONDARY, mice.all)
+        mice.clear()
+        assertEquals(0, mice.all)
+    }
+
+    @Test fun aKeyboardThatIsAControllerTooKeepsItsArrows() {
+        val up = android.view.KeyEvent.KEYCODE_DPAD_UP
+        // KEY_UP of a keyboard with letters: the keyboard's. BTN_DPAD_UP, or a controller without letters: the controller's.
+        assertEquals(true, keyboardsOwn(up, 103, alphabetic = true))
+        assertEquals(false, keyboardsOwn(up, 0x220, alphabetic = true))
+        assertEquals(false, keyboardsOwn(up, 103, alphabetic = false))
+        assertEquals(true, keyboardsOwn(android.view.KeyEvent.KEYCODE_BACK, 158, alphabetic = true))
+        assertEquals(false, keyboardsOwn(android.view.KeyEvent.KEYCODE_BACK, 0x13a, alphabetic = true))
+        assertEquals(false, keyboardsOwn(android.view.KeyEvent.KEYCODE_BUTTON_A, 0x130, alphabetic = true))
+        // No scan code: Android's own word, as before.
+        assertEquals(false, keyboardsOwn(up, 0, alphabetic = true))
+    }
+
     @Test fun theFirstEventSaysTheButtonsWhateverTheyAre() {
         // A button let go of while Android handed the pointer over made no event of
         // its own: Dart, which still holds it down on the desktop, must hear.

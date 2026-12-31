@@ -82,7 +82,7 @@ on:
         type: number
         default: 0
       browsers:
-        description: Also drag with the pen's side button in Microsoft Edge and Naver Whale (Whale is downloaded from its maker)
+        description: Also drag with the pen's side button in Naver Whale (downloaded from its maker), Edge, Chrome, Firefox and Notepad
         type: boolean
         default: false
       windows:
@@ -178,7 +178,7 @@ jobs:
           $p = Start-Process $env:RUNNER_TEMP\whale.exe -ArgumentList '/silent' -PassThru; if (-not $p.WaitForExit(120000)) { 'the installer is still there' }
           Get-Process whale -ErrorAction SilentlyContinue | Stop-Process -Force
           $exe = @("$env:ProgramFiles\Naver\Naver Whale\Application\whale.exe", "$env:LOCALAPPDATA\Naver\Naver Whale\Application\whale.exe" | Where-Object { Test-Path $_ })[0]; if (-not $exe) { throw 'not installed' }
-          "BROWSERS=$exe,${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "BROWSERS=$(@($exe, "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "$env:ProgramFiles\Mozilla Firefox\firefox.exe", "$env:SystemRoot\System32\notepad.exe") -join ',')" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - name: The server's packages
         shell: pwsh
         run: cd server; npm ci --ignore-scripts --no-audit --no-fund

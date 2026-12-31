@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui' show Rect;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -26,7 +25,10 @@ enum HeldMouseAnswer {
 /// then at every change.
 abstract interface class HeldMouseNative {
   Future<HeldMouseAnswer> take();
-  Future<void> letGo();
+
+  /// Gives it back. [at] (device pixels of the app's view): where the pointer
+  /// goes on, null: where it was before.
+  Future<void> letGo([Offset? at]);
 
   /// pointer-keep-v1 (KeptPointer.kt): the app moves a pointer of its own
   /// [inside] this part of its window (device pixels) instead of Android's,
@@ -86,7 +88,8 @@ class ChannelHeldMouse implements HeldMouseNative {
   }
 
   @override
-  Future<void> letGo() => _tell('letGo');
+  Future<void> letGo([Offset? at]) =>
+      _tell('letGo', at == null ? null : [at.dx, at.dy]);
 
   @override
   Future<void> keep(Rect? inside) => _tell(
@@ -170,6 +173,8 @@ class AndroidHeldMouse {
     required this.send,
     required this.changed,
     required this.refused,
+    this.place,
+    this.roundTrip,
     this.record,
   }) {
     native.onButtons = _buttons;
@@ -199,6 +204,14 @@ class AndroidHeldMouse {
   /// mouse goes on as an ordinary pointer. The view says so once in a session.
   final VoidCallback refused;
 
+  /// The application shows its cursor again at this place of the picture (0 to
+  /// 1): the view goes on from there. Where that is on the screen, in device
+  /// pixels of the app's view. Null: no picture there.
+  final Offset? Function(Offset at)? place;
+
+  /// How long a word to the Host and back takes now, null while not known.
+  final Duration? Function()? roundTrip;
+
   /// For the connection record: stage 38 the Host was asked to hold the
   /// pointer (ok: the request could be sent), 39 the Host's word (reason: 1
   /// its USB mouse carries the pointer, plus 2 the application takes
@@ -217,8 +230,22 @@ class AndroidHeldMouse {
   static const soon = Duration(milliseconds: 250);
 
   /// How long the Host must go on saying movement, from the mouse's first
-  /// event after it said so, before the pointer is taken.
-  static const settle = Duration(milliseconds: 200);
+  /// event after it said so, before the pointer is taken: longer than the word
+  /// that the cursor is back needs on an ordinary network, and no longer, as a
+  /// game turns by the ordinary pointer's speed until then. On a slower
+  /// network as long as the word takes, at most [settleLongest].
+  static const settle = Duration(milliseconds: 100);
+  static const settleLongest = Duration(milliseconds: 300);
+  static const _wordTakes = Duration(milliseconds: 30);
+
+  Duration _settle() {
+    final way = roundTrip?.call();
+    if (way == null) return settle;
+    final word = way + _wordTakes;
+    return word < settle
+        ? settle
+        : (word > settleLongest ? settleLongest : word);
+  }
   static const later = Duration(seconds: 1);
   static const longest = Duration(seconds: 30);
 
@@ -316,7 +343,9 @@ class AndroidHeldMouse {
     // it ended, and a refusal says nothing about the next time.
     if (_yield == _Yield.press) _yield = _Yield.none;
     _rested();
-    if (_phase != _Phase.free) _letGo();
+    // The application may have put its cursor anywhere meanwhile: the pointer
+    // goes on from there, or the next movement would throw it back.
+    if (_phase != _Phase.free) _letGo(place?.call(word.at));
   }
 
   /// Who has the input may have changed.
@@ -344,7 +373,7 @@ class AndroidHeldMouse {
     if (_yield == _Yield.mouse && !contact) _yield = _Yield.none;
     if (_yield == _Yield.press && press) _yield = _Yield.none;
     if (_movement == true && !_settled && !_disposed) {
-      _settling ??= Timer(settle, () {
+      _settling ??= Timer(_settle(), () {
         _settling = null;
         _settled = true;
         _try();
@@ -484,11 +513,11 @@ class AndroidHeldMouse {
     }
   }
 
-  void _letGo() {
+  void _letGo([Offset? at]) {
     final was = _phase;
     _phase = _Phase.free;
     _request++;
-    unawaited(native.letGo());
+    unawaited(native.letGo(at));
     _leftOver();
     if (was == _Phase.taken) changed();
   }

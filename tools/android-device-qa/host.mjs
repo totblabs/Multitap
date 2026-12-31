@@ -190,7 +190,7 @@ function received(from, d, binary) {
     // (Of a pen the last 200: one step's whole stroke.)
     if (e === 'button' || e === 'move' || e === 'pen') { const same = state.taps.filter(t => t.event === e); state.taps = [...state.taps.filter(t => same.length < (e === 'pen' ? 200 : 20) || t !== same[0]), { ...m, type: undefined, at: Date.now() }]; }
     if (e === 'wheel') state.wheel[m.horizontal ? 'x' : 'y'] += m.delta;
-    if (e === 'text' || e === 'key') state.text = [...state.text.slice(-19), { ...m, type: undefined }];
+    if (e === 'text' || e === 'key') state.text = [...state.text.slice(-99), { ...m, type: undefined }];
     return;
   }
   // The app ends a stream whose Host answers nothing for 15 seconds.

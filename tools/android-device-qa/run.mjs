@@ -6,6 +6,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { everyKey, keypad, numLock } from './keys.mjs';
 
 const [apk, out, ...rest] = process.argv.slice(2), app = 'me.totb.multitap_client', control = 'http://127.0.0.1:8081';
 const only = rest.find(a => a.startsWith('--only='))?.slice(7).split(',');
@@ -205,12 +206,14 @@ async function asked() {
 // A pointing device the way the kernel reports a real one, for as long as Android's own `uinput` command runs (from Android 12 on). What
 // its reports mean is Android's to say, as with one that is really there; Android's `input` command says it by itself, and otherwise.
 const canPlug = () => Number(device.api) >= 31;
+// Each has a product number of its own: from Android 13 on two of the same maker, product and place are one device with two parts.
+const PRODUCTS = [];
 async function plug(name, keys, { rel = [], abs = {}, props = [] }) {
   const on = spawn('adb', ['shell', 'uinput', '-'], { stdio: ['pipe', 'ignore', 'ignore'] }), put = o => on.stdin.write(JSON.stringify({ id: 1, ...o }) + '\n');
   on.stdin.on('error', () => { /* an adb that has ended: the step misses what the device should have done */ });
   const axes = Object.entries(abs).map(([code, [maximum, resolution = 0]]) => ({ code: Number(code), info: { value: 0, minimum: 0, maximum, fuzz: 0, flat: 0, resolution } }));
   const bits = [[100, [1, ...(rel.length ? [2] : []), ...(axes.length ? [3] : [])]], [101, keys], [102, rel], [103, axes.map(a => a.code)], [110, props]];
-  put({ command: 'register', name, vid: 0x18d1, pid: 0xabcd, bus: 'usb', configuration: bits.filter(([, data]) => data.length).map(([type, data]) => ({ type, data })), abs_info: axes });
+  put({ command: 'register', name, vid: 0x18d1, pid: PRODUCTS.indexOf(name) < 0 ? 0xabc0 + PRODUCTS.push(name) - 1 : 0xabc0 + PRODUCTS.indexOf(name), bus: 'usb', configuration: bits.filter(([, data]) => data.length).map(([type, data]) => ({ type, data })), abs_info: axes });
   // What is sent before Android has taken the device in is lost.
   await until(name + ' at Android', 20_000, () => sh('dumpsys', 'input').includes(name)); await sleep(1000);
   return {
@@ -219,6 +222,12 @@ async function plug(name, keys, { rel = [], abs = {}, props = [] }) {
       let ms = 0; if (Number(device.api) >= 35) put({ command: 'updateTimeBase' });  // from Android 15 on it counts the waits from there
       for (const step of steps) { const report = Array.isArray(step), wait = report ? 10 : step; if (report) put({ command: 'inject', events: [...step, 0, 0, 0] }); put({ command: 'delay', duration: wait }); ms += wait; }
       await sleep(ms);
+    },
+    // Reports as fast as a real mouse says them, `gap` ms apart.
+    async quick(gap, ...reports) {
+      if (Number(device.api) >= 35) put({ command: 'updateTimeBase' });
+      for (const report of reports) { put({ command: 'inject', events: [...report, 0, 0, 0] }); if (gap) put({ command: 'delay', duration: gap }); }
+      await sleep(gap * reports.length + 100);
     },
     async unplug() { on.stdin.end(); await until(name + ' unplugged', 10_000, () => on.exitCode !== null || on.signalCode !== null); },
   };
@@ -236,6 +245,8 @@ const up = n => [...Array.from({ length: n }, (_, f) => [3, 47, f, 3, 57, -1]).f
 const tremble = (n, at, ms) => Array.from({ length: ms / 10 }, (_, i) => fingers(n, at, () => [3, 58, 60 + (i + 1) % 2]));
 // The last events Android itself gave out: whether one that never reached the desktop was the phone's or the app's.
 const given = () => (sh('dumpsys', 'input').split('RecentQueue:')[1] ?? '').split('\n').slice(1, 11).map(l => l.match(/source=([\w|]+).*?action=([\w()]+).*?buttonState=(0x\w+)/)?.slice(1).join(' ')).filter(Boolean).join(', ');
+// The keys among them, whole: who said each and with what.
+const givenKeys = () => (sh('dumpsys', 'input').split('RecentQueue:')[1] ?? '').split('\n').slice(1, 11).filter(l => /KeyEvent/.test(l)).map(l => l.trim().slice(0, 260));
 // What the desktop hears while something is done with a pointer: the last of so many events of one kind. The first move a new pointing device
 // makes only tells an app of Flutter's that the device is there; and what Android gives out while the machine is held up reaches the app as
 // one move. So a pointer that is to be heard moves for as long as a hand does, not for a tenth of a second.
@@ -632,13 +643,127 @@ const steps = {
       // Let go: nothing of the keyboard reaches the desktop until it is touched again.
       const { stops, starts } = await state(); await press(['ctrl', 'alt', 'shift', 'f12']); await sleep(800); await chord('', 'a');
       const before = (await state()).inputs.key ?? 0; // Win+N, which the desktop got above, is Android's notifications again.
-      await press(own ? ['win', 'n'] : ['alt', 'tab']); await sleep(1500); seen.afterLettingGo = { appInFront: front(), heard: await keys(before) };
+      await press(own ? ['win', 'n'] : ['alt', 'tab']); if (own) await until('the notifications', 10_000, () => !front()).catch(() => null); await sleep(1500); // (a slow machine opened them later than 1.5 s, 12-31)
+      seen.afterLettingGo = { appInFront: front(), heard: await keys(before) };
       if (seen.afterLettingGo.heard) throw Error('the desktop still got keys after the app let go of the keyboard: ' + seen.afterLettingGo.heard);
       if (own && seen.afterLettingGo.appInFront) throw Error('Win+N did nothing on Android after the app let go of the keyboard: the keys are not Android\'s again');
       await back(); seen.again = await chord('+41 -41', 'a'); if (own) await chord('+A4 +9 -9 -A4', 'alt', 'tab');
       const end = await state(); if (end.stops !== stops || end.starts !== starts) throw Error('the stream did not go on: ' + JSON.stringify({ stops: end.stops - stops, starts: end.starts - starts }));
       return seen;
     } finally { await board?.unplug().catch(() => null); }
+  },
+  // keys-first-v1: a real keyboard in a game. Android gives every key to the phone's keyboard app first, and one that makes Hangul of letters keeps
+  // them (key-eater here does; its own words are in the system's log): the desktop has to get every key all the same, on an ordinary desktop, while a
+  // program holds the mouse, with keys held together as a game's are, and while the app's own on-screen keyboard is open. In the app itself, before
+  // a desktop is open and after it is left, the letters go to the keyboard app as ever.
+  async gameKeys() {
+    if (!since('1.1.79') && !only) return 'from 1.1.79'; if (!canPlug()) return 'Android has no such command before 12';
+    const eater = 'me.totb.keyeater/.KeyEater', kept = () => sh('logcat', '-d', '-s', 'KeyEater:I').split('\n').filter(l => /kept KEYCODE_/.test(l)).length;
+    adb('install', '-r', process.env.KEY_EATER); const usual = sh('settings', 'get', 'secure', 'default_input_method').trim();
+    sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running()); await act('pointer');
+    const K = { esc: 1, 1: 2, 4: 5, q: 16, w: 17, e: 18, r: 19, ctrl: 29, a: 30, s: 31, d: 32, shift: 42, space: 57, f1: 59, up: 103, left: 105, hangeul: 122 }, seen = {}, wrong = []; let board = null, mouse = null;
+    // What the desktop got: a key held down is said again and again, once is enough here.
+    const heard = async before => { const s = await state(), n = (s.inputs.key ?? 0) - before.key, t = (s.inputs.text ?? 0) - before.text;
+      const rows = s.text.slice(-(n + t) || s.text.length).filter(() => n + t).map(m => m.event === 'text' ? `text${m.text.length}` : (m.down ? '+' : '-') + m.vk.toString(16).toUpperCase()); return rows.filter((r, i) => r !== rows[i - 1]).join(' '); };
+    const now = async () => { const s = await state(); return { key: s.inputs.key ?? 0, text: s.inputs.text ?? 0 }; };
+    const down = n => [1, K[n], 1], lift = n => [1, K[n], 0], one = n => [down(n), 60, lift(n), 60];
+    const says = async (what, expected, ...steps) => { const before = await now(), had = kept(); await board.send(...steps, 300); await until(what, 3000, async () => (await heard(before)).length >= expected.length).catch(() => null); await sleep(300);
+      const got = await heard(before); seen[what] = got; const ate = kept() - had; if (got !== expected || ate) wrong.push(`${what}: "${got}", not "${expected}"${ate ? `; the keyboard app kept ${ate}` : ''}`); };
+    // As in a game: one key held with another, a run with Shift, a jump on the way.
+    const play = [down('w'), 700, down('d'), 200, lift('d'), 60, down('shift'), 60, down('space'), 80, lift('space'), 60, lift('shift'), 60, lift('w'), 60, ...['1', '4', 'q', 'e', 'r'].flatMap(one), ...['up', 'left', 'f1', 'esc'].flatMap(one), down('ctrl'), 60, ...one('a'), lift('ctrl')];
+    const played = '+57 +44 -44 +A0 +20 -20 -A0 -57 +31 -31 +34 -34 +51 -51 +45 -45 +52 -52 +26 -26 +25 -25 +70 -70 +1B -1B +A2 +41 -41 -A2';
+    try {
+      start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000);
+      sh('ime', 'enable', eater); sh('ime', 'set', eater); await sleep(1500); seen.keyboardApp = sh('settings', 'get', 'secure', 'default_input_method').trim(); board = await plug('Multitap keyboard', Array.from({ length: 248 }, (_, i) => i + 1), {}); await sleep(1000);
+      let had = kept(); await board.send(...one('a'), ...one('s'), 500); seen.keptInTheApp = kept() - had; await connect();
+      const p = picture(); if (!p) throw Error('no picture'); const middle = [Math.round(p.x + p.width / 2), Math.round(p.y + p.height / 2)];
+      await says('before any touch', '+57 -57 +41 -41', ...one('w'), ...one('a')); await hears('button', 2, async () => tap(...middle));
+      await says('desktop', played, ...play);
+      // Every key there is, one after the other (keys.mjs): down and up, as the key it is. What Android keeps for itself is asked for only where it can be had.
+      const full = Number(sh('getprop', 'ro.build.version.sdk_full').trim()) || Number(device.api), told = m => `${m.vk.toString(16).toUpperCase()}${m.extended ? '*' : ''}${m.scan ? ':' + m.scan.toString(16).toUpperCase() : ''}`, bad = [];
+      const pressed = async linux => { const before = (await state()).inputs.key ?? 0; await board.send([1, linux, 1], 50, [1, linux, 0], 30); await until('a key', 1500, async () => ((await state()).inputs.key ?? 0) >= before + 2).catch(() => null);
+        const s = await state(), n = (s.inputs.key ?? 0) - before; return n ? s.text.filter(m => m.event === 'key').slice(-n).map(m => (m.down ? '+' : '-') + told(m)).join(' ') : ''; };
+      const right = async (key, name = key.name) => { const got = await pressed(key.linux), want = `+${told(key)} -${told(key)}`; if (got !== want) bad.push(`${name} (${key.linux}): "${got}", not "${want}"`); if (!front()) { bad.push(name + ' took the app away'); sh('cmd', 'statusbar', 'collapse'); start(); await sleep(2000); tap(...middle); await sleep(500); } };
+      for (const key of everyKey) if (!key.android || full >= 36.1) await right(key); if (await pressed(58) === '') bad.push('Caps Lock again');
+      // The keypad: what it means goes by the keyboard's own NumLock, whichever way that stands now, and by the other one after the key.
+      const five = keypad.find(k => k.linux === 76); let on = (await pressed(76)).startsWith(`+${five.digit.toString(16)}`); seen.numLockAtFirst = on;
+      for (let turn = 0; turn < 2; turn++) { for (const k of keypad) await right({ linux: k.linux, vk: on ? k.digit : k.without }, `${k.name}, NumLock ${on ? 'on' : 'off'}`); await right(numLock); on = !on; }
+      seen.everyKey = everyKey.length; if (bad.length) { seen.bad = bad; wrong.push(`${bad.length} of all keys: ${bad.slice(0, 12).join('; ')}`); }
+      // Two and three together that Android may keep for itself (a jump while creeping, the language keys): which of them, is in the result.
+      seen.together = {}; for (const [name, ...names] of [['Ctrl+Space', 'ctrl', 'space'], ['Shift+Space', 'shift', 'space'], ['Ctrl+Shift+Space', 'ctrl', 'shift', 'space'], ['Ctrl+W', 'ctrl', 'w'], ['Shift+W+Space', 'shift', 'w', 'space'], ['Ctrl+Esc', 'ctrl', 'esc']]) {
+        const before = await now(); await board.send(...names.flatMap(n => [down(n), 60]), ...[...names].reverse().flatMap(n => [lift(n), 60]), 400); seen.together[name] = await heard(before); }
+      if (seen.together['Shift+Space'] !== '+A0 +20 -20 -A0' || seen.together['Shift+W+Space'] !== '+A0 +57 +20 -20 -57 -A0' || seen.together['Ctrl+W'] !== '+A2 +57 -57 -A2') wrong.push('together: ' + JSON.stringify(seen.together));
+      mouse = await plug('Multitap mouse', [272, 273, 274], { rel: [0, 1, 6, 8] }); await hears('move', 1, () => mouse.send(...Array(10).fill([[2, 0, 1, 2, 1, 4], 50]).flat(), 300));
+      await act('game'); await sleep(500); await mouse.send(...Array(5).fill([[2, 0, 2, 2, 1, 0], 50]).flat(), 300); await until('the mouse held for the game', 8000, async () => (await state()).pointer?.composes?.at(-1)?.on === true);
+      await says('game', played, ...play); await says('game, 한/영', '+15 -15 +57 -57', ...one('hangeul'), ...one('w'));
+      await act('desktop'); await until('the mouse given back', 8000, async () => (await state()).pointer?.composes?.at(-1)?.on === false); await mouse.unplug(); mouse = null;
+      // The app's own on-screen keyboard: a real one goes on as it was.
+      await act('hold'); await sleep(1500); const names = nodes().filter(n => n.label), button = names.find(n => /^(Show |Open )?(the )?keyboard$/i.test(n.label)); seen.buttons = names.map(n => n.label).slice(0, 20);
+      if (button) { tap(button.x, button.y); await sleep(2000); seen.open = keyboardShown(); writeFileSync(join(out, 'game-keys-field.png'), adb('exec-out', 'screencap', '-p')); await says('with the on-screen keyboard open', played, ...play); }
+      had = kept(); const { starts, stops } = await state(); if (wrong.length) throw Error(wrong.join(' | ')); return { ...seen, starts, stops };
+    } finally {
+      await act('move').catch(() => null); await act('nopointer').catch(() => null); await mouse?.unplug().catch(() => null); await board?.unplug().catch(() => null); seen.log = sh('logcat', '-d', '-s', 'KeyEater:I').split('\n').filter(l => /kept/.test(l)).slice(-3); say('     gameKeys', JSON.stringify(seen));
+      sh('ime', 'set', usual); sh('ime', 'disable', eater); adb('uninstall', 'me.totb.keyeater');
+    }
+  },
+  // Everything a game wants of a mouse, on the desktop and under a game that takes the mouse: five buttons, two together in any order (one
+  // report after the other, as a hand does it), a wheel that is turned fast (a notch is a notch), and every count of its movement; where the
+  // game shows its cursor (a menu) the pointer goes on from there; a key is held and the mouse is moved meanwhile; a second mouse that is
+  // moved lets go of nothing the first one holds, and one that is pulled out in a press lets go of it.
+  async gameMouse() {
+    if (!since('1.1.79') && !only) return 'from 1.1.79'; if (!canPlug()) return 'Android has no such command before 12';
+    sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running()); await act('pointer');
+    const B = { left: 272, right: 273, middle: 274, x1: 275, x2: 276 }, seen = {}, wrong = [], all = { rel: [0, 1, 6, 8] }; let mouse = null, other = null, board = null;
+    const composed = async () => (await state()).pointer?.composes?.at(-1)?.on, taken = (on, why) => until(`the mouse ${on ? 'held' : 'given back'} ${why}`, 8000, async () => (await composed()) === on);
+    const counts = async () => { const s = await state(); return { x: s.pointer.relative.x, y: s.pointer.relative.y, places: s.inputs.move ?? 0, wheel: s.wheel.y / 120, side: s.wheel.x / 120 }; };
+    const check = (what, got, want) => { seen[what] = got; if (JSON.stringify(got) !== JSON.stringify(want)) wrong.push(`${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`); };
+    // From Android 13 on a captured mouse says its own counts; before, Android's acceleration is in them.
+    const plain = Number(device.api) >= 33;
+    const both = async where => {
+      for (const [name, key] of Object.entries(B)) { check(`${where}, ${name}`, await buttons(() => mouse.send([1, key, 1], 80, [1, key, 0], 200)), `${name} down, ${name} up`); if (wrong.at(-1)?.startsWith(`${where}, ${name}:`)) throw Error(`${wrong.at(-1)}; Android gave out ${JSON.stringify(givenKeys())}, in front: ${front()}`); }
+      // Aim with the right button, fire with the left one, both ways of letting go; then both within two reports, moving on.
+      check(`${where}, right held, left`, await buttons(() => mouse.send([1, B.right, 1], 60, [2, 0, 3], [1, B.left, 1], 60, [1, B.left, 0], 60, [2, 0, 3], [1, B.right, 0], 200)), 'right down, left down, left up, right up');
+      check(`${where}, right goes first`, await buttons(() => mouse.send([1, B.right, 1], 60, [1, B.left, 1], 60, [1, B.right, 0], 60, [1, B.left, 0], 200)), 'right down, left down, right up, left up');
+      check(`${where}, at once`, await buttons(() => mouse.quick(1, [2, 0, 1], [1, B.right, 1], [2, 0, 1], [1, B.left, 1], [2, 0, 1], [2, 0, 1])), 'right down, left down');
+      check(`${where}, let go at once`, await buttons(() => mouse.quick(1, [2, 0, 1], [1, B.left, 0], [2, 0, 1], [1, B.right, 0], [2, 0, 1])), 'left up, right up');
+      for (const [name, gap] of [['slow', 400], ['fast', 12]]) for (const way of [-1, 1]) {
+        const was = await counts(); await mouse.quick(gap, ...Array(name === 'slow' ? 3 : 12).fill([2, 8, way])); await sleep(500);
+        const got = Math.round(((await counts()).wheel - was.wheel) * 100) / 100, want = way * (name === 'slow' ? 3 : 12);
+        if (plain) check(`${where}, ${name} wheel ${way < 0 ? 'back' : 'on'}`, got, want); else seen[`${where}, ${name} wheel ${way < 0 ? 'back' : 'on'}`] = got;
+      }
+    };
+    try {
+      start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect();
+      mouse = await plug('Multitap mouse', Object.values(B), all); await hears('move', 1, () => mouse.send(...Array(10).fill([[2, 0, 1, 2, 1, 4], 50]).flat(), 300));
+      await both('desktop');
+      await act('game'); await sleep(500); await mouse.send(...Array(5).fill([[2, 0, 2], 50]).flat(), 300); await taken(true, 'for the game');
+      await both('game');
+      // 400 reports, 2 ms apart, there and back by other ways: none may be lost or counted twice.
+      let was = await counts(); await mouse.quick(2, ...Array(400).fill([2, 0, 7, 2, 1, -3])); await sleep(500); let now = await counts(); seen.counts = [now.x - was.x, now.y - was.y];
+      if (plain) check('every count', seen.counts, [2800, -1200]); check('no place meanwhile', now.places - was.places, 0);
+      was = await counts(); await mouse.quick(1, ...Array(300).fill([2, 0, -1]), ...Array(300).fill([2, 1, 1])); await sleep(500); now = await counts(); if (plain) check('single counts', [now.x - was.x, now.y - was.y], [-300, 300]);
+      // Runs forward with W and turns meanwhile, shooting.
+      board = await plug('Multitap keyboard', Array.from({ length: 248 }, (_, i) => i + 1), {}); await sleep(1000); if (!(await composed())) { await mouse.send(...Array(5).fill([[2, 0, 2], 50]).flat(), 300); await taken(true, 'after the keyboard came'); }
+      was = await counts(); const keysBefore = (await state()).inputs.key ?? 0;
+      check('W, the mouse and the left button together', await buttons(async () => { await board.send([1, 17, 1], 100); await mouse.quick(4, ...Array(100).fill([2, 0, 2])); await mouse.send([1, B.left, 1], 40, [2, 0, 5], 40, [1, B.left, 0]); await board.send([1, 17, 0], 100); }), 'left down, left up');
+      now = await counts(); if (plain) check('turned meanwhile', now.x - was.x, 205);
+      { const s = await state(), n = (s.inputs.key ?? 0) - keysBefore, rows = s.text.filter(m => m.event === 'key').slice(-n).map(m => (m.down ? '+' : '-') + m.vk.toString(16)); check('W meanwhile', rows.filter((r, i) => r !== rows[i - 1]).join(' '), '+57 -57'); }
+      // The game opens a menu: its cursor is a quarter from the left and three quarters down (host.mjs), and the pointer goes on from there.
+      await act('desktop'); await taken(false, 'for the menu'); const [place] = await hears('move', 1, () => mouse.send([2, 0, 1], 300));
+      seen.menu = [place.x, place.y].map(v => +v.toFixed(3)); if (Math.abs(place.x - 0.25) > 0.03 || Math.abs(place.y - 0.75) > 0.03) wrong.push('the pointer goes on at ' + seen.menu + ' and not where the game showed its cursor (0.25, 0.75)');
+      // Two mice, on the desktop and under the game.
+      other = await plug('Multitap second mouse', Object.values(B), all);
+      for (const where of ['desktop', 'game']) {
+        if (where === 'game') { await act('game'); await sleep(500); await mouse.send(...Array(5).fill([[2, 0, 2], 50]).flat(), 300); await taken(true, 'the second time'); }
+        check(`${where}, the other mouse is moved in a press`, await buttons(async () => { await mouse.send([1, B.left, 1], 100); await other.send(...Array(5).fill([[2, 0, 2], 30]).flat(), 200); }), 'left down');
+        check(`${where}, let go of after it`, await buttons(() => mouse.send([1, B.left, 0], 200)), 'left up');
+      }
+      check('pulled out in a press', await buttons(async () => { await mouse.send([1, B.right, 1], 200); await mouse.unplug(); mouse = null; await sleep(1500); }), 'right down, right up');
+      was = await counts(); await other.send(...Array(5).fill([[2, 0, 4], 30]).flat(), 300); now = await counts(); if (plain) check('the other one goes on', now.x - was.x, 20);
+      if (wrong.length) throw Error(wrong.join(' | ')); return seen;
+    } finally {
+      await act('move').catch(() => null); await act('nopointer').catch(() => null); for (const one of [mouse, other, board]) await one?.unplug().catch(() => null); say('     gameMouse', JSON.stringify(seen));
+    }
   },
   // pointer-hold-v1 on a desktop that has a mouse of its own (host.mjs says what a program there does with the pointer, as the Host does):
   // nothing is turned on in the app. The Host is asked to hold the pointer at the mouse's first event and never by a finger; while a program
@@ -937,7 +1062,7 @@ for (const [name, run] of Object.entries(steps)) {
   row.ms = Date.now() - at;
   if (!row.ok && !alive()) { row.error = 'the emulator itself ended (not the app): ' + row.error; stopped = 'the emulator ended'; }
   try { writeFileSync(join(out, `${String(result.length).padStart(2, '0')}-${name}.png`), adb('exec-out', 'screencap', '-p')); } catch { /* the step says what went wrong */ }
-  if (!row.ok && !stopped && row.running && !row.front) start(); // what this step left in front is not the next one's failure
+  if (!row.ok && !stopped && row.running && !front()) { sh('cmd', 'statusbar', 'collapse'); await sleep(1000); start(); } // what this step left in front is not the next one's failure
   say(row.ok ? 'PASS' : 'FAIL', name, JSON.stringify(row.value ?? row.error)); if (!row.ok && row.labels) say('     on the screen:', JSON.stringify(row.labels));
   if (!row.ok && ['install', 'open', 'server', 'signIn', 'connect'].includes(name)) stopped = `${name} failed`;
 }

@@ -641,6 +641,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     send: _heldMouseButtons,
     changed: _heldMouseChanged,
     refused: _heldMouseRefused,
+    place: _heldMousePlace,
+    roundTrip: () {
+      final ms = _session?.rttMs;
+      return ms == null || !ms.isFinite || ms < 0
+          ? null
+          : Duration(microseconds: (ms * 1000).round());
+    },
     record: (stage, ok, reason) => _step(stage, ok: ok, reason: reason),
   );
 
@@ -1241,7 +1248,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       // and the moves before it, as typing on the phone keyboard does.
       _unbindPointerOrdering?.call();
       _unbindPointerOrdering = session.bindPointerOrdering(
-        beforeKey: _endPointing,
+        beforeKey: _beforeHardwareKey,
         discard: _moves.discard,
       );
       session.addListener(_changed);
@@ -2239,6 +2246,17 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _endScroll();
   }
 
+  /// A key of a real keyboard goes to the desktop without the phone's keyboard
+  /// app hearing of it (AndroidKeysFirst). What that app still composes on the
+  /// on-screen keyboard ends here, as with a click or a key of the key row:
+  /// its next letter would take the place of what the key did.
+  void _beforeHardwareKey() {
+    _endPointing();
+    if (_field.value != AndroidTypingBridge.initial || _typing.remoteComposing) {
+      _endComposition();
+    }
+  }
+
   /// This window's input counts for the diagnostics row, with how the
   /// picture is sized (Windows scale applied/asked for, device pixels per
   /// remote pixel).
@@ -2261,6 +2279,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       // system-keys-v1: how this device lets the desktop have Alt+Tab and the
       // Windows key (AndroidSystemKeys.code).
       if (_media?.diagnostics['systemKeys'] case final int way) 'systemKeys': way,
+      ..._counters.board(
+        _media?.diagnostics['boardKeys'],
+        _media?.diagnostics['boardKeysLeft'],
+      ),
       if (session != null && session.displayScaleSupported)
         'displayScale': applied?.ok == true ? applied!.scale : 0,
       'displayScaleWanted': ?wanted,
@@ -3335,6 +3357,21 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _counters.mouseButtons += events.length;
     _moves.flush();
     _deliverPointer(events);
+  }
+
+  /// [AndroidHeldMouse.place]: the cursor is drawn there and the side buttons
+  /// press there at once, and a picture that is zoomed in is moved until the
+  /// place is on the screen. The view is laid out from the window's own corner.
+  Offset? _heldMousePlace(Offset at) {
+    var view = _view;
+    if (view == null || view.rect.isEmpty) return null;
+    if (!_touch.active) _touch.cursor = at;
+    _media?.cursorState.pointer(at);
+    if (view.zoomed && !_visible.contains(view.point(at))) {
+      final moved = view = view.reveal(at, _visible);
+      if (mounted) setState(() => _view = moved);
+    }
+    return view.point(at) * _dpr;
   }
 
   void _heldMouseChanged() {

@@ -343,10 +343,10 @@ void handedOver() {
   require(input.penPlace() == Place::away, "reset() left the pen down");
 }
 
-// pen-button-drag-v1: over a program that does not select with the side button its drag is the left mouse button's, its tap stays the pen's,
-// and a pen that touches nothing is the mouse there.
+// pen-button-drag-v1: a drag with the side button is the left mouse button's, its tap stays the pen's, and over Chromium a pen that touches
+// nothing is the mouse.
 void buttonDrag() {
-  Fake fake; std::vector<INPUT> mouse; bool asMouse = true; LONG start = 10; std::vector<POINT> asked;
+  Fake fake; std::vector<INPUT> mouse; bool asMouse = true, chromium = true; LONG start = 10; std::vector<POINT> asked;
   RemoteInput input([&mouse](INPUT& value) -> UINT { mouse.push_back(value); return 1; }, false, [] { return screen; }, {}, {}, fake.backend());
   input.area(screen);
   const auto send = [&input](const char* phase, double x, double y, const std::string& extra = "") { return input.pen(JsonParser::parse(pen(phase, x, y, extra))); };
@@ -358,7 +358,7 @@ void buttonDrag() {
   const auto letGo = [&](LONG where) { return (mouse.back().mi.dwFlags & MOUSEEVENTF_LEFTUP) && std::abs(x(mouse.back()) - where) <= 1 && !input.buttonHeld(); };
   // Without anyone who tells programs apart a pen is a pen.
   require(send("hover", 0.5, 0.5) && send("down", 0.5, 0.5, held) && fake.last().pointerInfo.pointerFlags == downFlags && fake.last().penFlags == PEN_FLAG_BARREL && send("up", 0.5, 0.5) && send("out", 0.5, 0.5) && mouse.empty(), "A pen with its button without the rule");
-  input.penButton([&](POINT at) { asked.push_back(at); return asMouse ? start : 0; });
+  input.penButton([&](POINT at) { asked.push_back(at); return PenButtonWay{asMouse ? start : 0, chromium}; });
   // A pen that touches nothing moves the mouse and is no pen for Windows.
   auto frames = fake.count();
   require(send("hover", 0.4, 0.5) && mouse.size() == 1 && went(768) && asked.size() == 1 && asked[0].x == 768 && asked[0].y == 540 && fake.count() == frames && input.penPlace() == Place::away, "The hovering pen was not the mouse");
@@ -397,12 +397,25 @@ void buttonDrag() {
   require(send("down", 0.5, 0.5, ",\"pressure\":0.5") && fake.last().pointerInfo.pointerFlags == downFlags && send("move", 0.7, 0.5, held) && fake.last().pointerInfo.pointerFlags == moveFlags && send("up", 0.7, 0.5) &&
           send("hover", 0.5, 0.5, ",\"eraser\":true") && fake.last().pointerInfo.pointerFlags == hoverFlags && send("down", 0.5, 0.5, held + ",\"eraser\":true") && fake.last().pointerInfo.pointerFlags == downFlags && send("up", 0.5, 0.5) && asked.size() == before, "A stroke that is none of the rule's");
   asMouse = false; require(send("hover", 0.5, 0.5) && fake.last().pointerInfo.pointerFlags == hoverFlags && send("down", 0.5, 0.5, held) && fake.last().pointerInfo.pointerFlags == downFlags && send("move", 0.7, 0.5, held) && send("up", 0.7, 0.5, held) && asked.size() == before + 2 && mouse.size() == clicks, "Over another program"); asMouse = true;
+  // Over a program that is not Chromium's the hovering pen stays a pen. The drag takes it away and is the mouse's; the program hears the mouse
+  // at once, so nothing waits, however soon after the pen's last word the drag ends.
+  chromium = false; clicks = mouse.size(); frames = fake.count();
+  require(send("hover", 0.5, 0.5, ",\"barrel\":true") && mouse.size() == clicks && fake.count() == frames + 1 && fake.last().pointerInfo.pointerFlags == hoverFlags && input.penPlace() == Place::hovering, "The hovering pen over another program");
+  const auto began = std::chrono::steady_clock::now();
+  require(send("down", 0.5, 0.5, held) && fake.last().pointerInfo.pointerFlags == outFlags && input.penPlace() == Place::away && mouse.size() == clicks + 1 && went(960) && !input.buttonHeld(), "The pen did not leave for the drag");
+  require(send("move", 0.6, 0.5, held) && mouse.size() == clicks + 3 && pressed(mouse[clicks + 1], 960) && went(1151) && send("up", 0.6, 0.5) && mouse.size() == clicks + 4 && letGo(1151) && std::chrono::steady_clock::now() - began < penMouseRest / 2, "The drag over another program");
+  frames = fake.count(); require(send("hover", 0.6, 0.5) && fake.count() == frames + 1 && fake.last().pointerInfo.pointerFlags == hoverFlags && mouse.size() == clicks + 4, "The pen after that drag");
+  frames = fake.count(); require(send("down", 0.5, 0.5, held) && send("up", 0.5, 0.5) && fake.count() == frames + 4 && fake.at(frames).pointerInfo.pointerFlags == outFlags && fake.at(frames + 2).penFlags == PEN_FLAG_BARREL && fake.last().pointerInfo.pointerFlags == upFlags && !input.buttonHeld(), "The tap over another program");
+  require(send("out", 0.5, 0.5), "The pen goes"); chromium = true;
+  require(penButtonWay(POINT{-30000, -30000}).dragStart == 0, "No window, and yet a drag");
   // A window on a finer screen asks for more of a movement before it is a drag.
   start = 20; require(send("down", 0.5, 0.5, held) && send("move", 0.507, 0.5, held) && !input.buttonHeld() && send("move", 0.512, 0.5, held) && input.buttonHeld() && send("up", 0.512, 0.5) && letGo(983), "The distance a window asks for"); start = 10;
+  // Taken away from the hand in the middle of a drag: nothing is dropped where the pen was, the button goes up where the drag began.
+  require(send("down", 0.5, 0.5, held) && send("move", 0.6, 0.5, held) && went(1151) && input.buttonHeld() && send("cancel", 0.6, 0.5) && letGo(960) && !input.strokeHeld() && send("up", 0.6, 0.5) && !input.buttonHeld(), "A cancelled drag dropped what it held");
   // A lift that got lost, a stroke given up, a reset, another process: the button never stays down.
   const auto drag = [&] { return send("down", 0.5, 0.5, held) && send("move", 0.6, 0.5, held) && input.buttonHeld(); };
   clicks = mouse.size(); require(drag() && send("hover", 0.2, 0.5) && mouse.size() == clicks + 5 && !input.buttonHeld() && (mouse[clicks + 3].mi.dwFlags & MOUSEEVENTF_LEFTUP) && std::abs(x(mouse[clicks + 3]) - 1151) <= 1 && went(384), "A lost lift");
-  require(drag() && send("cancel", 0.6, 0.5) && letGo(1151) && input.penPlace() == Place::away, "A drag given up");
+  require(drag() && send("cancel", 0.6, 0.5) && letGo(960) && input.penPlace() == Place::away, "A drag given up");
   frames = fake.count(); clicks = mouse.size(); require(send("down", 0.5, 0.5, held) && send("cancel", 0.5, 0.5) && send("up", 0.5, 0.5) && mouse.size() == clicks + 1 && went(960) && fake.count() == frames, "A wait given up clicked");
   // The pen's own stroke whose lift got lost is given up, not lifted: that would be a tap.
   require(send("down", 0.5, 0.5, ",\"pressure\":0.5") && send("hover", 0.3, 0.5) && fake.last().pointerInfo.pointerFlags == cancelFlags && input.penPlace() == Place::away && went(576), "The pen's lost lift");

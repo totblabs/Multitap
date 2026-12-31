@@ -24,6 +24,17 @@ void main() {
     );
   });
 
+  // Android 16 with target 36 gives an activity only the press of a Back key
+  // and makes its release the app's Back: a mouse's side button on a desktop
+  // asked to disconnect. (tools/android-device-qa, step gameMouse, presses it.)
+  test('both halves of a Back key come to the desktop and the Console', () {
+    for (final name in ['MainActivity', 'ConsoleWebViewActivity']) {
+      final tag = RegExp('<activity\\b[^>]*android:name="\\.$name"[^>]*>')
+          .firstMatch(manifest)!.group(0)!;
+      expect(tag, contains('android:enableOnBackInvokedCallback="false"'), reason: name);
+    }
+  });
+
   test('nothing is backed up or moved to another device', () {
     final application = RegExp(r'<application\b[^>]*>').firstMatch(manifest)!.group(0)!;
     expect(application, contains('android:allowBackup="false"'));

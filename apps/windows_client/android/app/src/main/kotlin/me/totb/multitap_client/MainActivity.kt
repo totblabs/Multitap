@@ -148,6 +148,8 @@ class MainActivity : FlutterActivity() {
     }
     private var media: AndroidMedia? = null
     private val systemKeys by lazy { AndroidSystemKeys(this) }
+    // keys-first-v1: a real keyboard's keys, before the phone's keyboard app (AndroidKeysFirst.kt).
+    private var keysFirst: AndroidKeysFirst? = null
     private var gameMouse: AndroidGameMouse? = null
     // gamepad-v1: this phone's game controllers for the session (AndroidGamepad.kt).
     private var gamepad: AndroidGamepad? = null
@@ -289,7 +291,10 @@ class MainActivity : FlutterActivity() {
         udp = udpMedia
         media = AndroidMedia(this, engine, udpMedia.gate)
         // system-keys-v1: Alt+Tab and the Windows key are the desktop's while it has the keyboard. A television's remote keeps its keys.
-        media?.onCapture = { systemKeys.capture(it && !AndroidTv.isTelevision(this)) }
+        media?.onCapture = {
+            systemKeys.capture(it && !AndroidTv.isTelevision(this))
+            if (it && !AndroidTv.isTelevision(this)) keysFirst?.focus()
+        }
         media?.systemKeys = { systemKeys.code }
         udpMedia.trackGate = { binding -> media?.trackGate(binding) }
         // 게임 마우스: pointer capture feeds the virtual USB mouse or moveRelative.
@@ -398,6 +403,23 @@ class MainActivity : FlutterActivity() {
             touch = { super.dispatchTouchEvent(it) },
             generic = { super.dispatchGenericMotionEvent(it) }
         ) ?: super.dispatchGenericMotionEvent(event)
+    }
+    override fun setContentView(view: android.view.View) {
+        super.setContentView(AndroidKeysFirst(this, view, ::keyFirst).also { keysFirst = it })
+    }
+    /**
+     * keys-first-v1: a key of a real keyboard before the phone's keyboard app has it. The desktop's while it has the input, also with
+     * the app's own on-screen keyboard open (its text field takes what is typed on the screen); what is not taken here goes on to the
+     * keyboard app and [dispatchKeyEvent] as before. A television's keys keep their way: its remote steers the app with them.
+     */
+    private fun keyFirst(event: KeyEvent): Boolean {
+        if (televisionMode || !AndroidKeyCount.real(event.deviceId, event.device?.isVirtual) || !ClientAuthActivity.check()) return false
+        val desktop = media?.inputCapture != null
+        val taken = desktop && (gamepad?.key(event) == true || gameMouse?.key(event) == true || media?.key(event) == true)
+        if (taken && event.flags and KeyEvent.FLAG_FALLBACK == 0) ClientAuthActivity.human(ClientAuthActivity.owner)
+        // (The volume keys are a device's too; only what a keyboard types counts as left.)
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && (taken || event.isPrintingKey)) media?.keySeen(taken)
+        return taken
     }
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.flags and KeyEvent.FLAG_FALLBACK == 0) ClientAuthActivity.human(ClientAuthActivity.owner)

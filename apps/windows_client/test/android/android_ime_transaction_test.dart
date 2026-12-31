@@ -59,11 +59,14 @@ Future<void> _pump(WidgetTester tester) async {
   }
 }
 
+/// The device of the last [_openKeyboard].
+late AndroidNativeFake _device;
+
 Future<SessionSocket> _openKeyboard(WidgetTester tester) async {
   tester.view.physicalSize = const Size(1080, 2400);
   tester.view.devicePixelRatio = 3;
   addTearDown(tester.view.reset);
-  AndroidNativeFake().install();
+  _device = AndroidNativeFake()..install();
   addTearDown(AndroidNativeFake.uninstall);
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -281,4 +284,56 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'a key of a real keyboard ends what the on-screen keyboard composes: the '
+    'next letter does not take back what the key did',
+    (tester) async {
+      final socket = await _openKeyboard(tester);
+      Future<void> key(int vk) async {
+        for (final down in [true, false]) {
+          tester.binding.channelBuffers.push(
+            'multitap/remote/input',
+            const StandardMethodCodec().encodeSuccessEnvelope({
+              'lease': _device.lease,
+              'type': 'input',
+              'event': 'key',
+              'vk': vk,
+              'scan': 0,
+              'down': down,
+              'extended': false,
+            }),
+            (_) {},
+          );
+          await tester.pump();
+        }
+      }
+
+      String heard() => [
+        for (final e in socket.sent)
+          if (e['type'] == 'input' && e['event'] == 'text')
+            e['text']
+          else if (e['type'] == 'input' &&
+              e['event'] == 'key' &&
+              e['down'] == true)
+            '<${e['vk']}>',
+      ].join(' ');
+      tester.testTextInput.updateEditingValue(_edit('하', composing: true));
+      await _pump(tester);
+      expect(heard(), '하');
+      await key(13);
+      await _pump(tester);
+      expect(heard(), '하 <13>');
+      // The field starts over, and the phone's keyboard with it.
+      expect(
+        tester.testTextInput.editingState?['text'],
+        AndroidTypingBridge.sentinel,
+      );
+      tester.testTextInput.updateEditingValue(_edit('나', composing: true));
+      await _pump(tester);
+      expect(heard(), '하 <13> 나');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _pump(tester);
+    },
+  );
 }

@@ -23,6 +23,17 @@ import kotlin.math.roundToInt
 // sticks (a joystick source) or the gamepad buttons; a TV remote or a keyboard that Android also lists as a gamepad
 // but has neither keeps steering the app. A controller already connected when a session starts, or connected
 // during it, gets its neutral state at once, so the desktop has its virtual controller before the first press.
+
+/**
+ * Some keyboards say that they are a game controller too (one that can stand for a controller, or a receiver with
+ * both in it). Their arrow keys and Back are the keyboard's: a controller's D-pad and buttons have numbers of their own
+ * in Linux, from BTN_MISC (0x100) on, which no key of a keyboard has.
+ */
+internal fun keyboardsOwn(code: Int, scanCode: Int, alphabetic: Boolean) = alphabetic && scanCode in 1..0xFF && when (code) {
+    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_BACK -> true
+    else -> false
+}
+
 class AndroidGamepad(activity: Activity, engine: FlutterEngine) {
     private val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "multitap/android/gamepad")
     private val inputManager = activity.getSystemService(Context.INPUT_SERVICE) as InputManager
@@ -109,6 +120,7 @@ class AndroidGamepad(activity: Activity, engine: FlutterEngine) {
         val trigger = code == KeyEvent.KEYCODE_BUTTON_L2 || code == KeyEvent.KEYCODE_BUTTON_R2
         val bit = buttonBit(code)
         if (bit == 0 && !trigger) return false       // volume, power and the like stay with Android
+        if (keyboardsOwn(code, event.scanCode, device.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC)) return false
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return true
         val down = event.action == KeyEvent.ACTION_DOWN
         val pad = pad(device, event.deviceId)

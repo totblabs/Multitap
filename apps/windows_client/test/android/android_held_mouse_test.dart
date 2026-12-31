@@ -4,7 +4,7 @@
 // no phone, no mouse, no Host. The view's side of it is in
 // android_game_mouse_test.dart.
 import 'dart:async';
-import 'dart:ui' show Rect;
+import 'dart:ui' show Offset, Rect;
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -37,7 +37,13 @@ class _Native implements HeldMouseNative {
   }
 
   @override
-  Future<void> letGo() async => calls.add('letGo');
+  Future<void> letGo([Offset? at]) async {
+    calls.add('letGo');
+    places.add(at);
+  }
+
+  /// Where the pointer goes on, for every time it was given back.
+  final places = <Offset?>[];
   final keeps = <Rect?>[];
   @override
   Future<void> keep(Rect? inside) async => keeps.add(inside);
@@ -52,6 +58,12 @@ class _Native implements HeldMouseNative {
 class _Rig {
   final native = _Native();
   bool owned = true, pad = false;
+
+  /// How long a word to the Host and back takes.
+  Duration? roundTrip;
+
+  /// Where the desktop's picture is on the screen.
+  Rect? picture = const Rect.fromLTRB(100, 0, 1100, 500);
 
   /// What the ordinary pointer holds down when Android gives the pointer.
   int carried = 0;
@@ -78,6 +90,11 @@ class _Rig {
       }
     },
     changed: () => changes++,
+    roundTrip: () => roundTrip,
+    place: (at) => picture == null
+        ? null
+        : Offset(at.dx * picture!.width, at.dy * picture!.height) +
+              picture!.topLeft,
     refused: () => refusals++,
     record: (stage, ok, reason) => records.add((stage, ok, reason)),
   );
@@ -205,6 +222,62 @@ void main() {
       rig.hover();
       async.flushMicrotasks();
       expect(rig.native.takes, 1, reason: 'places again: an ordinary pointer');
+      rig.held.dispose();
+    });
+  });
+
+  test('On a slow network the word that the cursor is back is waited for', () {
+    for (final (roundTrip, ms) in const [
+      (Duration(milliseconds: 5), 100),
+      (Duration(milliseconds: 70), 100),
+      (Duration(milliseconds: 150), 180),
+      (Duration(seconds: 2), 300),
+    ]) {
+      fakeAsync((async) {
+        final rig = _Rig()..roundTrip = roundTrip;
+        rig.held.word(_game);
+        rig.hover();
+        async.elapse(Duration(milliseconds: ms - 1));
+        expect(rig.native.calls, isEmpty, reason: '$roundTrip');
+        async.elapse(const Duration(milliseconds: 1));
+        expect(rig.native.calls, ['take'], reason: '$roundTrip');
+        rig.held.dispose();
+      });
+    }
+  });
+
+  test('The pointer goes on where the application shows its cursor again, and '
+      'where it was when nobody says a place', () {
+    fakeAsync((async) {
+      final rig = _Rig();
+      rig.game(async);
+      expect(rig.held.taken, isTrue);
+      // A menu opens in the game, its cursor in the middle of the lower half.
+      rig.held.word(
+        const PointerStanding(
+          device: true,
+          movement: false,
+          at: Offset(.5, .75),
+        ),
+      );
+      expect(rig.native.places, [const Offset(600, 375)]);
+      // Back, a finger, a menu of the app: the desktop said nothing of a place.
+      rig.game(async);
+      expect(rig.held.back(), isTrue);
+      expect(rig.native.places.last, isNull);
+      rig.press(1);
+      rig.held.pointer(press: false, buttons: 0, contact: false);
+      async.flushMicrotasks();
+      expect(rig.held.taken, isTrue);
+      rig.held.touched();
+      expect(rig.native.places.last, isNull);
+      // No picture on the screen (a resize): the same.
+      rig.game(async);
+      expect(rig.held.taken, isTrue);
+      rig.picture = null;
+      rig.held.word(_desk);
+      expect(rig.native.places.last, isNull);
+      expect(rig.native.places, hasLength(4));
       rig.held.dispose();
     });
   });

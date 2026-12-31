@@ -33,7 +33,7 @@ internal class AndroidKeptPointer(
 ) {
     private var pointer: KeptPointer? = null
     private var speed = MouseSpeed(Build.VERSION.SDK_INT, 0)
-    private val moved = Speedometer(); private val rolled = Speedometer()
+    private val moved = Speedometer()
     private var arrow: Arrow? = null
     private var flutter: View? = null
     private var downTime = 0L
@@ -57,7 +57,7 @@ internal class AndroidKeptPointer(
         pointer = KeptPointer(x, y, box.left, box.top, box.right, box.bottom, ignored)
         // Read anew each time: the person may have changed it meanwhile.
         speed = MouseSpeed(Build.VERSION.SDK_INT, setting())
-        moved.reset(); rolled.reset()
+        moved.reset()
         val arrow = arrow ?: Arrow(activity).also {
             arrow = it
             activity.addContentView(it, ViewGroup.LayoutParams(it.side, it.side))
@@ -73,7 +73,7 @@ internal class AndroidKeptPointer(
         pointer = null
         flutter = null
         arrow?.visibility = View.GONE
-        moved.reset(); rolled.reset()
+        moved.reset()
     }
 
     /** [inside] in the window as it is now; all of the window while it is being turned and they do not meet. */
@@ -84,8 +84,8 @@ internal class AndroidKeptPointer(
         return if (box.intersect(0, 0, window.width, window.height)) box else Rect(0, 0, window.width, window.height)
     }
 
-    /** One event of the captured mouse. */
-    fun input(event: MotionEvent) {
+    /** One event of the captured mouse; [buttons]: what the mice hold down now, together (MiceButtons). */
+    fun input(event: MotionEvent, buttons: Int) {
         val pointer = pointer ?: return
         val box = box()
         pointer.box(box.left, box.top, box.right, box.bottom)
@@ -101,16 +101,25 @@ internal class AndroidKeptPointer(
                 }
                 for (i in 0 until event.historySize) add(event.getHistoricalX(i), event.getHistoricalY(i), event.getHistoricalEventTime(i))
                 add(event.x, event.y, event.eventTime)
-                for (step in pointer.input(dx, dy, event.buttonState)) give(step, event.eventTime, event.metaState)
+                for (step in pointer.input(dx, dy, buttons)) give(step, event.eventTime, event.metaState)
             }
+            // A second button beside one that is down: Android may put the movement event that says so together with the one before it,
+            // which says the buttons as they were. The last one let go of is said by the event of the release, with its movement.
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE ->
+                if (buttons and KeptPointer.MAIN != 0) for (step in pointer.input(0f, 0f, buttons)) give(step, event.eventTime, event.metaState)
             MotionEvent.ACTION_CANCEL -> pointer.interrupt()?.let { give(it, event.eventTime, event.metaState) }
             MotionEvent.ACTION_SCROLL -> {
-                val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL); val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                val ratio = speed.wheel(rolled.at(h, v, event.eventTime))
-                give(pointer.wheel(v * ratio, h * ratio), event.eventTime, event.metaState)
+                // Notch for notch, as on the PC: a game changes its weapon with each. Android would make up to four of one that is turned fast.
+                give(pointer.wheel(event.getAxisValue(MotionEvent.AXIS_VSCROLL), event.getAxisValue(MotionEvent.AXIS_HSCROLL)), event.eventTime, event.metaState)
             }
         }
         look()
+    }
+
+    /** A mouse that held a button is gone: [buttons] are what the others hold down. */
+    fun held(buttons: Int) {
+        val pointer = pointer ?: return
+        for (step in pointer.input(0f, 0f, buttons)) give(step, SystemClock.uptimeMillis(), 0)
     }
 
     /** The arrow where the pointer is, and only where Flutter shows one. */

@@ -43,14 +43,17 @@
 // SYSTEM injector of one stream (system_input.hpp). It is made at the first pen
 // frame of a granted session and ends with that process, so a desktop that
 // nobody draws on has no pen.
+#include "cursor_channel.hpp"  // cursor::detail::monitorDpi
 #include "support.hpp"
 #include "touch_input.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 
 namespace host {
@@ -130,37 +133,46 @@ inline std::optional<PenInput> penInputFrame(const Json& message) {
   return pen;
 }
 
-// pen-button-drag-v1: how far (desktop pixels, either way) a stroke that began
-// here with the side button held goes before it is a drag, which the window
-// then gets as one with the left mouse button; 0: the stroke stays the pen's.
-// A hand that taps is never quite still, and a tap stays a right click. Windows
-// hands a program the side button as a right button, and programs select with
-// it: Explorer, edit controls, Chrome and Edge do. Naver Whale does not: its
-// mouse gestures, on unless they are turned off, take it for Back, Forward and
-// the page's ends, and without them it selects nothing (measured with Whale
-// 5.41 on Windows Server 2025, 12-31, tools/probes/pen/browser-drag.ps1, where
-// the same drag with the left button selected).
-// Asked for every frame of a pen that hovers, so the last window's answer is kept.
-inline LONG penButtonDragStart(POINT at) {
-  struct Asked { HWND window = nullptr; DWORD process = 0; bool takes = false; };
+// pen-button-drag-v1: what the window under the pen makes of the side button.
+// Windows hands a program the side button as a right button, and what a
+// program does with a drag of it is its own: an edit control selects, Edge
+// selects and opens its menu at the lift, its address bar only opens it, Naver
+// Whale takes it for its mouse gestures (Whale 5.41 and Edge 159 on Windows
+// Server 2022 and 2025, tools/probes/pen/browser-drag.ps1; Edge also with a
+// real S Pen, 12-31). So the drag goes in as the left mouse button's
+// over every window, without an exception (the owner, 12-31: the pen has to do
+// the same everywhere).
+struct PenButtonWay {
+  // How far (desktop pixels, either way) a stroke that began with the side
+  // button goes before it is a drag; 0 (no window there): the stroke stays
+  // the pen's. A hand that taps is never quite still, and a tap stays a right
+  // click.
+  LONG dragStart = 0;
+  // The window passes over the mouse for a while after a pen (penMouseRest):
+  // a pen that only hovers over it goes in as the mouse, too.
+  bool chromium = false;
+};
+// Chromium's windows by their class, in a browser, an app made with it and a
+// page inside another program's window alike.
+inline bool chromiumWindow(HWND window) {
+  for (int depth = 0; window && depth < 16; ++depth, window = GetAncestor(window, GA_PARENT)) {
+    wchar_t name[64]{};
+    if (GetClassNameW(window, name, int(std::size(name))) > 0 && std::wstring_view(name).starts_with(L"Chrome_")) return true;
+  }
+  return false;
+}
+// Asked for every frame of a pen that hovers, so the last window's answer is
+// kept.
+inline PenButtonWay penButtonWay(POINT at) {
+  struct Asked { HWND window = nullptr; DWORD process = 0; bool chromium = false; };
   thread_local Asked last;
   const HWND window = WindowFromPoint(at);
   DWORD process = 0;
-  if (!window || !GetWindowThreadProcessId(window, &process) || !process) return 0;
-  if (window != last.window || process != last.process) {
-    last = Asked{};
-    if (const HANDLE opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process)) {
-      wchar_t path[1024]; DWORD size = DWORD(std::size(path));
-      const bool named = QueryFullProcessImageNameW(opened, 0, path, &size) != FALSE;
-      CloseHandle(opened);
-      const std::wstring image(path, named ? size : 0);
-      const auto name = image.find_last_of(L'\\');
-      last = Asked{window, process, _wcsicmp(image.c_str() + (name == std::wstring::npos ? 0 : name + 1), L"whale.exe") == 0};
-    }
-  }
-  if (!last.takes) return 0;
-  const UINT dpi = GetDpiForWindow(window);
-  return MulDiv(10, int(dpi ? dpi : USER_DEFAULT_SCREEN_DPI), USER_DEFAULT_SCREEN_DPI);
+  if (!window || !GetWindowThreadProcessId(window, &process) || !process) return {};
+  if (window != last.window || process != last.process) last = Asked{window, process, chromiumWindow(window)};
+  // The monitor's: a window of a program that does not know of scaling says 96 at any.
+  const unsigned dpi = cursor::detail::monitorDpi(at);
+  return {MulDiv(10, int(dpi ? dpi : USER_DEFAULT_SCREEN_DPI), USER_DEFAULT_SCREEN_DPI), last.chromium};
 }
 
 // For half a second after a pen's last word Chromium takes the mouse's moves

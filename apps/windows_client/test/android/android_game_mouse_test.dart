@@ -164,7 +164,13 @@ class _Held implements HeldMouseNative {
   }
 
   @override
-  Future<void> letGo() async => calls.add('letGo');
+  Future<void> letGo([Offset? at]) async {
+    calls.add('letGo');
+    places.add(at);
+  }
+
+  /// Where the pointer goes on, for every time it was given back.
+  final places = <Offset?>[];
 
   /// pointer-keep-v1: what was last asked, and every word of it.
   final keeps = <Rect?>[];

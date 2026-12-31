@@ -27,6 +27,29 @@ internal fun pointsOrIsCaptured(sources: Int) =
         sources and InputDevice.SOURCE_TOUCHPAD == InputDevice.SOURCE_TOUCHPAD
 
 /**
+ * What all the mice hold down together. Each says only its own buttons: one that
+ * is moved while a button of another is down (a mouse beside a trackball, or one
+ * of the two mice that some receivers make of a single one) must not let go of it.
+ */
+internal class MiceButtons {
+    private val down = HashMap<Int, Int>()
+
+    val all get() = down.values.fold(0) { sum, buttons -> sum or buttons }
+
+    /** [device] says its [buttonState]. What is down now. */
+    fun said(device: Int, buttonState: Int): Int {
+        val buttons = buttonState and 0x1F
+        if (buttons == 0) down.remove(device) else down[device] = buttons
+        return all
+    }
+
+    /** Only [devices] are plugged in. True: one that went away held a button down. */
+    fun only(devices: Set<Int>) = down.keys.retainAll(devices)
+
+    fun clear() = down.clear()
+}
+
+/**
  * One capture's input. Movement goes as moveRelative at most every 4 ms and the
  * vertical wheel as a wheel without a place ([inject], relative-mouse-v1), each
  * after the movement before it. The five buttons are not sent from here: [told]

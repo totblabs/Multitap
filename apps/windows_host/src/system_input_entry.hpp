@@ -106,7 +106,7 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
     RemoteInput injector(send, false, bounds, nativeTouchInjection(), {}, nativePenInjection());
     // The keypad follows the client's NumLock here as in the worker.
     injector.numLock([] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; });
-    injector.penButton(penButtonDragStart);
+    injector.penButton(penButtonWay);
 
     // The stream's rectangle for positions that are fractions of the picture (one stream), the whole
     // physical desktop for positions that are desktop pixels (independent outputs, placed by the worker's

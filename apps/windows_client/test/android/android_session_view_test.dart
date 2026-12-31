@@ -7835,7 +7835,11 @@ void main() {
       tester,
     ) async {
       final h = await openPen(tester, routed: true);
-      h.native.audio = const {'systemKeys': 1};
+      h.native.audio = const {
+        'systemKeys': 1,
+        'boardKeys': 12,
+        'boardKeysLeft': 3,
+      };
       await h.session.capture(true);
       final at = tester.getCenter(_penPicture);
       await hover(tester, at, 1);
@@ -7877,6 +7881,9 @@ void main() {
       expect(row['penButtonLate'], 1);
       // Who lets the desktop have Alt+Tab and the Windows key (the engine's word).
       expect(row['systemKeys'], 1);
+      // A real keyboard's keys, how many: what the desktop got and what stayed.
+      expect(row['boardKeys'], 12);
+      expect(row['boardKeysLeft'], 3);
       expect(row.values.every((v) => v is int || v is bool), true);
       await _close(tester);
     });

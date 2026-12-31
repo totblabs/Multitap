@@ -87,8 +87,9 @@ class AndroidGameMouse internal constructor(
     private var heldStray: View? = null
     private var pad: HeldTouchpad? = null
     private var padDevice = 0
-    private var mouseButtons = 0
     private var padButtons = 0
+    // Under any capture: what the mice hold down together.
+    private val mice = MiceButtons()
     private val heldTimeout = Runnable { heldAnswer("refused") }
     // pointer-keep-v1: wanted, asked of Android for this view, and where the mouse was then.
     private var keep = false
@@ -183,6 +184,8 @@ class AndroidGameMouse internal constructor(
 
     /** MainActivity.onPointerCaptureChanged. */
     fun captureChanged(has: Boolean) {
+        // Before it and after it the window hears the buttons from Android's own pointer.
+        mice.clear()
         val stray = heldStray ?: keepAsked
         heldStray = null
         keepAsked = null
@@ -216,6 +219,7 @@ class AndroidGameMouse internal constructor(
         val now = nowUs()
         val reading = device?.takesInput(now) == true
         capture = GameMouseCapture(if (reading) device else null, capturedButtons) { event -> media.pointerInput(event) }
+        view?.let { atOnce(it, true) }
         schedule()
         answer(if (reading) 2 else 1)
     }
@@ -252,7 +256,10 @@ class AndroidGameMouse internal constructor(
         when (call.method) {
             "take" -> take(result)
             "letGo" -> {
+                val at = (call.arguments as? List<*>)?.map { (it as? Number)?.toFloat() }
                 heldAnswer("busy")
+                // The application shows its cursor again: the app's pointer goes on where that one is, not where it was before the game.
+                if (held != null && at?.size == 2) pointerAt(at[0], at[1])
                 heldLetGo()
                 result.success(null)
             }
@@ -288,9 +295,9 @@ class AndroidGameMouse internal constructor(
         // A press on the app's own pointer is cancelled, as Android does it with one on its own: it goes on in the capture.
         kept.stop()
         pad = null
-        mouseButtons = 0
         padButtons = 0
         held = HeldMouseCapture({ event -> media.pointerInput(event) }) { mask -> heldChannel.invokeMethod("buttons", mask) }
+        heldView?.let { atOnce(it, true) }
         heldAnswer("taken")
     }
 
@@ -321,6 +328,25 @@ class AndroidGameMouse internal constructor(
         // without the capture does nothing): its answer is seen to in captureChanged.
         if (!target.hasPointerCapture()) heldStray = target
         drop(target)
+    }
+
+    /** Where the app's pointer goes on, in pixels of the Flutter view. */
+    private fun pointerAt(x: Float?, y: Float?) {
+        val target = heldView ?: return
+        if (x == null || y == null) return
+        val place = IntArray(2)
+        target.getLocationInWindow(place)
+        keepX = x + place[0]
+        keepY = y + place[1]
+    }
+
+    /**
+     * A game's mouse does not wait for the screen: Android gives an app the mouse's movement once for each picture of the
+     * screen (up to 16 ms later) unless it asks for every report as it comes. Only while a game has the mouse: the app's own
+     * pointer is drawn with the pictures anyway.
+     */
+    private fun atOnce(target: View, on: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30) target.requestUnbufferedDispatch(if (on) InputDevice.SOURCE_CLASS_TRACKBALL else InputDevice.SOURCE_CLASS_NONE)
     }
 
     // --- pointer-keep-v1 ---
@@ -397,6 +423,7 @@ class AndroidGameMouse internal constructor(
     private fun keepOn(target: View, ignored: Int): Boolean {
         if (fromPad || !target.hasPointerCapture() || !mayKeep()) return false
         target.setOnCapturedPointerListener { _, captured -> captured(captured) }
+        atOnce(target, false)
         kept.start(target, keepX, keepY, ignored)
         main.removeCallbacks(keepLook)
         main.postDelayed(keepLook, LOOK_MS)
@@ -406,6 +433,7 @@ class AndroidGameMouse internal constructor(
     /** Android's again. */
     private fun drop(target: View) {
         target.setOnCapturedPointerListener(null)
+        atOnce(target, false)
         if (target.hasPointerCapture()) target.releasePointerCapture()
     }
 
@@ -425,7 +453,7 @@ class AndroidGameMouse internal constructor(
         // A touchpad's gestures are Android's; and once the sign-in ended nothing goes on.
         if (fromPad || !keep || !ClientAuthActivity.check()) { unkeep(); return true }
         if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
-        kept.input(event)
+        kept.input(event, mice.all)
         kept.x?.let { keepX = it }
         kept.y?.let { keepY = it }
         return true
@@ -461,8 +489,7 @@ class AndroidGameMouse internal constructor(
             }
             MotionEvent.ACTION_SCROLL -> wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
         }
-        mouseButtons = event.buttonState and 0x1F
-        held.input(mouseButtons or padButtons, dx, dy, wheel, nowUs())
+        held.input(mice.all or padButtons, dx, dy, wheel, nowUs())
         schedule()
         return true
     }
@@ -487,14 +514,15 @@ class AndroidGameMouse internal constructor(
         val fingers = List(event.pointerCount) { HeldTouchpad.Finger(event.getPointerId(it), event.getX(it), event.getY(it)) }
         for (step in pad.next(event.actionMasked, event.actionIndex, event.eventTime, event.buttonState, fingers)) {
             padButtons = step.buttons
-            held.input(mouseButtons or padButtons, step.dx, step.dy, step.wheel, nowUs())
+            held.input(mice.all or padButtons, step.dx, step.dy, step.wheel, nowUs())
         }
         schedule()
     }
 
     private fun captured(event: MotionEvent): Boolean {
         fromPad = event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
-        if (event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) capturedButtons = event.buttonState and 0x1F
+        // A cancel is Android's word on the capture or on the device, not on its buttons.
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) && event.actionMasked != MotionEvent.ACTION_CANCEL) capturedButtons = mice.said(event.deviceId, event.buttonState)
         held?.let { return heldInput(it, event) }
         if (kept.shown) return keptInput(event)
         val capture = capture ?: return true
@@ -513,7 +541,7 @@ class AndroidGameMouse internal constructor(
                 pan = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
             }
         }
-        capture.input(event.buttonState, dx, dy, wheel, pan, nowUs())
+        capture.input(mice.all, dx, dy, wheel, pan, nowUs())
         schedule()
         return true
     }
@@ -573,6 +601,23 @@ class AndroidGameMouse internal constructor(
         if (mouse != null && mouse != now) relative.invokeMethod("mouse", now)
         mouse = now
         if (!now) unkeep()
+        released(InputDevice.getDeviceIds().toSet())
+    }
+
+    /** Only [devices] are left: what one that went away in a press held down is let go of. */
+    private fun released(devices: Set<Int>) {
+        var gone = mice.only(devices)
+        if (pad != null && padDevice !in devices) {
+            pad = null
+            gone = gone || padButtons != 0
+            padButtons = 0
+        }
+        if (!gone) return
+        capturedButtons = mice.all
+        held?.input(mice.all or padButtons, 0f, 0f, 0f, nowUs())
+        capture?.input(mice.all, 0f, 0f, 0f, 0f, nowUs())
+        kept.held(mice.all)
+        schedule()
     }
 
     fun dispose() {

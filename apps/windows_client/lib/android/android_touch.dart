@@ -1370,6 +1370,27 @@ class AndroidInputCounters {
   /// begun to scroll by then).
   int penButtonStrokes = 0, penButtonLate = 0;
 
+  /// A real keyboard's keys (keys-first-v1), which the engine counts since the
+  /// app started (so what was counted before is kept as long): what the
+  /// desktop got, and what stayed with Android and the app while a desktop was
+  /// open.
+  static int _boardSent = 0, _boardLeft = 0;
+
+  /// The two counts of this window from the engine's, or nothing where it has
+  /// none to say.
+  Map<String, Object> board(Object? sent, Object? left) {
+    if (sent is! int || left is! int) return const {};
+    final values = {'boardKeys': sent - _boardSent, 'boardKeysLeft': left - _boardLeft};
+    _boardSent = sent;
+    _boardLeft = left;
+    // Only where a real keyboard was used: other rows stay as they were. (A
+    // new engine counts from zero again.)
+    if (values.values.any((n) => n < 0) || values.values.every((n) => n == 0)) {
+      return const {};
+    }
+    return values;
+  }
+
   void cue(AndroidTouchCue cue) {
     switch (cue) {
       case AndroidTouchCue.click:

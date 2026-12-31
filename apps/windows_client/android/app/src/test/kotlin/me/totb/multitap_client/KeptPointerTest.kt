@@ -153,7 +153,6 @@ class KeptPointerTest {
     @Test fun beforeAndroid13TheMovementHasItsSpeedAlready() {
         for (sdk in listOf(26, 30, 32)) for (velocity in listOf(0f, 400f, 9000f)) {
             assertEquals(1f, MouseSpeed(sdk, 7).pointer(velocity), 0f)
-            assertEquals(1f, MouseSpeed(sdk, 7).wheel(velocity), 0f)
         }
     }
 
@@ -187,16 +186,6 @@ class KeptPointerTest {
             val now = speed.pointer(velocity.toFloat())
             assertTrue("$velocity: $now after $last", now >= last - 1e-4f && (velocity == 0 || now - last < .05f))
             last = now
-        }
-    }
-
-    @Test fun aWheelTurnedFastGoesFurther() {
-        for (sdk in listOf(33, 34, 35, 36)) {
-            val speed = MouseSpeed(sdk, 3)
-            assertEquals(1f, speed.wheel(0f), 0f)
-            assertEquals(1f, speed.wheel(15f), 0f)
-            assertEquals(4f, speed.wheel(50f), 1e-4f)
-            assertEquals(4f, speed.wheel(500f), 0f)
         }
     }
 }

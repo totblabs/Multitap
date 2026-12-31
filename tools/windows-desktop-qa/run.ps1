@@ -185,6 +185,15 @@ try {
         $script:screen = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt'))
       }
     } }
+    # A phone's keyboard: keys.ps1 is a window at the desktop that takes keys as games do.
+    if (-not $Devices -and -not $From) { $null = Step 'keys' {
+      Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)
+      $keyed = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\keys.ps1`"", '-Port', '8187' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'keys-errors.txt'))
+      try { & node (Join-Path $here 'keys.mjs') $origin $control $Out 8187 | Write-Host; if ($LASTEXITCODE) { throw "keys exit $LASTEXITCODE" }; 'see keys.json' } finally {
+        if (-not $keyed.WaitForExit(3000)) { Stop-Process -Id $keyed.Id -Force }
+        $script:screen = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt'))
+      }
+    } }
     # Browsers under the pen's side button (-Browsers, files with commas): each has to select, also the one that takes the button for gestures.
     if ($Browsers) { foreach ($browser in $Browsers -split ',') { $null = Step "browser-$([IO.Path]::GetFileNameWithoutExtension($browser))" {
       Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)

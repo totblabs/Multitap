@@ -230,11 +230,11 @@ class RemoteInput {
   explicit RemoteInput(Injector injector = [](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, bool automaticReleaseRetry = false,RemotePointerBounds bounds=remotePointerDesktopBounds,TouchInjectionBackend touch={},SigninEnterBatch signinEnter={},PenInjectionBackend pen={}) : inject_(std::move(injector)),signinEnter_(std::move(signinEnter)),bounds_(std::move(bounds)),touch_(std::move(touch),bounds_,automaticReleaseRetry),pen_(std::move(pen),bounds_,automaticReleaseRetry) {
     if (automaticReleaseRetry) releaseWorker_ = std::thread([this] { retryReleases(); });
   }
-  explicit RemoteInput(bool automaticReleaseRetry) : RemoteInput([](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, automaticReleaseRetry, remotePointerDesktopBounds, nativeTouchInjection(), {}, nativePenInjection()) { numLock_ = [] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; }; penButton_ = penButtonDragStart; }
+  explicit RemoteInput(bool automaticReleaseRetry) : RemoteInput([](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, automaticReleaseRetry, remotePointerDesktopBounds, nativeTouchInjection(), {}, nativePenInjection()) { numLock_ = [] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; }; penButton_ = penButtonWay; }
   // How this desktop's NumLock is read. Without it the keypad is injected as it comes.
   void numLock(std::function<bool()> reader) { std::lock_guard lock(mutex_); numLock_ = std::move(reader); }
   // Where a pen's drag with the side button goes in as the left mouse button, and from how far on (pen_input.hpp). Without it a pen is always a pen.
-  void penButton(std::function<LONG(POINT)> start) { std::lock_guard lock(mutex_); penButton_ = std::move(start); }
+  void penButton(std::function<PenButtonWay(POINT)> way) { std::lock_guard lock(mutex_); penButton_ = std::move(way); }
   ~RemoteInput() {
     { std::lock_guard lock(mutex_); releaseClosing_ = true; }
     releaseWake_.notify_one();
@@ -434,13 +434,12 @@ class RemoteInput {
   void penTick() { pen_.tick(std::chrono::steady_clock::now()); }
   RemotePen::Stats penStats() { return pen_.stats(); }
  private:
-  // pen-button-drag-v1 (pen_input.hpp): a stroke that began with the side button over a program that does not select with it. It waits
-  // until it is a drag, which then is the left mouse button's from where the pen came down, or is lifted again, which is the pen's tap
-  // with the button: a right click. Over such a program a pen that touches nothing is the mouse, too: Chromium passes over what the mouse
-  // does for half a second after a pen's last word (penMouseRest). Only the thread that brings the pen's frames moves a stroke on; anyone
-  // may end it.
+  // pen-button-drag-v1 (pen_input.hpp): a stroke that began with the side button. It
+  // waits until it is a drag, which then is the left mouse button's from where the pen came down, or is lifted again, which is the pen's
+  // tap with the button: a right click. Over Chromium a pen that touches nothing is the mouse, too: it passes over what the mouse does for
+  // half a second after a pen's last word (penMouseRest). Only the thread that brings the pen's frames moves a stroke on; anyone may end it.
   // place, moved: where the mouse last went in the drag, and when.
-  struct ButtonStroke { PenInput down; POINT at{}; PenInput last; LONG start = 0; bool dragging = false; POINT place{}; std::chrono::steady_clock::time_point moved{}; };
+  struct ButtonStroke { PenInput down; POINT at{}; PenInput last; PenButtonWay way; bool dragging = false; POINT place{}; std::chrono::steady_clock::time_point moved{}; };
   bool penMouse(const char* event, const PenInput& at, std::optional<bool> down = {}) {
     Json::Object message; message["type"].value = std::string("input"); message["event"].value = std::string(event); message["x"].value = at.x; message["y"].value = at.y;
     if (down) { message["button"].value = std::string("left"); message["down"].value = *down; }
@@ -456,16 +455,17 @@ class RemoteInput {
   std::optional<bool> buttonStroke(const PenInput& pen, const RECT& area) {
     const auto as = [&](PenInput frame, PenPhase phase) { frame.phase = phase; return pen_.apply(frame, area, std::chrono::steady_clock::now()); };
     const auto at = touchInputPoint(pen.x, pen.y, area);
-    std::optional<ButtonStroke> stroke; std::function<LONG(POINT)> from;
+    std::optional<ButtonStroke> stroke; std::function<PenButtonWay(POINT)> from;
     { std::lock_guard lock(mutex_); stroke = stroke_; from = penButton_; }
     if (pen.phase != PenPhase::move && pen.phase != PenPhase::up) {
-      if (stroke) (void)endStroke();
+      // Taken away from the hand (a palm, a gesture of the phone): what was dragged must not be dropped where the pen happened to be.
+      if (stroke) (void)endStroke(pen.phase == PenPhase::cancel);
       const bool asks = !pen.eraser && (pen.phase == PenPhase::hover || (pen.phase == PenPhase::down && pen.barrel));
-      const LONG start = asks && at && from ? from(*at) : 0;
-      if (start <= 0) return {};
+      const PenButtonWay way = asks && at && from ? from(*at) : PenButtonWay{};
+      if (way.dragStart <= 0 || (pen.phase == PenPhase::hover && !way.chromium)) return {};
       // A pen that never said its lift is given up as elsewhere, not lifted here.
       if (const auto place = pen_.place(); place != RemotePen::Place::away) (void)as(pen, place == RemotePen::Place::down ? PenPhase::cancel : PenPhase::out);
-      if (pen.phase == PenPhase::down) { std::lock_guard lock(mutex_); stroke_ = ButtonStroke{pen, *at, pen, start}; }
+      if (pen.phase == PenPhase::down) { std::lock_guard lock(mutex_); stroke_ = ButtonStroke{pen, *at, pen, way}; }
       return penMouse("move", pen);
     }
     if (!stroke) return {};
@@ -474,7 +474,7 @@ class RemoteInput {
         { std::lock_guard lock(mutex_); if (stroke_) stroke_->last = pen; }
         // A drag right after the pen itself had touched something, all of whose movements the program passed over: let go only once it
         // listens to the mouse again, and after a movement, one pixel and back, that shows it the drag it missed.
-        if (const auto listens = pen_.lastSaid() + penMouseRest; stroke->moved < listens) {
+        if (const auto listens = pen_.lastSaid() + penMouseRest; stroke->way.chromium && stroke->moved < listens) {
           if (const auto rest = listens - std::chrono::steady_clock::now(); rest > std::chrono::steady_clock::duration::zero()) std::this_thread::sleep_for((std::min<std::chrono::steady_clock::duration>)(rest, penMouseRest));
           PenInput beside = pen; beside.x += (beside.x < 0.5 ? 1.0 : -1.0) / (std::max)(1L, area.right - area.left - 1);
           bool goesOn; { std::lock_guard lock(mutex_); goesOn = stroke_.has_value(); }
@@ -488,7 +488,7 @@ class RemoteInput {
     }
     if (!at) return false;
     if (!stroke->dragging) {
-      if (std::abs(at->x - stroke->at.x) < stroke->start && std::abs(at->y - stroke->at.y) < stroke->start) return true;
+      if (std::abs(at->x - stroke->at.x) < stroke->way.dragStart && std::abs(at->y - stroke->at.y) < stroke->way.dragStart) return true;
       // A drag from before the press on, so that whoever ends it lets go; one that was ended while the button went down lets go here.
       { std::lock_guard lock(mutex_); if (!stroke_) return true; stroke_->dragging = true; }
       const bool pressed = penMouse("button", stroke->down, true); bool ended;
@@ -555,7 +555,7 @@ class RemoteInput {
   Injector inject_;SigninEnterBatch signinEnter_;bool enterTapAwaitingUp_=false;RemotePointerBounds bounds_; RemoteTouch touch_; RemotePen pen_; bool releasePending_ = false; std::mutex mutex_; std::optional<POINT> aimed_; std::map<WORD, Key> keys_; std::set<std::string> buttons_; std::optional<WORD> textUnit_; RECT area_{};
   std::condition_variable releaseWake_; bool releaseClosing_ = false; std::thread releaseWorker_;
   std::function<bool()> numLock_; bool shiftLifted_ = false;
-  std::function<LONG(POINT)> penButton_; std::optional<ButtonStroke> stroke_;
+  std::function<PenButtonWay(POINT)> penButton_; std::optional<ButtonStroke> stroke_;
 };
 class Agent {
  public:

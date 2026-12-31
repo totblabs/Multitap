@@ -149,6 +149,8 @@ void main() {
         'penButtonStrokes',
         'penButtonLate',
         'systemKeys',
+        'boardKeys',
+        'boardKeysLeft',
       ]),
       isTrue,
     );

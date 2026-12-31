@@ -113,6 +113,10 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     var onCapture: ((Boolean) -> Unit)? = null
     /** Any thread. AndroidSystemKeys.code, for the diagnostics. */
     @Volatile var systemKeys: (() -> Int)? = null
+    /** A real keyboard's keys with a desktop open, since the app started (keys-first-v1). */
+    private val keyCount = AndroidKeyCount()
+    /** Main thread. */
+    fun keySeen(taken: Boolean) { if (lease > 0) keyCount.down(taken) }
     private var captures = 0L // every capture and release (main thread)
     private val keyMap = AndroidKeyMap() // main thread
     @Volatile private var disposed = false
@@ -890,6 +894,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     private fun environmentStats(): Map<String, Any?> {
         val lock = wifi ?: return emptyMap()
         return mapOf("wifiLock" to lock.stat, "wifiLockRefused" to lock.refused, "systemKeys" to systemKeys?.invoke(),
+            "boardKeys" to keyCount.taken, "boardKeysLeft" to keyCount.left,
             "thermalStatus" to thermal?.watch?.status, "thermalStatusMax" to thermal?.watch?.highest) +
             // 선명하게 (SharpPicture.kt): what was planned and how often the automatic size was used instead.
             SharpPictures.stats.values()
@@ -1446,14 +1451,14 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
             releaseInput()
             return true
         }
-        val keys = keyMap.map(code, event.action == KeyEvent.ACTION_DOWN, event.metaState) ?: return false
+        val keys = keyMap.map(code, event.action == KeyEvent.ACTION_DOWN, event.metaState, event.scanCode, event.deviceId) ?: return false
         sendKeys(keys)
         return true
     }
 
     private fun sendKeys(keys: List<AndroidKeyMap.Key>) {
         for (key in keys) sink?.success(mapOf("lease" to lease, "type" to "input", "event" to "key", "vk" to key.vk,
-            "scan" to 0, "down" to key.down, "extended" to key.extended))
+            "scan" to key.scan, "down" to key.down, "extended" to key.extended))
     }
 
     fun dispose() {

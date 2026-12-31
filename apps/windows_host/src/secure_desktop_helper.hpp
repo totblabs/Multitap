@@ -19,6 +19,7 @@
 // Windows observations are injected through HelperIo, so this loop is pure and
 // the tests drive it with fakes.
 #include <cstdint>
+#include <cmath>
 #include <functional>
 #include <optional>
 #include <string>
@@ -98,12 +99,16 @@ inline Denial observeScope(const HelperConfig& config, const HelperIo& io, Helpe
 // allowlist, secure_desktop_scope.hpp), and a client that was granted the pen sends nothing else
 // for it. So that a prompt can still be pressed with the pen, one pen frame is
 // said as the mouse the pen was before it was a pen: its place is the
-// pointer's, its tip the left button, and with the side button held as it
-// comes down the right one. A stroke that is given up is let go of in the
-// corner of the picture, where a prompt has nothing to press: a button let go
-// of outside the control it went down on presses nothing.
+// pointer's, its tip the left button. With the side button held as it comes
+// down it does what it does on the user's desktop (pen-button-drag-v1,
+// pen_input.hpp): the left button's drag from where it came down once it has
+// gone 10 pixels of a picture 1,080 high, a right click if it is lifted before
+// that. A stroke that is given up is let go of in the corner of the picture,
+// where a prompt has nothing to press: a button let go of outside the control
+// it went down on presses nothing.
 class PenAsMouse {
  public:
+  PenAsMouse(double width, double height) : width_(width), height_(height) {}
   // The mouse inputs one "pen" input stands for, in their order. Empty: the
   // frame says nothing here (malformed, or a lift of a pen that was not down).
   std::vector<Json> events(const Json& pen) {
@@ -112,12 +117,35 @@ class PenAsMouse {
     const auto* y = std::get_if<double>(&pen.get("y").value);
     if (!x || !y || !(*x >= 0 && *x <= 1) || !(*y >= 0 && *y <= 1)) return {};
     std::vector<Json> said;
+    // Down again: the lift between was lost, and this is a stroke of its own.
+    if (phase == "down") waits_.reset();
+    if (waits_) {
+      // Not a drag yet. Its frames say nothing until it is one, or a tap.
+      const auto began = *waits_;
+      if (phase == "move") {
+        const double away = height_ / 108;
+        if (std::abs(*x - began.x) * width_ < away && std::abs(*y - began.y) * height_ < away) return said;
+        waits_.reset(); button_ = "left";
+        said.push_back(button(true, began.x, began.y));
+        said.push_back(input("move", *x, *y));
+        return said;
+      }
+      waits_.reset();
+      if (phase == "up") {
+        button_ = "right";
+        said.push_back(button(true, began.x, began.y));
+        said.push_back(button(false, began.x, began.y));
+        button_.clear();
+      } else if (phase == "hover") said.push_back(input("move", *x, *y));
+      return said;
+    }
     if (phase == "hover" || phase == "move") {
       said.push_back(input("move", *x, *y));
     } else if (phase == "down") {
       // A second "down" without a lift between is the same press going on.
       if (!button_.empty()) { said.push_back(input("move", *x, *y)); return said; }
-      button_ = pen.get("barrel").boolean() ? "right" : "left";
+      if (pen.get("barrel").boolean()) { waits_ = Place{*x, *y}; said.push_back(input("move", *x, *y)); return said; }
+      button_ = "left";
       said.push_back(button(true, *x, *y));
     } else if (phase == "up" || phase == "out") {
       if (button_.empty()) { if (phase == "up") said.push_back(input("move", *x, *y)); return said; }
@@ -132,10 +160,11 @@ class PenAsMouse {
     return said;
   }
   // input.reset: the helper lets go of every button it pressed by itself.
-  void reset() { button_.clear(); }
+  void reset() { button_.clear(); waits_.reset(); }
   bool held() const { return !button_.empty(); }
 
  private:
+  struct Place { double x = 0, y = 0; };
   static Json input(const char* event, double x, double y) {
     Json::Object fields;
     fields["type"] = Json{std::string("input")};
@@ -159,7 +188,11 @@ class PenAsMouse {
     fields["y"] = Json{y};
     return said;
   }
+  // The picture's size in pixels.
+  double width_, height_;
   std::string button_;
+  // Where a stroke with the side button came down that is neither a drag nor a tap yet.
+  std::optional<Place> waits_;
 };
 
 inline HelperExit runSecureDesktopHelper(const HelperConfig& config, const HelperIo& io) {
@@ -169,7 +202,7 @@ inline HelperExit runSecureDesktopHelper(const HelperConfig& config, const Helpe
     return HelperExit::badConfig;
 
   const auto finish = [&](HelperExit exit) { io.releaseKeys(); return exit; };
-  PenAsMouse penMouse;
+  PenAsMouse penMouse(config.output.width, config.output.height);
   const auto note = [&](InputNote what) { if (io.note) io.note(what); };
   // The exit a denied scope means: a thread or input desktop that is not
   // Winlogon while everything else holds is the prompt closing.
@@ -189,7 +222,7 @@ inline HelperExit runSecureDesktopHelper(const HelperConfig& config, const Helpe
     if (scope == Denial::none) { notPromptSince = 0; return Gate::proceed; }
     if (scope != Denial::helperForegroundNotPrompt) { ending = denied(scope); return Gate::end; }
     const uint64_t now = io.nowMs();
-    if (!notPromptSince) { notPromptSince = now ? now : 1; io.releaseKeys(); }
+    if (!notPromptSince) { notPromptSince = now ? now : 1; penMouse.reset(); io.releaseKeys(); }
     if (now >= notPromptSince && now - notPromptSince < promptGraceMs) return Gate::skip;
     ending = HelperExit::scopeLost; return Gate::end;
   };

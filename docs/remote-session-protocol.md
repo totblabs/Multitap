@@ -1180,9 +1180,11 @@ granted session runs so B is not Back; an analog trigger is its axis (L2/R2
 keys count only without one); when the window loses focus every pad is
 released (`AndroidGamepad.kt`). Both: `lib/data/session_gamepads.dart`. The
 Windows app reads only XInput pads: a pad in DirectInput mode (an 8BitDo
-switched to D, for one) or a PlayStation controller is not seen there. On
-Android 16 a controller button that sends Android's Back still reaches the
-app's Back.
+switched to D, for one) or a PlayStation controller is not seen there. Android
+16 gives an app only the press of a Back key and makes its release the app's
+Back, unless the activity asks for both (`enableOnBackInvokedCallback="false"`,
+app 1.1.79): before, a controller button that is Android's Back and a mouse's
+side button asked there to disconnect.
 
 **Records.** Each `streamStats` row of a client carries `gamepad` (granted)
 and, in a granted session, `gamepadPads` (pads the Host was asked to hold at
@@ -1373,11 +1375,13 @@ places go as without the grant. On `movement:true` the
 app takes Android's pointer by itself (`requestPointerCapture`,
 cursor-compose-v1 on) and sends `moveRelative`, and `wheel` and `button` without
 a place; on `movement:false` it gives the pointer back, and places go again from
-the pointer's next movement. Not on the word alone: an application that only
+the pointer's next movement, which begins at the place in that word (`x`, `y`):
+where the application shows its cursor now, not where the pointer was before. Not on the word alone: an application that only
 hides its cursor while it is typed in (Windows' "hide pointer while typing"), a
 film or a slide show shows it again at the mouse's first movement. So the app
-takes the pointer when the Host still says `movement:true` 200 ms after the
-mouse's first event that follows the word; until then the mouse's places go on,
+takes the pointer when the Host still says `movement:true` 100 ms after the
+mouse's first event that follows the word (on a slow network the round trip and
+30 ms, 300 ms at most: the next word could not be here before); until then the mouse's places go on,
 which the Host gives the application as movement. A captured mouse is still a
 mouse for the app although Android lists it as a relative one meanwhile
 (`SOURCE_MOUSE_RELATIVE`, a touchpad as `SOURCE_TOUCHPAD`). A captured touchpad says where its fingers are in
@@ -1415,6 +1419,15 @@ on a TV, before Android 12 and where Android does not give the pointer. A finger
 from the edge brings the bars as before; bars, notifications and other windows
 over the app are touched with a finger, as the app's pointer is not theirs.
 
+The wheel is not accelerated, in either state: a notch of the mouse is a notch
+(120) on the desktop, however fast it is turned. (Android's own pointer makes up
+to four of one; a captured mouse says its own from Android 13 on, before that
+Android's acceleration is in what it says, movement and wheel.) While a game has
+the mouse the app reads every report as it comes and not once for each picture
+of the screen (`requestUnbufferedDispatch`, Android 11 on). Several mice are
+one: what one of them holds down is let go of by that one, or by its leaving
+(`MiceButtons`), and not by the movement of another.
+
 The pointer goes as far as the screen without its camera cutout does. Where the
 picture ends before that (a letterbox, a cutout), a mouse or a touchpad beside
 it, whoever moves its pointer, is at the picture's nearest edge: places, presses
@@ -1428,6 +1441,25 @@ and a press of the mouse cancels what one of them draws, as Android does it
 **Places.** Over a picture of the desktop's own size every pixel of the picture
 is that pixel of the desktop: the client sends `p / (size - 1)` and the Host
 takes `round(share * (size - 1))`, with and without the lock.
+
+**A real keyboard on Android (keys-first-v1, Android app 1.1.79; the app alone,
+no message).** Android gives the keys of a connected keyboard to the phone's
+keyboard app before it gives them to the app in front, and a keyboard app that
+composes text (Hangul, Japanese) keeps the letters: a game got W, A, S and D as
+text or not at all, and without a down and an up. While a session has the input,
+a key of a real keyboard goes to the desktop before any keyboard app hears of it
+(`AndroidKeysFirst`, `dispatchKeyEventPreIme`). The on-screen keyboard is not a
+real one and works as before, and so is a television's remote. A key goes by its
+virtual key; where Android's name for it does not say which key it is, by its
+place (`AndroidKeyMap.BY_PLACE`): right Alt and right Ctrl, which are 한/영 and
+한자 on a Korean desktop, NumLock, the key beside the left Shift of European
+keyboards, the Japanese keys and the keypad's comma; F13 to F24 by their Linux
+number. Shift, Ctrl, Alt and Windows belong to the keyboard they are held on:
+another device's key does not let go of them. A key of a real keyboard ends what
+is being composed on the on-screen one first, as on the PC. Volume, media keys,
+Back and Home stay with Android. What it did is in
+the app's record: `boardKeys` keys of a real keyboard that went to the desktop
+this way, `boardKeysLeft` those that were left to Android.
 
 ## Text input (text-input-v1)
 
@@ -1547,9 +1579,10 @@ For single-output streams (one monitor or the `all` composite). A client whose
 screen has a pen (the Android app's S Pen) sends what the pen does instead of
 emulating a mouse; the Host injects it as a Windows pen. Windows then decides
 what a stroke means, as it does for a pen on a PC and for RDP's pen remoting:
-a drag pans, a drag after a rest or with the barrel button selects and drags,
-a tap clicks, a tap with the barrel button is a right click, and ink follows
-pressure and tilt. Mouse, key and touch input stay available.
+a drag pans, a drag after a rest selects and drags, a tap clicks, a tap with
+the barrel button is a right click, and ink follows pressure and tilt. Only a
+drag with the barrel button is the Host's own (pen-button-drag-v1, below): it
+selects and drags as the left mouse button does. Mouse, key and touch input stay available.
 
 **Negotiation.** Host capability and connect field
 `penInputProtocol:'pen-input-v1'` (stream, no tracks; malformed: 400
@@ -1629,30 +1662,36 @@ a client frame. `ERROR_NOT_READY` is tried again. Any other failure while the
 pen is not down destroys the device, and the next frame makes a new one, not
 sooner than 500 ms later.
 
-**The side button over Naver Whale (pen-button-drag-v1).** Windows hands a
-program a stroke with the side button as one of the right button, and Explorer,
-edit controls, Chrome and Edge select with it. Whale does not: with its mouse
-gestures (on unless they are turned off) the stroke is Back, Forward or the
-page's end, and without them nothing (`tools/probes/pen/browser-drag.ps1`,
-Whale 5.41). So a stroke that begins with `barrel` over a window of
-`whale.exe` waits. Once it is 10 pixels (at 100% scale, more with the
-window's) away from its start, either way, it is the left mouse button's:
-pressed at the start, moved, released where the pen lifts or is given up.
-Lifted before that, it is the pen's tap with the button, a right click.
+**A drag with the side button (pen-button-drag-v1).** Windows hands a program a
+stroke with the side button as one of the right button, and programs differ in
+what they make of it: an edit control selects, Edge selects and opens its menu
+at the lift, its address bar only opens it, Naver Whale takes it for a mouse
+gesture (Back, Forward, the page's end). So a stroke that begins with `barrel`
+waits. Once it is 10 pixels (at 100% scale, more with the monitor's) away from
+its start, either way, it is the left mouse button's: pressed at the start,
+moved, released where the pen lifts. A drag that is given up (`cancel`: a palm, a
+gesture of the phone's) is let go of where it began, so nothing is dropped. The 30 s bound above is the
+pen's, not this drag's: like a mouse button it is held until then, an
+`input.reset` or the end of the session.
+Lifted before that, it is the pen's tap with the button, a right click. This
+holds over every window.
 
 Chromium passes over the mouse's moves and releases, not its presses, for
 500 ms after a pen's last word, and a release that no move came before selects
 nothing (`tools/probes/pen/pen-then-mouse.ps1`, Whale 5.41 and Edge 159). So
-over Whale a pen that only hovers is the mouse as well, and Windows hears
-nothing of a pen before such a drag. A drag that ends within 560 ms of the
-pen's last word all the same (a tap or a scroll just before it) lets go only
-then, after a move of one pixel. The eraser, every stroke that began without
-the button, and everything over another program stay the pen's.
+over a window of Chromium's (its class, or that of a window it stands in,
+begins with `Chrome_`: browsers, apps made with it, pages inside other
+programs) a pen that only hovers is the mouse as well, and Windows hears
+nothing of a pen before such a drag. A drag there that ends within 560 ms of
+the pen's last word all the same (a tap or a scroll just before it) lets go
+only then, after a move of one pixel. The eraser and every stroke that began
+without the button stay the pen's.
 
 On the secure desktop (a UAC prompt) there is no pen: its helper takes the pen
 frames of a granted session as a mouse (`hover`/`move` a move, `down`/`up` the
-left button at that place, the right one with `barrel`, `out` a release,
-`cancel` a release in the corner), each through the helper's own allowlist and
+left button at that place, `out` a release, `cancel` a release in the corner;
+a stroke that began with `barrel` is the left button's drag or a right click as
+above, 10 pixels being those of a picture 1,080 high), each through the helper's own allowlist and
 scope check, so the prompt can be pressed with the pen.
 
 A stroke is given up by destroying the device while its pen is down; the next
