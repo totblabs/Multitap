@@ -116,6 +116,10 @@ const pcPowerTaskCodes = {
   'wake_send_failed',
 };
 
+/// [BrokerException.reason] of a machine_locked that this account may answer
+/// with the same action by force (pc-power-force-v1).
+const pcPowerForceOffered = 'can_force';
+
 /// Why 켜기 did not bring the PC up, as the one short line of the help
 /// dialog; null for any other code (the generic power message applies).
 String? pcWakeFailure(String? code) => switch (code) {

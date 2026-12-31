@@ -126,7 +126,7 @@ function desktopGroupWrite(write) {
 // Power refusals decided before Proxmox is asked (audited as power_refused).
 // Rate-limited attempts are not audited: a looping client must not grow the
 // audit table without bound.
-const powerRefusals = new Set(['invalid_power_action', 'power_busy', 'power_in_progress', 'power_status_unavailable', 'invalid_power_state', 'display_in_progress', 'host_update_in_progress', 'pc_wake_unavailable', 'pc_power_unsupported']);
+const powerRefusals = new Set(['invalid_power_action', 'power_busy', 'power_in_progress', 'power_status_unavailable', 'invalid_power_state', 'display_in_progress', 'host_update_in_progress', 'pc_wake_unavailable', 'pc_power_unsupported', 'force_not_offered']);
 function accessFailure(error) {
   if (!(error instanceof SessionAccessError)) return error;
   if (error.code === 'login_confirmation_expired') return new HttpError(410, error.code);
@@ -1125,7 +1125,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         const control = authorize().kind === 'pc' ? pcPower : power;
         if (req.method === 'GET') { send(200, await control.status(authorize, user.id, powerMatch[2])); return; }
         if (req.method === 'POST' && !powerMatch[2]) {
-          const input = await body(req); fields(input, ['action']);
+          const input = await body(req); fields(input, ['action', 'force']);
           // A refusal before Proxmox (state, display change, Host update,
           // rate) is audited too: before, nothing showed why a power action
           // never reached the VM.
@@ -1135,8 +1135,10 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
             // power-cycle: a restart that may end in a power cut, only for a
             // desktop whose Windows stopped answering (power.mjs).
             const cutPower = input.action === 'power-cycle' && control === power;
+            // force: only an approved PC that Windows keeps on because it is locked (pc-power-force-v1).
+            if (input.force !== undefined && control !== pcPower) throw new HttpError(400, 'invalid_request');
             if (cutPower && !vmStates.frozen(id)) throw new HttpError(409, 'invalid_power_state');
-            send(202, await (cutPower ? control.submit(authorize, user.id, 'reboot', { cutPower }) : control.submit(authorize, user.id, input.action)));
+            send(202, await (cutPower ? control.submit(authorize, user.id, 'reboot', { cutPower }) : control === pcPower && input.force !== undefined ? pcPower.submit(authorize, user.id, input.action, { force: input.force }) : control.submit(authorize, user.id, input.action)));
           } catch (error) { refused(error); throw error; }
           return;
         }

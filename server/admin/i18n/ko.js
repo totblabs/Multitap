@@ -2939,6 +2939,7 @@ export default {
   "timeline.wakeFailedRelay": "켜기 신호를 보내지 못함 (같은 네트워크의 Host가 보내지 못함: {code})",
   "timeline.wakeVia": "{name}의 Host가 보냄",
   "timeline.stillOn": "Windows가 요청을 받고도 끝나지 않음 (저장을 묻는 프로그램이 있거나 Windows가 멈췄을 수 있음)",
+  "timeline.forced": "잠겨 있으면 강제로",
   "timeline.awakeOn": "켜려 함",
   "timeline.awakeOff": "끄려 함",
   "timeline.awakeNoAnswer": "PC가 답하지 않음",

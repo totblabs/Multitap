@@ -21506,6 +21506,42 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'로그인 끝'**
   String get usageFeedSignInEnded;
+
+  /// No description provided for @forceRestartAsk.
+  ///
+  /// In ko, this message translates to:
+  /// **'강제로 다시 시작할까요?'**
+  String get forceRestartAsk;
+
+  /// No description provided for @forceShutDownAsk.
+  ///
+  /// In ko, this message translates to:
+  /// **'강제로 종료할까요?'**
+  String get forceShutDownAsk;
+
+  /// No description provided for @forceRestart.
+  ///
+  /// In ko, this message translates to:
+  /// **'강제 다시 시작'**
+  String get forceRestart;
+
+  /// No description provided for @forceShutDown.
+  ///
+  /// In ko, this message translates to:
+  /// **'강제 종료'**
+  String get forceShutDown;
+
+  /// No description provided for @lockedPcForceLosesWork.
+  ///
+  /// In ko, this message translates to:
+  /// **'로컬 PC가 잠겨 있어요.\n저장하지 않은 작업은 사라져요.'**
+  String get lockedPcForceLosesWork;
+
+  /// No description provided for @forceAskedTooLate.
+  ///
+  /// In ko, this message translates to:
+  /// **'그사이 상황이 바뀌어 요청하지 않았어요. 다시 눌러 주세요.'**
+  String get forceAskedTooLate;
 }
 
 class _AppLocalizationsDelegate

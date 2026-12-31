@@ -126,6 +126,26 @@ Future<PowerAnswer> confirmPowerAction(
   return confirmed ? PowerAnswer.act : PowerAnswer.no;
 }
 
+/// The second question, for a local PC whose Windows refused 종료 or 다시 시작
+/// because it is locked (pc-power-force-v1): by force, its programs are
+/// closed without asking. Danger tone, Enter stays on 취소.
+Future<bool> confirmForcedPower(
+  BuildContext context, {
+  required String action,
+  required String desktopId,
+  required String name,
+}) => showAppConfirm(
+  context,
+  icon: Icons.lock_rounded,
+  tone: AppTone.danger,
+  title: action == 'reboot' ? l10n.forceRestartAsk : l10n.forceShutDownAsk,
+  subtitle: name,
+  message: l10n.lockedPcForceLosesWork,
+  confirmLabel: action == 'reboot' ? l10n.forceRestart : l10n.forceShutDown,
+  confirmKey: Key('confirm-force-$action-$desktopId'),
+  cancelKey: Key('cancel-force-$action-$desktopId'),
+);
+
 /// 취소, 켜기 and 켜고 연결.
 class _StartQuestion extends StatelessWidget {
   const _StartQuestion({

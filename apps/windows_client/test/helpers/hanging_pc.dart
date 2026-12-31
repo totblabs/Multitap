@@ -17,7 +17,12 @@ mixin HangingPc on BrokerApi {
   /// The one the desktop list tells of; it may be behind [tasks].
   BrokerPowerTask? listed;
 
-  void tell(int request, String status, [String? exitStatus]) =>
+  void tell(
+    int request,
+    String status, [
+    String? exitStatus,
+    bool canForce = false,
+  ]) =>
       tasks[request] = BrokerPowerTask(
         id: tasks[request].id,
         desktopId: hangingPcId,
@@ -25,6 +30,7 @@ mixin HangingPc on BrokerApi {
         status: status,
         exitStatus: exitStatus,
         checkedAt: DateTime.utc(2026, 12, 27, 3),
+        canForce: canForce,
       );
 
   @override

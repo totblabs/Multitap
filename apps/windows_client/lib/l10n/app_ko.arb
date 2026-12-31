@@ -9262,5 +9262,17 @@
     }
   },
   "usageFeedSignInEnded": "로그인 끝",
-  "@usageFeedSignInEnded": {}
+  "@usageFeedSignInEnded": {},
+  "forceRestartAsk": "강제로 다시 시작할까요?",
+  "@forceRestartAsk": {},
+  "forceShutDownAsk": "강제로 종료할까요?",
+  "@forceShutDownAsk": {},
+  "forceRestart": "강제 다시 시작",
+  "@forceRestart": {},
+  "forceShutDown": "강제 종료",
+  "@forceShutDown": {},
+  "lockedPcForceLosesWork": "로컬 PC가 잠겨 있어요.\n저장하지 않은 작업은 사라져요.",
+  "@lockedPcForceLosesWork": {},
+  "forceAskedTooLate": "그사이 상황이 바뀌어 요청하지 않았어요. 다시 눌러 주세요.",
+  "@forceAskedTooLate": {}
 }

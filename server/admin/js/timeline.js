@@ -36,7 +36,8 @@ export function auditEntry(e, usersById, desktopsById) {
   // from>to, and version:code (server/src/server-auto-update.mjs).
   else if (['server_auto_update_requested', 'server_auto_updated'].includes(e.event) && tokens[0]?.includes('>')) entry.detail.push(tokens[0].replace('>', ' → '));
   else if (e.event === 'server_auto_update_stopped') { entry.detail.push(tokens[0]); if (rest[0]) { entry.code = rest[0]; entry.codeLabel = own(serverUpdateCodeText, rest[0]) ?? null; if (rest[0] === 'went_back') entry.failure = false; } }
-  else if (e.event.startsWith('power_') && own(powerActions, rest[0])) entry.detail.push(own(powerActions, rest[0]));
+  // desktopId:action[:force] (server/src/pc-power.mjs, pc-power-force-v1): the person agreed to force it if it is locked.
+  else if (e.event.startsWith('power_') && own(powerActions, rest[0])) { entry.detail.push(own(powerActions, rest[0])); if (rest[1] === 'force') entry.detail.push(t('timeline.forced')); }
   else if (e.event === 'display_requested' && rest[0]) entry.detail.push(t('timeline.11', { value: rest[0] }));
   // desktopId:reason:detail:ended sessions (server/src/relay.mjs dropHost).
   else if (e.event === 'host_channel_closed') { entry.code = rest[1] || rest[0] || null; entry.codeLabel = entry.code ? own(clientCodes, entry.code) ?? null : null; if (Number(rest[2]) > 0) entry.detail.push(t('timeline.12', { Number: Number(rest[2]) })); }

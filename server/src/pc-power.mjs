@@ -13,7 +13,8 @@ import { hostResourcesFreshMs } from './host-resources.mjs';
 // connected Host on the PC's own network sends too (wake-relay-v1, below):
 // the only way for a broker that is not on that network. No 정지: a PC has
 // no hypervisor to cut its power, and a forced Windows shutdown closes apps
-// without asking. Authorization is the VM rule: the account's assignment.
+// without asking: that one is only for a locked PC, after a second question
+// (pc-power-force-v1, below). Authorization is the VM rule: the account's assignment.
 export const pcPowerProtocol = 'pc-power-v1';
 const hostActions = ['shutdown', 'reboot'];
 // The Host's fixed refusal codes (apps/windows_host/src/host_power.hpp).
@@ -58,6 +59,15 @@ export function hostAwake(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['protocol', 'enabled'].includes(key)) || value.protocol !== hostAwakeProtocol || typeof value.enabled !== 'boolean') return null;
   return value.enabled;
 }
+
+// pc-power-force-v1 (apps/windows_host/src/host_power.hpp): 종료 and 다시 시작 of a locked PC. Windows takes no
+// ordinary request while its screen is locked, and nobody can unlock a local PC from afar: it could be neither used
+// nor restarted. A Host that can close the locked session's programs says so in its power hello (force: the
+// protocol's name). After a request that ended as machine_locked the client asks once more, saying that unsaved work
+// is lost, and sends the same action with force: true. It is taken only from the account whose request was refused
+// so, within forceMs of that answer, and once for each refusal; anything else is force_not_offered. The Host
+// itself asks Windows the ordinary way first and forces only a Windows that says again that it is locked.
+export const pcPowerForceProtocol = 'pc-power-force-v1';
 const iso = value => new Date(value).toISOString();
 
 // A Host's wake report: at most 8 wired adapters, each a unicast MAC and
@@ -181,7 +191,7 @@ const active = operation => !!operation && ['submitted', 'running'].includes(ope
 // until the PC has ended: its Host's service is stopped then, and says so. A
 // channel that only drops proves nothing; the Host that dials again tells since
 // when its Windows runs. A PC still on after endMs ends the task as
-// windows_still_on. Nothing is asked twice, and nothing is ever forced.
+// windows_still_on. Nothing is asked twice, and nothing is forced but what a person agreed to (pc-power-force-v1).
 // endMs: a PC that ends goes within seconds. The screen on which Windows names
 // the programs that hold it waits a minute for an answer before Windows gives
 // up, and after a late answer its services need seconds again to stop.
@@ -191,8 +201,8 @@ const followed = operation => operation?.status === 'running' && operation.actio
 const startedAt = report => report?.uptimeSeconds === undefined ? null : report.at - report.uptimeSeconds * 1000;
 
 export class PcPower {
-  constructor(relay, { now = Date.now, tickMs = 1000, replyMs = 15000, endMs = 75000, wakeMs = 240000, rebootMs = 300000, relayMs = 5000, awakeMs = 5000, sendWake = sendWakePackets, wakeBlocked = () => null, onChange = () => {} } = {}) {
-    Object.assign(this, { relay, now, replyMs, endMs, wakeMs, rebootMs, relayMs, awakeMs, sendWake, wakeBlocked, onChange });
+  constructor(relay, { now = Date.now, tickMs = 1000, replyMs = 15000, endMs = 75000, wakeMs = 240000, rebootMs = 300000, relayMs = 5000, awakeMs = 5000, forceMs = 300000, sendWake = sendWakePackets, wakeBlocked = () => null, onChange = () => {} } = {}) {
+    Object.assign(this, { relay, now, replyMs, endMs, wakeMs, rebootMs, relayMs, awakeMs, forceMs, sendWake, wakeBlocked, onChange });
     // desktopId -> its last request. In memory only: a restart of this server claims nothing of one from before it.
     this.operations = new Map();
     // host-awake-v1: the one choice a PC's Host is being asked for, by desktop.
@@ -284,6 +294,7 @@ export class PcPower {
     const awake = value.awake === undefined ? undefined : hostAwake(value.awake);
     if (awake === null) return;
     host.awake = awake ?? null;
+    host.powerForce = value.force === pcPowerForceProtocol;
     host.pcPower = new Set(value.actions);
     host.wakeRelay = relay ? new Set(relay.networks) : null;
     const id = host.identity.desktop_id;
@@ -385,7 +396,7 @@ export class PcPower {
       // Windows has this one now, not the one it was pressed over.
       if (followed(operation.beside)) { operation.beside.status = 'superseded'; operation.beside.checkedAt = this.now(); }
       this.changed();
-      this.audit('pc_power_accepted', operation.actor, `${operation.desktopId}:${operation.action}`);
+      this.audit('pc_power_accepted', operation.actor, `${operation.desktopId}:${operation.action}${operation.force ? ':force' : ''}`);
     } else if (value.state === 'refused' && pcPowerRefusals.has(value.code)) {
       this.finish(operation, 'stopped', value.code);
       this.audit('pc_power_refused', operation.actor, `${operation.desktopId}:${operation.action}:${value.code}`);
@@ -450,9 +461,14 @@ export class PcPower {
       }
     }
   }
+  // Whether the account whose request this was may send it again with force now.
+  forceOffered(operation, actor) {
+    return !!operation && operation.actor === actor && operation.action !== 'start' && operation.status === 'stopped' && operation.exitStatus === 'machine_locked' && !operation.forced
+      && this.now() - operation.checkedAt <= this.forceMs && this.relay.hostConnected(operation.desktopId) && this.relay.hosts.get(operation.desktopId)?.powerForce === true;
+  }
   taskPublic(operation) {
     return operation ? { id: operation.id, desktopId: operation.desktopId, action: operation.action, status: operation.status, exitStatus: operation.exitStatus,
-      submittedAt: iso(operation.submittedAt), checkedAt: operation.checkedAt === null ? null : iso(operation.checkedAt) } : null;
+      submittedAt: iso(operation.submittedAt), checkedAt: operation.checkedAt === null ? null : iso(operation.checkedAt), ...(this.forceOffered(operation, operation.actor) ? { canForce: true } : {}) } : null;
   }
   // What a client may do now. Online: the actions the Host announced (none
   // for a Host before pc-power-v1). Offline: 켜기 when a wake address is known.
@@ -486,8 +502,9 @@ export class PcPower {
     if (!uuid.test(taskId) || !operation || operation.actor !== actor) throw new HttpError(404, 'power_task_not_found');
     return this.view(desktop.id, actor, operation);
   }
-  async submit(authorize, actor, action) {
+  async submit(authorize, actor, action, { force = false } = {}) {
     if (!['start', ...hostActions].includes(action)) throw new HttpError(400, 'invalid_power_action');
+    if (typeof force !== 'boolean' || (force && action === 'start')) throw new HttpError(400, 'invalid_request');
     const desktop = authorize(), id = desktop.id;
     if (desktop.kind !== 'pc') throw new HttpError(400, 'invalid_power_action');
     this.relay.assertPowerAllowed(id);
@@ -499,12 +516,16 @@ export class PcPower {
     if ((action === 'start') === online) throw new HttpError(409, 'invalid_power_state');
     if (action === 'start' && !adapters.length) throw new HttpError(409, 'pc_wake_unavailable');
     if (action !== 'start' && !host.pcPower?.has(action)) throw new HttpError(409, 'pc_power_unsupported');
+    // The refusal this one answers: the last request, or the one that was pressed over one Windows still has.
+    const locked = force ? [last, last?.beside].find(value => value?.action === action && this.forceOffered(value, actor)) : null;
+    if (force && !locked) throw new HttpError(409, 'force_not_offered');
     if (this.operations.size >= 10000 && !this.operations.has(id)) throw new HttpError(503, 'power_busy');
-    const operation = { id: randomUUID(), desktopId: id, actor, action, status: 'submitted', exitStatus: null, submittedAt: this.now(), checkedAt: null, beside: taken };
+    const operation = { id: randomUUID(), desktopId: id, actor, action, status: 'submitted', exitStatus: null, submittedAt: this.now(), checkedAt: null, beside: taken, force };
+    if (locked) locked.forced = true;
     // Two are kept at most. 켜기 asks no Windows that could refuse it: it takes the place at once.
     if (taken) { taken.beside = null; if (action === 'start') { taken.status = 'superseded'; taken.checkedAt = this.now(); } }
     this.operations.set(id, operation);
-    this.audit('power_submitted', actor, `${id}:${action}`);
+    this.audit('power_submitted', actor, `${id}:${action}${force ? ':force' : ''}`);
     if (action === 'start') {
       const macs = adapters.map(adapter => adapter.mac);
       // wake-relay-v1: the connected Hosts on the PC's network send too, three at most.
@@ -534,7 +555,7 @@ export class PcPower {
       }
       // Otherwise only Hosts were asked: 'submitted' until one answers that packets left (relayMs).
       else if (operation.status === 'submitted') operation.relayOnly = true;
-    } else if (!this.relay.send(host.ws, { type: 'host.power.request', requestId: operation.id, action })) {
+    } else if (!this.relay.send(host.ws, { type: 'host.power.request', requestId: operation.id, action, ...(force ? { force: true } : {}) })) {
       this.relay.dropHost(host, 'host_backpressure');
       this.finish(operation, 'unknown', 'host_disconnected');
     }

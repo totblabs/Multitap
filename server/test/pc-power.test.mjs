@@ -148,6 +148,84 @@ test('A Host refusal reaches the client as its fixed code; a silent Host ends as
   assert.deepEqual([silent.powerTask.status, silent.powerTask.exitStatus], ['unknown', 'host_no_response']);
 });
 
+// pc-power-force-v1: Windows takes no ordinary request while the PC is locked, and nobody can unlock it from afar.
+const forcing = { type: 'host.power.hello', protocol: 'pc-power-v1', actions: ['shutdown', 'reboot'], force: 'pc-power-force-v1' };
+const refusedAsLocked = async (f, host, action, as = 'alice', code = 'machine_locked') => {
+  const id = await f.ask(host, action, as);
+  host.json({ type: 'host.power.result', requestId: id, state: 'refused', code });
+  return f.until(f.task(id, as), v => v.status !== 'submitted', 'the refusal');
+};
+const force = (f, action, as = 'alice', word = true) => f.client(as, 'POST', `/desktops/${pcId}/power`, { action, force: word });
+
+test('A locked PC is restarted or turned off by force, once, for the account Windows refused', async t => {
+  for (const action of ['reboot', 'shutdown']) {
+    const f = await fixture(t), host = await f.host({ hello: forcing });
+    const refused = await refusedAsLocked(f, host, action);
+    assert.deepEqual([refused.status, refused.exitStatus, refused.canForce], ['stopped', 'machine_locked', true]);
+    // Only that account, and only what was refused.
+    assert.equal((await force(f, action, 'bob')).body.error.code, 'force_not_offered');
+    assert.equal((await force(f, action === 'reboot' ? 'shutdown' : 'reboot')).body.error.code, 'force_not_offered');
+    assert.equal((await force(f, action, 'carol')).status, 404);
+    await host.none(v => v.type === 'host.power.request');
+    const sent = await force(f, action);
+    assert.equal(sent.status, 202, sent.text);
+    const id = sent.body.powerTask.id;
+    assert.deepEqual(await host.take(v => v.type === 'host.power.request'), { type: 'host.power.request', requestId: id, action, force: true });
+    host.json({ type: 'host.power.result', requestId: id, state: 'accepted', code: '' });
+    await f.until(f.task(id), v => v.status === 'running', 'the acceptance');
+    await f.goodbye(host);
+    const ended = await f.task(id)();
+    assert.deepEqual([ended.status, ended.exitStatus, Object.hasOwn(ended, 'canForce')], ['stopped', 'OK', false]);
+    const audit = f.audit();
+    assert.ok(audit.includes(`power_submitted:${pcId}:${action}:force`) && audit.includes(`pc_power_accepted:${pcId}:${action}:force`), JSON.stringify(audit));
+    assert.ok(audit.includes(`power_refused:${pcId}:${action}:force_not_offered`));
+  }
+});
+
+test('Force is offered for nothing but a locked PC whose Host can do it, and not for ever', async t => {
+  // A Host from before it: the refusal as ever.
+  const old = await fixture(t), before = await old.host(), plain = await refusedAsLocked(old, before, 'reboot');
+  assert.deepEqual([plain.exitStatus, Object.hasOwn(plain, 'canForce')], ['machine_locked', false]);
+  assert.equal((await force(old, 'reboot')).body.error.code, 'force_not_offered');
+  // Every other refusal, and no refusal at all.
+  for (const code of ['other_users_signed_in', 'shutdown_in_progress', 'privilege_unavailable', 'shutdown_failed', 'invalid_request']) {
+    const g = await fixture(t), line = await g.host({ hello: forcing });
+    assert.equal((await force(g, 'reboot')).body.error.code, 'force_not_offered');
+    const other = await refusedAsLocked(g, line, 'reboot', 'alice', code);
+    assert.deepEqual([other.exitStatus, Object.hasOwn(other, 'canForce')], [code, false]);
+    assert.equal((await force(g, 'reboot')).body.error.code, 'force_not_offered', code);
+  }
+  // Only true is the word.
+  const f = await fixture(t), host = await f.host({ hello: forcing });
+  await refusedAsLocked(f, host, 'reboot');
+  for (const word of ['true', 1, null, {}]) assert.equal((await force(f, 'reboot', 'alice', word)).status, 400, JSON.stringify(word));
+  assert.equal((await force(f, 'start')).status, 400);
+  await host.none(v => v.type === 'host.power.request');
+  // Asked again without the word is an ordinary request, and its refusal offers force anew.
+  const again = await refusedAsLocked(f, host, 'reboot');
+  assert.equal(again.canForce, true);
+  f.clock.ahead = 301000;
+  assert.equal((await force(f, 'reboot')).body.error.code, 'force_not_offered');
+  assert.equal(Object.hasOwn(await f.task(again.id)(), 'canForce'), false);
+  // Refused once more although forced: that one offers nothing by itself.
+  const h = await fixture(t), channel = await h.host({ hello: forcing }), fresh = await refusedAsLocked(h, channel, 'shutdown');
+  const sent = await force(h, 'shutdown'); await channel.take(v => v.type === 'host.power.request');
+  channel.json({ type: 'host.power.result', requestId: sent.body.powerTask.id, state: 'refused', code: 'other_users_signed_in' });
+  const told = await h.until(h.task(sent.body.powerTask.id), v => v.status !== 'submitted', 'the refusal');
+  assert.deepEqual([fresh.canForce, told.exitStatus, Object.hasOwn(told, 'canForce')], [true, 'other_users_signed_in', false]);
+  assert.equal((await force(h, 'shutdown')).body.error.code, 'force_not_offered');
+});
+
+test('A PC that went away meanwhile is not asked by force, and a VM knows no such word', async t => {
+  const f = await fixture(t), host = await f.host({ hello: forcing });
+  await refusedAsLocked(f, host, 'reboot');
+  await f.close(host);
+  assert.equal((await force(f, 'reboot')).body.error.code, 'invalid_power_state');
+  f.store.replaceVmAssignments('alice', [pcId, 'pve-149'], 'fixture');
+  const vm = await f.client('alice', 'POST', '/desktops/pve-149/power', { action: 'reboot', force: true });
+  assert.deepEqual([vm.status, vm.body.error.code], [400, 'invalid_request']);
+});
+
 test('켜기 sends Wake-on-LAN to the stored MAC of an offline PC and ends when its Host connects', async t => {
   const f = await fixture(t), host = await f.host();
   await f.until(f.pc, d => d.pcPower.wake === true, 'wake report');

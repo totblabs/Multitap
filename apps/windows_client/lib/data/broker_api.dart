@@ -356,6 +356,7 @@ class BrokerException implements Exception {
     'wake_timeout' ||
     'wake_send_failed' => l10n.couldntStartLocalPc,
     'machine_locked' => l10n.localPcLockedSoWindows,
+    'force_not_offered' => l10n.forceAskedTooLate,
     'other_users_signed_in' => l10n.anotherUserSignedLocalPc,
     'shutdown_in_progress' => l10n.localPcAlreadyShuttingDown,
     'privilege_unavailable' => l10n.windowsDidntGivePermissionShut,
@@ -462,10 +463,15 @@ class BrokerPowerTask {
     this.exitStatus,
     this.submittedAt,
     this.checkedAt,
+    this.canForce = false,
   });
   final String id, desktopId, action, status;
   final String? exitStatus;
   final DateTime? submittedAt, checkedAt;
+
+  /// Windows refused it because the local PC is locked, and this account may
+  /// send it once more with force ([ForcedPowerApi], pc-power-force-v1).
+  final bool canForce;
   bool get isActive => status == 'submitted' || status == 'running';
   factory BrokerPowerTask.fromJson(
     Map<String, dynamic> data, {
@@ -499,6 +505,7 @@ class BrokerPowerTask {
       exitStatus: data['exitStatus'] as String?,
       submittedAt: _powerDate(data['submittedAt']),
       checkedAt: _powerDate(data['checkedAt']),
+      canForce: data['canForce'] == true,
     );
   }
 }
@@ -2140,6 +2147,18 @@ abstract interface class InitialViewportBrokerApi {
   );
 }
 
+/// 종료 or 다시 시작 of a locked local PC (pc-power-force-v1): the same action
+/// again after Windows refused it as machine_locked
+/// ([BrokerPowerTask.canForce]) and the person agreed that unsaved work is
+/// lost. The PC's Host closes the programs only if it is still locked.
+abstract interface class ForcedPowerApi {
+  Future<BrokerPowerResult> requestForcedPower(
+    String token,
+    String desktopId,
+    String action,
+  );
+}
+
 /// Records a power action this client refused before sending it (VM state,
 /// display change in progress), so the diagnostics show why nothing reached
 /// the broker.
@@ -2332,6 +2351,7 @@ class HttpBrokerApi
         HostUpdateBatchBrokerApi,
         FavoriteBrokerApi,
         PcAwakeBrokerApi,
+        ForcedPowerApi,
         DesktopGroupBrokerApi,
         TrackBrokerApi,
         ProfileTrackBrokerApi,
@@ -4095,7 +4115,21 @@ class HttpBrokerApi
     String token,
     String desktopId,
     String action,
-  ) async {
+  ) => _requestPower(token, desktopId, action);
+
+  @override
+  Future<BrokerPowerResult> requestForcedPower(
+    String token,
+    String desktopId,
+    String action,
+  ) => _requestPower(token, desktopId, action, force: true);
+
+  Future<BrokerPowerResult> _requestPower(
+    String token,
+    String desktopId,
+    String action, {
+    bool force = false,
+  }) async {
     if (!clientVmPowerActions.contains(action)) {
       throw const BrokerException('invalid_power_action');
     }
@@ -4104,7 +4138,7 @@ class HttpBrokerApi
         '/api/v1/desktops/${Uri.encodeComponent(desktopId)}/power',
         method: 'POST',
         token: token,
-        data: {'action': action},
+        data: {'action': action, if (force) 'force': true},
       ),
       desktopId: desktopId,
       requireTask: true,

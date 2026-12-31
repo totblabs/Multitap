@@ -12451,4 +12451,22 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get usageFeedSignInEnded => '로그인 끝';
+
+  @override
+  String get forceRestartAsk => '강제로 다시 시작할까요?';
+
+  @override
+  String get forceShutDownAsk => '강제로 종료할까요?';
+
+  @override
+  String get forceRestart => '강제 다시 시작';
+
+  @override
+  String get forceShutDown => '강제 종료';
+
+  @override
+  String get lockedPcForceLosesWork => '로컬 PC가 잠겨 있어요.\n저장하지 않은 작업은 사라져요.';
+
+  @override
+  String get forceAskedTooLate => '그사이 상황이 바뀌어 요청하지 않았어요. 다시 눌러 주세요.';
 }

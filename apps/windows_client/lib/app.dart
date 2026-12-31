@@ -2429,10 +2429,17 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _power(String desktopId, String action) async {
+  Future<void> _power(
+    String desktopId,
+    String action, {
+    bool force = false,
+  }) async {
     final session = _session, api = _api;
     if (session == null || api == null) {
       throw const BrokerException('session_expired', 401);
+    }
+    if (force && api is! ForcedPowerApi) {
+      throw const BrokerException('invalid_power_action');
     }
     if (!clientVmPowerActions.contains(action)) {
       throw const BrokerException('invalid_power_action');
@@ -2449,10 +2456,15 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         ? 'display_busy'
         // An approved PC (pc-power-v1): only what the broker offers now.
         : pc
-        ? target.pcPowerRefusal(
-            action,
-            pending: _powerRequests.containsKey(desktopId),
-          )
+        // By force it answers a refusal this account was just given. The list
+        // read after that one may have failed and still say it is under way:
+        // the server knows.
+        ? force && !_powerRequests.containsKey(desktopId)
+              ? null
+              : target.pcPowerRefusal(
+                  action,
+                  pending: _powerRequests.containsKey(desktopId),
+                )
         : target.powerStale || target.powerState == 'unknown'
         ? 'power_status_unavailable'
         : !replacing &&
@@ -2511,7 +2523,13 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     );
     final deadline = DateTime.now().add(powerActionLimit(action, pc: pc));
     try {
-      var result = await api.requestPower(session.token, desktopId, action);
+      var result = await (force
+          ? (api as ForcedPowerApi).requestForcedPower(
+              session.token,
+              desktopId,
+              action,
+            )
+          : api.requestPower(session.token, desktopId, action));
       while (true) {
         if (!mounted || _session != session) {
           throw const BrokerException('session_expired', 401);
@@ -2529,6 +2547,10 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
               pc && pcPowerTaskCodes.contains(task.exitStatus)
                   ? task.exitStatus!
                   : powerTaskFailure(task.exitStatus),
+              0,
+              pc && task.canForce && api is ForcedPowerApi
+                  ? pcPowerForceOffered
+                  : null,
             );
           }
           break;
@@ -3179,6 +3201,10 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
                 ? null
                 : _prepareConsole,
             onPower: _previewOpen ? null : _power,
+            onForcedPower: _previewOpen
+                ? null
+                : (desktopId, action) =>
+                      _power(desktopId, action, force: true),
             onConfigureDisplays: _previewOpen ? null : _configureDisplays,
             administrator: !_previewOpen && _session?.isAdministrator == true,
             onHostUpdate: _previewOpen || _api is! HostUpdateBrokerApi

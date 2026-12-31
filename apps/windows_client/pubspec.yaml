@@ -1,7 +1,7 @@
 name: multitap_client
 description: Multitap remote desktop client.
 publish_to: none
-version: 1.1.112+373
+version: 1.1.113+374
 
 environment:
   sdk: '>=3.13.0 <4.0.0'

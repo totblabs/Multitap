@@ -119,6 +119,48 @@ class PcBroker extends TestBroker implements PowerDiagnosticsBrokerApi {
 
 class HangingPcBroker extends TestBroker with HangingPc {}
 
+/// A PC whose Windows refuses because it is locked, on a server that offers
+/// the same action by force (pc-power-force-v1).
+class LockedPcBroker extends PcBroker implements ForcedPowerApi {
+  final forced = <String>[];
+  String forcedExit = 'OK';
+  bool canForce = true, listFails = false;
+  @override
+  Future<List<BrokerDesktop>> desktops(String token) => listFails
+      ? Future.error(const BrokerException('network_error'))
+      : super.desktops(token);
+  @override
+  Future<BrokerPowerResult> requestForcedPower(
+    String token,
+    String id,
+    String action,
+  ) {
+    forced.add(action);
+    finalExit = forcedExit;
+    return requestPower(token, id, action);
+  }
+
+  @override
+  Future<BrokerPowerResult> power(
+    String token,
+    String id, {
+    String? taskId,
+  }) async {
+    final told = await super.power(token, id, taskId: taskId);
+    return BrokerPowerResult(
+      power: told.power,
+      task: BrokerPowerTask(
+        id: told.task!.id,
+        desktopId: id,
+        action: told.task!.action,
+        status: told.task!.status,
+        exitStatus: told.task!.exitStatus,
+        canForce: canForce && told.task!.exitStatus == 'machine_locked',
+      ),
+    );
+  }
+}
+
 void main() {
   test('pcPower parses leniently; a VM never carries it', () {
     final online = BrokerDesktop.fromJson(pcJson());
@@ -303,6 +345,119 @@ void main() {
       expect(find.textContaining('Windows가 다시 시작 요청을 받았어요'), findsOneWidget);
     },
   );
+
+  test('canForce is read only when the server says so', () {
+    Map<String, dynamic> task([Object? canForce]) => {
+      'id': taskId,
+      'desktopId': pcId,
+      'action': 'reboot',
+      'status': 'stopped',
+      'exitStatus': 'machine_locked',
+      'canForce': ?canForce,
+    };
+    expect(BrokerPowerTask.fromJson(task(true)).canForce, isTrue);
+    expect(BrokerPowerTask.fromJson(task()).canForce, isFalse);
+    expect(BrokerPowerTask.fromJson(task('yes')).canForce, isFalse);
+  });
+
+  for (final agrees in [true, false]) {
+    testWidgets(
+      'A locked PC asks once more before it is restarted by force: ${agrees ? 'agreed' : 'canceled'}',
+      (tester) async {
+        final api = LockedPcBroker()
+          ..assigned = [pc()]
+          ..finalExit = 'machine_locked';
+        await login(tester, api);
+        await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+        await pumpWork(tester);
+        await tester.tap(find.byKey(const Key('power-reboot-$pcId')));
+        await pumpWork(tester);
+        await tester.tap(find.byKey(const Key('confirm-power-reboot-$pcId')));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await pumpWork(tester);
+        expect(find.text('강제로 다시 시작할까요?'), findsOneWidget);
+        expect(find.textContaining('저장하지 않은 작업은 사라져요'), findsOneWidget);
+        expect(api.forced, isEmpty, reason: 'nothing before the answer');
+        final answer = agrees ? 'confirm' : 'cancel';
+        await tester.tap(find.byKey(Key('$answer-force-reboot-$pcId')));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await pumpWork(tester);
+        expect(api.forced, agrees ? ['reboot'] : isEmpty);
+        expect(
+          find.textContaining('Windows가 다시 시작 요청을 받았어요'),
+          agrees ? findsOneWidget : findsNothing,
+        );
+        expect(find.textContaining('잠겨'), findsNothing);
+      },
+    );
+  }
+
+  testWidgets('A list that could not be read after the refusal does not keep the agreed request back', (
+    tester,
+  ) async {
+    final api = LockedPcBroker()
+      ..assigned = [pc()]
+      ..finalExit = 'machine_locked';
+    await login(tester, api);
+    await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+    await pumpWork(tester);
+    await tester.tap(find.byKey(const Key('power-reboot-$pcId')));
+    await pumpWork(tester);
+    await tester.tap(find.byKey(const Key('confirm-power-reboot-$pcId')));
+    await tester.pump();
+    api.listFails = true;
+    await tester.pump(const Duration(seconds: 1));
+    await pumpWork(tester);
+    await tester.tap(find.byKey(const Key('confirm-force-reboot-$pcId')));
+    await tester.pump();
+    expect(api.forced, ['reboot']);
+    api.listFails = false;
+    await tester.pump(const Duration(seconds: 1));
+    await pumpWork(tester);
+    expect(find.textContaining('Windows가 다시 시작 요청을 받았어요'), findsOneWidget);
+  });
+
+  testWidgets('Where force is not offered, or refused too, the reason is told', (
+    tester,
+  ) async {
+    final api = LockedPcBroker()
+      ..assigned = [pc()]
+      ..canForce = false
+      ..finalExit = 'machine_locked';
+    await login(tester, api);
+    Future<void> restart() async {
+      await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('power-reboot-$pcId')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('confirm-power-reboot-$pcId')));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await pumpWork(tester);
+    }
+
+    await restart();
+    expect(find.byKey(const Key('confirm-force-reboot-$pcId')), findsNothing);
+    expect(find.textContaining('잠겨 있어 Windows가'), findsOneWidget);
+    expect(api.forced, isEmpty);
+    ScaffoldMessenger.of(
+      tester.element(find.byType(WorkspaceShell)),
+    ).clearSnackBars();
+    await tester.pump(const Duration(seconds: 1));
+    api
+      ..canForce = true
+      ..forcedExit = 'other_users_signed_in';
+    await restart();
+    await tester.tap(find.byKey(const Key('confirm-force-reboot-$pcId')));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await pumpWork(tester);
+    expect(api.forced, ['reboot']);
+    expect(find.textContaining('다른'), findsWidgets);
+    expect(find.byKey(const Key('confirm-force-reboot-$pcId')), findsNothing);
+  });
 
   testWidgets('A Windows refusal keeps its fixed reason', (tester) async {
     final api = PcBroker()

@@ -209,9 +209,18 @@ class HostAwake {
   HostAwakeAccess access_; std::mutex mutex_; bool chosen_ = false, held_ = false;
 };
 
+// pc-power-force-v1 (server/src/pc-power.mjs): the restart or shutdown of a locked PC. Windows takes no ordinary
+// request while its screen is locked (ERROR_MACHINE_LOCKED), and a local PC has no Proxmox console to unlock it
+// with: from afar it could be neither used nor restarted. The person is told so and asked once more, that unsaved
+// work is lost; only then does the request come with force. Even then Windows is asked the ordinary way first, and
+// told to close the programs only when it says again that it is locked: a PC that somebody unlocked meanwhile
+// is never forced, and another refusal stays what it is.
+inline constexpr char hostPowerForceProtocol[] = "pc-power-force-v1";
+
 struct HostPowerEnvironment {
-  // Asks Windows to restart (true) or shut down (false); returns its Win32 answer.
-  std::function<DWORD(bool restart)> shutdown;
+  // Asks Windows to restart (true) or shut down (false); returns its Win32 answer. force: close the programs of
+  // the locked session without asking them.
+  std::function<DWORD(bool restart, bool force)> shutdown;
   std::function<std::vector<WakeAdapter>()> adapters;
   // wake-relay-v1: this machine's networks now, and the packets for these addresses sent on one of them
   // (returns how many the network took).
@@ -224,7 +233,8 @@ struct HostPowerEnvironment {
 
 inline std::string hostPowerHello(const std::optional<std::vector<WakeAdapter>>& adapters, const std::optional<WakeRelay>& relay = std::nullopt, const std::optional<bool>& awake = std::nullopt) {
   const auto flag = [](const std::optional<bool>& value) { return value ? (*value ? "true" : "false") : "null"; };
-  std::string message = std::string("{\"type\":\"host.power.hello\",\"protocol\":\"") + hostPowerProtocol + "\",\"actions\":[\"shutdown\",\"reboot\"]";
+  // The force field is one a released broker does not read.
+  std::string message = std::string("{\"type\":\"host.power.hello\",\"protocol\":\"") + hostPowerProtocol + "\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"" + hostPowerForceProtocol + '"';
   // No list when the adapters could not be read: the broker keeps the last one.
   if (adapters) {
     message += ",\"wake\":[";
@@ -342,20 +352,28 @@ class HostPower {
     const auto id = message.get("requestId").string(), action = message.get("action").string();
     if (id.size() != 36 || id.find_first_not_of("0123456789abcdef-") != std::string::npos) return;  // Nothing correlatable to answer.
     const bool restart = action == "reboot";
+    // pc-power-force-v1: only a true asks for it; anything but a true or a false is no request at all.
+    const auto& forced = message.get("force").value;
+    const bool force = std::holds_alternative<bool>(forced) && std::get<bool>(forced);
+    bool closed = false;
     std::string code;
-    if (!restart && action != "shutdown") code = "invalid_request";
+    if ((!restart && action != "shutdown") || (!std::holds_alternative<bool>(forced) && !std::holds_alternative<std::nullptr_t>(forced))) code = "invalid_request";
     else {
       std::lock_guard lock(mutex_);
       // Windows answers every request: ERROR_SHUTDOWN_IN_PROGRESS while it shuts down. An accepted request can
       // still end without a shutdown (an application refused to close, and Windows cancelled the restart after
       // a minute), so nothing here remembers one: that refused every later request until the service restarted.
       DWORD error = ERROR_GEN_FAILURE;
-      try { if (environment_.shutdown) error = environment_.shutdown(restart); } catch (...) { error = ERROR_GEN_FAILURE; }
+      try {
+        if (environment_.shutdown) error = environment_.shutdown(restart, false);
+        if (force && error == ERROR_MACHINE_LOCKED) { closed = true; error = environment_.shutdown(restart, true); }
+      } catch (...) { error = ERROR_GEN_FAILURE; }
       code = hostPowerRefusal(error);
     }
     uint32_t index = 0;
     for (size_t i = 0; i < hostPowerCodes.size(); ++i) if (code == hostPowerCodes[i]) index = uint32_t(i);
-    recordHostEvent("hostAction", {{"action", 281}, {"stage", restart ? 1 : 2}, {"error", index}, {"ok", code.empty()}});
+    // Stage 3 and 4: the same two, the locked session's programs closed.
+    recordHostEvent("hostAction", {{"action", 281}, {"stage", (restart ? 1 : 2) + (closed ? 2 : 0)}, {"error", index}, {"ok", code.empty()}});
     try { send_("{\"type\":\"host.power.result\",\"requestId\":" + jsonQuote(id) + ",\"state\":" + (code.empty() ? "\"accepted\"" : "\"refused\"") + ",\"code\":" + jsonQuote(code) + '}'); } catch (...) { }
   }
 
@@ -566,15 +584,18 @@ inline DWORD enableShutdownPrivilege(HANDLE token) {
   return GetLastError();  // ERROR_NOT_ALL_ASSIGNED: the account may not shut down
 }
 // An ordinary Windows shutdown or restart with a planned reason, no grace
-// period and no force flag. With someone signed in at the console it is that
+// period and, unless force (pc-power-force-v1), no force flag. With someone
+// signed in at the console it is that
 // user's own request (Windows asks their applications, which may refuse);
 // a grace period would require SHUTDOWN_FORCE_SELF, which closes that user's
 // applications without asking. Nobody signed in: the service's own request.
-inline DWORD initiateWindowsShutdown(bool restart) {
+// force closes the locked console session of that same user and no other:
+// with somebody else signed in too, Windows still refuses (no SHUTDOWN_FORCE_OTHERS).
+inline DWORD initiateWindowsShutdown(bool restart, bool force) {
   // Windows shows it to whoever is signed in: their language, not SYSTEM's.
   std::wstring notice = ui_text::get(ui_text::Id::PowerMessage, multitap::ui::consoleLanguage());
   wchar_t* message = notice.data();
-  const DWORD flags = restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF;
+  const DWORD flags = (restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF) | (force ? SHUTDOWN_FORCE_SELF : 0);
   const DWORD reason = SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_MAINTENANCE | SHTDN_REASON_FLAG_PLANNED;
   const DWORD session = WTSGetActiveConsoleSessionId();
   HANDLE user = nullptr;

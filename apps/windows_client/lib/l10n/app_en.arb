@@ -3561,5 +3561,11 @@
   "usageFeedEmpty": "Nothing yet today.",
   "usageFeedConnected": "Connected to {desktop}",
   "usageFeedLeft": "Disconnected from {desktop} · {time}",
-  "usageFeedSignInEnded": "Sign-in ended"
+  "usageFeedSignInEnded": "Sign-in ended",
+  "forceRestartAsk": "Force a restart?",
+  "forceShutDownAsk": "Force it to shut down?",
+  "forceRestart": "Force restart",
+  "forceShutDown": "Force shut down",
+  "lockedPcForceLosesWork": "The local PC is locked.\nUnsaved work will be lost.",
+  "forceAskedTooLate": "Things changed meanwhile, so nothing was sent. Press again."
 }

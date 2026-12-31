@@ -2938,6 +2938,7 @@ export default {
   "timeline.wakeFailedRelay": "The wake signal was not sent (the Host on the same network could not send it: {code})",
   "timeline.wakeVia": "Sent by the Host of {name}",
   "timeline.stillOn": "Windows took the request but did not end (a program may be asking whether to save, or Windows may be frozen)",
+  "timeline.forced": "by force if locked",
   "timeline.awakeOn": "Asked to turn on",
   "timeline.awakeOff": "Asked to turn off",
   "timeline.awakeNoAnswer": "The PC did not answer",

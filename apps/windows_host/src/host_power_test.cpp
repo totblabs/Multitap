@@ -25,8 +25,9 @@ host::Json request(const std::string& action, const std::string& requestId = id)
   return host::JsonParser::parse("{\"type\":\"host.power.request\",\"requestId\":\"" + requestId + "\",\"action\":\"" + action + "\"}");
 }
 struct Fixture {
-  std::vector<bool> calls; std::vector<std::string> sent; DWORD answer = ERROR_SUCCESS; bool fail = false;
-  host::HostPower power{{[this](bool restart) -> DWORD { calls.push_back(restart); if (fail) throw std::runtime_error("fixture"); return answer; },
+  // calls: every question to Windows; forced: whether it was to close the programs. The answers: to an ordinary one, to a forced one.
+  std::vector<bool> calls, forced; std::vector<std::string> sent; DWORD answer = ERROR_SUCCESS, answerForced = ERROR_SUCCESS; bool fail = false;
+  host::HostPower power{{[this](bool restart, bool force) -> DWORD { calls.push_back(restart); forced.push_back(force); if (fail) throw std::runtime_error("fixture"); return force ? answerForced : answer; },
                          [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, std::nullopt}, {"00:11:22:33:44:55", false, false}}; }},
                         [this](const std::string& message) { sent.push_back(message); }};
 };
@@ -40,7 +41,7 @@ struct Relay {
   std::vector<host::RelayNetwork> networks{{keyA, "{wired}", {192, 168, 0, 5}, {192, 168, 0, 255}}, {keyB, "{wifi}", {10, 100, 3, 4}, {10, 100, 255, 255}}};
   bool unreadable = false; int taken = 6;
   std::vector<std::pair<std::string, std::vector<host::Mac>>> broadcasts; std::vector<std::string> sent;
-  host::HostPower power{{[](bool) -> DWORD { return ERROR_SUCCESS; },
+  host::HostPower power{{[](bool, bool) -> DWORD { return ERROR_SUCCESS; },
                          [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; },
                          [this] { if (unreadable) throw std::runtime_error("fixture"); return networks; },
                          [this](const host::RelayNetwork& network, const std::vector<host::Mac>& macs) { broadcasts.push_back({network.key, macs}); return taken; }},
@@ -52,15 +53,15 @@ host::Json wake(const std::string& macs, const std::string& networks, const std:
 std::string woke(int sent, const std::string& code) {
   return "{\"type\":\"host.wake.result\",\"requestId\":\"" + id + "\",\"sent\":" + std::to_string(sent) + ",\"code\":\"" + code + "\"}";
 }
-const std::string helloStart = "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"wake\":[{\"mac\":\"D8:BB:C1:12:34:56\",\"wakeEnabled\":true,\"magicPacket\":true}]";
+const std::string helloStart = "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"pc-power-force-v1\",\"wake\":[{\"mac\":\"D8:BB:C1:12:34:56\",\"wakeEnabled\":true,\"magicPacket\":true}]";
 }  // namespace
 
 int main() {
   {
     Fixture f;
-    require(f.power.hello() == "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"wake\":[{\"mac\":\"D8:BB:C1:12:34:56\",\"wakeEnabled\":true,\"magicPacket\":null},{\"mac\":\"00:11:22:33:44:55\",\"wakeEnabled\":false,\"magicPacket\":false}]}", "hello announces both actions and the wired adapters");
-    host::HostPower unreadable({[](bool) -> DWORD { return ERROR_SUCCESS; }, []() -> std::vector<host::WakeAdapter> { throw std::runtime_error("fixture"); }}, [](const std::string&) {});
-    require(unreadable.hello() == "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"]}", "unreadable adapters omit the list so the broker keeps the last one");
+    require(f.power.hello() == "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"pc-power-force-v1\",\"wake\":[{\"mac\":\"D8:BB:C1:12:34:56\",\"wakeEnabled\":true,\"magicPacket\":null},{\"mac\":\"00:11:22:33:44:55\",\"wakeEnabled\":false,\"magicPacket\":false}]}", "hello announces both actions and the wired adapters");
+    host::HostPower unreadable({[](bool, bool) -> DWORD { return ERROR_SUCCESS; }, []() -> std::vector<host::WakeAdapter> { throw std::runtime_error("fixture"); }}, [](const std::string&) {});
+    require(unreadable.hello() == "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"pc-power-force-v1\"}", "unreadable adapters omit the list so the broker keeps the last one");
     require(host::hostPowerHello(std::vector<host::WakeAdapter>{}).ends_with(",\"wake\":[]}"), "no wired adapter is an empty list");
   }
   {
@@ -105,13 +106,37 @@ int main() {
     require(f.calls.empty() && f.sent.size() == 4, "a request without a valid id is neither run nor answered");
   }
   {
-    // The real request path: an ordinary shutdown or restart, never a flag
-    // that closes applications without asking.
+    // pc-power-force-v1: the programs of a locked PC are closed only for a request that says so, and only after
+    // Windows itself said that it is locked.
+    const auto ask = [](const std::string& action, const std::string& force) { return host::JsonParser::parse("{\"type\":\"host.power.request\",\"requestId\":\"" + id + "\",\"action\":\"" + action + "\",\"force\":" + force + "}"); };
+    for (const auto* action : {"reboot", "shutdown"}) {
+      const bool restart = std::string(action) == "reboot";
+      Fixture locked; locked.answer = ERROR_MACHINE_LOCKED; locked.power.request(ask(action, "true"));
+      require(locked.calls == std::vector<bool>{restart, restart} && locked.forced == std::vector<bool>{false, true}, "a locked PC: asked the ordinary way first, then forced");
+      require(locked.sent == std::vector<std::string>{result("accepted", "")}, "the forced request is told as accepted, once");
+      Fixture open; open.power.request(ask(action, "true"));
+      require(open.forced == std::vector<bool>{false} && open.sent == std::vector<std::string>{result("accepted", "")}, "a PC unlocked meanwhile is never forced");
+      Fixture plain; plain.answer = ERROR_MACHINE_LOCKED; plain.power.request(request(action)); plain.power.request(ask(action, "false"));
+      require(plain.forced == std::vector<bool>{false, false} && plain.sent == std::vector<std::string>{result("refused", "machine_locked"), result("refused", "machine_locked")}, "without the word nothing is forced");
+    }
+    for (const auto& [answer, code] : std::vector<std::pair<DWORD, const char*>>{{ERROR_SHUTDOWN_USERS_LOGGED_ON, "other_users_signed_in"}, {ERROR_PRIVILEGE_NOT_HELD, "privilege_unavailable"}, {ERROR_SHUTDOWN_IN_PROGRESS, "shutdown_in_progress"}, {ERROR_GEN_FAILURE, "shutdown_failed"}}) {
+      Fixture other; other.answer = answer; other.power.request(ask("reboot", "true"));
+      require(other.forced == std::vector<bool>{false} && other.sent == std::vector<std::string>{result("refused", code)}, "another refusal is not answered with force");
+      Fixture still; still.answer = ERROR_MACHINE_LOCKED; still.answerForced = answer; still.power.request(ask("reboot", "true"));
+      require(still.forced == std::vector<bool>{false, true} && still.sent == std::vector<std::string>{result("refused", code)}, "what Windows answers to the forced one is what is told");
+    }
+    Fixture wrong; for (const auto* word : {"1", "\"true\"", "[]", "{}"}) wrong.power.request(ask("reboot", word));
+    require(wrong.calls.empty() && wrong.sent == std::vector<std::string>(4, result("refused", "invalid_request")), "a force that is no true or false is no request");
+  }
+  {
+    // The real request path: an ordinary shutdown or restart, and the flag that closes the locked session's
+    // programs only for force. Nobody else's session is ever closed.
     std::ifstream file(MULTITAP_HOST_POWER_SOURCE); std::string line, code;
     while (std::getline(file, line)) { const auto at = line.find("//"); code += (at == std::string::npos ? line : line.substr(0, at)) + '\n'; }
     require(code.find("InitiateShutdownW(nullptr, message, 0, flags, reason)") != std::string::npos, "the source was read");
-    for (const auto* flag : {"SHUTDOWN_FORCE_OTHERS", "SHUTDOWN_FORCE_SELF", "SHUTDOWN_GRACE_OVERRIDE", "SHUTDOWN_INSTALL_UPDATES", "EWX_FORCE"}) require(code.find(flag) == std::string::npos, flag);
-    require(code.find("restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF") != std::string::npos, "only restart or power off");
+    for (const auto* flag : {"SHUTDOWN_FORCE_OTHERS", "SHUTDOWN_GRACE_OVERRIDE", "SHUTDOWN_INSTALL_UPDATES", "EWX_FORCE"}) require(code.find(flag) == std::string::npos, flag);
+    require(code.find("(restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF) | (force ? SHUTDOWN_FORCE_SELF : 0)") != std::string::npos, "only restart or power off, forced only when asked");
+    const auto once = code.find("SHUTDOWN_FORCE_SELF"); require(once != std::string::npos && code.find("SHUTDOWN_FORCE_SELF", once + 1) == std::string::npos, "the force flag stands in one place");
     require(code.find("SHTDN_REASON_FLAG_PLANNED") != std::string::npos, "a planned reason code");
   }
   {
@@ -185,7 +210,7 @@ int main() {
     std::mutex guard; std::vector<host::RelayNetwork> networks{{keyA, "{wired}", {192, 168, 0, 5}, {192, 168, 0, 255}}}; std::vector<std::string> sent;
     const auto count = [&] { std::lock_guard lock(guard); return sent.size(); };
     {
-      host::HostPower power{{[](bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; },
+      host::HostPower power{{[](bool, bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; },
                              [&] { std::lock_guard lock(guard); return networks; }, [](const host::RelayNetwork&, const std::vector<host::Mac>&) { return 0; }},
                             [&](const std::string& message) { std::lock_guard lock(guard); sent.push_back(message); }, std::chrono::milliseconds(20)};
       (void)power.hello();
@@ -305,7 +330,7 @@ int main() {
     // host.awake.set through HostPower, and the hello.
     struct Messages {
       bool on = false; const char* answer = ""; bool fail = false; std::vector<bool> asked; std::vector<std::string> sent;
-      host::HostPower power{[this] { host::HostPowerEnvironment environment{[](bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
+      host::HostPower power{[this] { host::HostPowerEnvironment environment{[](bool, bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
                                      environment.awake = [this] { return on; };
                                      environment.setAwake = [this](bool want) -> const char* { asked.push_back(want); if (fail) throw std::runtime_error("fixture"); if (!*answer) on = want; return answer; };
                                      return environment; }(),
@@ -340,7 +365,7 @@ int main() {
 
     {
       bool on = false; std::vector<std::string> sent;
-      host::HostPowerEnvironment environment{[](bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
+      host::HostPowerEnvironment environment{[](bool, bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
       environment.awake = [&on] { return on; };
       environment.setAwake = [&on](bool want) -> const char* { on = want; return ""; };
       host::HostPower power{environment, [&sent](const std::string& message) { sent.push_back(message); }, std::chrono::milliseconds(0)};
@@ -364,7 +389,7 @@ int main() {
     {
       std::atomic<bool> on{false}, armed{false}, entered{false}, answeredOn{false}; std::mutex guard; std::vector<std::string> sent;
       const auto here = std::this_thread::get_id();
-      host::HostPowerEnvironment environment{[](bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
+      host::HostPowerEnvironment environment{[](bool, bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
       environment.awake = [&] {
         const bool value = on.load();
         if (std::this_thread::get_id() != here && armed.exchange(false)) {

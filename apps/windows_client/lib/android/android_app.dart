@@ -44,6 +44,7 @@ import '../ui/desktop_menu.dart'
     show
         DesktopActions,
         PowerAnswer,
+        confirmForcedPower,
         confirmPowerAction,
         displayPowerReason,
         displayPowerRefusal,
@@ -3928,10 +3929,17 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   /// task result (the same contract as the Windows client). A 정지 the
   /// broker allows over this account's own unfinished 종료 supersedes that
   /// request's polling.
-  Future<void> _runPower(BrokerDesktop desktop, String action) async {
+  Future<void> _runPower(
+    BrokerDesktop desktop,
+    String action, {
+    bool force = false,
+  }) async {
     final api = _api, session = _session;
     if (!mounted || api == null || session == null) {
       throw const BrokerException('session_expired', 401);
+    }
+    if (force && api is! ForcedPowerApi) {
+      throw const BrokerException('invalid_power_action');
     }
     final origin = _origin, owner = _authenticationOwner;
     final request = _loginRequestRevision, server = _serverRevision;
@@ -3990,7 +3998,13 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     });
     final deadline = DateTime.now().add(powerActionLimit(action, pc: pc));
     try {
-      var result = await api.requestPower(session.token, id, action);
+      var result = await (force
+          ? (api as ForcedPowerApi).requestForcedPower(
+              session.token,
+              id,
+              action,
+            )
+          : api.requestPower(session.token, id, action));
       while (true) {
         if (!actor()) {
           throw const BrokerException('session_expired', 401);
@@ -4011,6 +4025,10 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
               pc && pcPowerTaskCodes.contains(task.exitStatus)
                   ? task.exitStatus!
                   : powerTaskFailure(task.exitStatus),
+              0,
+              pc && task.canForce && api is ForcedPowerApi
+                  ? pcPowerForceOffered
+                  : null,
             );
           }
           return;
@@ -4108,7 +4126,23 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _syncTicker();
     }
     try {
-      await _runPower(desktop, action);
+      try {
+        await _runPower(desktop, action);
+      } on BrokerException catch (error) {
+        // Windows refuses while the PC is locked. The one other way loses
+        // unsaved work, so it is a question of its own.
+        if (error.reason != pcPowerForceOffered || !current() || !mounted) {
+          rethrow;
+        }
+        final agreed = await confirmForcedPower(
+          context,
+          action: action,
+          desktopId: desktop.id,
+          name: desktop.name,
+        );
+        if (!agreed || !current()) return;
+        await _runPower(desktop, action, force: true);
+      }
       if (flow != null && mounted && _flows[desktop.id] == flow) {
         setState(() => flow.powered = true);
         _advanceFlows();

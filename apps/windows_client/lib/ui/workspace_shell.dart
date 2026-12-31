@@ -27,7 +27,7 @@ import '../data/session_activity.dart';
 import '../data/broker_api.dart' show BrokerException, clientVmPowerActions;
 import '../data/client_session_policy.dart' show OtherDevice;
 import '../data/stream_takeover.dart';
-import '../models/pc_power.dart' show pcWakeFailure;
+import '../models/pc_power.dart' show pcPowerForceOffered, pcWakeFailure;
 import 'pc_power_help.dart';
 import '../models/stream_options.dart';
 import '../models/session_display_mode.dart';
@@ -121,6 +121,7 @@ class WorkspaceShell extends StatefulWidget {
     this.onCheckTakeover,
     this.localMonitors = 0,
     this.onPower,
+    this.onForcedPower,
     this.onConfigureDisplays,
     this.onPrepareConsole,
     this.onOpenWindow,
@@ -314,6 +315,9 @@ class WorkspaceShell extends StatefulWidget {
   /// This PC's monitor count (모든 모니터 needs exactly two).
   final int localMonitors;
   final Future<void> Function(String desktopId, String action)? onPower;
+
+  /// 종료 or 다시 시작 of a locked local PC, by force (pc-power-force-v1).
+  final Future<void> Function(String desktopId, String action)? onForcedPower;
   final Future<DesktopMachine> Function(String desktopId, int count)?
   onConfigureDisplays;
   final Future<DesktopMachine> Function(String desktopId)? onPrepareConsole;
@@ -1947,7 +1951,25 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await widget.onPower!(machine.id, action);
+      try {
+        await widget.onPower!(machine.id, action);
+      } on BrokerException catch (error) {
+        // Windows refuses while the PC is locked. The one other way loses
+        // unsaved work, so it is a question of its own.
+        if (error.reason != pcPowerForceOffered ||
+            widget.onForcedPower == null ||
+            !mounted) {
+          rethrow;
+        }
+        final agreed = await confirmForcedPower(
+          context,
+          action: action,
+          desktopId: machine.id,
+          name: machine.name,
+        );
+        if (!agreed || !mounted) return;
+        await widget.onForcedPower!(machine.id, action);
+      }
       if (flow != null) {
         // Its card says how far it is; canceled meanwhile, 켜기 alone is done.
         if (!mounted || _flows[machine.id] != flow) return;

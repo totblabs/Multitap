@@ -13365,4 +13365,24 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get usageFeedSignInEnded => 'Sign-in ended';
+
+  @override
+  String get forceRestartAsk => 'Force a restart?';
+
+  @override
+  String get forceShutDownAsk => 'Force it to shut down?';
+
+  @override
+  String get forceRestart => 'Force restart';
+
+  @override
+  String get forceShutDown => 'Force shut down';
+
+  @override
+  String get lockedPcForceLosesWork =>
+      'The local PC is locked.\nUnsaved work will be lost.';
+
+  @override
+  String get forceAskedTooLate =>
+      'Things changed meanwhile, so nothing was sent. Press again.';
 }
