@@ -46,6 +46,21 @@ function Whole-Tree([string]$wanted, [string]$found, [int]$seconds) {
   [int]((Get-Date) - $script:let).TotalMilliseconds
 }
 
+# Windows' mark of what came from elsewhere, on every file: Explorer sets it from what the app's object (the Host's, on the desktop) says for
+# each one. Up to app 1.1.111 and Host 1.1.114 the object said it once for all of them: from Windows 11 24H2 and Server 2025 on, only the first
+# file had the mark for certain, and Explorer read behind the end of the object's memory for the others, which ended it now and then.
+function Need-Marks([string]$path, [string]$program, [string]$from) {
+  $files = @(Get-Item -LiteralPath $path | ForEach-Object { if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $path -Recurse -File } else { $_ } }); $end = (Get-Date).AddSeconds(10)
+  while ($true) { $bare = @($files | Where-Object { "$(Get-Content -LiteralPath $_.FullName -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue)" -notmatch 'ZoneId=3' }); if (-not $bare.Count -or (Get-Date) -gt $end) { break }; Start-Sleep -Milliseconds 500 }
+  $said = "$($files.Count - $bare.Count) of $($files.Count)"; if ($bare.Count -and [version]("$((Get-Item $program).VersionInfo.ProductVersion)" -replace '[^0-9.].*$') -ge [version]$from) { throw "$said have the mark of a file from elsewhere; without it: $(@($bare | Select-Object -First 5 | ForEach-Object Name) -join ', ')" }; $said
+}
+function App-Marks([string]$path) { Need-Marks $path $app '1.1.112' }
+
+# An Explorer that ends leaves its memory behind: the event alone does not say what it read.
+$dumps = Join-Path $Out 'explorer-dumps'; $null = New-Item -ItemType Directory -Force $dumps; & icacls.exe $dumps /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+$key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\explorer.exe'; $null = New-Item -Path $key -Force
+$null = New-ItemProperty $key DumpFolder -PropertyType ExpandString -Value $dumps -Force; $null = New-ItemProperty $key DumpCount -PropertyType DWord -Value 4 -Force; $null = New-ItemProperty $key DumpType -PropertyType DWord -Value 1 -Force
+
 App-Step 'dragMake' {
   foreach ($root in $desk, $other, $pc) { if (Test-Path $root) { Remove-Item $root -Recurse -Force } }
   [ProbeFiles]::Fill("$desk\one.txt", 2000, 1); [ProbeFiles]::Fill("$desk\two.txt", 700000, 6); [ProbeFiles]::Fill("$desk\$korean.txt", 3000, 2); [ProbeFiles]::Fill("$desk\all\big.bin", 60MB, 3); [ProbeFiles]::Fill("$desk\all\empty.txt", 0, 4); [ProbeFiles]::Fill("$desk\all\$korean $picture.txt", 100, 5)
@@ -164,17 +179,17 @@ if ($direct) { Drag-Step 'directWindow' {
 } }
 Drag-Step 'dragFile' {
   [Windows.Forms.Clipboard]::SetText('what was copied before'); Start-Sleep 2; $to = Folder-Free "$pc\file"; Drag-To (Item-Place $script:source 'one.txt') $to 'drag-file'; $said = Host-Found 1
-  $said.thereMs = Wait-There "$desk\one.txt" "$pc\file\one.txt" 20; Need-Free; if (@(Get-ChildItem "$pc\file").Count -ne 1) { throw "in the folder: $((Get-ChildItem "$pc\file").Name -join ', ')" }; if (-not (Test-Path "$desk\one.txt")) { throw 'the file is gone from the desktop' }
+  $said.thereMs = Wait-There "$desk\one.txt" "$pc\file\one.txt" 20; $said.marked = App-Marks "$pc\file"; Need-Free; if (@(Get-ChildItem "$pc\file").Count -ne 1) { throw "in the folder: $((Get-ChildItem "$pc\file").Name -join ', ')" }; if (-not (Test-Path "$desk\one.txt")) { throw 'the file is gone from the desktop' }
   $said.time = ((Get-Item "$pc\file\one.txt").LastWriteTimeUtc - (Get-Item "$desk\one.txt").LastWriteTimeUtc).TotalSeconds
   $held = [Windows.Forms.Clipboard]::GetText(); $there = In-Second { [Windows.Forms.Clipboard]::GetText() }; if ($held -ne 'what was copied before' -or $there -ne $held) { throw "the clipboards hold `"$held`" and `"$there`"" }; $said
 }
 # A folder with 300 small files, a big one and an empty folder.
-Drag-Step 'dragFolder' { $to = Folder-Free "$pc\folder"; Drag-To (Item-Place $script:source 'all') $to 'drag-folder'; $said = Host-Found 1; $said.wholeMs = Whole-Tree "$desk\all" "$pc\folder\all" 180; $said.times = Times-Kept "$desk\all" "$pc\folder\all"; Need-Free; $said }
+Drag-Step 'dragFolder' { $to = Folder-Free "$pc\folder"; Drag-To (Item-Place $script:source 'all') $to 'drag-folder'; $said = Host-Found 1; $said.wholeMs = Whole-Tree "$desk\all" "$pc\folder\all" 180; $said.times = Times-Kept "$desk\all" "$pc\folder\all"; $said.marked = App-Marks "$pc\folder"; Need-Free; $said }
 # Two files picked with Ctrl.
 Drag-Step 'dragTwo' {
   $a = At-Pc (Item-Place $script:source 'one.txt'); $b = At-Pc (Item-Place $script:source 'two.txt'); $to = Folder-Free "$pc\two"
   In-Second { param($x0, $y0, $x1, $y1) Click $x0 $y0; Start-Sleep -Milliseconds 400; [Probe.Keys]::Hold(17, $true); Start-Sleep -Milliseconds 100; Click $x1 $y1; Start-Sleep -Milliseconds 200; [Probe.Keys]::Hold(17, $false); Start-Sleep -Milliseconds 400 } ($a + $b)
-  Drag-To (Item-Place $script:source 'two.txt') $to 'drag-two'; $said = Host-Found 2; $null = Wait-There "$desk\one.txt" "$pc\two\one.txt" 20; $said.thereMs = Wait-There "$desk\two.txt" "$pc\two\two.txt" 20; $said
+  Drag-To (Item-Place $script:source 'two.txt') $to 'drag-two'; $said = Host-Found 2; $null = Wait-There "$desk\one.txt" "$pc\two\one.txt" 20; $said.thereMs = Wait-There "$desk\two.txt" "$pc\two\two.txt" 20; $said.marked = App-Marks "$pc\two"; $said
 }
 Drag-Step 'dragDesktop' {
   $at = In-Second { foreach ($w in @($shell.Windows())) { $w.Quit() }; Start-Sleep 1; $file = Join-Path ([Environment]::GetFolderPath('Desktop')) 'one.txt'; if (Test-Path $file) { Remove-Item $file }; 'ready' }
@@ -192,7 +207,7 @@ Drag-Step 'dragProgram' {
 # A second file while the first copy still runs; the desktop stays usable.
 Drag-Step 'dragWhileCopying' {
   $to = Folder-Free "$pc\during"; Drag-To (Item-Place $script:source 'all') $to 'drag-while-first'; $null = Host-Found 1; $first = $script:let; $to = Folder-Free "$pc\during"
-  Drag-To (Item-Place $script:source 'one.txt') $to 'drag-while-second'; $there = @(Get-ChildItem "$pc\during\all" -Recurse -File -ErrorAction SilentlyContinue).Count; $said = Host-Found 1; $said.thereMs = Wait-There "$desk\one.txt" "$pc\during\one.txt" 120; $said.filesThere = $there; $script:let = $first; $said.wholeMs = Whole-Tree "$desk\all" "$pc\during\all" 180; $said
+  Drag-To (Item-Place $script:source 'one.txt') $to 'drag-while-second'; $there = @(Get-ChildItem "$pc\during\all" -Recurse -File -ErrorAction SilentlyContinue).Count; $said = Host-Found 1; $said.thereMs = Wait-There "$desk\one.txt" "$pc\during\one.txt" 120; $said.filesThere = $there; $script:let = $first; $said.wholeMs = Whole-Tree "$desk\all" "$pc\during\all" 180; $said.marked = App-Marks "$pc\during"; $said
 }
 # Out of the picture and back in: the desktop's own drag goes on, into another folder of the desktop, and the PC gets nothing.
 Drag-Step 'dragBack' {
@@ -257,7 +272,7 @@ Drag-Step 'copyShared' { try {
     $into = "$pc\from the drive, $name"; $null = New-Item -ItemType Directory $into; $to = Folder-Free $into; Give-Keyboard; $had = In-Second $number
     $list = New-Object Collections.Specialized.StringCollection; $null = $list.Add("$drive\$name"); [Windows.Forms.Clipboard]::SetFileDropList($list)
     $null = In-Second { param($had, $x, $y) $null = Wait-For 'the copy at the PC' 20 { [Probe.Board]::GetClipboardSequenceNumber() -ne $had }; Start-Sleep -Milliseconds 500; Click $x $y; Start-Sleep -Milliseconds 400; [Probe.Keys]::Chord(86, @(17)) } (@($had) + $to) 60
-    $script:let = Get-Date; $said["$name, ms"] = if ($name -eq 'all') { Whole-Tree "$share\all" "$into\all" 180 } else { Wait-There "$share\$name" "$into\$name" 30 }
+    $script:let = Get-Date; $said["$name, ms"] = if ($name -eq 'all') { Whole-Tree "$share\all" "$into\all" 180 } else { Wait-There "$share\$name" "$into\$name" 30 }; $said["$name, marked"] = App-Marks $into
   }
   # The desktop has its drive still, and the stream its pictures.
   if ((Get-Item "$drive\one.txt").Length -ne 3000 -or -not ((Server-State).sessions | Where-Object { $_.attached -and $_.ready })) { throw 'the drive or the stream is gone' }; $said
@@ -374,7 +389,8 @@ if ($drags) { Drag-Step 'dragTreeToSecond' { Need-Both; $had = @((Second-Says).d
 if ($drags) { Drag-Step 'dragFromSecond' {
   Need-Both; $to = At-Pc (Free-Place $script:source); $script:let = Get-Date; $null = In-Second { param($x, $y) Click 1280 760; Start-Sleep -Milliseconds 400; [ProbeDrag]::Take(1200, 700, $x, $y); Start-Sleep -Milliseconds 500 } $to; Save-Screen 'drag-from-second'; In-Second { [ProbeDrag]::Release() }
   $said = [ordered]@{ files = 0 }; foreach ($file in (Second-Says).files) { $at = Join-Path $desk $file.path.Replace('/', '\'); $null = Wait-For "$at from the other desktop" 60 { (Test-Path -LiteralPath $at) -and (Get-Item -LiteralPath $at).Length -eq $file.size -and [ProbeFiles]::Hash($at) -eq (Short-Hash $file.sha256) }; $said.files++ }
-  $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds; Need-Free; $said.ends = (Second-Says).ends -join ' '; if ((Second-Says).ends[-1] -ne 'dropped') { throw "the drag ended as $($said.ends)" }; $said
+  $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds; $said.marked = @(foreach ($top in (Second-Says).files | ForEach-Object { $_.path.Split('/')[0] } | Sort-Object -Unique) { Need-Marks "$desk\$top" (Join-Path $bin 'MultitapHost.exe') '1.1.115' }) -join ', '
+  Need-Free; $said.ends = (Second-Says).ends -join ' '; if ((Second-Says).ends[-1] -ne 'dropped') { throw "the drag ended as $($said.ends)" }; $said
 } }
 # The same names once more, where they are by now: Windows asks what to do with them. As long as it asks nothing is on its way, and
 # the app says nothing of the kind. (Until app 1.1.102 it said "copying" for a moment, and then, when nothing had been copied before,

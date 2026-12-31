@@ -1186,7 +1186,11 @@ const UINT cfContents() { static const UINT f = RegisterClipboardFormatW(CFSTR_F
 const UINT cfPreferred() { static const UINT f = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT); return f; }
 const UINT cfZone() { static const UINT f = RegisterClipboardFormatW(CFSTR_ZONEIDENTIFIER); return f; }
 // CFSTR_UNTRUSTEDDRAGDROP is not offered: it names a URL action, and Explorer then asks inside the drop whether files "from this website"
-// may be copied, or, with a value it does not know, answers "taken" and saves nothing. ZoneIdentifier says where the files come from.
+// may be copied, or, with a value it does not know, answers "taken" and saves nothing. ZoneIdentifier says where the files come from:
+// one DWORD for each entry of FileGroupDescriptorW. Windows 11 and Server 2025 (seen with SHELL32 10.0.26100.10248 and .34029, the feature
+// is named Servicing_CabMotWArrayFormat there) read value i for entry i and never look how long the block is: with one value for the whole
+// list only the first file was marked for certain, and Explorer read past the block, which now and then ended it (CCopyThread::DoCopy).
+// Older ones ask for each file and read the first value.
 // Delayed content of the peer stays out of clipboard history, the cloud clipboard and clipboard monitors: Windows'
 // history service reads every format of a new clipboard at once, which would pull the peer's files and show the transfer
 // card on a copy alone, without any paste. Each is a DWORD 0; the monitor format's presence is the signal.
@@ -1205,6 +1209,7 @@ struct VirtualTree {
   // A deferred offer has no list when it is published: `listing` returns it (asking for it and waiting the first time), or nullptr with
   // the reason. Unset: the fields above are the list.
   std::function<std::shared_ptr<const PullOffer::Impl::Listing>(std::string& failure)> listing;
+  std::function<size_t()> listed;  // with `listing`: how many entries a list that is already here has, 0 for none; asks for nothing
   std::function<IStream*(size_t ordinal)> open;  // a new stream of file `ordinal` (an AddRef'd IStream), nullptr on failure
   std::function<void(bool started)> operation;  // Explorer's own copy operation started / ended (its dialog is the progress); may be empty
   std::function<void(bool started, HRESULT result)> operationState;
@@ -1284,7 +1289,13 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     }
     medium->tymed = TYMED_HGLOBAL;
     if (privacyFormat(format->cfFormat)) medium->hGlobal = dword(0);
-    else medium->hGlobal = dword(format->cfFormat == cfPreferred() ? DWORD(DROPEFFECT_COPY) : zoneInternet);
+    else if (format->cfFormat == cfPreferred()) medium->hGlobal = dword(DROPEFFECT_COPY);
+    else {
+      // A value for every entry. Asked before a deferred list is here, for as many as a list can have: the marks are no reason to ask for it.
+      const size_t entries = tree_->listing ? (tree_->listed ? tree_->listed() : 0) : tree_->entries.size();
+      const std::vector<DWORD> zones(entries ? entries : maxEntries, zoneInternet);
+      medium->hGlobal = block(zones.data(), zones.size() * sizeof(DWORD));
+    }
     return medium->hGlobal ? S_OK : E_OUTOFMEMORY;
   }
   STDMETHODIMP GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
@@ -1454,6 +1465,7 @@ std::shared_ptr<PullOffer> PullOffer::createDeferred(std::string offerId, PullHo
   s.deferred = true; s.listed = false;  // never CF_HDROP: a deferred copy is larger than the CF_HDROP bounds, slow to read, or cannot be read
   auto tree = std::make_shared<VirtualTree>();
   tree->listing = [impl = offer->impl_](std::string& failure) { return impl->manifest(failure); };
+  tree->listed = [impl = offer->impl_]() -> size_t { std::lock_guard lock(impl->m); return impl->listing ? impl->listing->entries.size() : 0; };
   tree->status = [impl = offer->impl_]() -> HRESULT {
     std::lock_guard lock(impl->m);
     return impl->dead ? hresultOfReason(impl->deadReason) : S_OK;

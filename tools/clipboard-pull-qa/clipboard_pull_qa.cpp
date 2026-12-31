@@ -149,6 +149,11 @@ struct Receiver {
   }
 };
 CLIPFORMAT format(const wchar_t* name) { return CLIPFORMAT(RegisterClipboardFormatW(name)); }
+// The internet marks of a data object, as current Windows reads them: one for each entry of the list.
+std::vector<DWORD> zonesOf(IDataObject* data) {
+  FORMATETC f{format(CFSTR_ZONEIDENTIFIER), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; STGMEDIUM m{}; if (FAILED(data->GetData(&f, &m))) return {};
+  const auto* values = static_cast<const DWORD*>(GlobalLock(m.hGlobal)); std::vector<DWORD> zones(values, values + GlobalSize(m.hGlobal) / sizeof(DWORD)); GlobalUnlock(m.hGlobal); ReleaseStgMedium(&m); return zones;
+}
 IStream* streamOf(IDataObject* data, LONG lindex) {
   FORMATETC fe{format(CFSTR_FILECONTENTS), nullptr, DVASPECT_CONTENT, lindex, TYMED_ISTREAM}; STGMEDIUM medium{};
   const HRESULT result = data->GetData(&fe, &medium); require(SUCCEEDED(result) && medium.tymed == TYMED_ISTREAM && medium.pstm, "FileContents stream");
@@ -390,7 +395,9 @@ int wmain(int argc, wchar_t** argv) {
         FORMATETC f{format(name), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; STGMEDIUM m{};
         require(SUCCEEDED(data->GetData(&f, &m)), "dword format"); DWORD v = *static_cast<DWORD*>(GlobalLock(m.hGlobal)); GlobalUnlock(m.hGlobal); ReleaseStgMedium(&m); return v;
       };
-      require(dword(CFSTR_PREFERREDDROPEFFECT) == DROPEFFECT_COPY && dword(CFSTR_ZONEIDENTIFIER) == 3 && dword(CFSTR_UNTRUSTEDDRAGDROP) == 3, "Preferred DropEffect copy; Internet zone");
+      require(dword(CFSTR_PREFERREDDROPEFFECT) == DROPEFFECT_COPY && dword(CFSTR_ZONEIDENTIFIER) == 3, "Preferred DropEffect copy; Internet zone");
+      FORMATETC website{format(CFSTR_UNTRUSTEDDRAGDROP), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; require(data->QueryGetData(&website) == DV_E_FORMATETC, "no question about a website");
+      const auto zones = zonesOf(data); require(zones.size() >= items.size() && std::all_of(zones.begin(), zones.end(), [](DWORD zone) { return zone == 3; }), "a mark for every entry");
       IEnumFORMATETC* enumerator = nullptr; require(SUCCEEDED(data->EnumFormatEtc(DATADIR_GET, &enumerator)), "enum");
       std::set<CLIPFORMAT> listed; FORMATETC each{}; ULONG fetched = 0; while (enumerator->Next(1, &each, &fetched) == S_OK) listed.insert(each.cfFormat);
       enumerator->Release();

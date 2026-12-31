@@ -241,6 +241,7 @@ Open Task Manager with `Ctrl+Shift+Esc`.
 ## External mouse
 
 When you connect an external mouse, you can control the desktop with it. There is nothing to turn on.
+From Android 12 on, while a desktop is shown, Android's status and navigation bars do not come out when the mouse reaches the edge of the screen. If you need them, swipe from the edge with a finger. Use a finger for the bars and for notifications, too. In split screen, while Android's on-screen keyboard is open, and with a touchpad, Android's own pointer is used.
 In a game that hides its cursor and reads the mouse's movement, the app takes the mouse by itself once the mouse moves and sends its movement, and lets it go when the game shows its cursor again or a security prompt (UAC) appears.
 
 | To do this | Do this |

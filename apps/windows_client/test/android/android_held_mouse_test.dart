@@ -4,6 +4,7 @@
 // no phone, no mouse, no Host. The view's side of it is in
 // android_game_mouse_test.dart.
 import 'dart:async';
+import 'dart:ui' show Rect;
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -37,6 +38,9 @@ class _Native implements HeldMouseNative {
 
   @override
   Future<void> letGo() async => calls.add('letGo');
+  final keeps = <Rect?>[];
+  @override
+  Future<void> keep(Rect? inside) async => keeps.add(inside);
   @override
   set onButtons(void Function(int mask)? callback) => buttons = callback;
   @override
@@ -118,6 +122,31 @@ Map<String, dynamic> _down(String button) => {
 };
 
 void main() {
+  test('pointer-keep-v1: said once each way, apart from the capture for a '
+      'game, and taken back at the end', () {
+    const tall = Rect.fromLTRB(0, 120, 1080, 2400);
+    const wide = Rect.fromLTRB(120, 0, 2400, 1080);
+    final rig = _Rig();
+    rig.held.keep(null);
+    rig.held.keep(tall);
+    rig.held.keep(tall);
+    expect(rig.native.keeps, [tall]);
+    // A new session's beginning lets go of a game's capture, not of this.
+    rig.held.reset();
+    rig.held.broken();
+    expect(rig.native.keeps, [tall]);
+    // The phone was turned.
+    rig.held.keep(wide);
+    expect(rig.native.keeps, [tall, wide]);
+    rig.held.keep(null);
+    rig.held.keep(tall);
+    rig.held.dispose();
+    expect(rig.native.keeps, [tall, wide, null, tall, null]);
+    rig.held.keep(tall);
+    expect(rig.native.keeps, [tall, wide, null, tall, null]);
+    expect(rig.native.calls, ['dispose']);
+  });
+
   test('The Host is asked at the mouse\'s first event, once, and again while '
       'the request could not be sent', () {
     final rig = _Rig();
@@ -364,6 +393,28 @@ void main() {
       rig.held.word(_desk);
       rig.game(async);
       expect(rig.native.takes, 3);
+      rig.held.dispose();
+    });
+  });
+
+  test('Back with a button held: that press is not one that takes the pointer '
+      'again', () {
+    fakeAsync((async) {
+      final rig = _Rig();
+      rig.game(async);
+      rig.native.buttons!(1);
+      expect(rig.held.back(), isTrue);
+      // The ordinary pointer's first word is that the button is down.
+      rig.press(1);
+      async.elapse(const Duration(minutes: 1));
+      expect(rig.native.takes, 1);
+      expect(rig.held.adopt([_down('left')]), isEmpty);
+      expect(rig.sent, ['left v'], reason: 'still the one press');
+      // Let go of, and pressed anew.
+      rig.hover();
+      rig.press(1);
+      async.flushMicrotasks();
+      expect(rig.native.takes, 2);
       rig.held.dispose();
     });
   });

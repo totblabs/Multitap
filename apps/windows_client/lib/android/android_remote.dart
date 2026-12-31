@@ -1010,6 +1010,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _syncRelativeMouse();
     // Nothing of the session before counts for the held pointer either.
     _heldMouse.reset();
+    _heldMouse.keep(null);
     _heldMouseBreak = null;
     await previous?.close();
     // Its shared folders ended with it and go on in the next session
@@ -2908,24 +2909,22 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
     // A finger tap's waiting click goes before the mouse's own input.
     _touch.flushPendingClick();
-    if (event is PointerDownEvent &&
-        _touch.active &&
-        view.normalize(event.localPosition) != null) {
+    if (event is PointerDownEvent && _touch.active) {
       // An established finger drag has priority in _pointer. A finger just
       // resting on the glass must not right-click during a new mouse drag.
       _touch.reset();
     }
     if (event is PointerPanZoomStartEvent) {
-      if (session.captured &&
-          !_hardwareMouse.pressed &&
-          view.normalize(event.localPosition) != null) {
+      if (session.captured && !_hardwareMouse.pressed) {
         _touch.stopFling();
         _trackpad.start(event);
       }
       return;
     }
     if (event is PointerScrollEvent || event is PointerPanZoomUpdateEvent) {
-      final point = view.normalize(event.localPosition);
+      // Beside the picture it is at the edge, as the desktop's cursor is.
+      final at = event.localPosition;
+      final point = at.isFinite ? view.normalizeClamped(at) : null;
       if (point == null || !session.captured) {
         _trackpad.reset();
         return;
@@ -3261,6 +3260,16 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _heldMouse.broken();
     }
     _heldMouseBreak = broken;
+    // From the first picture to the end of the session, a break and the app's
+    // own menus and dialogs included: they are used with the same pointer.
+    _heldMouse.keep(
+      session != null &&
+              !session.closed &&
+              !_allowPop &&
+              (session.frameReady || session.resuming || session.resizing)
+          ? _mouseArea
+          : null,
+    );
     _heldMouse.sync();
   }
 
@@ -3279,7 +3288,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       press: event is PointerDownEvent,
       buttons: switch (event) {
         PointerDownEvent() || PointerMoveEvent() => event.buttons,
-        PointerUpEvent() || PointerHoverEvent() => 0,
+        PointerUpEvent() => 0,
+        // Flutter puts one before a press at a new place: that is its own word.
+        PointerHoverEvent() => event.synthesized ? null : 0,
         // A wheel step, a cancel or a touchpad gesture says nothing of them.
         _ => null,
       },
@@ -3518,6 +3529,25 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     return area.width < size.width / 2 || area.height < size.height / 2
         ? Offset.zero & size
         : area;
+  }
+
+  /// The screen without a cutout, in device pixels: where the mouse's pointer
+  /// goes (pointer-keep-v1). Also when only its place changed, as it does
+  /// when the phone is turned upside down.
+  Rect? _mouseArea;
+
+  void _placeMouse(Rect area, double devicePixelRatio) {
+    final inside = Rect.fromLTRB(
+      area.left * devicePixelRatio,
+      area.top * devicePixelRatio,
+      area.right * devicePixelRatio,
+      area.bottom * devicePixelRatio,
+    );
+    if (_mouseArea == inside) return;
+    _mouseArea = inside;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncHeldMouse();
+    });
   }
 
   /// The picture area in device pixels and the window in dp (called from
@@ -5768,7 +5798,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     final sharp = pixels == null
         ? whole != null
         : view.wholePixelScale(pixels, _dpr) != null;
-    final picture = Stack(
+    return Stack(
       fit: StackFit.expand,
       children: [
         widget.pictureBuilder?.call(context) ??
@@ -5796,16 +5826,6 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         // state stays hidden. Never invent a trackpad arrow over the video.
       ],
     );
-    // With a separated cursor the remote shape is drawn here; hide the
-    // device's own mouse pointer over the picture so there are never two.
-    return cursor == null
-        ? picture
-        : MouseRegion(
-            cursor: session.captured
-                ? SystemMouseCursors.none
-                : MouseCursor.defer,
-            child: picture,
-          );
   }
 
   AndroidPictureView _layoutView(
@@ -6176,6 +6196,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
               builder: (context, constraints) {
                 final size = constraints.biggest;
                 final area = _safeArea(context, size);
+                _placeMouse(area, MediaQuery.devicePixelRatioOf(context));
                 _measure(
                   area,
                   MediaQuery.devicePixelRatioOf(context),
@@ -6407,45 +6428,58 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                         ),
                       ),
                     if (view != null)
-                      Listener(
-                        key: const Key('android-remote-surface'),
-                        behavior: HitTestBehavior.opaque,
-                        onPointerDown: (event) {
-                          _hold.down(event.pointer);
-                          // A touch back into the picture folds an unpinned bar.
-                          _foldBar();
-                          _pointer(event);
-                        },
-                        onPointerMove: _pointer,
-                        onPointerUp: (event) {
-                          _hold.up(event.pointer);
-                          _pointer(event);
-                        },
-                        onPointerCancel: (event) {
-                          _hold.up(event.pointer);
-                          _pointer(event);
-                        },
-                        onPointerHover: _pointer,
-                        onPointerSignal: _pointer,
-                        onPointerPanZoomStart: _pointer,
-                        onPointerPanZoomUpdate: _pointer,
-                        onPointerPanZoomEnd: _pointer,
-                        child: ClipRect(
-                          child: Stack(
-                            children: [
-                              Positioned.fromRect(
-                                rect: view.rect,
-                                child: _picture(session!, _media, shown!, view),
-                              ),
-                              Positioned.fill(
-                                child: AndroidTouchFeedback(
-                                  key: const Key('android-touch-feedback'),
-                                  cues: _cues,
-                                  view: () => _view,
-                                  longPress: _touch.longPress,
+                      // With a separated cursor the remote shape is drawn in
+                      // the picture: no pointer of the device's beside it, so
+                      // that there are never two, and none where the picture
+                      // ends before the screen does (a cutout, a letterbox):
+                      // the desktop's stays at its edge there.
+                      MouseRegion(
+                        cursor:
+                            session!.captured &&
+                                session.cursorSeparated &&
+                                _media?.cursorState != null
+                            ? SystemMouseCursors.none
+                            : MouseCursor.defer,
+                        child: Listener(
+                          key: const Key('android-remote-surface'),
+                          behavior: HitTestBehavior.opaque,
+                          onPointerDown: (event) {
+                            _hold.down(event.pointer);
+                            // A touch back into the picture folds an unpinned bar.
+                            _foldBar();
+                            _pointer(event);
+                          },
+                          onPointerMove: _pointer,
+                          onPointerUp: (event) {
+                            _hold.up(event.pointer);
+                            _pointer(event);
+                          },
+                          onPointerCancel: (event) {
+                            _hold.up(event.pointer);
+                            _pointer(event);
+                          },
+                          onPointerHover: _pointer,
+                          onPointerSignal: _pointer,
+                          onPointerPanZoomStart: _pointer,
+                          onPointerPanZoomUpdate: _pointer,
+                          onPointerPanZoomEnd: _pointer,
+                          child: ClipRect(
+                            child: Stack(
+                              children: [
+                                Positioned.fromRect(
+                                  rect: view.rect,
+                                  child: _picture(session, _media, shown!, view),
                                 ),
-                              ),
-                            ],
+                                Positioned.fill(
+                                  child: AndroidTouchFeedback(
+                                    key: const Key('android-touch-feedback'),
+                                    cues: _cues,
+                                    view: () => _view,
+                                    longPress: _touch.longPress,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),

@@ -171,7 +171,8 @@ class MainActivity : FlutterActivity() {
     private var inputManager: InputManager? = null
     private var keyboardKnown: Boolean? = null
     private var lastHardwareNavigation: Boolean? = null
-    private var televisionMode = false
+    internal var televisionMode = false
+        private set
     private var lastImeVisibility: Boolean? = null
     private val mouseButtons = AndroidMouseButtons()
     private val imeLayoutListener = ViewTreeObserver.OnGlobalLayoutListener { reportImeVisibility() }
@@ -368,6 +369,7 @@ class MainActivity : FlutterActivity() {
     }
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         ClientAuthActivity.human(ClientAuthActivity.owner)
+        if (gameMouse?.blocksTouch(event) == true) return true
         return touchpad?.dispatch(event, ::touch, ::motion) ?: touch(event)
     }
     private fun touch(event: MotionEvent): Boolean {
@@ -379,6 +381,8 @@ class MainActivity : FlutterActivity() {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_HOVER_MOVE || event.action == MotionEvent.ACTION_SCROLL || event.action == MotionEvent.ACTION_MOVE)
             ClientAuthActivity.human(ClientAuthActivity.owner)
+        if (gameMouse?.blocksPen(event) == true) return true
+        gameMouse?.ordinary(event)
         return touchpad?.dispatch(event, ::touch, ::motion) ?: motion(event)
     }
     private fun motion(event: MotionEvent): Boolean {
@@ -398,7 +402,7 @@ class MainActivity : FlutterActivity() {
         if (gamepad?.key(event) == true) return true
         // A mouse's side buttons are the desktop's Back and Forward while it has the input (AndroidMouseButtons).
         if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
-            val side = mouseButtons.map(event.keyCode, event.source, event.action == KeyEvent.ACTION_DOWN,
+            val side = mouseButtons.map(event.keyCode, gameMouse?.keySource(event) ?: event.source, event.action == KeyEvent.ACTION_DOWN,
                 event.repeatCount, media?.inputCapture)
             if (side != null) {
                 for (button in side) applicationChannel?.invokeMethod("mouseSideButton", mapOf("button" to button.name, "down" to button.down))

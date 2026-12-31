@@ -24,12 +24,15 @@ void deferredChecks(const fs::path& root, int& checks, bool useClipboard) {
     auto offer = clip::PullOffer::createDeferred("deferred1", hooks); link.offer = offer;
     require(offer->deferredPending() && offer->fileCount() == 0, "deferred: no list when published");
     IDataObject* data = offer->dataObject();
+    // The marks before the list: enough for any list, and no reason to ask for it.
+    require(zonesOf(data).size() >= clip::maxEntries && asked == 0, "the marks of a list that is not here yet");
     std::thread answer([&] { waitFor([&] { return asked.load() == 1; }); std::this_thread::sleep_for(300ms); offer->manifestProgress(); offer->deliverManifest(f.offer->items(), f.mtimes()); });
     UINT count = 0; const auto started = std::chrono::steady_clock::now();
     const HRESULT first = descriptorOf(data, count); answer.join();
     require(SUCCEEDED(first) && count == f.offer->items().size() && asked == 1, "the descriptor comes once the list arrived");
     require(std::chrono::steady_clock::now() - started >= 250ms, "GetData waited for the list");
     require(SUCCEEDED(descriptorOf(data, count)) && asked == 1 && !offer->deferredPending(), "the list is asked for once");
+    { const auto zones = zonesOf(data); require(zones.size() >= count && zones.size() < clip::maxEntries && zones.back() == 3, "the marks of the list"); }
     HRESULT read = S_OK; IStream* stream = nullptr;
     { size_t entry = 0; for (; entry < f.offer->items().size(); ++entry) if (f.offer->items()[entry].name == L"top.bin") break;
       stream = streamOf(data, LONG(entry)); }

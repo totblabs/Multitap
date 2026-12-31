@@ -36,3 +36,11 @@ target_compile_definitions(clipboard_hdrop_front_qa PRIVATE UNICODE _UNICODE NOM
 target_compile_options(clipboard_hdrop_front_qa PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_include_directories(clipboard_hdrop_front_qa PRIVATE ../../native/windows_clipboard)
 target_link_libraries(clipboard_hdrop_front_qa PRIVATE user32 shell32 advapi32 bcrypt ole32 windowscodecs shlwapi)
+
+# The marks of many virtual files in the shell's own copy (no clipboard, no window).
+add_executable(clipboard_marks_qa marks_qa.cpp ../../native/windows_clipboard/clipboard.cpp)
+target_compile_features(clipboard_marks_qa PRIVATE cxx_std_20)
+target_compile_definitions(clipboard_marks_qa PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(clipboard_marks_qa PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_include_directories(clipboard_marks_qa PRIVATE ../../native/windows_clipboard)
+target_link_libraries(clipboard_marks_qa PRIVATE user32 shell32 advapi32 bcrypt ole32 windowscodecs shlwapi)

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show Rect;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -26,6 +27,13 @@ enum HeldMouseAnswer {
 abstract interface class HeldMouseNative {
   Future<HeldMouseAnswer> take();
   Future<void> letGo();
+
+  /// pointer-keep-v1 (KeptPointer.kt): the app moves a pointer of its own
+  /// [inside] this part of its window (device pixels) instead of Android's,
+  /// whose bars and side panels come out where it touches the edge of the
+  /// screen; null: Android's. The mouse stays an ordinary one here: its
+  /// places, buttons and wheel come as before.
+  Future<void> keep(Rect? inside);
   set onButtons(void Function(int mask)? callback);
 
   /// Android took the pointer back ("focus"), or it came from a touchpad that
@@ -78,9 +86,24 @@ class ChannelHeldMouse implements HeldMouseNative {
   }
 
   @override
-  Future<void> letGo() async {
+  Future<void> letGo() => _tell('letGo');
+
+  @override
+  Future<void> keep(Rect? inside) => _tell(
+    'keep',
+    inside == null
+        ? null
+        : [
+            inside.left.floor(),
+            inside.top.floor(),
+            inside.right.ceil(),
+            inside.bottom.ceil(),
+          ],
+  );
+
+  Future<void> _tell(String method, [Object? argument]) async {
     try {
-      await _channel.invokeMethod<void>('letGo');
+      await _channel.invokeMethod<void>(method, argument);
     } on MissingPluginException {
       // Nothing was taken there.
     } on PlatformException {
@@ -110,8 +133,9 @@ enum _Yield {
 }
 
 /// pointer-hold-v1 on Android: nothing is turned on. The mouse is an ordinary
-/// Android pointer whose places go to the desktop while the desktop's
-/// application takes places, and the app takes Android's pointer by itself
+/// pointer (Android's, or the app's own one in its place: pointer-keep-v1,
+/// [keep]) whose places go to the desktop while the desktop's application
+/// takes places, and the app takes the mouse's movement by itself
 /// while the Host says that the application takes movement (a game that hides
 /// its cursor): then the mouse says movement, which is what such a game reads.
 /// When the Host says places again the pointer goes back by itself.
@@ -225,6 +249,17 @@ class AndroidHeldMouse {
   bool _recordedTaken = false, _recordedRefused = false, _recordedPad = false;
   int _words = 0;
   bool _disposed = false;
+  Rect? _kept;
+
+  /// A desktop's picture is on the screen: the mouse does not reach the edge
+  /// of the screen ([HeldMouseNative.keep]), whatever kind of mouse the
+  /// desktop's application wants, and whether the Host knows of it or not.
+  /// [inside]: where the desktop's picture may be, in device pixels.
+  void keep(Rect? inside) {
+    if (inside == _kept || (inside != null && _disposed)) return;
+    _kept = inside;
+    unawaited(native.keep(inside));
+  }
 
   /// Android's pointer is the app's: the mouse says movement.
   bool get taken => _phase == _Phase.taken;
@@ -298,6 +333,9 @@ class AndroidHeldMouse {
   /// says are down, null where it says nothing of them (a wheel step);
   /// [contact]: a finger or a pen is on the picture.
   void pointer({required bool press, int? buttons, required bool contact}) {
+    // A button held on as the pointer came back from a capture: the pointer's
+    // first word of it, no press anew.
+    if (buttons != null && buttons != 0 && buttons & ~_down == 0) press = false;
     if (_phase == _Phase.free && buttons != null) {
       // What was down in a capture and is not down now was let go of while
       // Android had the pointer on its way: that made no event.
@@ -387,6 +425,7 @@ class AndroidHeldMouse {
       _request++;
       unawaited(native.letGo());
     }
+    keep(null);
     native.onButtons = null;
     native.onLost = null;
     native.dispose();

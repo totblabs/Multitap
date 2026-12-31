@@ -343,6 +343,52 @@ void _tabletPointerCases() {
       }
     });
 
+    testWidgets('Beside the picture the desktop\'s cursor stays at its edge and '
+        'no other pointer is shown there', (tester) async {
+      final h = await open(tester);
+      try {
+        final rect = tester.getRect(_penPicture);
+        expect(rect.top, greaterThan(20), reason: 'a letterbox to be in');
+        MouseCursor? shown() =>
+            RendererBinding.instance.mouseTracker.debugDeviceActiveCursor(1);
+        final mouse = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 1,
+        );
+        await mouse.addPointer(location: rect.center);
+        await mouse.moveTo(rect.center + const Offset(8, 0));
+        await _penDrain(tester);
+        expect(shown(), SystemMouseCursors.none);
+        // Up out of the picture to the first row of the screen.
+        final above = Offset(rect.left + rect.width * .75, 0);
+        await mouse.moveTo(above);
+        await _penDrain(tester);
+        checkPosition(tester, h, const Offset(.75, 0));
+        expect(shown(), SystemMouseCursors.none);
+        await mouse.down(above);
+        await mouse.up();
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑']);
+        checkPosition(tester, h, const Offset(.75, 0));
+        final below = Offset(rect.left + rect.width * .25, 749);
+        await mouse.moveTo(below);
+        await _penDrain(tester);
+        checkPosition(tester, h, const Offset(.25, 1));
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            position: below,
+            scrollDelta: const Offset(0, -12),
+          ),
+        );
+        await _penDrain(tester);
+        expect(h.inputs.last['event'], 'wheel');
+        checkPosition(tester, h, const Offset(.25, 1));
+        await mouse.removePointer();
+      } finally {
+        await _close(tester);
+      }
+    });
+
     testWidgets('Button changes on a move keep their order within one drag', (
       tester,
     ) async {

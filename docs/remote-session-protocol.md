@@ -1358,8 +1358,9 @@ session), and then the pointer stays where it is. That a game may get nothing
 so there is nothing to keep the pointer inside, and a granted session has no
 마우스 잠금 row and no key for it. The app says `pointer.hold on:true` at the
 first event of a mouse or a touchpad on the picture and leaves it on to the end
-of the session. While the Host says `movement:false` the mouse is Android's
-ordinary pointer and its places go as without the grant. On `movement:true` the
+of the session. While the Host says `movement:false` the mouse is an
+ordinary pointer (the app's own one, "The edges of the screen" below) and its
+places go as without the grant. On `movement:true` the
 app takes Android's pointer by itself (`requestPointerCapture`,
 cursor-compose-v1 on) and sends `moveRelative`, and `wheel` and `button` without
 a place; on `movement:false` it gives the pointer back, and places go again from
@@ -1390,6 +1391,30 @@ connection steps (`brokerRequest`): 38 the Host was asked, 39 each new word of
 the Host (`error` 1: `device`, plus 2: `movement`; the first twelve of a
 session), 40 Android's answer (`ok` once it was given; `error` 1 not given, 2 a
 touchpad that cannot be read; each once).
+
+The edges of the screen (pointer-keep-v1, Android app 1.1.77; the app alone, no
+message, in every session with or without the grant): Android brings its bars
+when a mouse rests half a second at the outermost pixels, makers add panels of
+their own there, and an app cannot refuse it. So from the first picture to the
+end of the session the app keeps Android's pointer captured and moves one of its
+own, as fast as Android's would go (`KeptPointer.kt`), and gives the mouse's
+events to itself as those of an ordinary mouse: places, buttons and wheel go to
+the desktop as before, and the app's own buttons and menus take the mouse too.
+Android's pointer stays for a touchpad (its gestures are Android's), while
+Android's on-screen keyboard is open, in a split screen or a window of its own,
+on a TV, before Android 12 and where Android does not give the pointer. A finger
+from the edge brings the bars as before; bars, notifications and other windows
+over the app are touched with a finger, as the app's pointer is not theirs.
+
+The pointer goes as far as the screen without its camera cutout does. Where the
+picture ends before that (a letterbox, a cutout), a mouse or a touchpad beside
+it, whoever moves its pointer, is at the picture's nearest edge: places, presses
+and the wheel go there, and no other cursor shows over the strip. So the
+desktop's cursor reaches its first and last row and column on every side. One
+gesture at a time, the mouse's first: a finger or a pen that comes down while a
+button of the app's pointer is down is not given to anybody until it is lifted,
+and a press of the mouse cancels what one of them draws, as Android does it
+(`OneGesture`).
 
 **Places.** Over a picture of the desktop's own size every pixel of the picture
 is that pixel of the desktop: the client sends `p / (size - 1)` and the Host
@@ -2399,7 +2424,9 @@ that long) is cancelled for both peers; the channel continues.
 object with OleSetClipboard (never OleFlushClipboard, which would render every
 file) offering `FileGroupDescriptorW` (every entry as a relative path with
 attributes, size and write time), `FileContents` (one `IStream` per file),
-`Preferred DropEffect` = copy, `ZoneIdentifier` = Internet zone (never
+`Preferred DropEffect` = copy, `ZoneIdentifier` = Internet zone, one DWORD
+for every entry of the descriptor (current Windows reads one for each file
+without looking how long the block is; never
 `UntrustedDragDrop`: it names a URL action, and Explorer then asks about a
 "website" inside a drop, or takes the drop and saves nothing), and `IDataObjectAsyncCapability` (Explorer extracts on a
 background thread). CF_HDROP is not offered for a pulled offer: it would force

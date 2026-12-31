@@ -58,9 +58,14 @@ async function strokes(name) {
     return good({ first: short(first), cursor: [two.x, two.y] }, !!there, there && (there.flags & inRange) && !(there.flags & inContact), there && there.x === x && there.y === y, then && then.x === x + 40 && then.y === y - 30, !first.some(r => r.what === 'down'));
   });
   await step(`${name}: tap`, async () => {
-    const at = [x - 100, y + 60]; await take(); pen('hover', ...at); await sleep(50); pen('down', ...at, { pressure: 0.5 }); await sleep(70); pen('up', ...at); await sleep(350);
-    const rows = pads((await take()).rows), down = rows.filter(r => r.what === 'down'), up = rows.filter(r => r.what === 'up'), left = rows.filter(r => r.what.startsWith('left'));
-    return good({ events: short(rows.filter(r => r.what !== 'update')) }, down.length === 1 && down[0].type === penKind && (down[0].flags & (inRange | inContact)) === (inRange | inContact), down.length === 1 && down[0].x === at[0] && down[0].y === at[1], down.length === 1 && down[0].pressure === 512 && (down[0].mask & 1),
+    const at = [x - 100, y + 60]; await take(); pen('hover', ...at); await sleep(50); pen('down', ...at, { pressure: 0.5 }); await sleep(70); pen('up', ...at); const lifted = performance.now(); await sleep(350);
+    // The click Windows makes of a tap. Windows Server 2022 made none within 350 ms of a connection's first tap in two runs of five (12-31): so it is waited for
+    // up to 3 s, and how long it took is said; where none comes, a second tap says whether only the first one is lost.
+    let rows = pads((await take()).rows), clickMs = 0, again; const lefts = () => rows.filter(r => r.what.startsWith('left')).length;
+    while (lefts() < 2 && performance.now() - lifted < 3000) { await sleep(50); rows = rows.concat(pads((await take()).rows)); clickMs = Math.round(performance.now() - lifted); }
+    if (lefts() < 2) { pen('down', ...at, { pressure: 0.5 }); await sleep(70); pen('up', ...at); await sleep(600); again = clicks(pads((await take()).rows)); }
+    const down = rows.filter(r => r.what === 'down'), up = rows.filter(r => r.what === 'up'), left = rows.filter(r => r.what.startsWith('left'));
+    return good({ events: short(rows.filter(r => r.what !== 'update')), ...(clickMs ? { clickMs } : {}), ...(again ? { again } : {}) }, down.length === 1 && down[0].type === penKind && (down[0].flags & (inRange | inContact)) === (inRange | inContact), down.length === 1 && down[0].x === at[0] && down[0].y === at[1], down.length === 1 && down[0].pressure === 512 && (down[0].mask & 1),
       up.length === 1 && up[0].type === penKind && !(up[0].flags & cancelled), left.length === 2 && left[0].what === 'left down' && left[1].what === 'left up', left.every(r => r.x === at[0] && r.y === at[1]));
   });
   await step(`${name}: pressure and lean`, async () => {

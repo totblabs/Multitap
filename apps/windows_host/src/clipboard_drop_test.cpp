@@ -204,16 +204,23 @@ DWORD markOf(IDataObject* data, const wchar_t* name) {
   FORMATETC f{CLIPFORMAT(format(name)), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; STGMEDIUM medium{}; if (data->QueryGetData(&f) != S_OK || FAILED(data->GetData(&f, &medium))) return 0;
   const DWORD value = *static_cast<const DWORD*>(GlobalLock(medium.hGlobal)); GlobalUnlock(medium.hGlobal); ReleaseStgMedium(&medium); return value;
 }
+// Every value of the block, as current Windows reads it: value i for entry i of the list, without a look at how long the block is.
+std::vector<DWORD> marksOf(IDataObject* data) {
+  FORMATETC f{CLIPFORMAT(format(CFSTR_ZONEIDENTIFIER)), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; STGMEDIUM medium{}; if (FAILED(data->GetData(&f, &medium))) return {};
+  const auto* values = static_cast<const DWORD*>(GlobalLock(medium.hGlobal)); std::vector<DWORD> marks(values, values + GlobalSize(medium.hGlobal) / sizeof(DWORD)); GlobalUnlock(medium.hGlobal); ReleaseStgMedium(&medium); return marks;
+}
 bool listed(IDataObject* data, const wchar_t* name) {
   IEnumFORMATETC* all = nullptr; bool found = false; if (FAILED(data->EnumFormatEtc(DATADIR_GET, &all))) return false;
   FORMATETC f{}; while (all->Next(1, &f, nullptr) == S_OK) found = found || f.cfFormat == CLIPFORMAT(format(name)); all->Release(); return found;
 }
 void savesNothingCase(const std::filesystem::path& root) {
-  Room room(root); room.pc.files = two; DWORD zone = 0, website = 1; bool named = true, known = false;
-  room.put = [&](IDataObject* data, const clip::DropHooks&) { zone = markOf(data, CFSTR_ZONEIDENTIFIER); website = markOf(data, CFSTR_UNTRUSTEDDRAGDROP); named = listed(data, CFSTR_UNTRUSTEDDRAGDROP); known = listed(data, CFSTR_ZONEIDENTIFIER); return clip::DropResult::taken; };
+  Room room(root); room.pc.files = two; for (int i = 0; i < 40; ++i) room.pc.files.push_back({"file " + number(uint64_t(i)) + ".txt", "x"});
+  DWORD zone = 0, website = 1; bool named = true, known = false; std::vector<DWORD> marks;
+  room.put = [&](IDataObject* data, const clip::DropHooks&) { marks = marksOf(data); zone = markOf(data, CFSTR_ZONEIDENTIFIER); website = markOf(data, CFSTR_UNTRUSTEDDRAGDROP); named = listed(data, CFSTR_UNTRUSTEDDRAGDROP); known = listed(data, CFSTR_ZONEIDENTIFIER); return clip::DropResult::taken; };
   room.access.dropUseWait = std::chrono::milliseconds(150); room.open(); room.pc.drop("drop-1");
   require(room.pc.outcome("drop-1") == "failed/clipboard_transfer_failed" && room.pc.recorded(ClipboardDiagnostic::dropFailed), "Explorer said yes and saved nothing, and the PC was told it did");
   require(zone == 3 && known && !website && !named, "the marks on dropped files");
+  require(marks.size() >= room.pc.files.size() && std::all_of(marks.begin(), marks.end(), [](DWORD mark) { return mark == 3; }), "a mark for every file: Explorer reads past a shorter block");
   // Explorer that begins a background copy and reads later, and another program that reads later: both took it.
   room.put = [](IDataObject* data, const clip::DropHooks&) { IDataObjectAsyncCapability* later = nullptr; if (SUCCEEDED(data->QueryInterface(IID_PPV_ARGS(&later)))) { later->StartOperation(nullptr); later->EndOperation(S_OK, nullptr, DROPEFFECT_COPY); later->Release(); } return clip::DropResult::taken; };
   room.pc.drop("drop-2"); require(room.pc.outcome("drop-2") == "taken", "a background copy that has begun");

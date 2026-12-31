@@ -100,14 +100,13 @@ class AndroidMouseInput {
     }
     if (event is PointerHoverEvent && (old != null || !captured)) return null;
     final local = event.localPosition;
-    final point = local.isFinite ? view.normalize(local) : null;
-    if (point == null && (old == null || event is PointerDownEvent)) {
+    if (!local.isFinite && (old == null || event is PointerDownEvent)) {
       return null;
     }
-    // A held drag continues along the nearest edge in the letterbox. An
-    // unpressed mouse outside the picture never starts a desktop action.
-    final at =
-        point ?? (local.isFinite ? view.normalizeClamped(local) : old!.at);
+    // Where the picture ends before the screen does (a cutout, a letterbox)
+    // the desktop's cursor goes on along its edge, and a press is there: no
+    // other cursor is shown (android_remote.dart).
+    final at = local.isFinite ? view.normalizeClamped(local) : old!.at;
     if (event is PointerHoverEvent) return (at: at, changes: const []);
     // Flutter can report additional mouse buttons on Move, with Down and Up
     // only for the first press and the last release.

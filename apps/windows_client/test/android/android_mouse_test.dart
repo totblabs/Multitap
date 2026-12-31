@@ -134,17 +134,45 @@ void main() {
     },
   );
 
-  test('A drag can return from a corner and an invalid release uses its last point', () {
+  test('Beside the picture a mouse is at its nearest edge, pressed or not', () {
+    PointerHoverEvent hover(Offset at) =>
+        PointerHoverEvent(kind: PointerDeviceKind.mouse, position: at);
+    // Above, below, and past a corner of the picture (50, 50, 250, 150).
+    expect(send(hover(const Offset(150, 3)))!.at, const Offset(.5, 0));
+    expect(send(hover(const Offset(100, 199)))!.at, const Offset(.25, 1));
+    expect(send(hover(const Offset(299, 0)))!.at, const Offset(1, 0));
+    expect(send(hover(const Offset(double.nan, 0))), isNull);
+    // Android's pointer still stands for itself while the desktop does not
+    // have the input.
+    expect(send(hover(const Offset(150, 3)), captured: false), isNull);
+    final pressed = send(
+      const PointerDownEvent(
+        kind: PointerDeviceKind.mouse,
+        device: 4,
+        pointer: 12,
+        position: Offset(10, 100),
+        buttons: kPrimaryMouseButton,
+      ),
+    )!;
+    expect(pressed.at, const Offset(0, .5));
+    expect(pressed.changes.single, containsPair('x', 0.0));
+    expect(pressed.changes.single, containsPair('y', .5));
+    expect(send(lift)!.changes.single['down'], false);
+    // A press nowhere begins nothing.
     expect(
       send(
         const PointerDownEvent(
           kind: PointerDeviceKind.mouse,
-          position: Offset.zero,
+          position: Offset(double.nan, double.nan),
           buttons: kPrimaryMouseButton,
         ),
       ),
       isNull,
     );
+    expect(mouse.pressed, isFalse);
+  });
+
+  test('A drag can return from a corner and an invalid release uses its last point', () {
     send(press(kPrimaryMouseButton));
     Offset? move(Offset to) => send(
       PointerMoveEvent(

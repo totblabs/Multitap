@@ -8,6 +8,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -41,6 +42,18 @@ import io.flutter.plugin.common.MethodChannel
  * for them (HeldMouse.kt). Native "lost" {reason}: the capture ended here
  * ("focus" as above; "touchpad": a touchpad that does not say how large it is,
  * which cannot be turned into movement).
+ *
+ * "keep" {left, top, right, bottom} in pixels of the Flutter view, or null, on
+ * the same channel (pointer-keep-v1, KeptPointer.kt): while a desktop is shown,
+ * there, the app keeps Android's pointer captured from the mouse's
+ * first movement on and moves one of its own, so that Android's bars and side
+ * panels do not come out at the edges of the screen. Both captures above go on
+ * from it and fall back to it. A mouse only: a touchpad's gestures are Android's,
+ * so its first event gives the pointer back, and the next one of a mouse keeps it
+ * again. Not kept in a split screen or a window of its own (the pointer has to
+ * reach the others), while Android's keyboard is on the screen (a window of its
+ * own too), on a TV, and before Android 12: no mouse can be plugged into an
+ * emulator there, so it has never been seen to work (tools/android-device-qa).
  *
  * Main thread only. Under 마우스 잠금 touchpads deliver absolute positions and
  * move nothing; a finger or a pen on the screen ends capture in Dart.
@@ -77,6 +90,26 @@ class AndroidGameMouse internal constructor(
     private var mouseButtons = 0
     private var padButtons = 0
     private val heldTimeout = Runnable { heldAnswer("refused") }
+    // pointer-keep-v1: wanted, asked of Android for this view, and where the mouse was then.
+    private var keep = false
+    private var keepAsked: View? = null
+    private var keepNotBefore = 0L
+    private var keepX = 0f
+    private var keepY = 0f
+    private var fromPad = false
+    private var giving = false
+    // What a press that Android began while it was asked holds down, and what the mouse held down under the last capture.
+    private var early = 0
+    private var capturedButtons = 0
+    private val gesture = OneGesture()
+    // The last event of a finger or a pen that the window got, to cancel its gesture with.
+    private var drawn: MotionEvent? = null
+    private val kept = AndroidKeptPointer(activity, { event -> give { activity.dispatchTouchEvent(event) } }, { event -> give { activity.dispatchGenericMotionEvent(event) } }, ::endDrawn)
+    // Android did not answer: an answer that comes later is still seen to (captureChanged).
+    private val keepTimeout = Runnable { keepAsked?.let { keepAsked = null; heldStray = it; keepNotBefore = SystemClock.uptimeMillis() + KEEP_REST_MS } }
+    private val keepLook = object : Runnable {
+        override fun run() { if (!kept.shown) return; if (!mayKeep()) { unkeep(); return }; kept.look(); main.postDelayed(this, LOOK_MS) }
+    }
 
     init {
         relative.setMethodCallHandler(::relativeCall)
@@ -150,16 +183,24 @@ class AndroidGameMouse internal constructor(
 
     /** MainActivity.onPointerCaptureChanged. */
     fun captureChanged(has: Boolean) {
-        val stray = heldStray
+        val stray = heldStray ?: keepAsked
         heldStray = null
+        keepAsked = null
+        main.removeCallbacks(keepTimeout)
+        if (!has && kept.shown) {
+            // Whatever took it may take it again at once: not before a moment.
+            keepNotBefore = SystemClock.uptimeMillis() + KEEP_REST_MS
+            kept.stop()
+        }
         if (heldPending != null || held != null) {
             if (has) heldGranted() else if (held != null) heldEnd("focus") else heldAnswer("refused")
             return
         }
         if (has && stray != null && pending == null && capture == null) {
-            // Android answers a request that was given up before it answered: nobody would read
-            // that pointer or give it back, so it goes back at once.
-            stray.releasePointerCapture()
+            // Android answers a request of pointer-keep-v1, or one that was given up before it answered:
+            // nobody else would read that pointer or give it back.
+            if (!keepOn(stray, early)) drop(stray)
+            early = 0
             return
         }
         if (has) granted()
@@ -169,9 +210,12 @@ class AndroidGameMouse internal constructor(
 
     private fun granted() {
         if (pending == null) return
+        // The buttons down now. The window does not see all of them while the pointer is the app's own.
+        if (!kept.shown) capturedButtons = buttons
+        kept.stop()
         val now = nowUs()
         val reading = device?.takesInput(now) == true
-        capture = GameMouseCapture(if (reading) device else null, buttons) { event -> media.pointerInput(event) }
+        capture = GameMouseCapture(if (reading) device else null, capturedButtons) { event -> media.pointerInput(event) }
         schedule()
         answer(if (reading) 2 else 1)
     }
@@ -192,8 +236,8 @@ class AndroidGameMouse internal constructor(
         capture = null
         val target = view ?: return
         view = null
-        target.setOnCapturedPointerListener(null)
-        if (target.hasPointerCapture()) target.releasePointerCapture()
+        // A button still held was let go of on the desktop just now: it is no new press, which would lock the mouse again.
+        if (!keepOn(target, capturedButtons)) drop(target)
     }
 
     /** Capture ended here: Dart hears why. */
@@ -210,6 +254,12 @@ class AndroidGameMouse internal constructor(
             "letGo" -> {
                 heldAnswer("busy")
                 heldLetGo()
+                result.success(null)
+            }
+            "keep" -> {
+                val at = (call.arguments as? List<*>)?.map { (it as? Number)?.toInt() ?: 0 }
+                keep = at?.size == 4
+                if (at?.size == 4) kept.inside.set(at[0], at[1], at[2], at[3]) else unkeep()
                 result.success(null)
             }
             else -> result.notImplemented()
@@ -235,6 +285,8 @@ class AndroidGameMouse internal constructor(
 
     private fun heldGranted() {
         if (heldPending == null) return
+        // A press on the app's own pointer is cancelled, as Android does it with one on its own: it goes on in the capture.
+        kept.stop()
         pad = null
         mouseButtons = 0
         padButtons = 0
@@ -263,11 +315,124 @@ class AndroidGameMouse internal constructor(
         // Only the view a take of this kind took: 마우스 잠금's own capture is not this one's to end.
         val target = heldView ?: return
         heldView = null
-        target.setOnCapturedPointerListener(null)
+        // What is held down stays down on the desktop, and the press goes on there: Dart knows it by its button.
+        if (keepOn(target, 0)) return
         // A request Android has not answered yet cannot be taken back (before Android 12 a release
         // without the capture does nothing): its answer is seen to in captureChanged.
-        if (target.hasPointerCapture()) target.releasePointerCapture() else heldStray = target
+        if (!target.hasPointerCapture()) heldStray = target
+        drop(target)
     }
+
+    // --- pointer-keep-v1 ---
+
+    /** Nobody has the pointer, and nobody asked for it. */
+    private fun free() = held == null && heldPending == null && capture == null && pending == null && !kept.shown
+
+    private fun mayKeep() = keep && Build.VERSION.SDK_INT >= 31 && mouse != false && activity.hasWindowFocus() && !activity.isInMultiWindowMode &&
+        !activity.televisionMode && !keyboardShown()
+
+    private fun keyboardShown(): Boolean {
+        val insets = activity.window.decorView.rootWindowInsets ?: return false
+        return Build.VERSION.SDK_INT >= 30 && insets.isVisible(WindowInsets.Type.ime())
+    }
+
+    /**
+     * MainActivity: a pointer event as Android gave it, before anything reads it. The first movement of a mouse without a
+     * button down asks for the pointer: a press that has begun stays Android's to its end.
+     */
+    fun ordinary(event: MotionEvent) {
+        if (giving || !keep || !event.isFromSource(InputDevice.SOURCE_MOUSE) || event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE) return
+        if (event.actionMasked != MotionEvent.ACTION_HOVER_MOVE || event.buttonState != 0) return
+        keepX = event.x
+        keepY = event.y
+        if (keepAsked != null || !free() || event.eventTime < keepNotBefore || !mayKeep()) return
+        val target = flutterView(activity.window.decorView) ?: return
+        if (!target.hasFocus()) target.requestFocus()
+        heldStray = null
+        fromPad = false
+        early = 0
+        keepAsked = target
+        target.setOnCapturedPointerListener { _, captured -> captured(captured) }
+        target.requestPointerCapture()
+        main.postDelayed(keepTimeout, GRANT_MS)
+        if (target.hasPointerCapture()) captureChanged(true)
+    }
+
+    /**
+     * MainActivity: a touch event as Android gave it, before anything reads it. True: it goes no further, as a finger or a
+     * pen that comes while a button of the kept mouse is down (OneGesture).
+     */
+    fun blocksTouch(event: MotionEvent): Boolean {
+        if (giving) return false
+        val action = event.actionMasked
+        // Cancelled as the pointer comes to the app: the button is still down then.
+        if (keepAsked != null && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE && action != MotionEvent.ACTION_CANCEL)
+            early = if (action == MotionEvent.ACTION_UP) 0 else event.buttonState
+        if (gesture.touch(action, kept.pressed)) return true
+        drawn?.recycle()
+        drawn = if (keep && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) MotionEvent.obtainNoHistory(event) else null
+        return false
+    }
+
+    /** The kept mouse presses: what a finger or a pen draws is cancelled for the window, as Android does it. */
+    private fun endDrawn() {
+        if (!gesture.pressed()) return
+        val event = drawn ?: return
+        drawn = null
+        event.action = MotionEvent.ACTION_CANCEL
+        try { give { activity.dispatchTouchEvent(event) } } finally { event.recycle() }
+    }
+
+    /** The same for a pen above the screen. That it went away is always heard. */
+    fun blocksPen(event: MotionEvent): Boolean {
+        if (giving || !kept.pressed || !event.isFromSource(InputDevice.SOURCE_CLASS_POINTER) || event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) return false
+        val tool = event.getToolType(0)
+        return tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    /**
+     * The app has the pointer and nobody else wants it: it is the app's own from here on. False where it is not to be kept.
+     * [ignored]: buttons of a press that is over for the app (KeptPointer).
+     */
+    private fun keepOn(target: View, ignored: Int): Boolean {
+        if (fromPad || !target.hasPointerCapture() || !mayKeep()) return false
+        target.setOnCapturedPointerListener { _, captured -> captured(captured) }
+        kept.start(target, keepX, keepY, ignored)
+        main.removeCallbacks(keepLook)
+        main.postDelayed(keepLook, LOOK_MS)
+        return true
+    }
+
+    /** Android's again. */
+    private fun drop(target: View) {
+        target.setOnCapturedPointerListener(null)
+        if (target.hasPointerCapture()) target.releasePointerCapture()
+    }
+
+    private fun unkeep() {
+        if (!kept.shown) return
+        kept.stop()
+        main.removeCallbacks(keepLook)
+        flutterView(activity.window.decorView)?.let(::drop)
+    }
+
+    private fun give(dispatch: () -> Unit) {
+        giving = true
+        try { dispatch() } finally { giving = false }
+    }
+
+    private fun keptInput(event: MotionEvent): Boolean {
+        // A touchpad's gestures are Android's; and once the sign-in ended nothing goes on.
+        if (fromPad || !keep || !ClientAuthActivity.check()) { unkeep(); return true }
+        if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
+        kept.input(event)
+        kept.x?.let { keepX = it }
+        kept.y?.let { keepY = it }
+        return true
+    }
+
+    /** The source a mouse's side button has as a key: a mouse's, while the app's own pointer stands for Android's. */
+    fun keySource(event: KeyEvent) = if (kept.shown && event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) InputDevice.SOURCE_MOUSE else event.source
 
     /** The held capture ended here: Dart hears why. A request that still waited is answered instead. */
     private fun heldEnd(reason: String) {
@@ -328,7 +493,10 @@ class AndroidGameMouse internal constructor(
     }
 
     private fun captured(event: MotionEvent): Boolean {
+        fromPad = event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) capturedButtons = event.buttonState and 0x1F
         held?.let { return heldInput(it, event) }
+        if (kept.shown) return keptInput(event)
         val capture = capture ?: return true
         // Under capture a mouse reports movement; a touchpad positions, which move nothing here.
         if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
@@ -396,6 +564,7 @@ class AndroidGameMouse internal constructor(
     fun background() {
         end("focus")
         heldEnd("focus")
+        unkeep()
     }
 
     /** InputManager: a device came, went or changed. */
@@ -403,13 +572,21 @@ class AndroidGameMouse internal constructor(
         val now = mousePresent()
         if (mouse != null && mouse != now) relative.invokeMethod("mouse", now)
         mouse = now
+        if (!now) unkeep()
     }
 
     fun dispose() {
+        keep = false
         answer(0)
         letGo()
         heldAnswer("busy")
         heldLetGo()
+        unkeep()
+        kept.dispose()
+        drawn?.recycle()
+        drawn = null
+        main.removeCallbacks(keepTimeout)
+        main.removeCallbacks(keepLook)
         device = null
         relative.setMethodCallHandler(null)
         usb.setMethodCallHandler(null)
@@ -436,5 +613,9 @@ class AndroidGameMouse internal constructor(
         const val GRANT_MS = 500L
         /** The liveness check while held (the Windows window timer's pace). */
         const val TICK_MS = 16L
+        /** After Android took the pointer back or did not give it, it is not asked for again before this. */
+        const val KEEP_REST_MS = 1000L
+        /** How often the arrow is set right by what Flutter shows under a mouse that rests. */
+        const val LOOK_MS = 100L
     }
 }

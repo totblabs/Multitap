@@ -11,6 +11,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HttpClientRequest, HttpHeaders;
+import 'dart:ui'
+    show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -163,6 +165,11 @@ class _Held implements HeldMouseNative {
 
   @override
   Future<void> letGo() async => calls.add('letGo');
+
+  /// pointer-keep-v1: what was last asked, and every word of it.
+  final keeps = <Rect?>[];
+  @override
+  Future<void> keep(Rect? inside) async => keeps.add(inside);
   @override
   set onButtons(void Function(int mask)? callback) => _onButtons = callback;
   @override
@@ -1088,6 +1095,127 @@ void main() {
     expect(h.heldSteps, [(38, true, 0)]);
     expect(h.held.calls, isEmpty, reason: 'the Host has said nothing yet');
     expect(find.byKey(const Key('game-mouse-dialog')), findsNothing);
+    await _close(tester);
+  });
+
+  for (final hold in [false, true]) {
+    testWidgets('pointer-keep-v1: the mouse is kept from the edges of the '
+        'screen from the first picture to the end, the question before '
+        'leaving included (pointer-hold-v1: $hold)', (tester) async {
+      const screen = Rect.fromLTRB(0, 0, 1080, 2400);
+      final h = await _open(tester, hold: hold);
+      expect(h.held.keeps, [screen]);
+      final mouse = await _hover(tester);
+      await mouse.moveTo(_picture(tester) + const Offset(40, 0));
+      await _settle(tester);
+      expect(h.inputs.last['event'], 'move');
+      // The question is answered with the same pointer, and the stream goes on.
+      await tester.binding.handlePopRoute();
+      await _settle(tester);
+      expect(find.text('연결을 끊을까요?'), findsOneWidget);
+      expect(h.held.keeps, [screen]);
+      await tester.tap(find.text('취소'));
+      await _settle(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('연결을 끊을까요?'), findsNothing);
+      expect(h.held.keeps, [screen]);
+      // The end of the session: the pointer is Android's again.
+      await _close(tester);
+      expect(h.held.keeps, [screen, null]);
+    });
+  }
+
+  testWidgets('pointer-keep-v1: the pointer stays out of a camera cutout, on '
+      'whichever side it is', (tester) async {
+    DisplayFeature cutout(Rect bounds) => DisplayFeature(
+      bounds: bounds,
+      type: DisplayFeatureType.cutout,
+      state: DisplayFeatureState.unknown,
+    );
+    tester.view.displayFeatures = [
+      cutout(const Rect.fromLTRB(150, 0, 210, 40)),
+    ];
+    final h = await _open(tester, hold: true);
+    expect(h.held.keeps.last, const Rect.fromLTRB(0, 120, 1080, 2400));
+    tester.view.physicalSize = const Size(2400, 1080);
+    tester.view.displayFeatures = [
+      cutout(const Rect.fromLTRB(0, 150, 40, 210)),
+    ];
+    await _settle(tester);
+    expect(h.held.keeps.last, const Rect.fromLTRB(120, 0, 2400, 1080));
+    // The other way round: the same size, another side.
+    tester.view.displayFeatures = [
+      cutout(const Rect.fromLTRB(760, 150, 800, 210)),
+    ];
+    await _settle(tester);
+    expect(h.held.keeps.last, const Rect.fromLTRB(0, 0, 2280, 1080));
+    await _close(tester);
+    expect(h.held.keeps.last, isNull);
+  });
+
+  testWidgets('A button held as the pointer comes back from a game stays one '
+      'press: Flutter\'s own hover before it is no release', (tester) async {
+    final h = await _open(tester, hold: true);
+    final mouse = await _hover(tester);
+    await _game(tester, h, mouse);
+    expect(h.held.takes, 1);
+    h.held.buttons(2);
+    await _settle(tester);
+    expect(h.buttons, [_bare('right', true)]);
+    // The game shows its cursor: the pointer is the ordinary one again, and
+    // the first thing it says is that the button is down, at another place.
+    await _word(tester, h, movement: false);
+    expect(h.held.letGos, 1);
+    final at = _picture(tester) + const Offset(60, 20);
+    await tester.sendEventToBinding(
+      PointerHoverEvent(
+        kind: PointerDeviceKind.mouse,
+        device: 1,
+        position: at,
+        synthesized: true,
+      ),
+    );
+    await tester.sendEventToBinding(
+      PointerDownEvent(
+        kind: PointerDeviceKind.mouse,
+        device: 1,
+        pointer: 900,
+        buttons: kSecondaryMouseButton,
+        position: at,
+      ),
+    );
+    await _settle(tester);
+    expect(h.buttons, hasLength(1), reason: 'still the one press');
+    await tester.sendEventToBinding(
+      PointerUpEvent(
+        kind: PointerDeviceKind.mouse,
+        device: 1,
+        pointer: 900,
+        position: at,
+      ),
+    );
+    await _settle(tester);
+    expect(
+      [for (final b in h.buttons) (b['button'], b['down'])],
+      [('right', true), ('right', false)],
+    );
+    // Let go of on the way: the pointer's own first word says so.
+    await _game(tester, h, mouse);
+    h.held.buttons(1);
+    await _settle(tester);
+    await _word(tester, h, movement: false);
+    await tester.sendEventToBinding(
+      PointerHoverEvent(
+        kind: PointerDeviceKind.mouse,
+        device: 1,
+        position: at,
+      ),
+    );
+    await _settle(tester);
+    expect(
+      [for (final b in h.buttons.skip(2)) (b['button'], b['down'])],
+      [('left', true), ('left', false)],
+    );
     await _close(tester);
   });
 

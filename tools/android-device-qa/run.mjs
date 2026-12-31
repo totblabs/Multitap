@@ -255,6 +255,12 @@ async function click(button, act) {
   return [first.x, first.y].map(v => +v.toFixed(3));
 }
 
+// Every button the desktop hears while something is done, and nothing more of them half a second later.
+async function buttons(act) {
+  const before = (await state()).inputs.button ?? 0; await act(); await sleep(500); const s = await state(), n = (s.inputs.button ?? 0) - before;
+  return n ? s.taps.filter(t => t.event === 'button').slice(-n).map(t => `${t.button} ${t.down ? 'down' : 'up'}`).join(', ') : '';
+}
+
 async function fromTheIcon() {
   const { item, ...held } = await hold('Probe desktop'), seen = { held };
   writeFileSync(join(out, 'shortcut-menu.png'), adb('exec-out', 'screencap', '-p')); tap(item.x, item.y); seen.menuMs = await asked();
@@ -642,7 +648,14 @@ const steps = {
       seen.clickAgain = await click('left', () => mouse.send(...press(272)));
       now = await counts(); if (now.movement !== was.movement) throw Error(await said(`${now.movement - was.movement} movements while the program took places`));
       // Taken again, and Back: the pointer is Android's until the next press on the picture, and the stream goes on.
-      await act('game'); await mouse.send(...stroke(2, 0, 3), 50); await taken(true, 'the second time'); const { stops, starts } = await state();
+      await act('game'); await mouse.send(...stroke(2, 0, 3), 50); await taken(true, 'the second time');
+      // A button that is held as the program shows its cursor again is still the one press: one down, one up.
+      if (since('1.1.77')) {
+        seen.heldAcross = await buttons(async () => { await mouse.send([1, 273, 1], 200); await act('desktop'); await taken(false, 'with a button held'); await mouse.send(...stroke(4, 0), 200, [1, 273, 0], 200); });
+        if (seen.heldAcross !== 'right down, right up') throw Error(await said('the right button held across the change came as: ' + seen.heldAcross));
+        await act('game'); await mouse.send(...stroke(2, 0, 3), 50); await taken(true, 'the third time');
+      }
+      const { stops, starts } = await state();
       sh('input', 'keyevent', '4'); seen.backMs = (await taken(false, 'after Back')).ms;
       seen.afterBack = (await hears('move', 1, () => mouse.send(...stroke(0, 4), 300))).length; await sleep(3000);
       if ((await held()).composes.at(-1).on) throw Error(await said('taken again after Back without a press'));
@@ -672,6 +685,89 @@ const steps = {
         .catch(async e => { throw Error(`${e.message}; the server has ${JSON.stringify(await rows())}`); });
       seen.records = await rows();
     } finally { await mouse?.unplug(); await pad?.unplug(); await act('nopointer'); }
+    return seen;
+  },
+  // pointer-keep-v1: Android brings its bars when a mouse rests half a second at the very edge of the screen, and no app can refuse that. The
+  // app keeps the pointer and moves one of its own: a mouse at each of the four edges brings nothing, a finger from the edge still brings
+  // the bars (and shows that this step sees them), the pointer goes as far as Android's own did, and the app's own buttons and questions are
+  // used with it. The desktop's cursor is drawn by the app here (host.mjs, `pointer`) and the screen has a camera cutout, where Android can
+  // make one up: the cursor reaches the desktop's last row and column on every side, and no arrow of the phone's shows, beside the picture
+  // neither. An app before 1.1.77 fails here, at the end: with the bars that came, and with how far Android's own pointer went.
+  async edges() {
+    if (!since('1.1.77') && !only) return 'from 1.1.77'; if (!canPlug()) return 'Android has no such command before 12';
+    sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running()); await act('pointer');
+    const seen = {}, said = what => `${what}; Android gave out: ${given()}`, CUTOUT = 'com.android.internal.display.cutout.emulation.tall';
+    // (Android 12's own SystemUI does not live with it on this emulator: ScreenDecorations ends it over and over, 98 times in run 52875485044.)
+    if (Number(device.api) < 33) seen.noCutout = 'not on Android 12';
+    else try { sh('cmd', 'overlay', 'enable', '--user', '0', CUTOUT); await sleep(3000); } catch (error) { seen.noCutout = String(error.message ?? error).slice(0, 200); }
+    seen.cutout = sh('dumpsys', 'display').match(/DisplayCutout\{insets=(Rect\([^)]*\))/)?.[1] ?? 'none';
+    const density = Number(sh('wm', 'density').match(/(\d+)\s*$/)[1]) / 160;
+    // The arrow is black with a white edge: over the picture (four colours and a white square) black tells it, beside it (black) white does.
+    const arrow = p => { const s = pixels(), found = []; const reach = Math.round(30 * density), [px, py] = p.at;
+      for (let y = Math.max(0, py - reach); y < Math.min(s.h, py + reach); y++) for (let x = Math.max(0, px - reach); x < Math.min(s.w, px + reach); x++) {
+        const over = x > p.x + 6 && x < p.x + p.width - 6 && y > p.y + 6 && y < p.y + p.height - 6, beside = x < p.x - 6 || x > p.x + p.width + 6 || y < p.y - 6 || y > p.y + p.height + 6, c = s.at(x, y);
+        if (over && c.every(v => v < 24) || beside && c.every(v => v > 225)) found.push([x, y]);
+      } return found; };
+    // Android's own word on its bars: the windows that are on the screen now.
+    const bars = () => sh('dumpsys', 'window', 'windows').split(/\n(?=  Window #\d+ )/).filter(w => /^  Window #\d+ Window\{\S+ \S+ (StatusBar|NavigationBar\d*|Taskbar)\}/.test(w) && /isOnScreen=true/.test(w) && /isVisible=true/.test(w)).map(w => w.match(/\{\S+ \S+ (\w+)\}/)[1]);
+    const inSession = async what => { const all = []; for (const end = Date.now() + 2500; Date.now() < end;) { for (const b of bars()) if (!all.includes(b)) all.push(b); await sleep(200); } if (!all.length) return true; const came = `${what}: ${all.join(' and ')} came out`; if (since('1.1.77')) throw Error(said(came)); (seen.cameOut ??= []).push(came); };
+    let mouse = null;
+    try {
+      start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); await sleep(1500);
+      const p = picture(); if (!p) throw Error('no picture'); seen.before = bars(); if (seen.before.length) throw Error('the bars are on the screen without a mouse: ' + seen.before);
+      const move = (dx, dy, n) => Array.from({ length: n }, () => [2, 0, dx, 2, 1, dy]);
+      mouse = await plug('Multitap mouse', [272, 273, 274], { rel: [0, 1, 6, 8] });
+      await hears('move', 1, () => mouse.send(...move(0, 4, 20), 600));
+      // Every edge, pushed on against it and left there.
+      const [w, h] = p.screen, far = Math.ceil(Math.max(w, h) / 40) + 20, last = async () => (await state()).taps.filter(t => t.event === 'move').at(-1);
+      seen.screen = p.screen; seen.picture = [p.x, p.y, p.width, p.height]; seen.ends = {}; seen.arrows = {};
+      for (const [edge, dx, dy] of [['top', 0, -40], ['bottom', 0, 40], ['left', -40, 0], ['right', 40, 0]]) {
+        await mouse.send(...move(dx, dy, far), 100); if (await inSession('the mouse at the ' + edge)) (seen.quiet ??= []).push(edge);
+        const { x, y } = await last(), end = { top: y, bottom: 1 - y, left: x, right: 1 - x }[edge]; seen.ends[edge] = +(dx ? x : y).toFixed(5);
+        writeFileSync(join(out, `edges-${edge}.png`), adb('exec-out', 'screencap', '-p'));
+        // Where an arrow would stand: at the picture's side, and at the screen's.
+        const over = [Math.round(p.x + x * p.width), Math.round(p.y + y * p.height)], beside = { top: [over[0], 0], bottom: [over[0], h - 1], left: [0, over[1]], right: [w - 1, over[1]] }[edge];
+        seen.arrows[edge] = arrow({ ...p, at: over }).length + arrow({ ...p, at: beside }).length;
+        if (since('1.1.77') && (end > 0.0005 || seen.arrows[edge])) throw Error(said(`the mouse at the ${edge}: the desktop's cursor is at ${x}, ${y}, and ${seen.arrows[edge]} points of an arrow show: ${JSON.stringify(seen)}`));
+        await mouse.send(...move(-dx / 2, -dy / 2, 20), 200);
+      }
+      // How far it goes: from the upper left corner of the screen, slowly, at a hand's pace and fast; in parts of the picture.
+      // What Android's own pointer did for the same counts is measured with an app before 1.1.77 and compared by hand.
+      seen.travel = {};
+      for (const [pace, counts, n] of [['slow', 2, 60], ['hand', 12, 25], ['fast', 40, 8]]) {
+        await mouse.send(...move(-40, -40, far), 700);
+        // Into the picture first, wherever its letterbox ends.
+        await mouse.send(...move(2, 0, 20), 60, ...move(0, 2, 20), 700); const place = async () => (await state()).taps.filter(t => t.event === 'move').at(-1);
+        await mouse.send(...Array(Math.ceil(p.y / 4)).fill([2, 1, 2]), 700); const from = await place(); await mouse.send(...move(counts, 0, n), 700); const to = await place();
+        seen.travel[pace] = { counts: counts * n, pixels: Math.round((to.x - from.x) * p.width), from: +from.x.toFixed(3), to: +to.x.toFixed(3) };
+      }
+      writeFileSync(join(out, 'edges-pointer.png'), adb('exec-out', 'screencap', '-p'));
+      // (An older app's bars lie over the picture now and take the click: what it was asked for is known here.)
+      if (seen.cameOut) throw Error(JSON.stringify(seen));
+      // A click and a wheel notch on the picture, where the pointer is.
+      seen.click = await click('left', () => mouse.send([1, 272, 1], 80, [1, 272, 0], 300)); seen.rightClick = await click('right', () => mouse.send([1, 273, 1], 80, [1, 273, 0], 300));
+      const wheel = (await state()).wheel.y; await mouse.send([2, 8, -1], 800); seen.notch = ((await state()).wheel.y - wheel) / 120; if (seen.notch !== -1) throw Error(said('one notch towards the person came as ' + seen.notch));
+      // A finger that touches the picture while a button is held changes nothing: one press, one release, and the mouse goes on.
+      await mouse.send(...move(20, 20, 12), 500);
+      seen.withAFinger = await buttons(async () => { await mouse.send([1, 272, 1], 100, ...move(4, 0, 10), 100); tap(Math.round(p.x + p.width * 3 / 4), Math.round(p.y + p.height / 4)); await sleep(500); await mouse.send(...move(4, 0, 10), 100, [1, 272, 0], 300); });
+      if (since('1.1.77') && seen.withAFinger !== 'left down, left up') throw Error(said('the left button held while a finger touched the picture came as: ' + seen.withAFinger));
+      seen.clickAfter = await click('left', () => mouse.send(...move(2, 0, 10), 200, [1, 272, 1], 80, [1, 272, 0], 300));
+      seen.fingerAfter = await buttons(async () => tap(Math.round(p.x + p.width * 3 / 4), Math.round(p.y + p.height / 4)));
+      if (seen.fingerAfter !== 'left down, left up') throw Error(said('a tap after it came as: ' + seen.fingerAfter));
+      // A finger that moves on the screen does not make the mouse's buttons dead: the press ends what the finger does.
+      const thumb = spawn('adb', ['shell', 'input', 'swipe', ...[p.x + p.width / 4, p.y + p.height / 4, p.x + p.width * 3 / 4, p.y + p.height / 4, 4000].map(v => String(Math.round(v)))], { stdio: 'ignore' }), lifted = new Promise(done => thumb.on('exit', done));
+      await sleep(1500); seen.withAThumb = await buttons(async () => { await mouse.send([1, 272, 1], 100, ...move(4, 0, 10), 100, [1, 272, 0], 200); await lifted; });
+      if (since('1.1.77') && seen.withAThumb !== 'left down, left up') throw Error(said('a click while a finger moved on the picture came as: ' + seen.withAThumb));
+      // A finger from the edge: the bars come, as before, and go by themselves.
+      sh('input', 'swipe', w >> 1, '2', w >> 1, Math.round(h * 0.35), '200'); seen.byFinger = (await until('the bars after a swipe with a finger', 5000, () => { const b = bars(); return b.length ? b : null; })).value;
+      writeFileSync(join(out, 'edges-finger.png'), adb('exec-out', 'screencap', '-p')); await until('the bars gone again', 15_000, () => !bars().length);
+      // The question before leaving, answered with the same mouse: the arrow is on the screen, and the stream goes on.
+      const { starts, stops } = await state(); sh('input', 'keyevent', '4'); const { value: no } = await until('the Cancel button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Cancel$/.test(n.label)).at(-1));
+      await mouse.send(...move(-40, -40, far), 700); await mouse.send(...move(1, 1, 5), 300);
+      writeFileSync(join(out, 'edges-question.png'), adb('exec-out', 'screencap', '-p')); await inSession('the mouse in the corner over a question'); seen.cancel = [no.x, no.y];
+      sh('input', 'keyevent', '4'); await sleep(800); const after = await state(); if (after.stops !== stops || after.starts !== starts) throw Error('the stream ended');
+      await hears('move', 1, () => mouse.send(...move(4, 4, 30), 300)); seen.taken = sh('dumpsys', 'input').match(/Pointer ?Capture[^\n]*/i)?.[0]?.trim();
+    } finally { await mouse?.unplug(); await act('nopointer'); if (!seen.noCutout) sh('cmd', 'overlay', 'disable', '--user', '0', CUTOUT); }
     return seen;
   },
   // The same beginning, and a little later UDP goes through on the same network: the server's next grant, 30 s after the first, finds it.
