@@ -1239,7 +1239,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         const current = store.authenticate(hash);
         if (!current || current.id !== user.id || current.must_change_credentials) throw new HttpError(401, 'session_expired');
         if (!store.assignedDesktop(current.id, id)) throw new HttpError(404, 'desktop_not_found');
-        if (input.disconnectSessions === true && current.role !== 'admin' && [...relay.sessions.values()].some(session => session.desktopId === id && session.userId !== current.id)) throw new HttpError(409, 'desktop_busy', 'desktop_busy', { reason: 'other_user', takeover: false });
+        if (input.disconnectSessions === true && current.role !== 'admin' && ([...relay.sessions.values()].some(session => session.desktopId === id && session.userId !== current.id) || relay.lockConsoles.shown(id, current.id))) throw new HttpError(409, 'desktop_busy', 'desktop_busy', { reason: 'other_user', takeover: false });
         const authorize = () => {
           const viewer = store.authenticate(hash);
           if (!viewer || viewer.id !== current.id || viewer.must_change_credentials) throw new HttpError(401, 'session_expired');

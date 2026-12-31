@@ -21,7 +21,7 @@ namespace host {
 // stage 1 the Host channel connected through the route, 2 it failed there;
 // 3 a side channel's first dial through it since then (cause: RouteSide), 4 a side dial failed there.
 inline constexpr uint32_t brokerRouteAction = 272;
-enum class RouteSide : unsigned { clipboard = 1, drive = 2, usb = 3, print = 4 };
+enum class RouteSide : unsigned { clipboard = 1, drive = 2, usb = 3, print = 4, console = 5 };
 // A dotted IPv4 literal, or nothing.
 inline std::optional<std::wstring> brokerRouteAddress(const std::string& value) {
   if (value.empty() || value.size() > 15) return std::nullopt;

@@ -121,6 +121,23 @@ internal class HeldMouseCapture(
 }
 
 /**
+ * How long a touchpad may be without a size. Android makes it another device as it gives the pointer
+ * (its fingers instead of a pointer), and the app hears of that a moment after the first finger: seen
+ * 20 to 35 ms later on Android 16 QPR2. What the fingers do until then is passed over.
+ */
+internal class TouchpadWait {
+    private var since: Long? = null
+
+    /** Another capture, or the size is known. */
+    fun done() { since = null }
+
+    /** The size is not known at [timeMs]: true once that has lasted too long to wait for it. */
+    fun over(timeMs: Long): Boolean = timeMs - (since ?: timeMs.also { since = it }) >= MOST_MS
+
+    companion object { const val MOST_MS = 1000L }
+}
+
+/**
  * A touchpad under Android's pointer capture as the mouse a game takes. Captured,
  * a touchpad moves nothing: it says where each finger is on the pad, in the pad's
  * own units. From that:
@@ -136,7 +153,7 @@ internal class HeldMouseCapture(
  *
  * [unitsPerMmX], [unitsPerMmY]: how many of its units are a millimetre, as the
  * pad itself says (InputDevice.MotionRange.resolution). A pad that does not say
- * cannot be read this way; the glue gives the pointer back then.
+ * cannot be read this way; the glue gives the pointer back then (TouchpadWait).
  */
 internal class HeldTouchpad(private val unitsPerMmX: Float, private val unitsPerMmY: Float) {
     class Finger(val id: Int, val x: Float, val y: Float)

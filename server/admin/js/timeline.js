@@ -309,6 +309,15 @@ function liveReportDetail(v) {
   return [noted ? `${hostLiveReportText[noted]} (${code})` : t('timeline.283', { code: kind ? `${code} (${kind})` : code }), usually ? hostLiveReportUsuallyText[usually] : null,
     Number.isInteger(v.reportUtc) ? t(v.started === true ? 'timeline.280' : v.started === false ? 'timeline.281' : 'timeline.282', { date: date(v.reportUtc * 1000) }) : null];
 }
+// hostAction 310 (apps/windows_host/src/lock_console_host.hpp): the lock screen of a PC opened from the app: 1 it opened, 2 it did not
+// (LockConsoleRefusal), 3 it ended (lock_console.hpp End). Whoever closes it, or finds Windows unlocked, had no fault.
+const lockScreenOf = v => {
+  if (v?.action !== 310) return null;
+  const value = v.stage === 1 ? Number.isFinite(v.readyMs) ? (v.readyMs / 1000).toFixed(1) : '?' : Number.isFinite(v.runSeconds) ? v.runSeconds : '?';
+  if (v.stage === 1) return { detail: [t('timeline.302', { value })], failure: false };
+  if (v.stage === 2) return { detail: [t({ 1: 'timeline.303', 2: 'timeline.304', 3: 'timeline.305', 4: 'timeline.306' }[v.error] ?? 'timeline.311', { code: v.error })], failure: ![1, 4].includes(v.error) };
+  return { detail: [t({ 0: 'timeline.308', 1: 'timeline.307', 2: 'timeline.309', 4: 'timeline.310' }[v.error] ?? 'timeline.311', { value, code: v.error }), v.cause === 1 ? t('timeline.312') : null], failure: ![0, 1, 2].includes(v.error) };
+};
 const arrivalRateDetail = error => {
   const told = error & 0xff, paced = (error >>> 8) & 0xff;
   return [told < paced ? t('timeline.225', { told, paced }) : t('timeline.226', { paced }), t('timeline.227', { count: (error >>> 16) & 0xff, run: error >>> 24 })];
@@ -509,6 +518,7 @@ export function hostEntries(hostList) {
       : v.action === 286 ? windowsStopDetail([String(v.runSeconds ?? ''), v.cause === 1 && v.win32 ? 'bugcheck' : v.cause === 2 ? 'silent' : 'unknown', '0x' + (v.win32 ?? 0).toString(16).toUpperCase(), String(v.graphicsVendor ?? ''), '', String(v.graphicsDriver ?? '')])
       // A report Windows wrote about itself while it went on running (hostAction 303, apps/windows_host/src/live_report.hpp).
       : v.action === 303 ? liveReportDetail(v)
+      : lockScreenOf(v) ? lockScreenOf(v).detail
       // The highest frame rate the Host says its encoder takes (hostAction 279, apps/windows_host/src/refresh_ceiling.hpp).
       : v.action === 279 ? refreshCeilingDetail(v)
       // The desktop's own frame rate, as the encoder is told it.
@@ -543,7 +553,7 @@ export function hostEntries(hostList) {
     // 302: a desktop that does not show yet is no problem either.
     // 200 stage 260: a monitor left on beside the stream takes nothing from it.
     // 303: a report of long ago, which a Host tells once after its update, is no failure of today.
-    const rearmFailure = row.event === 'hostAction' && (v.action === 302 || layoutKept(v) === 'timeline.267' || v.action === 303 && v.reportAgeSeconds > 86400) ? false : row.event === 'hostAction' && v.action === 282 ? (v.stage === 2 ? v.ok === false : v.stage === 3 && [2, 3, 7].includes(v.error)) : null;
+    const rearmFailure = row.event === 'hostAction' && (v.action === 302 || layoutKept(v) === 'timeline.267' || v.action === 303 && v.reportAgeSeconds > 86400) ? false : row.event === 'hostAction' && lockScreenOf(v) ? lockScreenOf(v).failure : row.event === 'hostAction' && v.action === 282 ? (v.stage === 2 ? v.ok === false : v.stage === 3 && [2, 3, 7].includes(v.error)) : null;
     const rawDiagnostic = (gpuObservation ?? displayTrace)?.detail.find(value => typeof value === 'string' && value.startsWith(t('timeline.91')));
     const detail = update ? update.filter(value => value && value !== rawDiagnostic) : Object.entries(row.values ?? {}).filter(([key]) => !(action && key === 'action')).map(([key, value]) => valueText(key, value));
     out.push({ key: `host:${host.desktopId}:${index}:${row.time}`, time: Date.parse(row.time), source: 'host', event: row.event, title: gpuObservation?.title ?? displayTrace?.title ?? encoderUsage?.title ?? (action ? t('timeline.206', { action }) : own(hostEvents, row.event) ?? row.event), detail, ...(rawDiagnostic ? {rawDiagnostic} : {}), failure: gpuObservation ? gpuObservation.failure : displayTrace ? displayTrace.failure : rearmFailure !== null ? rearmFailure : !renderObservation && row.values?.ok === false, desktopId: host.desktopId, account: null, version: row.version ?? host.diagnostics.version });

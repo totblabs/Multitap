@@ -59,6 +59,7 @@ Future<_Fixture> _open(
   Size size = const Size(360, 800),
   Brightness brightness = Brightness.dark,
   bool localPc = false,
+  Future<bool> Function()? pcConsoleOffered,
 }) async {
   if (Platform.environment['ANDROID_UNSLOP_CAPTURE_DIR'] != null) {
     _captureShadows ??= debugDisableShadows;
@@ -86,6 +87,7 @@ Future<_Fixture> _open(
           name: '실제 연결 단계 테스트',
           token: 'fixture',
           localPc: localPc,
+          pcConsoleOffered: pcConsoleOffered,
           options: const StreamOptions(fps: 30, bitrate: 37000000, audio: true),
           settings: const AndroidSessionSettings(helpSeen: true),
           onSettings: h.saved.add,
@@ -410,6 +412,47 @@ void main() {
   );
   // The Proxmox console exists only for a VM: a 로컬 PC that is signed out has
   // to be signed in at the PC, and the phone must not send people to Console.
+  // One that is locked has a Console of its own while the broker offers it.
+  for (final offered in [true, false]) {
+    testWidgets(
+      'a local PC that Windows locked during a session ${offered ? 'names its Console once the broker offers it' : 'names the PC itself without a Console'}',
+      (t) async {
+        var reads = 0;
+        final h = await _open(
+          t,
+          localPc: true,
+          pcConsoleOffered: () async => ++reads > 1 && offered,
+        );
+        expect(reads, 0);
+        h.socket.incoming.add(
+          jsonEncode({
+            'type': 'stream.unavailable',
+            'sessionId': 'feedback',
+            'reason': 'no_interactive_session',
+          }),
+        );
+        await _pump(t);
+        expect(reads, 1);
+        expect(find.textContaining('로컬 PC에서 직접 로그인하세요.'), findsOneWidget);
+        for (var n = 0; n < 20; n++) {
+          await t.pump(const Duration(seconds: 1));
+        }
+        expect(
+          find.textContaining('로컬 PC에서 직접 로그인하세요.'),
+          offered ? findsNothing : findsOneWidget,
+        );
+        expect(
+          find.textContaining('Console로 열어 로그인하세요.'),
+          offered ? findsOneWidget : findsNothing,
+        );
+        final asked = reads;
+        expect(asked, offered ? 2 : 5);
+        await t.pump(const Duration(minutes: 1));
+        expect(reads, asked);
+        await _end(t);
+      },
+    );
+  }
   for (final localPc in [true, false]) {
     for (final during in [true, false]) {
       testWidgets(

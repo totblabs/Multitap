@@ -470,6 +470,9 @@ class _StartFlow {
 
   /// Waits only for the previous connection's cleanup (no power request).
   bool settle = false;
+
+  /// Made by 'Console 끊고 연결'.
+  bool console = false;
 }
 
 /// Host 일괄 업데이트's requests: none once the sign-in that opened the
@@ -3289,7 +3292,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   }
 
   /// 'Console 끊고 연결': after one confirmation that names both
-  /// acts, end the VM's console connections, then connect as soon as the
+  /// acts, end the desktop's console connections, then connect as soon as the
   /// tile is ready (the console's display reservation clears with it), as
   /// the Windows launcher does (WorkspaceShell._endConsolesAndConnect). The
   /// wait is the list's ordinary start flow: it shows on the tile, can be
@@ -3359,7 +3362,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     _endActivity(intent);
     if (!current() || _flows.containsKey(desktop.id)) return;
     setState(
-      () => _flows[desktop.id] = _StartFlow(widget.clock())..powered = true,
+      () => _flows[desktop.id] = _StartFlow(widget.clock())
+        ..powered = true
+        ..console = true,
     );
     _syncTicker();
     unawaited(_refresh(quiet: true));
@@ -3392,7 +3397,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         dialogKey: const Key('console-connect-confirm-dialog'),
         icon: Icons.settings_remote_outlined,
         title: l10n.openConsole,
-        message: l10n.opensDesktopsProxmoxConsoleApp(desktop.name),
+        message: desktop.kind == 'pc'
+            ? '${desktop.name}\n\n${l10n.opensWindowsLockScreen}'
+            : l10n.opensDesktopsProxmoxConsoleApp(desktop.name),
         confirmLabel: l10n.openConsole2,
         confirmKey: Key('confirm-console-${desktop.id}'),
         cancelKey: const Key('cancel-console-connect'),
@@ -3404,12 +3411,13 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       final assigned = await api.desktops(login.token);
       if (!current()) return;
       final matches = assigned.where((item) => item.id == desktop.id).toList();
-      if (matches.length != 1 || matches.single.kind != 'vm') {
+      if (matches.length != 1) {
         throw const BrokerException('desktop_not_found', 404);
       }
       ConsoleBrowser.requireSupport(
         origin,
         supported: matches.single.consoleWebViewSupported,
+        pc: matches.single.kind == 'pc',
       );
       final machine = _machine(matches.single);
       if (machine.powerBusy || machine.display.busy || machine.use.active) {
@@ -3811,6 +3819,15 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           maxBitrate: desktop.maxBitrate,
           driveUnavailable: desktop.driveUnavailable,
           localPc: desktop.kind == 'pc',
+          pcConsoleOffered: () async {
+            if (!current()) return false;
+            final listed = await api.desktops(session.token);
+            return current() &&
+                listed.any(
+                  (item) =>
+                      item.id == desktop.id && item.consoleWebViewSupported,
+                );
+          },
           onConnectStep: (stage, ok, reason) =>
               step(stage, ok: ok, reason: reason),
           // 설정 in the session: remembered for the next connection too.
@@ -4271,9 +4288,16 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       if (_waited(flow) > _startTimeout.inSeconds) continue;
       final desktop = _find(entry.key);
       if (desktop == null) continue;
-      final readiness = _readiness(_machine(desktop));
-      // The cleanup stopped or failed: the tile now explains it instead.
-      if (flow.settle && !readiness.settling && !readiness.canStream) {
+      final machine = _machine(desktop);
+      final readiness = _readiness(machine);
+      // The cleanup stopped or failed: the tile now explains it instead. So it
+      // does once a PC's Console is gone and Windows itself needs a person
+      // (locked, signed out).
+      if ((flow.settle && !readiness.settling && !readiness.canStream) ||
+          (flow.console &&
+              machine.kind == MachineKind.pc &&
+              !machine.consoleInUse &&
+              readiness.phase == TilePhase.attention)) {
         _flows.remove(entry.key);
         _syncTicker();
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -4358,8 +4382,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
                     : null,
               ReadinessAction.refresh => () => unawaited(_refresh()),
               ReadinessAction.console =>
-                machine.kind == MachineKind.vm &&
-                        _consoleUnavailable(machine) == null
+                machine.canOpenConsole && _consoleUnavailable(machine) == null
                     ? () => unawaited(_openBrowserConsole(desktop))
                     : null,
               ReadinessAction.releaseConsole => () => unawaited(
@@ -4665,7 +4688,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           : r.primary == ReadinessAction.reboot
           ? reboot
           : r.primary == ReadinessAction.console &&
-                m.kind == MachineKind.vm &&
+                m.canOpenConsole &&
                 _consoleUnavailable(m) == null
           ? () => unawaited(_openBrowserConsole(desktop))
           : r.primary == ReadinessAction.releaseConsole
@@ -4707,12 +4730,10 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           : null,
       details: () => unawaited(_details(desktop.id)),
       console:
-          m.kind == MachineKind.vm &&
-              flow == null &&
-              _consoleUnavailable(m) == null
+          m.canOpenConsole && flow == null && _consoleUnavailable(m) == null
           ? () => unawaited(_openBrowserConsole(desktop))
           : null,
-      consoleReason: m.kind == MachineKind.vm ? _consoleUnavailable(m) : null,
+      consoleReason: m.canOpenConsole ? _consoleUnavailable(m) : null,
       hostUpdate: m.hostUpdate.offered && _api is HostUpdateBrokerApi
           ? () => unawaited(_hostUpdate(desktop))
           : null,

@@ -230,6 +230,7 @@ class BrokerException implements Exception {
         'console_webview_update_required' =>
           l10n.consoleCantOpenedServerTell,
         'console_webview_busy' => l10n.anotherDesktopsConsoleOpenClose,
+        'console_pc_unavailable' => l10n.consoleNotOfferedNow,
         'console_browser_https_required' =>
           l10n.consoleOpensOnlyHttpsServer,
         'console_browser_update_required' =>
@@ -371,10 +372,10 @@ class BrokerException implements Exception {
   };
 }
 
-/// 'no_interactive_session' for a 로컬 PC. The Proxmox console (Console)
-/// exists only for a VM, so [BrokerException.message] (which does not know
-/// the machine) would send the person to something a 로컬 PC does not have.
-/// A view that knows the machine shows this instead.
+/// 'no_interactive_session' for a 로컬 PC whose Console the broker does not
+/// offer (nobody signed in, an older Host or server): [BrokerException.message]
+/// (which does not know the machine) would send the person to something that
+/// PC does not have. A view that knows the machine shows this instead.
 String get signedOutLocalPcMessage =>
     l10n.windowsSignedOutLockedSign;
 
@@ -765,7 +766,7 @@ class BrokerDesktop {
   /// organising).
   final DesktopOrganize organize;
 
-  /// A console connection holds this VM.
+  /// A console connection holds this desktop.
   final bool consoleInUse;
 
   /// Whose it is (broker `activeConsole`, in the words of `activeSession`);
@@ -791,8 +792,16 @@ class BrokerDesktop {
   /// Broker-owned capability, independent of Host/virtual display readiness.
   final String? consoleBrowserProtocol;
   final String? consoleWebViewProtocol;
+
+  /// The Console page can be opened inside the app. A 로컬 PC has no Proxmox:
+  /// its own Host serves the lock screen, and the broker names the protocol
+  /// for one only while Windows is locked there. Never with nobody signed in.
   bool get consoleWebViewSupported =>
-      kind == 'vm' &&
+      (kind == 'vm' ||
+          (kind == 'pc' &&
+              localPcApproved &&
+              !samePc &&
+              streamPreparation != StreamPreparation.login)) &&
       BrokerConsoleWebViewGrant.desktopIdValid(id) &&
       consoleWebViewProtocol == 'console-webview-v1';
   bool get browserConsoleSupported =>
@@ -2254,7 +2263,7 @@ class BrokerConsoleWebViewGrant {
   }
 }
 
-/// 'Console 끊고 연결': ends the VM's console connections so a
+/// 'Console 끊고 연결': ends the desktop's console connections so a
 /// stream can start.
 abstract interface class ConsoleTakeoverBrokerApi {
   Future<int> endConsoles(String token, String desktopId);

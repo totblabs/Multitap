@@ -107,10 +107,24 @@ jobs:
       - name: Push
         run: |
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
-          docker push "$IMAGE:$VERSION"
+          # On 2026-12-31 ghcr.io showed what it had taken only half a minute later. Docker, which looks at each new layer at once, ended with
+          # "unknown blob" every time. Then skopeo sends the image, which does not look, and what it sent is waited for: it must be the
+          # very image that was built here and started once, under its version.
+          sent=docker; id=$(docker image inspect -f '{{.Id}}' "$IMAGE:$VERSION")
+          if ! docker push "$IMAGE:$VERSION"; then
+            sent=skopeo; skopeo copy --digestfile "$RUNNER_TEMP/digest" --authfile "$HOME/.docker/config.json" "docker-daemon:$IMAGE:$VERSION" "docker://$IMAGE:$VERSION"
+            now=$(cat "$RUNNER_TEMP/digest"); date -u +%T
+            soon() { local i; for i in $(seq 1 30); do "$@" && return; sleep 10; done; echo "::error::not within five minutes: $*"; exit 1; }
+            soon docker pull -q "$IMAGE@$now"; [ "$(docker image inspect -f '{{.Id}}' "$IMAGE@$now")" = "$id" ] || { echo "::error::$now is not the image that was built"; exit 1; }
+            named() { [ "$(skopeo inspect --authfile "$HOME/.docker/config.json" --format '{{.Digest}}' "docker://$IMAGE:$1")" = "$now" ]; }
+            soon named "$VERSION"; date -u +%T
+          fi
           # :latest only for the newest full release (a prerelease or a rebuilt older tag keeps it).
           newest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName' | sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -n 1)
-          if [ "$newest" = "$VERSION" ]; then docker tag "$IMAGE:$VERSION" "$IMAGE:latest"; docker push "$IMAGE:latest"; fi
+          if [ "$newest" = "$VERSION" ]; then
+            if [ $sent = docker ]; then docker tag "$IMAGE:$VERSION" "$IMAGE:latest"; docker push "$IMAGE:latest"
+            else skopeo copy --authfile "$HOME/.docker/config.json" "docker://$IMAGE@$now" "docker://$IMAGE:latest"; soon named latest; fi
+          fi
           # The metadata tools/release/docker-feed.mjs signs (server/update/docker.mjs validateDockerImage).
           digest=$(docker image inspect "$IMAGE:$VERSION" | jq -r --arg prefix "$IMAGE@sha256:" '[.[0].RepoDigests[] | select(startswith($prefix))] | if length == 1 then .[0] else empty end')
           [ -n "$digest" ] || { echo "::error::no single pushed digest for $IMAGE:$VERSION"; exit 1; }

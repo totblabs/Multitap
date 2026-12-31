@@ -354,7 +354,8 @@ In that case, use Console or restart.
 3. In the confirmation window, click **Open in Console**.
 
 It connects with your current sign-in, so you do not enter your username and password again.
-Console opens even when the Host is off. It is not available for local PCs.
+Console opens even when the Host is off.
+On a local PC it opens only while Windows is locked, and shows that PC's lock screen. Once you unlock it, Console ends and you can connect right away.
 If Windows asks you to install WebView2, install it as shown, then open Console again.
 
 The Console tools hang from the small grip at the top center of the screen.

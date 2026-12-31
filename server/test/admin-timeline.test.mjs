@@ -163,3 +163,12 @@ test('A report Windows wrote about itself says what it noted, what that usually 
   assert.deepEqual(detail({ cause: 0, win32: 0x1b0, reportAgeSeconds: 5, started: false }).slice(0, -1), ['Windows가 남긴 코드 0x1B0']);
   assert.deepEqual(detail({ cause: 99, win32: 0x1b0, reportAgeSeconds: 5, started: false }).slice(0, -1), ['Windows가 남긴 코드 0x1B0'], 'a kind of a newer Host');
 });
+
+test('the lock screen of a PC opened from the app is told in words, and only what went wrong is a problem', () => {
+  const shown = values => hostEntries([{ desktopId: 'pc-1', diagnostics: { version: '1.1.121', events: [{ time: '2027-01-01T02:00:00.000Z', event: 'hostAction', values: { action: 310, ...values } }] } }])[0], of = values => [shown(values).detail, shown(values).failure];
+  assert.match(shown({ stage: 1, ok: true, readyMs: 168 }).title, /앱에서 잠금 화면 열기/);
+  assert.deepEqual(of({ stage: 1, ok: true, readyMs: 168 }), [['0.2초 만에 열림'], false]);
+  assert.deepEqual([1, 2, 3, 4].map(error => of({ stage: 2, error, ok: false })), [[['Windows가 잠겨 있지 않았음'], false], [['잠금 화면을 가져오지 못함'], true], [['서버에 연결하지 못함'], true], [['먼저 Ctrl+Alt+Del을 눌러야 하는 Windows'], false]]);
+  assert.deepEqual(of({ stage: 3, error: 1, cause: 1, kib: 3000, runSeconds: 5, ok: true }), [['잠금이 풀림, 5초 동안 열려 있었음', '덮고 있던 시계 화면을 치움'], false]);
+  assert.deepEqual([0, 2, 4, 3, 2460].map(error => of({ stage: 3, error, cause: 0, runSeconds: 1, ok: false })), [[['잠금을 풀지 않고 닫음, 1초 동안 열려 있었음'], false], [['로그아웃됐거나 다른 곳에서 Windows를 씀'], false], [['잠금 화면이 보이지 않음'], true], [['오류로 끝남 (3)'], true], [['오류로 끝남 (2460)'], true]]);
+});

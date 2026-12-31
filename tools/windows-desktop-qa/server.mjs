@@ -17,6 +17,9 @@
 // POST /second (desktop-drag-v1): a second desktop, a stand-in (second-desktop.mjs), for the same account; GET /second says what was dropped
 // on it and what its own drags carry.
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
+// PROBE_PC=1: this machine is no VM the server knows but a PC the administrator approves as one ("local PC"), and the server is reached at an
+// HTTPS address as well (PROBE_HTTPS_ORIGIN, as behind a proxy): only there does it open a Console. POST /lock: Windows is locked and what the
+// list says of it meanwhile; GET /lock: what the server and the Host say now (lock-screen.ps1).
 // POST /away?ms=<ms>: the app's PC has no network for so long; the server and the Host go on, and nobody is told.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
@@ -29,6 +32,7 @@ import { Vault } from '../../server/src/vault.mjs';
 import { Store } from '../../server/src/store.mjs';
 import { buildServer, VERSION } from '../../server/src/http.mjs';
 import { hashPassword, newToken, tokenHash } from '../../server/src/security.mjs';
+import { normalizeServerAccess } from '../../server/update/server-access-policy.mjs';
 import { saveCarried, takeCarried } from '../../server/src/session-carry.mjs';
 import { Line, seeded } from './line.mjs';
 import { SecondDesktop } from './second-desktop.mjs';
@@ -37,23 +41,27 @@ const [publicOrigin, machineUuid, controlPort = '8181', withLine] = process.argv
 const say = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
 setTimeout(() => { say('time is up'); process.exit(3); }, 7 * 60 * 60_000).unref();
 
-const vm = { vmid: 60000, node: 'synthetic', name: 'Probe desktop', status: 'running', machineUuid: machineUuid.toLowerCase() }, vms = [vm];
+const localPc = process.env.PROBE_PC === '1', secureOrigin = process.env.PROBE_HTTPS_ORIGIN || null; let desk = 'pve-60000';
+const vm = { vmid: 60000, node: 'synthetic', name: 'Probe desktop', status: 'running', machineUuid: localPc ? randomUUID() : machineUuid.toLowerCase() }, vms = [vm];
 const store = new Store(':memory:'), vault = new Vault(randomBytes(32));
 const admin = store.addUser({ name: 'chief', role: 'admin', passwordHash: await hashPassword('Probe-admin-1280') });
 store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
 store.syncProxmox([vm], admin);
 store.saveSetting('proxmox', vault.seal({ endpoint: 'https://synthetic.invalid', tokenId: 'probe@pve!qa', secret: 'not-a-secret' }), admin);
-store.assign('probe', 'pve-60000');
+if (!localPc) store.assign('probe', 'pve-60000');
 const devices = (process.env.PROBE_DEVICES ?? '').split(',');
-store.updateAssignmentPolicy('probe', 'pve-60000', { ...(devices.includes('drops') || devices.includes('drags') ? { clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: true, filesToLocal: true } } : {}), devicePolicy: { drives: devices.includes('folders') || devices.includes('drags'), printers: devices.includes('printing') || devices.includes('defaults'), usbDevices: false, smartCards: false, serialPorts: false } });
+if (!localPc) store.updateAssignmentPolicy('probe', 'pve-60000', { ...(devices.includes('drops') || devices.includes('drags') ? { clipboardPolicy: { textToRemote: true, textToLocal: true, filesToRemote: true, filesToLocal: true } } : {}), devicePolicy: { drives: devices.includes('folders') || devices.includes('drags'), printers: devices.includes('printing') || devices.includes('defaults'), usbDevices: false, smartCards: false, serialPorts: false } });
 // The app refuses the desktop of the PC it runs on (same-pc-v1), as it should. Here both are one machine on purpose (run.ps1 -App).
 const listDesktops = store.listDesktops.bind(store);
 store.listDesktops = id => listDesktops(id).map(({ hostMachineTag, ...row }) => row);
 const proxmox = { inventory: async () => vms, machineIdentity: async (config, vmid) => ({ machineUuid: (vms.find(v => v.vmid === vmid) ?? vm).machineUuid, pveOsType: 'win11', osFamily: 'windows', osSource: 'proxmox-config' }) };
 const port = Number(new URL(publicOrigin).port || 80), line = withLine === 'line' ? new Line(seeded(1)) : null, inner = line ? port + 10 : port;
+// As behind a proxy that has the certificate: such a request says so itself (X-Forwarded-Proto) and names that address.
+const accessConfig = secureOrigin ? normalizeServerAccess({ protocol: 'server-access-v1', primaryOrigin: publicOrigin, https: { enabled: true, origin: secureOrigin, mode: 'proxy', listenHost: '127.0.0.1', listenPort: inner },
+  http: { enabled: true, origin: publicOrigin, listenHost: '127.0.0.1', listenPort: inner }, trustedProxies: ['127.0.0.1'] }) : undefined;
 const directory = mkdtempSync(join(tmpdir(), 'multitap-probe-')); let server;
 async function start() {
-const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true, downloadDir: process.env.PROBE_DOWNLOADS || undefined, pcPowerOptions: { wakeBlocked: () => 'NO_LAN_SENDER' },
+const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true, ...(accessConfig ? { accessConfig, trustedProxies: accessConfig.trustedProxies } : {}), downloadDir: process.env.PROBE_DOWNLOADS || undefined, pcPowerOptions: { wakeBlocked: () => 'NO_LAN_SENDER' },
   relayOptions: { carried: takeCarried(directory), udp: { host: '127.0.0.1', port: port + 2, media: true, logger: console,
     relays: { host: [{ host: '127.0.0.1', port: port + 2 }], client: [{ host: '127.0.0.1', port: line ? port + 3 : port + 2 }] } } },
   logger: { error: (...a) => say('broker error', ...a) } });
@@ -85,6 +93,11 @@ async function approve() {
   const listing = await call('/api/v1/admin/hosts/requests', { headers });
   const [waiting] = listing.body?.requests ?? [];
   if (!waiting) return { step: 'list', status: listing.status, body: listing.body };
+  if (localPc) {
+    const pc = await call(`/api/v1/admin/hosts/requests/${waiting.requestId}/approve-pc`, { method: 'POST', headers, body: JSON.stringify({ name: 'Probe PC', acknowledgeCode: true, acknowledgeUnlinked: true }) });
+    if (pc.status === 200) { desk = store.db.prepare('SELECT desktop_id FROM local_pc_approvals').get().desktop_id; store.assign('probe', desk); }
+    return { step: 'approve', status: pc.status, body: pc.body, code: waiting.verificationCode, hostname: waiting.hostname, version: waiting.version, matchState: waiting.matchState, desk };
+  }
   const approved = await call(`/api/v1/admin/hosts/requests/${waiting.requestId}/approve`, { method: 'POST', headers, body: JSON.stringify({ desktopId: waiting.suggestedDesktopId, acknowledgeCode: true }) });
   return { step: 'approve', status: approved.status, body: approved.body, code: waiting.verificationCode, hostname: waiting.hostname, version: waiting.version, matchState: waiting.matchState };
 }
@@ -190,13 +203,19 @@ const secondSays = () => second && { connected: server?.relay.hostConnected('pve
   files: second.files.map(f => ({ path: f.path, size: f.bytes.length, sha256: createHash('sha256').update(f.bytes).digest('hex') })) };
 const state = () => {
   if (!server) return { version: VERSION, host: { connected: false }, sessions: [], events: [], hostRows: [] };
-  const host = server.relay.hosts.get('pve-60000');
+  const host = server.relay.hosts.get(desk);
   return { version: VERSION, host: host ? { connected: true, version: host.version, capabilities: host.capabilities } : { connected: false },
     sessions: [...server.relay.sessions.values()].map(s => ({ id: s.id, attached: !!s.ws, ready: s.streamReady === true })),
     events: store.db.prepare('SELECT event,subject,created_at FROM audit_events ORDER BY created_at').all(),
     hostRows: store.db.prepare("SELECT row FROM records.host_diagnostic_events ORDER BY received_at").all().map(r => JSON.parse(r.row)) };
 };
 const events = () => store.db.prepare('SELECT report FROM records.client_diagnostics ORDER BY received_at').all().flatMap(r => { try { return JSON.parse(r.report).events ?? []; } catch { return []; } });
+// What an app's list says of the PC's lock, in time: from the request on, each change once (lock-screen.ps1 locks Windows right after it).
+const locks = { since: 0, rows: [] };
+setInterval(() => {
+  if (!locks.since || !server) return; const host = server.relay.hosts.get(desk), row = { host: server.relay.hostConnected(desk), reason: host?.capabilities?.consoleRecoveryReason ?? null, offered: server.relay.lockConsoles?.offered(desk) === true, open: server.relay.console.blocked(desk) };
+  const key = JSON.stringify(row); if (locks.key === key) return; locks.key = key; locks.rows.push({ ms: Math.round(performance.now() - locks.since), ...row }); say('lock', key);
+}, 20).unref();
 createServer(async (q, r) => {
   const answer = (status, value) => { r.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); r.end(JSON.stringify(value)); };
   try {
@@ -205,6 +224,8 @@ createServer(async (q, r) => {
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
     if (q.method === 'POST' && q.url === '/second') { addSecond(); return answer(200, secondSays()); }
     if (q.method === 'POST' && q.url.startsWith('/monitors')) { const asks = new URL(q.url, publicOrigin).searchParams; return answer(200, await monitors(Number(asks.get('n')), Number(asks.get('by') ?? 0))); }
+    if (q.method === 'POST' && q.url === '/lock') { Object.assign(locks, { since: performance.now(), rows: [], key: null }); return answer(200, {}); }
+    if (q.method === 'GET' && q.url === '/lock') return answer(200, locks.rows);
     if (q.method === 'GET' && q.url === '/second') return answer(200, secondSays());
     if (q.method === 'POST' && q.url === '/wake') return answer(200, await wake());
     if (q.method === 'POST' && (q.url === '/awake?on=1' || q.url === '/awake?on=0')) return answer(200, await awake(q.url.endsWith('1')));
@@ -212,7 +233,7 @@ createServer(async (q, r) => {
     if (q.method === 'POST' && q.url.startsWith('/update')) return answer(200, await updateHosts(new URL(q.url, publicOrigin).searchParams.get('version'), new URL(q.url, publicOrigin).searchParams.get('via')));
     if (q.method === 'GET' && q.url === '/update') return answer(200, { ...update, auto: server?.relay.hostAutoUpdate?.view() ?? null });
     if (q.method === 'POST' && q.url === '/cut') { let n = 0; for (const s of server.relay.sessions.values()) if (s.ws) { s.ws._socket?.destroy(); n++; } return answer(200, { cut: n }); }
-    if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }
+    if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get(desk); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }
     // Two monitors: the Host's own socket for their pictures.
     if (q.method === 'POST' && q.url === '/cut-tracks') { let n = 0; for (const s of server.relay.sessions.values()) if (s.trackTunnel) { s.trackTunnel._socket?.destroy(); n++; } return answer(200, { cut: n }); }
     if (q.method === 'POST' && q.url.startsWith('/restart')) { const asks = new URL(q.url, publicOrigin).searchParams; return answer(200, await restart(Number(asks.get('away') ?? 3000), asks.get('closed') === '1')); }

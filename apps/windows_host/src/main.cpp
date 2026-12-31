@@ -10,6 +10,7 @@
 #include "signin_diagnostic_client.hpp"
 #include "secure_desktop_entry.hpp"
 #include "system_input_entry.hpp"
+#include "lock_console_entry.hpp"
 #include "ime_state_native.hpp"
 namespace host::drive::fs { int driveFsHelperEntry(); }
 using namespace host;
@@ -27,6 +28,9 @@ int run(int argc,wchar_t** argv){
     // System input: the SYSTEM injector of a stream whose worker cannot reach elevated windows
     // (system_input.hpp). Launched by the service on winsta0\Default.
     if(argc>=2&&std::wstring(argv[1])==L"--system-input-v1")return sysinput::entry::command(argc,argv);
+    // lock-console-v1: the SYSTEM helper that shows the lock screen of a machine without a console of its own
+    // (lock_console.hpp). Launched by the service on winsta0\Winlogon while Windows is locked.
+    if(argc>=2&&std::wstring(argv[1])==L"--lock-console-v1")return lockconsole::entry::command(argc,argv);
     if(argc>=2&&std::wstring(argv[1])==L"--signin-diagnostic-prepare-v1"){
       const auto request=signin::diagnostic::client::parseCommand(argc,argv);
       if(!request)return ERROR_INVALID_PARAMETER;

@@ -5,7 +5,7 @@
 #   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops,drags]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '')
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '', [switch]$LockScreen)
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -97,6 +97,8 @@ if ($From -and $Catalog) {
   $env:PROBE_DOWNLOADS = (New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'multitap-offered')).FullName; Copy-Item -LiteralPath $Installer $env:PROBE_DOWNLOADS
   [IO.File]::WriteAllText((Join-Path $env:PROBE_DOWNLOADS 'releases.json'), (ConvertTo-Json @($offered) -Depth 5))
 }
+# -LockScreen: this machine is approved as a local PC, and the server has an HTTPS address too, where alone it opens a Console (lock-screen.ps1).
+$env:PROBE_PC = if ($LockScreen) { '1' } else { '' }; $env:PROBE_HTTPS_ORIGIN = if ($LockScreen) { 'https://desk.invalid' } else { '' }
 $env:PROBE_DEVICES = $Devices; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 # A helper that has ended leaves its number to any other program, and then the end of this script would stop that one (2026-12-27: a part of
@@ -149,7 +151,8 @@ try {
     # never in $connected or $installed: read from there the comparison was false and this step was left out without
     # a word, then it stopped the whole run on an empty text; 2026-12-25.)
     $hostVersion = [version]("$((Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion)" -replace '[^0-9.].*$', '')
-    if ($connected -and -not $From -and $hostVersion -ge [version]'1.1.99') { $null = Step 'wake' {
+    if ($LockScreen) { if ($connected) { $env:HOST_VERSION = "$hostVersion"; . (Join-Path $here 'lock-screen.ps1') } }
+    if ($connected -and -not $From -and -not $LockScreen -and $hostVersion -ge [version]'1.1.99') { $null = Step 'wake' {
       $until = (Get-Date).AddSeconds(60)
       while ($true) {
         $v = Invoke-RestMethod -Method Post "$control/wake"; if ($v.step -eq 'wake') { break }
@@ -159,14 +162,14 @@ try {
       [ordered]@{ networks = $v.networks; sender = $v.listed.wakeSender; status = $v.status; listeners = $v.listeners; heard = $v.heard }
     } }
     # The tests of folders and printing stream through the app only.
-    if (-not $Devices) { $null = Step 'stream' {
+    if (-not $Devices -and -not $LockScreen) { $null = Step 'stream' {
       $env:HOST_VERSION = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion
       & node (Join-Path $here 'client.mjs') $origin $control $Out | Write-Host
       # The Host keeps its last rows only: what it wrote up to a failure is taken now, not after the steps that follow.
       if ($LASTEXITCODE) { $exit = $LASTEXITCODE; try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log-stream.json') -Encoding UTF8 } catch { "no Host log: $_" }; throw "client exit $exit" }; 'see client.json'
     } }
     # The mouse lock (a Host from 1.1.111 on): hold.ps1 is a program at the desktop that treats the pointer as games do.
-    if (-not $Devices -and -not $From -and ($hostVersion -ge [version]'1.1.111' -or (Invoke-RestMethod "$control/state").host.capabilities.pointerHoldProtocol)) { $null = Step 'mouseLock' {
+    if (-not $Devices -and -not $From -and -not $LockScreen -and ($hostVersion -ge [version]'1.1.111' -or (Invoke-RestMethod "$control/state").host.capabilities.pointerHoldProtocol)) { $null = Step 'mouseLock' {
       # The first window of the test goes away meanwhile: both cover the screen above all others, and once the first one stayed over
       # hold.ps1's and got every click (GitHub 52314046404, windows-2022).
       Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)
@@ -177,7 +180,7 @@ try {
       }
     } }
     # The pen (a Host that takes one, pen-input-v1): pen.ps1 is a window at the desktop that writes down what Windows gives it of a pen.
-    if (-not $Devices -and -not $From -and (Invoke-RestMethod "$control/state").host.capabilities.penInputProtocol) { $null = Step 'pen' {
+    if (-not $Devices -and -not $From -and -not $LockScreen -and (Invoke-RestMethod "$control/state").host.capabilities.penInputProtocol) { $null = Step 'pen' {
       Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)
       $penned = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\pen.ps1`"", '-Port', '8185' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'pen-errors.txt'))
       try { & node (Join-Path $here 'pen.mjs') $origin $control $Out 8185 | Write-Host; if ($LASTEXITCODE) { $exit = $LASTEXITCODE; try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log-pen.json') -Encoding UTF8 } catch { "no Host log: $_" }; throw "pen exit $exit" }; 'see pen.json' } finally {
@@ -186,7 +189,7 @@ try {
       }
     } }
     # A phone's keyboard: keys.ps1 is a window at the desktop that takes keys as games do.
-    if (-not $Devices -and -not $From) { $null = Step 'keys' {
+    if (-not $Devices -and -not $From -and -not $LockScreen) { $null = Step 'keys' {
       Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)
       $keyed = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\keys.ps1`"", '-Port', '8187' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'keys-errors.txt'))
       try { & node (Join-Path $here 'keys.mjs') $origin $control $Out 8187 | Write-Host; if ($LASTEXITCODE) { throw "keys exit $LASTEXITCODE" }; 'see keys.json' } finally {
@@ -300,7 +303,7 @@ try {
     # reason), keeps the choice over a restart of its service without anybody asking again, gives the request back
     # when the switch is turned off, and takes a choice made in Host settings without a restart. The removal below
     # then follows a restarted service in this run; the runs with an update remove the process that streamed.
-    if ($connected -and -not $From -and $hostVersion -ge [version]'1.1.101') { $null = Step 'awake' {
+    if ($connected -and -not $From -and -not $LockScreen -and $hostVersion -ge [version]'1.1.101') { $null = Step 'awake' {
       $listed = { @(@(& powercfg.exe /requests) -match 'Multitap Host') }
       $file = Join-Path $env:ProgramData 'Multitap\Host\private\host-awake.json'
       # The Host appends to its record and renames a full one while this reads it: opened so that it may.
@@ -342,7 +345,7 @@ try {
       [ordered]@{ held = @($held).Count; afterRestart = @($again).Count; fromSettings = @($local).Count; told = $back.told; asksOn = $asks.on; asksOff = $asks.off; rows = $(try { @(& $rows).Count } catch { -1 }); request = "$($held | Select-Object -First 1)" }
     } }
     # Somebody changes the Windows password after automatic sign-in was turned on (a Host from 1.1.110 on).
-    if ($connected -and -not $From -and $hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'sign-in.ps1'); $null = Step 'autoSignIn' { Test-SignIn } }
+    if ($connected -and -not $From -and -not $LockScreen -and $hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'sign-in.ps1'); $null = Step 'autoSignIn' { Test-SignIn } }
     # Read before the removal takes them away.
     try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" }
     if ($screen -and -not $screen.HasExited) { Stop-Process -Id $screen.Id -Force }

@@ -148,12 +148,14 @@ If it still freezes, check the path and the delay under **Connection quality** i
 
 Console shows the QEMU screen, the default screen of a Proxmox VM.
 While Console is open, only this basic display is on. When you close it, the other displays come back.
-Local PCs have no Console.
+On a local PC, Console opens only while Windows is locked, and shows that PC's lock screen.
 
 | Message in Console | What to do |
 | --- | --- |
 | **There is no picture for the Console** | The VM's Proxmox display is none or a serial terminal, or a passed-through GPU is the primary VGA. The administrator sets **Hardware → Display** of the VM to **Standard VGA** in Proxmox and restarts the VM. |
 | **The sign-in screen may be on a display the Console can't show.** | The VM has a PCI device (such as a GPU) and is signed out or locked. **Restart** the desktop. It signs in automatically. |
+| **It can't be unlocked from here** | This Windows asks for Ctrl+Alt+Del on its lock screen first, and that cannot be sent from a distance. Use **⏻ → Restart** on the card, then **Force restart**. Unsaved work is lost. |
+| **Couldn't get the lock screen** | Check that the desktop is on and try again. If it keeps appearing, update the Host or restart the desktop. |
 | **Another remote connection is in use** | Someone is connected by streaming. **End streaming and connect** ends that connection and connects right away. |
 | **(account) is using it in the Console**, **The Console is open somewhere else** | **End Console and connect** ends that connection and connects right away. |
 | **Cleaning up the previous connection** | It connects by itself when that is done. If **Reconnect** appears, select it. |

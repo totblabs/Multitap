@@ -290,7 +290,7 @@ test('모니터링 › 지금 lists live connections, and 기록 › 화질·속
     [['사용자', '데스크톱', '클라이언트', '주소', '연결한 지', '화질'], ['사용자', '클라이언트', '주소', '로그인한 지', '연결']], 'every row of 지금 접속 중 is connected, so it has no 상태 column');
   assert.equal(content.querySelector('#usage-panel .pill'), null, 'counts and states are plain text');
   assert.match(content.querySelectorAll('#usage-panel table')[1].querySelector('tbody tr').textContent, /연결 1개$/);
-  assert.match(content.querySelectorAll('#usage-panel table')[0].querySelector('tbody tr').textContent, /2분 \(\d\d:\d\d부터\)/, 'how long and since when, on one line');
+  assert.match(content.querySelectorAll('#usage-panel table')[0].querySelector('tbody tr').textContent, /2분 \((?:\d{4}\. \d+\. \d+\. )?\d\d:\d\d부터\)/, 'how long and since when, on one line (with the date in the first two minutes of a day)');
   // One summary row above the tabs instead of tiles and a second strip.
   assert.equal(content.querySelector('.stat-tiles'), null);
   assert.deepEqual([...content.querySelectorAll('.usage-strip dt')].map(node => node.textContent), ['지금 로그인', '지금 접속 중', '오늘 로그인', '오늘 연결', '누적 로그인', '누적 연결', '사용자', '데스크톱']);

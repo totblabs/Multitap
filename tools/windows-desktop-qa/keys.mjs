@@ -39,8 +39,15 @@ async function open(name, options) {
     return { source: [W, H], layout: (await ask('layout 00000409')).layout, ...(front.length ? { front } : {}) };
   });
 }
-// One key, down and up: what the program got of it in each way.
-async function one(k, held = 40) { await take(); key(k, true); await sleep(held); key(k, false); await sleep(40); return take(); }
+// One key, down and up: what the program got of it in each way. A program that is kept for a moment by Windows (a full machine) reads the
+// release late: it is waited for, up to half a second, and told as late. A release that never comes is a fault.
+let late = [];
+async function one(k, held = 40) {
+  await take(); key(k, true); await sleep(held); key(k, false); await sleep(40);
+  const rows = await take(), from = performance.now(), up = way => rows.some(r => r.way === way && !r.down); if (up('raw') && up('said')) return rows;
+  while (performance.now() - from < 500) { await sleep(20); rows.push(...await take()); if (up('raw') && up('said')) { late.push(`${k.name ?? hex(k.vk)} ${Math.round(40 + performance.now() - from)} ms`); break; } }
+  return rows;
+}
 // Whether it came as it was pressed. (Keys that only a Korean or Japanese layout knows have no key on this one: their place has to be right.)
 function whole(k, rows, vk = plain(k.vk)) {
   const raw = rows.filter(r => r.way === 'raw'), look = rows.filter(r => r.way === 'look' && (r.key === k.vk || r.key === vk)), said = rows.filter(r => r.way === 'said');
@@ -50,8 +57,8 @@ function whole(k, rows, vk = plain(k.vk)) {
 }
 async function ways(name) {
   await step(`${name}: every key`, async () => {
-    const bad = []; let count = 0; for (const k of everyKey) { if (k.windows) continue; count++; const rows = await one(k); if (!whole(k, rows)) bad.push(`${k.name} ${hex(k.vk)}: ${told(rows)}`); }
-    await one(named('Caps Lock')); const over = (await ask('at')).over; return good({ count, bad: bad.slice(0, 12), wrong: bad.length, over }, !bad.length, !over);
+    const bad = []; late = []; let count = 0; for (const k of everyKey) { if (k.windows) continue; count++; const rows = await one(k); if (!whole(k, rows)) bad.push(`${k.name} ${hex(k.vk)}: ${told(rows)}`); }
+    await one(named('Caps Lock')); const over = (await ask('at')).over; return good({ count, bad: bad.slice(0, 12), wrong: bad.length, over, ...(late.length ? { late } : {}) }, !bad.length, !over);
   });
   await step(`${name}: the keypad with NumLock on and off`, async () => {
     const bad = []; for (const on of [true, false, true]) {

@@ -3666,6 +3666,12 @@ abstract class AppLocalizations {
   /// **'다른 데스크톱의 Console이 열려 있어요.\n그 Console을 닫고 다시 시도하세요.'**
   String get anotherDesktopsConsoleOpenClose;
 
+  /// No description provided for @consoleNotOfferedNow.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금은 Console을 열 수 없어요.\n목록에서 데스크톱 상태를 확인하세요.'**
+  String get consoleNotOfferedNow;
+
   /// No description provided for @consoleOpensOnlyHttpsServer.
   ///
   /// In ko, this message translates to:
@@ -19301,6 +19307,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'앱 안에서 이 데스크톱의 원래 화면을 열어요.\nWindows가 로그아웃됐거나 잠겨 있을 때 쓰세요.'**
   String get opensDesktopsOwnScreenApp;
+
+  /// No description provided for @opensWindowsLockScreen.
+  ///
+  /// In ko, this message translates to:
+  /// **'앱 안에서 Windows 잠금 화면을 열어요.\n잠금을 해제하면 연결할 수 있어요.'**
+  String get opensWindowsLockScreen;
 
   /// No description provided for @broughtDesktopsOpenWindowFront.
   ///

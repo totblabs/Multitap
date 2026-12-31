@@ -1491,7 +1491,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (_confirming ||
         widget.isDemo ||
         widget.onOpenConsole == null ||
-        machine.kind != MachineKind.vm) {
+        !machine.canOpenConsole) {
       return;
     }
     _confirming = true;
@@ -1501,7 +1501,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         title: l10n.openConsole,
         subtitle: machine.name,
         icon: Icons.settings_remote_outlined,
-        message: l10n.opensDesktopsOwnScreenApp,
+        message: machine.kind == MachineKind.pc
+            ? l10n.opensWindowsLockScreen
+            : l10n.opensDesktopsOwnScreenApp,
         confirmLabel: l10n.openConsole2,
       )) {
         return;
@@ -1510,7 +1512,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       final current = widget.machines
           .where((m) => m.id == machine.id)
           .firstOrNull;
-      if (current == null || current.kind != MachineKind.vm) return;
+      if (current == null) return;
+      // Unlocked, or its Host away, while the question was open.
+      if (!current.canOpenConsole) {
+        throw const BrokerException('console_pc_unavailable', 409);
+      }
       // Nothing else shows between the question and the Console window.
       final open = widget.onOpenConsole!;
       final result = await _whileWorking(
@@ -1532,6 +1538,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                 : l10n.couldntOpenConsoleWindow,
           ),
         );
+        // The notice sends the person to the list: it is read again.
+        if (error is BrokerException &&
+            error.code == 'console_pc_unavailable') {
+          _check();
+        }
       }
     } finally {
       _confirming = false;
@@ -1700,7 +1711,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     confirmLabel: l10n.takeOverConnect,
   );
 
-  /// 'Console 끊고 연결': after a confirmation, end the VM's
+  /// 'Console 끊고 연결': after a confirmation, end the desktop's
   /// console connections, then connect as soon as the tile is ready (the
   /// console's display reservation clears with it).
   Future<void> _endConsolesAndConnect(DesktopMachine machine) async {
@@ -2482,7 +2493,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       working: isDemo ? null : _workingText(m.id),
       powerSince: isDemo ? null : widget.powerStarted[m.id],
       console:
-          !isDemo && m.kind == MachineKind.vm && widget.onOpenConsole != null
+          !isDemo && m.canOpenConsole && widget.onOpenConsole != null
           ? () => unawaited(_openConsole(m))
           : null,
       // Main controls and menu choices recheck current assignment/readiness

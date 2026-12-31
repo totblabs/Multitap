@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.120 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.121 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -384,6 +384,11 @@ target_compile_options(MultitapHostSecureDesktopScopeTest PRIVATE /W4 /WX /permi
 add_executable(MultitapHostSecureDesktopBridgeTest EXCLUDE_FROM_ALL src/secure_desktop_bridge_test.cpp)
 target_link_libraries(MultitapHostSecureDesktopBridgeTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32 gdi32 user32)
 target_compile_options(MultitapHostSecureDesktopBridgeTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# lock-console-v1: the lock screen as RFB (lock_console_rfb.hpp), the helper's scope and loop (lock_console.hpp), the
+# service's side (lock_console_host.hpp) and its real pipes, with fakes for Windows: no SYSTEM process, no lock screen.
+add_executable(MultitapHostLockConsoleTest EXCLUDE_FROM_ALL src/lock_console_test.cpp)
+target_link_libraries(MultitapHostLockConsoleTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32 gdi32 user32)
+target_compile_options(MultitapHostLockConsoleTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # System input (system_input.hpp): which stream gets the SYSTEM injector, the injector's loop, the service's routing
 # and marker, pointer geometry, the pipe's reach, and the time of one input over the real pipe. Fakes only.
 add_executable(MultitapHostSystemInputTest EXCLUDE_FROM_ALL src/system_input_test.cpp)

@@ -36,6 +36,7 @@ class DesktopMachine {
     this.qemuAgentOff = false,
     this.samePc = false,
     this.consoleBrowserProtocol,
+    this.consoleWebView = false,
     this.vmAudio = false,
     this.audioState,
     this.localPcApproved = false,
@@ -94,6 +95,15 @@ class DesktopMachine {
       kind == MachineKind.vm &&
       RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$').hasMatch(id) &&
       consoleBrowserProtocol == 'console-browser-v1';
+
+  /// The broker offers the Console page for this desktop now
+  /// ([BrokerDesktop.consoleWebViewSupported]).
+  final bool consoleWebView;
+
+  /// Console is offered for this desktop: always for a VM (opening it says
+  /// what is missing), for a 로컬 PC only while the broker offers it, which is
+  /// while Windows is locked there.
+  bool get canOpenConsole => kind == MachineKind.vm || consoleWebView;
   final bool vmAudio;
 
   /// The VM's sound card as the broker last read it: absent, present or
@@ -347,6 +357,7 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
+    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -407,6 +418,7 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
+    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -467,6 +479,7 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
+    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -527,6 +540,7 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
+    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -588,6 +602,7 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
+    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -648,6 +663,7 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
+    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -694,7 +710,8 @@ class DesktopMachine {
     pcPower: pcPower,
   );
 
-  /// A console connection holds this VM: the tile offers 'Console 끊고 연결'.
+  /// A console connection holds this desktop: the tile offers
+  /// 'Console 끊고 연결'.
   final bool consoleInUse;
 
   /// Whose console that is, for the questions before it is cut off: idle where

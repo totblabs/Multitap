@@ -21,6 +21,7 @@ import { SessionStop, sessionStopProtocol, clientStopReason } from './session-st
 import { ConsolePreparation, consoleReasons } from './console-preparation.mjs';
 import { QemuConsolePreparation, qemuConsoleProtocol, legacyQemuConsoleProtocol } from './qemu-console-preparation.mjs';
 import { consoleWebViewProtocol } from './console-webviews.mjs';
+import { LockConsoles } from './lock-console.mjs';
 import { ConsoleRelay, consoleRelayProtocol } from './console-relay.mjs';
 import { prefetchStreamConsoleIdentity, streamConsoleProof, consoleProofRefusal, streamConsoleProfileProtocol } from './stream-console-profile.mjs';
 import { bitrateProtocol, bitrateTracksProtocol, bitrateTracksCapability, adaptiveMaxBitrate, bitrateCapability, negotiateBitrate, startBitrateFields, validBitrateFeedback, bitrateFeedbackForHost } from './stream-bitrate.mjs';
@@ -147,7 +148,7 @@ function signinInput(value, sessionId, textAllowed) {
 // Only a silent peer is pinged, so released Hosts are protected as well.
 
 export class Relay {
-  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, carried = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, displaySettleOptions = {}, signinOptions = null, takeoverContextOptions = {}, hostRedialMs = 700 }) {
+  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, carried = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, lockConsoleOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, displaySettleOptions = {}, signinOptions = null, takeoverContextOptions = {}, hostRedialMs = 700 }) {
     Object.assign(this, { store, vault, proxmox, publicOrigin, heartbeatMs, resizeReadyMs, viewportReadyMs, trackMediaMs, displayReadyMs, hostRoute, consoleProofReadMs, hostRedialMs });
     // Explicit constructor-injected qualification seam only. No environment,
     // version inference or ordinary readiness relaxation enables this feature.
@@ -178,6 +179,8 @@ export class Relay {
     this.consolePreparation = new ConsolePreparation(this, consoleReadyMs);
     this.qemuConsole = new QemuConsolePreparation(this, qemuConsoleOptions);
     this.console = new ConsoleRelay(this, consoleOptions);
+    // lock-console-v1: the lock screen of a PC, which has no console of Proxmox's (lock-console.mjs).
+    this.lockConsoles = new LockConsoles(this, lockConsoleOptions);
     this.consoleLast = new Map(); // desktopId -> { userId, at }: whose Console was the last one there (console-relay.mjs, otherAccountLast)
     // ime-state-v1: the VM's 한/영 mode for the browser Console, asked of the Host per read (ime-state.mjs).
     this.ime = new ImeState(this, imeOptions);
@@ -340,6 +343,8 @@ export class Relay {
       const activeSession = actor ? this.activeSession(desktop.id, actor) : null;
       return { ...desktop, status: connected ? 'ready' : 'host_offline', canConnect: connectionModes.stream, connectionModes, display: this.displayView(desktop.id, actor), hostReadyProtocol,
         ...(desktop.kind === 'vm' ? { consoleRelayProtocol, ...(typeof origin === 'string' && origin.startsWith('https:') ? { consoleBrowserProtocol: 'console-browser-v1', consoleWebViewProtocol } : {}) } : {}),
+        // A PC's own lock screen, only while it can be opened (or is open): clients before it ignore this for a PC.
+        ...(desktop.kind === 'pc' && typeof origin === 'string' && origin.startsWith('https:') && this.lockConsoles.offered(desktop.id) ? { consoleWebViewProtocol } : {}),
         ...(activeSession ? { activeSession } : {}),
         ...((desktop.kind === 'vm' || desktop.kind === 'pc') && this.previews?.offered(host, connected) ? { previewProtocol: desktopPreviewProtocol } : {}),
         ...(clipboardPolicy ? { clipboardPolicy } : {}),
@@ -1343,6 +1348,7 @@ export class Relay {
           if (current && origin !== (scoped[1] ? current.host.origin ?? this.publicOrigin : current.clientOrigin ?? this.publicOrigin)) return reject(403, 'Forbidden');
         }
         if (this.console.upgrade(req, socket, head, url, reject)) return;
+        if (this.lockConsoles.upgrade(req, socket, head, url, reject)) return;
         if (url.pathname === '/api/v1/hosts/channel') {
           const token = /^Host ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? '')?.[1];
           const identity = token ? this.store.authenticateHost(tokenHash(token)) : null;
@@ -1540,6 +1546,7 @@ export class Relay {
       if (value.type === 'host.update.hello' || value.type === 'host.update.status') { this.hostUpdate?.message(host, value); return; }
       // PC power (pc-power-v1); see pc-power.mjs.
       if (value.type === 'host.power.hello' || value.type === 'host.power.result' || value.type === 'host.wake.result' || value.type === 'host.awake.result') { this.pcPower?.message(host, value); return; }
+      if (value.type === 'host.lock-console.refused') { this.lockConsoles.refused(host, value); return; }
       // host-resume-v1: the sessions a returning Host kept (session-resume.mjs).
       if (value.type === 'host.session.resume') { this.resume.hostResume(host, value); return; }
       if (!session) return;
@@ -2343,7 +2350,7 @@ export class Relay {
     this.print.close();
     this.drive.close();
     this.usb.close();
-    this.console.close();
+    this.console.close(); this.lockConsoles.close();
     this.ime?.close();
   }
 }

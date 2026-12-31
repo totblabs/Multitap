@@ -41,6 +41,7 @@ DesktopMachine machineFromBroker(
     consoleBrowserProtocol: desktop.browserConsoleSupported
         ? desktop.consoleBrowserProtocol
         : null,
+    consoleWebView: desktop.consoleWebViewSupported,
     localPcApproved: desktop.localPcApproved,
     vmAudio: desktop.vmAudio,
     audioState: desktop.audioState,

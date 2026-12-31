@@ -11,6 +11,8 @@ const [origin, control] = process.argv.slice(2);
 export const out = process.argv[4];
 export const sleep = ms => new Promise(done => setTimeout(done, ms)), now = () => performance.now();
 let token = null;
+// The sign-in, for a test that makes requests of its own (lock-screen.mjs).
+export const bearer = () => token;
 export const api = async (path, body) => {
   const answer = await fetch(origin + path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) } });
   const value = await answer.json().catch(() => null); if (!answer.ok) throw Error(`${path} ${answer.status} ${JSON.stringify(value)}`); return value;

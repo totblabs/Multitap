@@ -88,6 +88,7 @@ class AndroidGameMouse internal constructor(
     private var pad: HeldTouchpad? = null
     private var padDevice = 0
     private var padButtons = 0
+    private val padWait = TouchpadWait()
     // Under any capture: what the mice hold down together.
     private val mice = MiceButtons()
     private val heldTimeout = Runnable { heldAnswer("refused") }
@@ -296,6 +297,7 @@ class AndroidGameMouse internal constructor(
         kept.stop()
         pad = null
         padButtons = 0
+        padWait.done()
         held = HeldMouseCapture({ event -> media.pointerInput(event) }) { mask -> heldChannel.invokeMethod("buttons", mask) }
         heldView?.let { atOnce(it, true) }
         heldAnswer("taken")
@@ -501,12 +503,13 @@ class AndroidGameMouse internal constructor(
             val device = event.device
             val x = device?.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD)
             val y = device?.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_TOUCHPAD)
-            // How far a finger went is known only from the pad's own word of its size. Without it the
-            // pointer goes back to Android, where the touchpad works.
+            // How far a finger went is known only from the pad's own word of its size. That may come a moment
+            // after the first finger; without it the pointer goes back to Android, where the touchpad works.
             if (x == null || y == null || !(x.resolution > 0f) || !(y.resolution > 0f)) {
-                heldEnd("touchpad")
+                if (padWait.over(nowUs() / 1000)) heldEnd("touchpad")
                 return
             }
+            padWait.done()
             pad = HeldTouchpad(x.resolution, y.resolution)
             this.pad = pad
             padDevice = event.deviceId

@@ -13,6 +13,7 @@ import '../data/display_scale.dart'
     show DisplayScaleApplied, nearestDisplayScale;
 import '../data/drive_session.dart';
 import '../data/folder_carry.dart';
+import '../data/locked_pc_console.dart';
 import '../data/network_return.dart';
 import '../data/relative_mouse.dart';
 import '../data/remote_session.dart';
@@ -202,6 +203,7 @@ class AndroidRemoteView extends StatefulWidget {
     this.heldMouseNative,
     this.driveUnavailable,
     this.localPc = false,
+    this.pcConsoleOffered,
     this.onConnectStep,
     this.driveFiles,
     this.share,
@@ -353,8 +355,12 @@ class AndroidRemoteView extends StatefulWidget {
   /// share them (the inventory's fixed code); null where it does not apply.
   final String? driveUnavailable;
 
-  /// An approved local PC, not a VM: it has no Console to sign in with.
+  /// An approved local PC, not a VM: no Proxmox console to sign in with.
   final bool localPc;
+
+  /// Asks the broker whether it offers that PC's Console now (it does while
+  /// Windows is locked there). Null: never asked, never offered.
+  final Future<bool> Function()? pcConsoleOffered;
 
   /// Records one step of this view that makes no request (the launcher's
   /// connection record, HttpBrokerApi.recordConnectStep): 30 closing (reason
@@ -5778,6 +5784,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _resumeViewportTimer?.cancel();
     _serverRestartRetry?.cancel();
     _networkReturn.renew();
+    _lockedPc.dispose();
     _stopReconnecting();
     _endPlannedRestart();
     _endHostUpdate();
@@ -6062,6 +6069,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     );
   }
 
+  /// Whether a locked 로컬 PC offers its Console, while the card that says its
+  /// Windows takes no stream is on the screen: the card then names the
+  /// Console, which the list opens, as for a VM.
+  late final _lockedPc = LockedPcConsole(() {
+    if (mounted) setState(() {});
+  });
+
   @override
   Widget build(BuildContext context) {
     final session = _session;
@@ -6070,10 +6084,15 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         (session?.closed == true && !_reconnecting
             ? session?.error ?? session?.status
             : null);
-    // A 로컬 PC has no Console: the signed-out text names the PC itself.
-    final failed =
+    // Without a Console the signed-out text names the 로컬 PC itself.
+    final lockedPc =
         widget.localPc &&
-            said == const BrokerException('no_interactive_session').message
+        said == const BrokerException('no_interactive_session').message;
+    _lockedPc.watch(
+      lockedPc && widget.pcConsoleOffered != null ? _generation : null,
+      () => widget.pcConsoleOffered!(),
+    );
+    final failed = lockedPc && !_lockedPc.offered
         ? signedOutLocalPcMessage
         : said;
     // While the resolution changes, or the connection is made again, the

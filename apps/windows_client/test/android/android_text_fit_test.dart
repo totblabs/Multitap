@@ -65,6 +65,7 @@ void main() {
     _Fit('windowsHasStartedChangesAs', 12.5, 264),
     _Fit('youCanCheckHostSettings', 12.5, 264),
     _Fit('youCanDisconnectConsoleConnect', 12.5, 264),
+    _Fit('unlockConsole', 12.5, 264),
     // The first line of a desktop card (status).
     _Fit('checkingStreamingReadiness', 13, 152, bold: true),
     _Fit('cleaningUpLastConnection', 13, 152, bold: true),
@@ -201,6 +202,9 @@ void main() {
     _Fit('consoleOpeningClosingPowerAvailable', 12, 187),
     _Fit('screenBeingSetUpPowerAvailable', 12, 187),
     _Fit('consoleOpeningClosingTryAgain', 13, 296),
+    // A locked local PC's Console: its question, and that it cannot be opened.
+    _Fit('opensWindowsLockScreen', 13.5, 286),
+    _Fit('consoleNotOfferedNow', 13, 296),
     _Fit('screenBeingSetUpTryAgain', 13, 296),
     _Fit('plannedMaintenance', 12, 109, bold: true, sample: 'Documents'),
     _Fit('recommended2', 12, 58, bold: true),

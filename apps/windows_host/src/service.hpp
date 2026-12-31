@@ -13,6 +13,7 @@
 #include "stream_console_worker.hpp"
 #include "worker_token.hpp"
 #include "secure_desktop_launch.hpp"
+#include "lock_console_service.hpp"
 #include "secure_desktop_tracks.hpp"
 #include "system_input.hpp"
 #include "worker_exit_fence.hpp"
@@ -3998,7 +3999,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
 #ifdef MULTITAP_NATIVE_DISPLAY
           if(privateDiagnostics)bridge->diagnosticActivity(privateDiagnostics->busyFlag());
 #endif
-        } agent = std::make_unique<Agent>([](const auto&) {}, bridge.get(),AgentBridge::Send{},&brokerStatus); {const auto* active=bridge.get();agent->enableHostUpdate([active](const std::wstring& origin){return serviceHostUpdateEnvironment(origin,[active]{return active->hostUpdateSessionActive();});});agent->enableHostPower([]{auto environment=serviceHostPowerEnvironment();environment.awake=[]{return serviceHostAwake().active();};environment.setAwake=[](bool on){return serviceHostAwake().set(on);};return environment;});} agent->onMachineChanged([held=credentials]{try{(void)holdCopiedCredentials(held);}catch(...){ }serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);}); agent->start(credentials); loaded = true; boot.mark(BootStage::config); }else brokerStatus.waiting(); } catch (...) {try{releaseConnection();}catch(...){ }brokerStatus.waiting("credentials_unavailable");} }
+        } agent = std::make_unique<Agent>([](const auto&) {}, bridge.get(),AgentBridge::Send{},&brokerStatus); {const auto* active=bridge.get();agent->enableHostUpdate([active](const std::wstring& origin){return serviceHostUpdateEnvironment(origin,[active]{return active->hostUpdateSessionActive();});});agent->enableHostPower([]{auto environment=serviceHostPowerEnvironment();environment.awake=[]{return serviceHostAwake().active();};environment.setAwake=[](bool on){return serviceHostAwake().set(on);};return environment;});agent->enableLockConsole([](const Credentials& value){return serviceLockConsoleEnvironment(value);});} agent->onMachineChanged([held=credentials]{try{(void)holdCopiedCredentials(held);}catch(...){ }serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);}); agent->start(credentials); loaded = true; boot.mark(BootStage::config); }else brokerStatus.waiting(); } catch (...) {try{releaseConnection();}catch(...){ }brokerStatus.waiting("credentials_unavailable");} }
       loopPart(ServiceLoopPart::connection);
       loopGuard.run(ServiceLoopStep::maintenance,[&]{if(catalogMaintenance&&catalogMaintenance->changed()&&bridge)bridge->maintenanceChanged();});loopPart(ServiceLoopPart::maintenance);
       loopGuard.run(ServiceLoopStep::profileRecovery,[&]{if(bridge)bridge->recoverPendingStreamProfile();});loopPart(ServiceLoopPart::profileRecovery);

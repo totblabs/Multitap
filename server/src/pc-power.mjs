@@ -295,6 +295,7 @@ export class PcPower {
     if (awake === null) return;
     host.awake = awake ?? null;
     host.powerForce = value.force === pcPowerForceProtocol;
+    this.relay.lockConsoles?.hello(host, value);
     host.pcPower = new Set(value.actions);
     host.wakeRelay = relay ? new Set(relay.networks) : null;
     const id = host.identity.desktop_id;

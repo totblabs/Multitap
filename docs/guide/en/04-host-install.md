@@ -132,7 +132,7 @@ Replacing disconnects the existing Host.
 
 **Register as local PC** appears on requests for which the server found no matching VM in Proxmox.
 
-Local PCs have no Console.
+Console opens on a local PC only while Windows is locked, and shows that PC's lock screen.
 To start a local PC, the PC needs Wake-on-LAN set up. The server sends the wake signal when it is on the PC's network.
 A server installed with Docker cannot send the wake signal itself. Another desktop that is on and on the PC's network (Host 1.1.99 or later) sends it instead.
 With no such desktop the PC cannot be started, and the app and the admin console say so. The PC's own Host must also have connected once as 1.1.99 or later.

@@ -86,6 +86,13 @@ const errors = {
   console_idle:[t('console.console.idle'),t('console.console.idleText')],
   // Turned off: from the app, or inside Windows while the Console was open.
   console_vm_unavailable:[t('console.console.off'),t('console.console.offText')],
+  // A PC's Console is its lock screen (lock-console.mjs): over the moment Windows is unlocked, and refused while it is not locked.
+  console_unlocked:[t('console.console.unlocked'),t('console.console.unlockedText')],
+  console_signed_out:[t('console.console.signedOut'),t('console.console.signedOutText')],
+  console_not_locked:[t('console.console.notLocked'),t('console.console.unlockedText')],
+  // This Windows asks for Ctrl+Alt+Del at its lock, and takes it from no program.
+  console_needs_sas:[t('console.console.needsSas'),t('console.console.needsSasText')],
+  console_host_unavailable:[t('console.console.noLockScreen'),t('console.console.noLockScreenText')],
   additional_authentication:[t('console.console.55'),t('console.console.56')],
   cleanup_failed:[t('console.console.57'),t('console.console.58')],
   logout_failed:[t('console.console.59'),t('console.console.60')],
@@ -101,8 +108,8 @@ const errors = {
   protocol_error:[t('console.console.63'),t('console.console.64')],
 };
 const waiting = new Set(['console_preparing','console_cleanup_pending','console_display_busy','console_limit_reached','rate_limited','too_many_attempts','login_busy','server_stopping','console_proxmox_silent']);
-const locked = new Set(['desktop_forbidden','desktop_not_found','forbidden','authorization_revoked','console_permission_denied','credentials_change_required','csrf_required']);
-const toneOf = code => ['transport_closed','console_vm_unavailable','console_idle'].includes(code)?'ended':waiting.has(code)?'wait':locked.has(code)?'lock':'error';
+const locked = new Set(['desktop_forbidden','desktop_not_found','forbidden','authorization_revoked','console_permission_denied','console_needs_sas','credentials_change_required','csrf_required']);
+const toneOf = code => ['transport_closed','console_vm_unavailable','console_idle','console_unlocked','console_signed_out','console_not_locked'].includes(code)?'ended':waiting.has(code)?'wait':locked.has(code)?'lock':'error';
 const icons = {progress:'monitor',wait:'clock',error:'alert',ended:'unplug',lock:'lock'};
 const connected = () => document.body.classList.contains('console-connected');
 function syncTools(){
@@ -266,7 +273,7 @@ function observeFrame(instance,generation,isolated,hint=false){
   // attribute, status tooltip) but is not a message: a visible picture is enough.
   const render=()=>{
     markQemuConsole(isolated);
-    if(observed)status(t('console.console.73'));
+    if(observed&&isolated!==null)status(t('console.console.73'));
     if(hint){$('frame-note').textContent=t('console.console.101');$('frame-note').hidden=false;}
     else if(observed)$('frame-note').hidden=true;
     else if(waited){$('frame-note').textContent=t('console.console.74');$('frame-note').hidden=false;}
@@ -288,11 +295,11 @@ function observeFrame(instance,generation,isolated,hint=false){
     preparationTimer=null;if(!current()||!lease)return;
     try{
       const result=await api(`/desktops/${encodeURIComponent(desktopId)}/sessions/${lease.id}`);
-      if(!current())return;isolated=result.data?.qemuConsolePreparation?.status==='isolated';
+      if(!current())return;if(isolated!==null)isolated=result.data?.qemuConsolePreparation?.status==='isolated';
     }catch(error){
       if(!current())return;
       if(error.code==='unauthorized'){clearTransport();lease=null;showLogin(t('console.console.75'));return;}
-      isolated=false;
+      if(isolated!==null)isolated=false;
     }
     if(!current())return;inspect();render();
     preparationTimer=setTimeout(poll,10000);
@@ -317,6 +324,7 @@ const powerWork={
 const otherWork={
   display:[t('console.console.45'),t('console.console.cleanupWaitF4')],
   host_update:[t('console.console.hostUpdate'),t('console.console.cleanupWaitF4')],
+  host_starting:[t('console.console.hostStarting'),t('console.console.cleanupWaitF4')],
   vm_config:[t('console.console.vmConfig'),t('console.console.cleanupWaitF4')],
 };
 function passing(details){
@@ -373,13 +381,14 @@ async function connect({takeover=null,retries=20,waiting=false,left:tries=passTr
       document.querySelectorAll('dialog[open]:not(#close-dialog)').forEach(dialog=>dialog.close());
       document.body.classList.add('console-connected');document.body.dataset.tone='connected';
       $('notice').hidden=true;$('send-cad').disabled=false;
-      const isolated=data.qemuConsolePreparation?.status==='isolated';
+      const lockScreen=data.screen==='host'; // A PC's own lock screen: no QEMU display to get ready, and Windows takes no Ctrl+Alt+Del from a program.
+      const isolated=lockScreen?null:data.qemuConsolePreparation?.status==='isolated';
       markQemuConsole(isolated);
       // The clipboard command exists only where the administrator allowed a direction.
       const clipboard=policy.textToRemote||policy.textToLocal;
-      $('send-cad').hidden=false;$('fullscreen').hidden=!fullscreenWorks;
+      $('send-cad').hidden=lockScreen;$('fullscreen').hidden=!fullscreenWorks;
       $('clipboard-open').hidden=!clipboard;$('clipboard-open').disabled=!clipboard;$('clipboard-send').disabled=!policy.textToRemote;
-      status(t('console.console.80'));
+      status(t(lockScreen?'console.console.lockScreen':'console.console.80'));
       observeFrame(instance,generation,isolated,data.consoleHint==='signin_other_display');
     });
     instance.addEventListener('disconnect',()=>{

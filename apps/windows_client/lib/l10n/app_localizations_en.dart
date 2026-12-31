@@ -2184,6 +2184,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Another desktop\'s Console is open.\nClose that Console and try again.';
 
   @override
+  String get consoleNotOfferedNow =>
+      'Console can\'t be opened right now.\nCheck the desktop in the list.';
+
+  @override
   String get consoleOpensOnlyHttpsServer =>
       'Console opens only with an HTTPS server address.\nSign in again with an HTTPS address.';
 
@@ -12029,6 +12033,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get opensDesktopsOwnScreenApp =>
       'Opens this desktop\'s own screen in the app.\nUse it when Windows is signed out or locked.';
+
+  @override
+  String get opensWindowsLockScreen =>
+      'Opens the Windows lock screen in the app.\nUnlock it there, then connect.';
 
   @override
   String get broughtDesktopsOpenWindowFront =>

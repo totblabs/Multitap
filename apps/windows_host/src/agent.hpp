@@ -17,6 +17,7 @@
 #include "track_bitrate.hpp"
 #include "host_update.hpp"
 #include "host_power.hpp"
+#include "lock_console_host.hpp"
 #include "input_latency.hpp"
 #include "direct_input.hpp"
 #include "direct_input_validation.hpp"
@@ -613,19 +614,21 @@ class Agent {
   // layout-keep-v1 (layout_keep.hpp), the session worker only; set before its first stream. Called on a capture thread, which
   // every start, resize and stop of a stream joins first.
   void keepLayout(LayoutKeeper keeper){layoutKeeper_=std::move(keeper);}
-  void start(Credentials credentials) { stop(true); credentials_ = std::move(credentials); updater_.reset(); if (hostUpdateEnvironment_) updater_ = std::make_unique<HostUpdater>(hostUpdateEnvironment_(credentials_.origin), [this](const std::string& message) { text(message); }); power_.reset(); if (hostPowerEnvironment_) power_ = std::make_unique<HostPower>(hostPowerEnvironment_(), [this](const std::string& message) { text(message); }); closing_ = false; stopped_ = false; worker_ = std::thread([this] { run(); }); }
+  void start(Credentials credentials) { stop(true); credentials_ = std::move(credentials); updater_.reset(); if (hostUpdateEnvironment_) updater_ = std::make_unique<HostUpdater>(hostUpdateEnvironment_(credentials_.origin), [this](const std::string& message) { text(message); }); power_.reset(); if (hostPowerEnvironment_) power_ = std::make_unique<HostPower>(hostPowerEnvironment_(), [this](const std::string& message) { text(message); }); lockConsole_.reset(); if (lockConsoleEnvironment_) lockConsole_ = std::make_unique<LockConsole>(lockConsoleEnvironment_(credentials_), [this](const std::string& message) { text(message); }); closing_ = false; stopped_ = false; worker_ = std::thread([this] { run(); }); }
   // reload: the service connects again right after (a new registration or
   // server), so the status says the connection is being prepared, not
   // stopped. Only the call that stops a running agent changes the status:
   // the destructor after a reload stop leaves the next connection's alone.
   // closing_: this stop ends the channel on purpose (the relay drops a Host that sent host.closing without a close frame, and
   // WinHTTP reports that as 12152): it is not recorded as a lost channel (hostAction 241), which every clean stop did before.
-  void stop(bool reload = false) { closing_ = true; closingNotice("service_stopping");if(bridge_)bridge_->stopMainAdapters(); caretEnd(); cursorEchoEnd(); const bool running = !stopped_.exchange(true); if(brokerStatus_&&running){if(reload)brokerStatus_->preparing();else brokerStatus_->stop();}streamStop_ = true; input_.reset(); closeTransport(); if (worker_.joinable()) worker_.join(); joinDiagnostics(); stopStream(); if (updater_) updater_->stop(); if (power_) power_->stop(); for (int i = 0; i < 10 && input_.pending(); i++) { input_.retry(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); } }
+  void stop(bool reload = false) { closing_ = true; closingNotice("service_stopping");if(bridge_)bridge_->stopMainAdapters(); caretEnd(); cursorEchoEnd(); const bool running = !stopped_.exchange(true); if(brokerStatus_&&running){if(reload)brokerStatus_->preparing();else brokerStatus_->stop();}streamStop_ = true; input_.reset(); closeTransport(); if (worker_.joinable()) worker_.join(); joinDiagnostics(); stopStream(); if (updater_) updater_->stop(); if (power_) power_->stop(); if (lockConsole_) lockConsole_->stop(); for (int i = 0; i < 10 && input_.pending(); i++) { input_.retry(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); } }
   // Service mode only (set before start): remote Host program update over
   // this authenticated channel, downloading from the configured origin.
   void enableHostUpdate(std::function<HostUpdateEnvironment(const std::wstring& origin)> environment) { hostUpdateEnvironment_ = std::move(environment); }
   // Service mode only (set before start): PC power over this channel (pc-power-v1).
   void enableHostPower(std::function<HostPowerEnvironment()> environment) { hostPowerEnvironment_ = std::move(environment); }
+  // Service mode only (set before start): the lock screen for the broker's Console page (lock-console-v1).
+  void enableLockConsole(std::function<LockConsoleEnvironment(const Credentials&)> environment) { lockConsoleEnvironment_ = std::move(environment); }
   // host-machine-v1: called once from the channel thread when the server refuses this machine.
   void onMachineChanged(std::function<void()> changed) { machineChanged_ = std::move(changed); }
   bool connected() const { return socket_.load() != nullptr; }
@@ -974,7 +977,7 @@ class Agent {
   void bootReady(const std::string& capabilities) noexcept { if(!boot_->reached(BootStage::ready))try{if(JsonParser::parse(capabilities).get("streaming").boolean())boot_->mark(BootStage::ready);}catch(...){ } }
   HostDiagnosticSchedule diagnosticSchedule_;
   std::function<HostUpdateEnvironment(const std::wstring&)> hostUpdateEnvironment_; std::unique_ptr<HostUpdater> updater_;
-  std::function<HostPowerEnvironment()> hostPowerEnvironment_; std::unique_ptr<HostPower> power_; std::function<void()> machineChanged_;
+  std::function<HostPowerEnvironment()> hostPowerEnvironment_; std::unique_ptr<HostPower> power_; std::function<LockConsoleEnvironment(const Credentials&)> lockConsoleEnvironment_; std::unique_ptr<LockConsole> lockConsole_; std::function<void()> machineChanged_;
   std::function<void(uint32_t,uint32_t)> captureDiagnostic_;
   LayoutKeeper layoutKeeper_;
   // The capture thread's way out when the stream is stopped before it has captured anything.
@@ -2240,6 +2243,7 @@ class Agent {
     if(type=="host.update.start"){if(updater_)updater_->start(message);return;}
     if(type=="host.update.hello.ack"||type=="host.update.status.ack"){if(updater_)updater_->acknowledged(message);return;}
     if(type=="host.power.request"){if(power_)power_->request(message);return;}
+    if(type=="host.lock-console.open"){if(lockConsole_)lockConsole_->open(message);return;}
     // wake-relay-v1: only a broker that read this Host's relay networks asks.
     if(type=="host.wake.ready"){if(power_)power_->ready();return;}
     if(type=="host.wake.request"){if(power_)power_->wake(message);return;}

@@ -185,7 +185,7 @@ test('a stream keeps its own card and button, also where the server names nothin
 });
 
 test('other work on the desktop is named and waited for, without a button', async () => {
-  for (const [reason, title] of [['display', '데스크톱 화면을 변경하는 작업이 있어요'], ['host_update', '데스크톱의 Host를 업데이트하고 있어요'], ['vm_config', '데스크톱의 VM 설정을 바꾸고 있어요']]) {
+  for (const [reason, title] of [['display', '데스크톱 화면을 변경하는 작업이 있어요'], ['host_update', '데스크톱의 Host를 업데이트하고 있어요'], ['host_starting', '데스크톱의 Host가 준비되고 있어요'], ['vm_config', '데스크톱의 VM 설정을 바꾸고 있어요']]) {
     const answer = refused('console_busy', 409, { reason }), page = consolePage([answer, offline, answer, granted()]);
     await page.signIn();
     for (let n = 0; n < 3; n++) {
@@ -276,4 +276,25 @@ test('the sign-in screen hint goes away after 20 seconds', async () => {
   // A later check of the picture does not bring it back (only the black-screen line may come, after its own wait).
   await page.after(1000); await page.after(5000);
   assert.equal(page.$('frame-note').hidden, true);
+});
+
+// lock-console-v1 (lock-console.mjs): a PC's Console is its own lock screen.
+test('a locked PC shows its lock screen without what only a VM has, and says that it is over when Windows is unlocked', async () => {
+  const lockScreen = granted({ screen: 'host', qemuConsolePreparation: { status: 'unknown' } }), page = consolePage([lockScreen]), vm = consolePage([granted()]);
+  await page.signIn(); page.instances[0].dispatchEvent(new Event('connect')); await vm.signIn(); vm.instances[0].dispatchEvent(new Event('connect'));
+  assert.equal(page.$('connection-state').textContent, '잠금 화면 연결됨'); assert.equal(vm.$('connection-state').textContent, '콘솔 연결됨');
+  assert.deepEqual([page.$('send-cad').hidden, vm.$('send-cad').hidden], [true, false], 'Windows takes no Ctrl+Alt+Del from a program');
+  assert.deepEqual([page.document.body.dataset.qemuConsole, vm.document.body.dataset.qemuConsole], [undefined, 'isolated']);
+  await page.after(1000); await page.after(5000); assert.equal(page.document.body.dataset.qemuConsole, undefined); assert.equal(page.$('connection-state').textContent, '잠금 화면 연결됨');
+  page.close('console_unlocked'); const over = page.card();
+  assert.deepEqual([over.title, over.text, over.tone, over.hidden, over.takeover], ['잠금이 풀렸어요', '이제 데스크톱에 바로 연결할 수 있어요.', 'ended', false, false]);
+  assert.equal(page.document.body.classList.contains('console-connected'), false);
+});
+
+test('a PC that is not locked, or whose Host cannot show the lock screen, is said as that', async () => {
+  for (const [code, title, text, tone] of [['console_needs_sas', '여기서는 잠금을 풀 수 없어요', 'Ctrl+Alt+Del을 먼저 눌러야 하는 Windows예요. 앱에서 강제로 다시 시작하면 연결할 수 있어요.', 'lock'], ['console_signed_out', '잠금 화면이 끝났어요', 'Windows에서 로그아웃됐거나 다른 곳에서 쓰고 있어요.', 'ended'], ['console_not_locked', 'Windows가 잠겨 있지 않아요', '이제 데스크톱에 바로 연결할 수 있어요.', 'ended'], ['console_host_unavailable', '잠금 화면을 가져오지 못했어요', '데스크톱이 켜져 있는지 확인하고 다시 연결하세요.', 'error']]) {
+    const page = consolePage([refused(code)]); await page.signIn(); const card = page.card(); assert.deepEqual([card.title, card.text, card.tone], [title, text, tone], code);
+    // The same word as the socket's own end, before the picture came.
+    const late = consolePage([granted({ screen: 'host' })]); await late.signIn(); late.close(code); assert.equal(late.card().title, title, code);
+  }
 });

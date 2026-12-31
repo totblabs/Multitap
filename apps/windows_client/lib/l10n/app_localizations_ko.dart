@@ -2072,6 +2072,10 @@ class AppLocalizationsKo extends AppLocalizations {
       '다른 데스크톱의 Console이 열려 있어요.\n그 Console을 닫고 다시 시도하세요.';
 
   @override
+  String get consoleNotOfferedNow =>
+      '지금은 Console을 열 수 없어요.\n목록에서 데스크톱 상태를 확인하세요.';
+
+  @override
   String get consoleOpensOnlyHttpsServer =>
       'Console은 HTTPS 서버 주소에서만 열 수 있어요.\nHTTPS 주소로 다시 로그인하세요.';
 
@@ -11180,6 +11184,10 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get opensDesktopsOwnScreenApp =>
       '앱 안에서 이 데스크톱의 원래 화면을 열어요.\nWindows가 로그아웃됐거나 잠겨 있을 때 쓰세요.';
+
+  @override
+  String get opensWindowsLockScreen =>
+      '앱 안에서 Windows 잠금 화면을 열어요.\n잠금을 해제하면 연결할 수 있어요.';
 
   @override
   String get broughtDesktopsOpenWindowFront =>

@@ -55,6 +55,7 @@ import '../data/initial_viewport_entry.dart';
 import '../data/network_return.dart';
 import '../data/product_log.dart';
 import '../data/launcher_memory.dart';
+import '../data/locked_pc_console.dart';
 import '../data/session_bar_memory.dart';
 import '../data/session_guide_memory.dart';
 import '../data/relative_mouse.dart';
@@ -284,8 +285,8 @@ class RemoteView extends StatefulWidget {
   final Future<bool?> Function()? onWaitHostReady;
   final Future<DesktopMachine> Function()? onPrepareConsole;
 
-  /// Asks the launcher to open this VM's Console WebView (never an in-window
-  /// console): offered on the end card where it helps.
+  /// Asks the launcher to open this desktop's Console WebView (never an
+  /// in-window console): offered on the end card where it helps.
   final Future<void> Function()? onOpenConsole;
   final StreamOptions initialOptions;
   final SessionDisplayMode initialDisplayMode;
@@ -5447,6 +5448,7 @@ class _RemoteViewState extends State<RemoteView>
     _groupLayoutDebounce?.cancel();
     _serverRestartRetry?.cancel();
     _networkReturn.renew();
+    _lockedPc.dispose();
     _hostUpdateTimer?.cancel();
     _toastTimer?.cancel();
     _injectedNoticeTimer?.cancel();
@@ -5787,17 +5789,45 @@ class _RemoteViewState extends State<RemoteView>
     });
   }
 
+  /// Whether a locked 로컬 PC offers its Console, while the card that says its
+  /// Windows takes no stream is on the screen.
+  late final _lockedPc = LockedPcConsole(() {
+    if (mounted) setState(() {});
+  });
+
+  Future<bool> _pcConsoleOffered() async {
+    final fresh = await widget.onRefreshDesktop!();
+    return fresh.id == _machine.id && fresh.canOpenConsole;
+  }
+
+  /// Only where the Console helps: Windows signed out or locked, or the Host
+  /// away while the VM runs. (A 로컬 PC's Console is served by its Host.)
+  bool _consoleHelps(String? code) =>
+      widget.onOpenConsole != null &&
+      (_machine.kind == MachineKind.pc
+          ? _lockedPc.offered
+          : const {'no_interactive_session', 'host_offline'}.contains(code));
+
   @override
   Widget build(BuildContext context) {
     _tellOver();
     final session = _session;
     final rawFailure = _error ?? session?.error;
-    // A 로컬 PC has no Console: the signed-out text names the machine itself.
-    final failure =
+    final lockedPc =
         rawFailure != null &&
-            _machine.kind == MachineKind.pc &&
-            (_requestErrorCode ?? session?.diagnosticCode) ==
-                'no_interactive_session'
+        _machine.kind == MachineKind.pc &&
+        (_requestErrorCode ?? session?.diagnosticCode) ==
+            'no_interactive_session';
+    _lockedPc.watch(
+      lockedPc &&
+              widget.onOpenConsole != null &&
+              widget.onRefreshDesktop != null
+          ? _connectionAttempt
+          : null,
+      _pcConsoleOffered,
+    );
+    // Without a Console the signed-out text names the 로컬 PC itself.
+    final failure = lockedPc && !_lockedPc.offered
         ? signedOutLocalPcMessage
         : rawFailure;
     // A dialog or menu route above this one takes the mouse back.
@@ -5948,18 +5978,12 @@ class _RemoteViewState extends State<RemoteView>
                         settingsLabel: _recovery == ConnectionRecovery.display
                             ? l10n.screenSettings
                             : l10n.pictureQuality,
-                        // Only where the Console helps: Windows signed out or
-                        // locked, or the Host away while the VM runs.
                         onAlternative:
-                            widget.onOpenConsole == null ||
-                                !const {
-                                  'no_interactive_session',
-                                  'host_offline',
-                                }.contains(
-                                  _requestErrorCode ?? session?.diagnosticCode,
-                                )
-                            ? null
-                            : () => unawaited(widget.onOpenConsole!()),
+                            _consoleHelps(
+                              _requestErrorCode ?? session?.diagnosticCode,
+                            )
+                            ? () => unawaited(widget.onOpenConsole!())
+                            : null,
                         alternativeLabel: l10n.openConsole2,
                         onBack: _back,
                         // Connecting to both monitors again fails for as long

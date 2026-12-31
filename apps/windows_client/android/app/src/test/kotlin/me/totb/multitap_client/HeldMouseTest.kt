@@ -3,7 +3,9 @@ package me.totb.multitap_client
 import android.view.InputDevice
 import android.view.MotionEvent
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 // HeldMouse.kt without a device: what a captured mouse and a captured touchpad
@@ -210,5 +212,26 @@ class HeldMouseTest {
         // Android took the touch back: what comes next begins anew, and nothing clicks.
         assertEquals(listOf(step()), said(pad.next(MotionEvent.ACTION_CANCEL, 0, 940, 0, listOf(at(1, 41f, 10f)))))
         assertEquals(listOf(step()), said(pad.next(MotionEvent.ACTION_MOVE, 0, 960, 0, listOf(at(1, 60f, 10f)))))
+    }
+
+    @Test fun aTouchpadsSizeIsWaitedForAndNotForGood() {
+        val wait = TouchpadWait()
+        assertFalse(wait.over(5000))
+        assertFalse(wait.over(5035))
+        assertFalse(wait.over(5000 + TouchpadWait.MOST_MS - 1))
+        assertTrue(wait.over(5000 + TouchpadWait.MOST_MS))
+        // Another capture begins anew.
+        wait.done()
+        assertFalse(wait.over(9000))
+        assertTrue(wait.over(9000 + TouchpadWait.MOST_MS))
+    }
+
+    @Test fun aFingerThatWasOnThePadBeforeItsSizeWasKnownMovesFromWhereItIs() {
+        val pad = pad()
+        // Its ACTION_DOWN was passed over.
+        assertEquals(listOf(step()), said(pad.next(MotionEvent.ACTION_MOVE, 0, 1000, 0, listOf(at(0, 10f, 10f)))))
+        assertEquals(listOf(step(dx = 2 * mm)), said(pad.next(MotionEvent.ACTION_MOVE, 0, 1010, 0, listOf(at(0, 12f, 10f)))))
+        // And no click comes of its end.
+        assertEquals(listOf(step()), said(pad.next(MotionEvent.ACTION_UP, 0, 1020, 0, listOf(at(0, 12f, 10f)))))
     }
 }
