@@ -687,7 +687,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _penSignals = AndroidPenSignals.events.listen(
       (event) {
         if (mounted) {
-          _pen.signal(event);
+          _pen.hear(event);
         }
       },
       onError: (Object _) {

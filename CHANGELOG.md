@@ -6,9 +6,10 @@ What changed for the people who install and use Multitap. A release is numbered 
 
 ## [1.2.131](https://github.com/totblabs/Multitap/releases/tag/v1.2.131)
 
-Server 1.2.131 and Host 1.1.119. The Windows app stays at 1.1.112 and the Android app at 1.1.79.
+Server 1.2.131, Android app 1.1.80 and Host 1.1.119. The Windows app stays at 1.1.112.
 
 - **A phone connects to a newly installed desktop at once (Host 1.1.119)** Connecting a phone or tablet to a desktop whose Host had just been installed for the first time ended after 30 seconds with "The Host's virtual display isn't ready yet", until Windows or the Host service was started again. It now connects as soon as the installation is finished. Desktops that had been started again once never had this.
+- **A finished S Pen drag is no longer cancelled (Android app 1.1.80)** On a busy phone or tablet a finished drag sometimes let go where it had begun, or a short tap was lost, because the word that the pen had left could be handled before the lift. A drag now always ends where you lift the pen.
 
 ## [1.2.130](https://github.com/totblabs/Multitap/releases/tag/v1.2.130)
 

@@ -1,6 +1,7 @@
 // The pen sent as a pen (pen-input-v1): what AndroidPenInput makes of the
 // device's samples where the session takes a pen. Pure Dart, no view, no
 // device. The pen as a mouse is android_pen_test.dart.
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:fake_async/fake_async.dart';
@@ -220,6 +221,70 @@ void main() {
     // Nothing of a mouse: no button was pressed.
     expect(rig.input.buttons, 0);
     rig.input.reset();
+  });
+
+  // The engine hands the device's word over at once and lets the touches that
+  // Android gave before it wait: each comes as a task of its own.
+  void waiting(_Rig rig, List<PointerEvent> touches) {
+    for (final touch in touches) {
+      Timer.run(() => rig.input.handle(touch));
+    }
+  }
+
+  _test('the word that the pen left is heard behind the touches that wait: a '
+      'drag ends where it was lifted, a tap is a tap', (rig) {
+    rig.input.handle(_event('hover', time: 1));
+    rig.input.handle(_event('down', time: 2));
+    waiting(rig, [
+      _event('move', time: 30, point: const Offset(60, 30)),
+      _event('up', time: 31, point: const Offset(60, 30)),
+    ]);
+    rig.input.hear(_exit(time: 40));
+    rig.wait();
+    expect(rig.phases, ['hover', 'down', 'move', 'up', 'out']);
+    expect(rig.events[3]['x'], 0.6);
+    expect(rig.input.active, isFalse);
+    rig.events.clear();
+    rig.input.handle(_event('hover', time: 50));
+    waiting(rig, [_event('down', time: 60), _event('up', time: 70)]);
+    rig.input.hear(_exit(time: 80));
+    rig.wait();
+    expect(rig.phases, ['hover', 'down', 'up', 'out']);
+    rig.wire();
+  });
+
+  _test('what comes after the pen left finds it gone, also when the word\'s '
+      'own turn comes late', (rig) {
+    // The engine holds a zero timer back while it draws, but no touch.
+    PointerEvent finger(String type, int time) => _event(
+      type,
+      kind: PointerDeviceKind.touch,
+      device: 1,
+      pointer: 5,
+      time: time,
+    );
+    rig.input.handle(_event('hover', time: 1));
+    rig.input.hear(_exit(time: 40));
+    expect(rig.input.handle(finger('down', 41)), isFalse);
+    expect(rig.input.handle(finger('move', 42)), isFalse);
+    expect(rig.input.handle(finger('up', 43)), isFalse);
+    expect(rig.input.active, isFalse);
+    // A finger that was there before the pen left is still the hand's.
+    rig.input.handle(_event('hover', time: 50));
+    rig.input.hear(_exit(time: 60));
+    expect(rig.input.handle(finger('down', 55)), isTrue);
+    rig.wait();
+    expect(rig.input.handle(finger('up', 70)), isTrue);
+    expect(rig.input.active, isFalse);
+    // Another pen comes down at once.
+    rig.input.handle(_event('hover', time: 80));
+    rig.input.hear(_exit(time: 90));
+    rig.input.handle(_event('down', time: 91, device: 8, pointer: 9));
+    expect(rig.input.contacting, isTrue);
+    rig.wait();
+    expect(rig.input.contacting, isTrue, reason: 'the word was the first pen\'s');
+    rig.input.handle(_event('up', time: 92, device: 8, pointer: 9));
+    rig.wire();
   });
 
   _test('Android lets the pen leave before every contact: for the Host it '

@@ -73,6 +73,8 @@ class AndroidPenInput {
   double? _pressure;
   ({double x, double y})? _tilt;
   Timer? _alive;
+  // The device's word that a pen left, until its turn comes ([hear]).
+  final _exits = <Map<dynamic, dynamic>>[];
   final _forwardedFingers = <int>{};
   final _ignoredFingers = <int>{};
   final _heldMice = <int, int>{}; // device -> contact pointer
@@ -126,6 +128,11 @@ class AndroidPenInput {
   /// Call for every pointer kind, before the existing finger/mouse route.
   /// Pen events are always consumed, including outside the picture.
   bool handle(PointerEvent event) {
+    // What comes after the pen left finds it gone.
+    while (_exits.isNotEmpty &&
+        (_exits.first['timeMicros'] as int) < event.timeStamp.inMicroseconds) {
+      signal(_exits.removeAt(0));
+    }
     if (_pen(event.kind)) {
       _handlePen(event);
       return true;
@@ -667,6 +674,23 @@ class AndroidPenInput {
     _forwardedFingers.clear();
     _ignoredFingers.clear();
     _heldMice.clear();
+  }
+
+  /// What the device said, as the screen hears it. The engine hands such a
+  /// word over at once, but a touch only when its turn comes: when both are
+  /// read together, the word that the pen left would be heard before the lift
+  /// that Android gave first, and the finished drag would be cancelled. So it
+  /// takes its turn too: behind every touch that already waits, and before
+  /// whatever came after it ([handle]).
+  void hear(dynamic raw) {
+    if (raw is! Map || raw['type'] != 'exit' || raw['timeMicros'] is! int) {
+      signal(raw);
+      return;
+    }
+    _exits.add(raw);
+    Timer.run(() {
+      if (_exits.remove(raw)) signal(raw);
+    });
   }
 
   void signal(dynamic raw) {

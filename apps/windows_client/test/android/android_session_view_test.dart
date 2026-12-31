@@ -675,7 +675,8 @@ Future<void> _penSignal(WidgetTester tester, Map<String, Object> value) async {
     const StandardMethodCodec().encodeSuccessEnvelope(value),
     (_) {},
   );
-  await tester.pump();
+  // The word that the pen left waits behind the touches: a timer of zero.
+  await tester.pump(Duration.zero);
 }
 
 Future<void> _penDrain(WidgetTester tester) async {
@@ -7700,6 +7701,131 @@ void main() {
         expect(pens(h).last['phase'], 'out');
         expect(pens(h).where((f) => f['phase'] == 'out'), hasLength(1));
         expect(h.inputs.where((m) => m['event'] != 'pen'), isEmpty);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    // The engine hands a channel message over at once and lets the touches
+    // that Android gave before it wait for their turn. A busy phone reads
+    // the last touches and the leaving together.
+    PointerEvent sample(String type, Offset at, int ms) => switch (type) {
+      'down' => PointerDownEvent(
+        kind: PointerDeviceKind.stylus,
+        device: device,
+        pointer: pointer,
+        position: at,
+        buttons: kPrimaryButton,
+        timeStamp: Duration(milliseconds: ms),
+      ),
+      'move' => PointerMoveEvent(
+        kind: PointerDeviceKind.stylus,
+        device: device,
+        pointer: pointer,
+        position: at,
+        buttons: kPrimaryButton,
+        timeStamp: Duration(milliseconds: ms),
+      ),
+      _ => PointerUpEvent(
+        kind: PointerDeviceKind.stylus,
+        device: device,
+        pointer: pointer,
+        position: at,
+        timeStamp: Duration(milliseconds: ms),
+      ),
+    };
+    void waiting(WidgetTester tester, List<PointerEvent> touches) {
+      for (final touch in touches) {
+        Timer.run(() => tester.binding.handlePointerEvent(touch));
+      }
+    }
+
+    testWidgets('a drag whose lift still waits when the pen\'s leaving is '
+        'heard ends where the pen was lifted, and is not cancelled', (
+      tester,
+    ) async {
+      final h = await openPen(tester);
+      try {
+        await h.session.capture(true);
+        final at = tester.getCenter(_penPicture);
+        h.socket.sent.clear();
+        await hover(tester, at, 1);
+        await down(tester, at, 20);
+        await along(tester, at + const Offset(40, 0), 30);
+        await _penDrain(tester);
+        waiting(tester, [
+          sample('move', at + const Offset(80, 0), 40),
+          sample('up', at + const Offset(80, 0), 41),
+        ]);
+        await away(tester, 141);
+        await _penDrain(tester);
+        final frames = pens(h);
+        expect(frames.map((f) => f['phase']), [
+          'hover',
+          'down',
+          'move',
+          'move',
+          'up',
+          'out',
+        ]);
+        expect(frames[4]['x'], greaterThan(frames[2]['x'] as double));
+        expect(frames[4]['x'], frames[3]['x']);
+        expect(h.inputs.where((m) => m['event'] != 'pen'), isEmpty);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('a finger that comes right after the pen left is heard, also '
+        'before the word of its leaving had its turn', (tester) async {
+      final h = await openPen(tester);
+      try {
+        await h.session.capture(true);
+        final at = tester.getCenter(_penPicture);
+        await hover(tester, at, 1);
+        await _penDrain(tester);
+        h.socket.sent.clear();
+        PointerEvent finger(bool down, int ms) => down
+            ? PointerDownEvent(
+                device: 3,
+                pointer: 940,
+                position: at,
+                timeStamp: Duration(milliseconds: ms),
+              )
+            : PointerUpEvent(
+                device: 3,
+                pointer: 940,
+                position: at,
+                timeStamp: Duration(milliseconds: ms),
+              );
+        waiting(tester, [finger(true, 160), finger(false, 200)]);
+        await away(tester, 150);
+        await _penDrain(tester);
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(
+          h.inputs
+              .where((m) => m['event'] == 'button')
+              .map((m) => (m['button'], m['down'])),
+          [('left', true), ('left', false)],
+        );
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('a tap that still waits when the pen\'s leaving is heard is '
+        'a tap', (tester) async {
+      final h = await openPen(tester);
+      try {
+        await h.session.capture(true);
+        final at = tester.getCenter(_penPicture);
+        h.socket.sent.clear();
+        await hover(tester, at, 1);
+        await _penDrain(tester);
+        waiting(tester, [sample('down', at, 20), sample('up', at, 60)]);
+        await away(tester, 160);
+        await _penDrain(tester);
+        expect(pens(h).map((f) => f['phase']), ['hover', 'down', 'up', 'out']);
       } finally {
         await _close(tester);
       }
