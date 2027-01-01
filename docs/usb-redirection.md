@@ -214,6 +214,11 @@ VHCI ioctls), `usb_redirection.hpp` (loopback server, channel, orchestration),
   Only bulk and interrupt endpoints of that copy and endpoint 0 are used;
   isochronous or unknown endpoints end the connection or stall. `SET_ADDRESS`,
   `SYNCH_FRAME` and test mode are never forwarded.
+  (The Host's own speaker, `speaker_device.hpp`, takes isochronous transfers. It
+  is no redirected device: it has a loopback server of its own, and nothing a
+  client sends reaches it. Windows makes it the default output and keeps it there
+  when a real device comes back, until the stream has ended and 2 s have passed;
+  then Windows returns to the real one within 0.2 s.)
 - **Default deny** (one rule set in `server/src/usb.mjs`, `usb_policy.hpp` and
   the client, with shared vectors in
   `server/test/fixtures/usb-descriptor-vectors.json`): hubs (09h), wireless

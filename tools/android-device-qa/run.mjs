@@ -739,7 +739,11 @@ const steps = {
       await act('game'); await sleep(500); await mouse.send(...Array(5).fill([[2, 0, 2], 50]).flat(), 300); await taken(true, 'for the game');
       await both('game');
       // 400 reports, 2 ms apart, there and back by other ways: none may be lost or counted twice.
-      let was = await counts(); await mouse.quick(2, ...Array(400).fill([2, 0, 7, 2, 1, -3])); await sleep(500); let now = await counts(); seen.counts = [now.x - was.x, now.y - was.y];
+      // Only reports Android itself says it lost before any app saw them (its reader was too slow: "input event buffer overrun") are made once more, and the
+      // result keeps both (API 34, 53097554198: 43 of 400 gone with that word at that moment).
+      let was, now; const swift = async () => { was = await counts(); await mouse.quick(2, ...Array(400).fill([2, 0, 7, 2, 1, -3])); await sleep(500); now = await counts(); return [now.x - was.x, now.y - was.y]; };
+      const overruns = () => sh('logcat', '-d', '-s', 'InputReader:I').split('\n').filter(l => /buffer overrun for device Multitap mouse/.test(l)).length, before = overruns();
+      seen.counts = await swift(); if (plain && String(seen.counts) !== '2800,-1200' && overruns() > before) { seen.lostByAndroid = seen.counts; seen.counts = await swift(); }
       if (plain) check('every count', seen.counts, [2800, -1200]); check('no place meanwhile', now.places - was.places, 0);
       was = await counts(); await mouse.quick(1, ...Array(300).fill([2, 0, -1]), ...Array(300).fill([2, 1, 1])); await sleep(500); now = await counts(); if (plain) check('single counts', [now.x - was.x, now.y - was.y], [-300, 300]);
       // Runs forward with W and turns meanwhile, shooting.

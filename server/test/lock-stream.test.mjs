@@ -210,11 +210,17 @@ test('After an unlock that gave the stream no display of its own, a new size sti
   await host.tell(failed); await until(() => f.relay.sessions.get(s.id).lock.state === 'display_failed', 'the word');
   const asked = async requestId => { s.viewer.json({ type: 'stream.resize', requestId, width: 1920, height: 1080, fps: 60, monitor: '0' }); return host.take(type('stream.resize'), 'the size at the Host'); };
   const named = value => ({ sessionId: s.id, requestId: value.requestId, resizeId: value.resizeId, epoch: value.epoch });
-  // It did not work yet: nothing changed, the stream goes on, and the next one is asked again.
+  // Too early for another try: nothing changed, and the stream goes on.
   const first = await asked('first'); assert.equal(first.resizeAcceptProtocol, 'resize-accept-v1'); host.json({ type: 'stream.resize.failed', ...named(first), reason: 'desktop_unavailable', unchanged: true });
   assert.deepEqual(await s.viewer.take(type('stream.resize.failed'), 'the no'), { type: 'stream.resize.failed', requestId: 'first', reason: 'desktop_unavailable', unchanged: true }); assert.equal(f.relay.sessions.has(s.id), true); assert.equal(s.viewer.all('stream.resizing').length, 0);
+  f.relay.sessions.get(s.id).resizeWindow -= 2000;
+  // Later it tries: first the word, so that the client takes the same refusal for what it is, then the display, with no answer held back for it.
+  const second = await asked('second'); s.lock('unlocked'); host.json({ type: 'stream.resize.failed', ...named(second), reason: 'desktop_unavailable', unchanged: true });
+  await s.viewer.take(value => value.type === 'stream.resize.failed' && value.requestId === 'second', 'the no of that one'); const heard = s.viewer.messages.filter(value => value.type === 'stream.lock' || value.type === 'stream.resize.failed').map(value => value.state ?? value.requestId);
+  assert.deepEqual(heard, ['locked', 'unlocked', 'display_failed', 'first', 'unlocked', 'second']); assert.equal(f.relay.sessions.get(s.id).resize, null);
+  await host.tell(open); s.lock('ready'); await until(() => f.relay.sessions.get(s.id).lock.state === 'ready', 'its display');
   const again = await asked('again'); host.json({ type: 'stream.resize.accepted', ...named(again) }); await s.viewer.take(type('stream.resizing'), 'the change');
-  host.json(s.shown(1920, 1080, named(again))); assert.equal((await s.viewer.take(type('stream.info'), 'the new size')).width, 1920); await host.tell(open);
+  host.json(s.shown(1920, 1080, named(again))); assert.equal((await s.viewer.take(type('stream.info'), 'the new size')).width, 1920);
   // Only such a stream: with the same report and no such word the broker answers by itself, as ever.
   const two = await fixture(t), other = await two.host({ capabilities: open }), plain = await two.streaming(other); await other.tell(failed);
   plain.viewer.json({ type: 'stream.resize', requestId: 'plain', width: 1920, height: 1080, fps: 60, monitor: '0' });

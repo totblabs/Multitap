@@ -903,6 +903,7 @@
   "deviceFactPdfMissing": "PDF printing missing",
   "deviceFactAudioPresent": "Output device found",
   "deviceFactAudioAbsent": "No sound output device",
+  "deviceFactAudioBrought": "Sound works without a device",
   "deviceFactAudioRemote": "Signed in over RDP",
   "checkDeviceStatus": "Check device status",
   "ready2": "{l} ready",

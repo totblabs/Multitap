@@ -20,6 +20,8 @@
 //    endpoint the user unmuted is muted again, and after a default device
 //    change the old endpoint gets its sound back and the new one is muted.
 //    A stream that restarts inside its session (a resize) keeps the mute.
+//    The Host's own speaker (virtual_speaker.hpp) makes no sound and is never
+//    muted: while it is the default one, nothing is.
 //  - Record: before an endpoint is muted, its id is written to the record
 //    (speaker-mute.state in the signed-in user's local application data, the
 //    link-hardened file of the display-scale record) with the worker that
@@ -205,6 +207,7 @@ struct SpeakerMuteAccess {
   std::function<std::optional<bool>(const std::wstring&)> muted;
   std::function<bool(const std::wstring&, bool)> setMute;
   std::function<int32_t()> lastError;                 // the HRESULT of the last call above that failed (optional)
+  std::function<bool(const std::wstring&)> own;       // the Host's own speaker (virtual_speaker.hpp), or perhaps (optional)
   std::function<std::optional<std::string>()> load;   // "" no record; nullopt unreadable
   std::function<bool(const std::string&)> save;       // "" removes the record
   std::function<SpeakerMuteOwner()> self;             // this process
@@ -250,11 +253,12 @@ class SpeakerMuteKeeper {
       const auto current = access_.defaultEndpoint();
       if (!current) { failure(events, SpeakerMuteStep::endpoint, error()); return events; }
       bool clean = true;
+      const bool own = !current->empty() && access_.own && access_.own(*current);
       // Endpoints that are not the default any more get their sound back: the old default after a change,
       // or one that was away and came back. One that is not there now stays in the record.
       bool changed = false;
       for (size_t i = 0; i < entries_.size();) {
-        if (sameSpeakerEndpoint(entries_[i], *current)) { ++i; continue; }
+        if (!own && sameSpeakerEndpoint(entries_[i], *current)) { ++i; continue; }
         const auto state = access_.muted(entries_[i]);
         if (!state) { ++i; continue; }
         if (*state && !access_.setMute(entries_[i], false)) { failure(events, SpeakerMuteStep::restore, error()); clean = false; ++i; continue; }
@@ -263,6 +267,7 @@ class SpeakerMuteKeeper {
       }
       if (changed && !save(access_.self())) { failure(events, SpeakerMuteStep::recordNotWritten, 0); clean = false; }
       if (current->empty()) { if (clean) lastFailure_ = 0; return events; }  // Windows has no render endpoint now
+      if (own) { first_ = false; seen_ = *current; if (clean) lastFailure_ = 0; return events; }
       const auto state = access_.muted(*current);
       if (!state) { failure(events, SpeakerMuteStep::state, error()); return events; }
       const bool ours = contains(*current);

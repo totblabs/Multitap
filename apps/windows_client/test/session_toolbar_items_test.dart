@@ -1006,6 +1006,28 @@ void main() {
     },
   );
 
+  testWidgets('A sound device that comes after all takes the notice away at once', (
+    tester,
+  ) async {
+    final view = _View();
+    await view.mount(tester);
+    try {
+      view.session.remoteAudioMissing = true;
+      view.session.notifyListeners();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(audioDeviceMissingText), findsOneWidget);
+      view.session.remoteAudioMissing = false;
+      view.session.notifyListeners();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(audioDeviceMissingText), findsNothing);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await view.close(tester);
+    }
+  });
+
   testWidgets(
     'The panel closes on Escape, an outside click and a dialog opening over it',
     (tester) async {

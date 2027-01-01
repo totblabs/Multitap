@@ -69,7 +69,7 @@ target_compile_options(MultitapHostCaptureFollowTest PRIVATE /W4 /WX /permissive
 add_executable(MultitapHostStreamGpuPriorityTest EXCLUDE_FROM_ALL src/stream_gpu_priority_test.cpp)
 target_link_libraries(MultitapHostStreamGpuPriorityTest PRIVATE advapi32 gdi32)
 target_compile_options(MultitapHostStreamGpuPriorityTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
-add_library(host_engine STATIC src/media.cpp src/gpu_capture.cpp src/gpu_h264.cpp src/gpu_h264_nvenc.cpp src/gpu_h264_amf.cpp src/gpu_h264_qsv_mft.cpp src/drive_winfsp_helper_main.cpp src/speaker_mute_native.cpp)
+add_library(host_engine STATIC src/media.cpp src/gpu_capture.cpp src/gpu_h264.cpp src/gpu_h264_nvenc.cpp src/gpu_h264_amf.cpp src/gpu_h264_qsv_mft.cpp src/drive_winfsp_helper_main.cpp src/speaker_mute_native.cpp src/virtual_speaker_native.cpp)
 # Distinct Winlogon path. The ordinary worker's role/desktop admission remains
 # unchanged. Entry is dormant until the service explicitly authorizes this role.
 target_sources(host_engine PRIVATE src/signin_worker_native.cpp src/signin_capture_dxgi.cpp
@@ -493,6 +493,16 @@ target_compile_options(MultitapHostGamepadDeviceTest PRIVATE /W4 /WX /permissive
 add_executable(MultitapHostGamepadDeviceProbe EXCLUDE_FROM_ALL src/gamepad_device_probe.cpp)
 target_link_libraries(MultitapHostGamepadDeviceProbe PRIVATE host_engine winhttp crypt32 advapi32 shell32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi newdev cfgmgr32 wintrust)
 target_compile_options(MultitapHostGamepadDeviceProbe PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# virtual-speaker-v1 (speaker_device.hpp): the speaker's descriptors and control requests, isochronous packets on the
+# wire, its clock, the kernel's side over loopback, the service's owner with a substituted controller. Nothing is installed or attached.
+add_executable(MultitapHostSpeakerDeviceTest EXCLUDE_FROM_ALL src/speaker_device_test.cpp)
+target_link_libraries(MultitapHostSpeakerDeviceTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi newdev cfgmgr32 wintrust)
+target_compile_options(MultitapHostSpeakerDeviceTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# Explicit probe only, for a Windows that is thrown away (administrator, signed-in session): plugs the speaker in, plays a tone
+# into it and listens in three places (tools/probes/speaker).
+add_executable(MultitapHostSpeakerDeviceProbe EXCLUDE_FROM_ALL src/speaker_device_probe.cpp)
+target_link_libraries(MultitapHostSpeakerDeviceProbe PRIVATE host_engine winhttp crypt32 advapi32 shell32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi newdev cfgmgr32 wintrust)
+target_compile_options(MultitapHostSpeakerDeviceProbe PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # Explicit probe only (administrator): plugs the pointer device into this PC's own
 # controller, checks Windows starts it as a mouse, and unplugs it.
 add_executable(MultitapHostPointerDeviceProbe EXCLUDE_FROM_ALL src/pointer_device_probe.cpp)
@@ -787,6 +797,13 @@ add_executable(MultitapHostSpeakerMuteTest EXCLUDE_FROM_ALL src/speaker_mute_tes
 target_link_libraries(MultitapHostSpeakerMuteTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 wtsapi32 userenv bcrypt ws2_32 iphlpapi)
 target_compile_definitions(MultitapHostSpeakerMuteTest PRIVATE "MULTITAP_AGENT_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/agent.hpp\"" "MULTITAP_SERVICE_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/service.hpp\"" "MULTITAP_MEDIA_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/media.cpp\"" "MULTITAP_SPEAKER_NATIVE_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/speaker_mute_native.cpp\"")
 target_compile_options(MultitapHostSpeakerMuteTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# virtual-speaker-v1 (virtual_speaker.hpp): a desktop without a sound device. When Windows is asked and what is told, the service's
+# plan and its thread with a substituted device, the service's file, the record's number, the call sites; then one look at this PC's
+# outputs and a moment of its real loopback (read only). Nothing is plugged in.
+add_executable(MultitapHostVirtualSpeakerTest EXCLUDE_FROM_ALL src/virtual_speaker_test.cpp)
+target_link_libraries(MultitapHostVirtualSpeakerTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi newdev cfgmgr32 wintrust)
+target_compile_definitions(MultitapHostVirtualSpeakerTest PRIVATE "MULTITAP_HOST_SOURCES=\"${CMAKE_CURRENT_SOURCE_DIR}/src\"")
+target_compile_options(MultitapHostVirtualSpeakerTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 add_executable(MultitapHostQemuConsoleTest EXCLUDE_FROM_ALL src/qemu_console_test.cpp)
 # ime-state-v1: the console session's 한/영 mode for the browser Console (memory only).
 add_executable(MultitapHostImeStateTest EXCLUDE_FROM_ALL src/ime_state_test.cpp)

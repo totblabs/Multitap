@@ -33,6 +33,7 @@
 #include "capture_loop_stats.hpp"
 #include "audio_capture_control.hpp"
 #include "speaker_mute_native.hpp"
+#include "virtual_speaker_native.hpp"
 #include "capture_topology_watch.hpp"
 #include "capture_follow.hpp"
 #include "capture_wgc_retry.hpp"
@@ -596,6 +597,8 @@ class Agent {
   // back whatever this worker muted, before the worker reports its stop.
   void speakerMuteRecovered(std::vector<uint32_t> values) { std::lock_guard lock(speakerRecoveredMutex_); speakerRecovered_ = std::move(values); }
   void speakerMuteEnd() noexcept { speakerMute_.end(); }
+  // virtual-speaker-v1 (virtual_speaker.hpp), the session worker only: the service has to know whose Windows' output is.
+  void speakerWhose() noexcept { soundOutputs_.whose(); }
   // file-drop-v1, the session worker only: the desktop pixel of a place on the picture the client sees (of output `track` when there are
   // several), and the client's pointer on hold while files are put down there.
   std::optional<POINT> dropPoint(double x, double y, const std::string& track) {
@@ -729,14 +732,15 @@ class Agent {
         std::optional<OpusAudioEncoder> opusEncoder;if(plan.audio&&plan.audioOpus)opusEncoder=OpusAudioEncoder::create();
         auto sent=plan;sent.audioOpus=opusEncoder.has_value();
         std::promise<bool> audioReady;auto ready=audioReady.get_future();
-        if(plan.audio)audio=std::thread([this,beginning,&audioGo,&audioEnabled,&pipeline,promise=std::move(audioReady),opus=std::move(opusEncoder),speakerMute]()mutable{
+        if(plan.audio)audio=std::thread([this,session=plan.sessionId,beginning,&audioGo,&audioEnabled,&pipeline,promise=std::move(audioReady),opus=std::move(opusEncoder),speakerMute]()mutable{
           const auto com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);bool announced=false;
           // speaker_mute.hpp: with the marker the capture is process loopback where Windows has it, and
           // only that capture lets this worker's session mute the PC's default endpoint.
           const AudioProcessCapture speaker=speakerMute_.hooks();
+          std::optional<OutputWatch> outputs;if(local_)outputs.emplace(soundOutputAccess(session));
           try{check(com,"Track audio COM");Loopback loopback(speakerMute?&speaker:nullptr);if(!loopback.available())audioCaptureRecord(loopback.failureRecord());promise.set_value(true);announced=true;
             while(!audioGo&&!streamStop_)std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            if(!streamStop_&&audioEnabled)loopback.run(streamStop_,beginning,[this,&pipeline](std::vector<uint8_t> bytes){if(auto packet=pipeline->audio(bytes))enqueue({false,std::move(*packet)});},nullptr,opus?&*opus:nullptr,[this](uint32_t value){audioCaptureRecord(value);});
+            if(!streamStop_&&audioEnabled)loopback.run(streamStop_,beginning,[this,&pipeline](std::vector<uint8_t> bytes){if(auto packet=pipeline->audio(bytes))enqueue({false,std::move(*packet)});},nullptr,opus?&*opus:nullptr,[this](uint32_t value){audioCaptureRecord(value);},outputs?&*outputs:nullptr);
           }catch(...){if(!announced)promise.set_value(false);report(L"소리 캡처를 사용할 수 없습니다.");}
           if(SUCCEEDED(com))CoUninitialize();
         });
@@ -873,6 +877,9 @@ class Agent {
   // the stream has.
   void desktopAsItIs(const Json& command) { if (!bridge_ && local_ && lockstream::requested(command)) stream(command, lockstream::Show::asItIs); }
   bool lockShown() const { return lockShown_; }
+  // That display is tried once more while the loop above goes on. The command loop that would hear of a key frame is busy with it, and the client
+  // needs one: it showed no picture from its request for a size until that was refused. So there is one every second meanwhile.
+  void lockPreparing(bool on) { lockPreparing_ = on; }
   // What a marked stream asks Windows: this session is unlocked; its own desktop has the input; the primary display, drawn into a
   // picture of that size, and where it lies; and for Windows' clock (takeClockAway) what is in front, whether the display is
   // off, and how it is woken and the clock taken away. Tests have a Windows of their own.
@@ -997,7 +1004,20 @@ class Agent {
   // speaker_mute.hpp: one speaker mute record (stage 49 of the worker's fixed record). The session object
   // does nothing (no thread, no audio object) until a stream's process-loopback capture starts.
   void speakerMuteRecord(uint32_t value) noexcept { if(value&&captureDiagnostic_)try{captureDiagnostic_(speakerMuteRecordStage,value);}catch(...){ } }
-  SpeakerMuteSession speakerMute_{nativeSpeakerMuteAccess,[this](uint32_t value){speakerMuteRecord(value);},speakerMuteLock};
+  // virtual-speaker-v1: what this worker knows of Windows' sound output. Its first word of a missing one also means that from then on it
+  // has to say whose the output is. The mute asks that only where there can be a speaker of the Host's.
+  SoundOutputs soundOutputs_;
+  OutputWatch::Access soundOutputAccess(const std::string& session) {
+    return {soundOutputNow, [this] { return soundOutputs_.whoseAsked(); },
+            [this, session](const OutputLook& look) { if (look.now == Output::none) soundOutputs_.whose(); text(speakerOutputMessage(session, look)); },
+            [this](std::optional<bool> there) { soundOutputs_.device(there); }, &soundOutputs_.seen()};
+  }
+  SpeakerMuteAccess speakerMuteAccess() {
+    auto access = nativeSpeakerMuteAccess();
+    access.own = [this, own = std::move(access.own)](const std::wstring& id) { return soundOutputs_.whoseAsked() && own(id); };
+    return access;
+  }
+  SpeakerMuteSession speakerMute_{[this]{return speakerMuteAccess();},[this](uint32_t value){speakerMuteRecord(value);},speakerMuteLock};
   std::mutex speakerRecoveredMutex_; std::vector<uint32_t> speakerRecovered_;
   void speakerMuteFlush() noexcept { try{std::vector<uint32_t> values;{std::lock_guard lock(speakerRecoveredMutex_);values.swap(speakerRecovered_);}for(const auto value:values)speakerMuteRecord(value);}catch(...){ } }
   std::atomic<HINTERNET> socket_{nullptr}; std::thread worker_, capture_;
@@ -1074,7 +1094,7 @@ class Agent {
   // to the capture thread; a new one starts after the last is joined.
   struct LockBase { std::string session; uint16_t epoch = 0; Clock::time_point began{}; bool announced = false, entered = false; };
   static constexpr unsigned lockTries = 6;
-  LockLook lockLook_; LockBase lockBase_; std::string lockClock_; std::atomic<bool> lockShown_{false}, lockReturning_{false}; std::atomic<unsigned> lockRetries_{0};
+  LockLook lockLook_; LockBase lockBase_; std::string lockClock_; std::atomic<bool> lockShown_{false}, lockReturning_{false}, lockPreparing_{false}; std::atomic<unsigned> lockRetries_{0};
   // A marked stream's capture that cannot go on: true where the lock screen takes its place instead of the stream's end.
   bool lockGivesWay(const std::string& session, uint32_t stage, const std::string& what) {
     const bool locked = !lockLook_.unlocked();
@@ -1500,7 +1520,7 @@ class Agent {
     struct Finish { const decltype(finish)& run; ~Finish() { try { run(); } catch (...) { } } } finishing{finish};
     std::vector<uint8_t> lockNv12, noticeNv12, scaled, drawn; int noticeShown = -1;
     const size_t nvBytes = size_t(width) * height * 3 / 2;
-    bool unlocked = false, desktop = false, returned = false, owned = false; Clock::time_point looked{}, drew{}; RECT placed{}; std::optional<Clock::time_point> away;
+    bool unlocked = false, desktop = false, returned = false, owned = false; Clock::time_point looked{}, drew{}, keyed{}; RECT placed{}; std::optional<Clock::time_point> away;
     while (!streamStop_ && !stopped_) {
       const auto now = Clock::now();
       if (looked == Clock::time_point{} || now - looked >= std::chrono::milliseconds(50)) {
@@ -1513,6 +1533,7 @@ class Agent {
       captureStage = 6;
       const bool own = view.asItIs && desktop;
       if (own != std::exchange(owned, own)) keyFrameRequested_ = true;
+      if (view.asItIs && lockPreparing_ && now - keyed >= std::chrono::seconds(1)) { keyed = now; keyFrameRequested_ = true; }
       if (own && now - drew >= std::chrono::milliseconds(33)) {
         drew = now;
         RECT display{};
@@ -1703,7 +1724,7 @@ class Agent {
         // the encoder starts; stream.info states the format either way.
         std::optional<OpusAudioEncoder> opusEncoder; if (audioRequested && audioOpusRequested) opusEncoder = OpusAudioEncoder::create();
         const bool audioOpus = opusEncoder.has_value();
-        if(audioRequested)audio = std::thread([this, beginning, &audioGo, promise = std::move(audioReady), opus = std::move(opusEncoder), speakerMute]() mutable {
+        if(audioRequested)audio = std::thread([this, session, beginning, &audioGo, promise = std::move(audioReady), opus = std::move(opusEncoder), speakerMute]() mutable {
           const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED); bool announced = false;
           // audio_capture_control.hpp: the capture opens again after any error or default device change until the
           // stream stops; each start, failure, restart and change is a fixed record (hostAction 297 in the service).
@@ -1711,14 +1732,18 @@ class Agent {
           // capture lets this worker's session mute the PC's default endpoint (hostAction 298).
           // The stream.info says whether there is a device now; the sound of one that comes later goes out all the same.
           const AudioProcessCapture speaker = speakerMute_.hooks();
-          try { check(com, "Audio COM startup"); Loopback loopback(speakerMute ? &speaker : nullptr); const bool available = loopback.available(); promise.set_value(available); announced = true; if (!available) audioCaptureRecord(loopback.failureRecord()); while (!audioGo && !streamStop_) std::this_thread::sleep_for(std::chrono::milliseconds(2)); if (!streamStop_) loopback.run(streamStop_, beginning, [this](std::vector<uint8_t> bytes) { enqueue({false, std::move(bytes)}); }, &audioCapture_, opus ? &*opus : nullptr, [this](uint32_t value) { audioCaptureRecord(value); }); }
+          // virtual_speaker.hpp: a desktop without a sound device is told to the service, which brings one.
+          std::optional<OutputWatch> outputs; if (local_) outputs.emplace(soundOutputAccess(session));
+          try { check(com, "Audio COM startup"); Loopback loopback(speakerMute ? &speaker : nullptr); const bool available = loopback.available(); promise.set_value(available); announced = true; if (!available) audioCaptureRecord(loopback.failureRecord()); while (!audioGo && !streamStop_) std::this_thread::sleep_for(std::chrono::milliseconds(2)); if (!streamStop_) loopback.run(streamStop_, beginning, [this](std::vector<uint8_t> bytes) { enqueue({false, std::move(bytes)}); }, &audioCapture_, opus ? &*opus : nullptr, [this](uint32_t value) { audioCaptureRecord(value); }, outputs ? &*outputs : nullptr); }
           catch (...) { if (!announced) promise.set_value(false); report(L"소리 캡처를 사용할 수 없습니다. 화면 연결은 유지합니다."); }
           if (SUCCEEDED(com)) CoUninitialize();
         });
         const auto audioAnswer=[&]{return audioRequested&&ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready && ready.get();};
         if(show!=lockstream::Show::desktop){
           const std::string scale=scaler?",\"encodeScale\":"+std::to_string(scaler->scalePermille())+",\"encodeLimit\":\""+encodeLimitName(scaler->reason())+'"':std::string();
-          lockLoop({session,epochFields,scale,source,width,height,fps,applied,floorBitrate,rate,cursorSeparated,show==lockstream::Show::asItIs,beginning},[&]{return streamAudioInfoJson(audioAnswer(),audioOpus);},audioGo,failureReason,captureStage,announced);
+          lockLoop({session,epochFields,scale,source,width,height,fps,applied,floorBitrate,rate,cursorSeparated,show==lockstream::Show::asItIs,beginning},
+            // Nothing is heard at the lock screen, and a desktop without a device gets the Host's speaker once it is entered: no sound is told only then.
+            [&]{return streamAudioInfoJson(audioRequested&&(show!=lockstream::Show::asItIs||audioAnswer()),audioOpus);},audioGo,failureReason,captureStage,announced);
           throw CaptureStopped{};
         }
         // layout-keep-v1 (layout_keep.hpp): Windows laying its displays out again does not end this stream.
@@ -2281,6 +2306,8 @@ class Agent {
             metrics.writeJson(stats);
             // audio-stats-v1: this window's capture -> handed-on time per audio packet.
             stats << audioCapture_.takeJson();
+            // virtual-speaker-v1: whether Windows has an output that is heard here (a silent desktop sends no sound, as one without any).
+            if (audioRequested) stats << soundOutputs_.statsField();
             // input-latency-v1 sessions: host share of recently tagged inputs
             // (injection -> capture tick, capture tick -> encoder output).
             stats << inputLatency_.frameTimingJson(hostMonotonicUs());

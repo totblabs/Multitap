@@ -145,6 +145,14 @@ class StreamLock {
     std::lock_guard lock(mutex_);
     return marked_ && held_ && last_ == Said::locked ? say(Said::unlocked, now) : Step{};
   }
+  // The display that could not be prepared after the unlock is tried once more, and until that is done it is as after the unlock: the client
+  // asks for no size, and for its own again with the next word.
+  Step retried(uint64_t now) {
+    std::lock_guard lock(mutex_);
+    if (!marked_ || held_ || last_ != Said::displayFailed) return {};
+    held_ = true; returning_ = left_ = false;
+    return say(Said::unlocked, now);
+  }
   // The worker is told to show the desktop, and answers that it does, from the next video on. A lock meanwhile, or a desktop
   // that did not come back yet (again), makes that answer one of before.
   void leaving() { std::lock_guard lock(mutex_); left_ = marked_ && held_; }
@@ -183,6 +191,9 @@ class LockedDisplay {
   // What this service does first after the unlock, as for a PC that somebody unlocked, is waited for this long; then the worker prepares the
   // display with what there is.
   static constexpr uint64_t waitMs = 30000;
+  // And a display that could not be prepared is tried again for a size asked for this long after that at the earliest: the client asks for its
+  // size by itself with the word of each failure.
+  static constexpr uint64_t retryMs = 10000;
   void begin(bool locked) { std::lock_guard lock(mutex_); state_ = locked ? State::waits : State::none; told_ = false; since_ = 0; }
   State state() const { return state_; }
   bool told() const { return told_; }  // the worker prepares it now: no other command until it answers
@@ -191,6 +202,7 @@ class LockedDisplay {
   State lockedAgain() {
     std::lock_guard lock(mutex_);
     const State before = state_;
+    if (told_) over_ = true;
     if (told_ || (before != State::preparing && before != State::asItIs)) return State::none;
     state_ = State::waits; since_ = 0;
     return before;
@@ -210,25 +222,33 @@ class LockedDisplay {
     std::lock_guard lock(mutex_);
     if (state_ == State::none) return false;
     if (state_ != State::preparing || told_) return std::nullopt;
-    told_ = true;
+    told_ = true; over_ = false;
     return true;
   }
-  // Its answer. other: it was not about this; again: Windows was locked before it was done.
-  Answer answered(bool ok, bool waits) {
+  // Its answer. other: it was not about this; again: Windows was locked before it was done. So it is where that lock is over already and only
+  // the display is missing: the worker shows the lock screen next, and with the desktop back the display is prepared anew. As it is, nothing
+  // would ever be told to the worker again.
+  Answer answered(bool ok, bool waits, uint64_t now) {
     std::lock_guard lock(mutex_);
     if (!told_.exchange(false)) return Answer::other;
-    since_ = 0;
+    waits = waits || (!ok && over_); since_ = 0; failed_ = now;
     state_ = waits ? State::waits : ok ? State::none : State::asItIs;
     return waits ? Answer::again : Answer::done;
   }
-  // A size that the client asked for since gave the stream its display.
-  void resized() { std::lock_guard lock(mutex_); if (state_ == State::asItIs) state_ = State::none; }
+  // A size was asked for while the desktop is shown as it is. True: the worker is to be told once more.
+  bool retry(uint64_t now) {
+    std::lock_guard lock(mutex_);
+    if (state_ != State::asItIs || now - failed_ < retryMs) return false;
+    state_ = State::preparing;
+    return true;
+  }
 
  private:
   mutable std::mutex mutex_;
   std::atomic<State> state_{State::none};
   std::atomic<bool> told_{false};
-  uint64_t since_ = 0;
+  bool over_ = false;
+  uint64_t since_ = 0, failed_ = 0;
 };
 
 // What Windows said of its sessions (WTS) since the last look, and how the console stands now. The stream goes on only

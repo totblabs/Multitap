@@ -3919,11 +3919,17 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
   }
 
-  /// Said once per view when the Host reports no playback device: long
-  /// enough to read, and no action (the administrator adds the device in
-  /// Proxmox).
+  /// Said once per view when the desktop has no playback device and its Host
+  /// brought none: long enough to read, and no action (the administrator has
+  /// to look). Sound after all takes it away.
   bool _audioMissingShown = false;
   void _watchAudioDevice(RemoteSession? session) {
+    if (session?.remoteAudioMissing == false &&
+        _noticeMessage == audioDeviceMissingText) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _noticeMessage == audioDeviceMissingText) _clearNotice();
+      });
+    }
     if (_audioMissingShown ||
         session == null ||
         !session.remoteAudioMissing ||

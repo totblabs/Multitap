@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { auditEntry, hostEntries } from '../admin/js/timeline.js';
 import { date } from '../admin/js/dom.js';
+import { safeHostEvent } from '../src/host-diagnostics.mjs';
 
 test('Encoder usage history names actual vendors without promoting initialization or CPU fallback to GPU', () => {
   const values = [
@@ -189,4 +190,33 @@ test('what 자동으로 잠그지 않기 did and how Windows was locked are told
   assert.deepEqual(of({ stage: 4, format: 3, stale: 400, runSeconds: 7, expected: 5, items: 60, cause: 0, active: false }), [['화면이 꺼져 있었음(0.4초째)', '절전에서 깨어난 지 7초', '잠그게 되어 있는 설정: 절전에서 깨어날 때(전원 연결), 자리를 비울 때'], false]);
   assert.deepEqual(of({ stage: 4, format: 1, stale: 60000, expected: 0, cause: 0, active: true }), [['화면이 켜져 있었음(60.0초째)', '자동으로 잠그지 않기가 켜져 있었음'], false]);
   assert.deepEqual(of({ stage: 4, format: 0 }), [[], false], 'a display nobody knows is not guessed at');
+});
+
+test('the speaker a Host brings to a desktop without a sound device is told in words; only a desktop left without sound is a problem', () => {
+  // Each row as service.hpp recordVirtualSpeaker writes it.
+  const values = [{ stage: 1, cause: 1, readyMs: 1740, ok: true }, { stage: 1, cause: 2, readyMs: 320, ok: true },
+    { stage: 2, runSeconds: 1260, active: true, changed: false, ok: true }, { stage: 2, runSeconds: 65, active: false, changed: true, ok: true },
+    { stage: 3, cause: 1, error: 0, readyMs: 10, ok: false }, { stage: 3, cause: 2, error: 4, readyMs: 900, ok: false }, { stage: 3, cause: 2, error: 20, readyMs: 900, ok: false }, { stage: 3, cause: 3, error: 0, readyMs: 120000, ok: false },
+    { stage: 3, cause: 4, error: 0, readyMs: 30000, ok: false }, { stage: 3, cause: 5, error: 0, readyMs: 5000, ok: false }, { stage: 4, cause: 1, ok: false }, { stage: 4, cause: 2, ok: false },
+    { stage: 3, cause: 9, error: 99, ok: false }, { stage: 1, cause: 7, ok: true }]
+    .map(row => ({ action: 313, ...row }));
+  // The broker keeps every number of such a row.
+  for (const row of values) assert.deepEqual(safeHostEvent({ time: '2027-01-01T06:00:00.000Z', event: 'hostAction', values: row }).values, row);
+  const rows = hostEntries([{ desktopId: 'pc-1', diagnostics: { version: '1.1.123', events: values.map(row => ({ time: '2027-01-01T06:00:00.000Z', event: 'hostAction', values: row })) } }]);
+  assert.equal(rows[0].title, 'Host 작업 · 소리 장치가 없는 데스크톱의 가상 스피커');
+  assert.deepEqual(rows.slice(0, 12).map(row => [row.detail, row.failure]), [
+    [['가상 스피커를 붙임', '소리 장치가 없었음', '1.7초 만에 소리가 준비됨'], false], [['가상 스피커를 붙임', '지난 연결에 소리 장치가 없어 미리 붙임', '0.3초 만에 소리가 준비됨'], false],
+    [['가상 스피커를 뺌', '1,260초 동안 붙어 있었음'], false], [['가상 스피커를 뺌', '65초 동안 붙어 있었음', 'Windows가 이 스피커를 쓰지 않음', '소리 장치가 있어 다음에는 미리 붙이지 않음'], false],
+    [['가상 스피커로 소리를 내지 못함', '연결을 시작하지 못함'], true], [['가상 스피커로 소리를 내지 못함', 'USB로 연결하지 못함', '다른 프로그램의 USB 가상 컨트롤러가 설치되어 있음'], true],
+    [['가상 스피커로 소리를 내지 못함', 'USB로 연결하지 못함', '장치 연결 통로를 열지 못함'], true], [['가상 스피커로 소리를 내지 못함', 'Windows가 제때 준비하지 못함'], true],
+    [['가상 스피커로 소리를 내지 못함', '연결했지만 Windows에 소리 출력이 없음'], true], [['가상 스피커로 소리를 내지 못함', '스트리밍 중에 빠짐'], true],
+    [['가상 스피커를 붙일 수 없음', 'USB 드라이버를 쓸 수 없음'], true], [['가상 스피커를 붙일 수 없음', 'Windows 오디오 서비스가 꺼져 있음'], true]]);
+  assert.match(rows[12].detail[1], /9/, 'a cause without words stays its number'); assert.match(rows[12].detail[2], /99/); assert.equal(rows[12].failure, true);
+  assert.match(rows[13].detail[1], /7/);
+});
+
+test('the speaker\'s own USB stages (39-41) read as its port and preparation, never as a session reason', () => {
+  const told = hostEntries([{ desktopId: 'pc-1', diagnostics: { version: '1.1.123', events: [{ stage: 39, error: 0, expected: 2, ok: true }, { stage: 40, error: 1, ok: false }, { stage: 41, error: 0, ok: true }, { stage: 41, error: 1, ok: true }, { stage: 41, error: 2, ok: true }]
+    .map(values => ({ time: '2027-01-01T06:00:00.000Z', event: 'hostAction', values: { action: 250, ...values } })) } }]).map(row => row.detail);
+  assert.deepEqual(told, [['소리 장치가 없는 데스크톱에 가상 스피커 연결', '포트 2'], ['가상 스피커 연결 실패', 'USB 드라이버 파일 없음'], ['가상 스피커가 빠짐'], ['가상 스피커가 빠짐', 'Windows가 장치를 놓음'], ['가상 스피커가 빠짐', '빠지지 않아 연결을 끊음']]);
 });

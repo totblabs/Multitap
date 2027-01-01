@@ -70,7 +70,11 @@ enum class UsbStage : uint32_t {
   pointerAttached = 33, pointerFailed = 34, pointerGone = 35,
   // The gamepads of gamepad-v1 (gamepad_device.hpp): expected = the pad (1..4); gamepadFailed error as
   // pointerFailed. gamepadGone: Windows let go of a pad while its session ran.
-  gamepadAttached = 36, gamepadFailed = 37, gamepadGone = 38 };
+  gamepadAttached = 36, gamepadFailed = 37, gamepadGone = 38,
+  // The Host's own speaker for a desktop with no sound output (speaker_device.hpp). speakerAttached: expected = the controller port.
+  // speakerFailed: as pointerFailed. speakerGone: error = 0 unplugged, 1 Windows let go of it, 2 its connection had to be ended.
+  speakerAttached = 39, speakerFailed = 40, speakerGone = 41 };
+static_assert(uint32_t(UsbStage::speakerAttached) == 39 && uint32_t(UsbStage::speakerFailed) == 40 && uint32_t(UsbStage::speakerGone) == 41, "kept in records");
 inline void recordUsbEvent(UsbStage stage, bool ok, uint32_t error = 0, uint32_t count = 0) noexcept {
   recordHostEvent("hostAction", {{"action", 250}, {"stage", int64_t(stage)}, {"ok", ok ? 1 : 0}, {"error", int64_t(error)}, {"expected", int64_t(count)}});
 }

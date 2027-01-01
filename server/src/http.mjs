@@ -25,6 +25,7 @@ import { PowerControl, atMost } from './power.mjs';
 import { VmRelocation } from './vm-relocate.mjs';
 import { PcPower, dockerWakeBlock } from './pc-power.mjs';
 import { VmAudioControl, vmAudioProtocol } from './vm-audio.mjs';
+import { virtualSpeakerCapability } from './virtual-speaker.mjs';
 import { VmStates } from './vm-state.mjs';
 import { DesktopEvents } from './desktop-events.mjs';
 import { CatalogWatch } from './catalog-watch.mjs';
@@ -332,13 +333,15 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     const { desktops: views } = await relay.hostUpdate.views(desktops.map(desktop => desktop.id));
     return desktops.map(desktop => {
       const missing = relay.hostUpdate.missingAfterUpdate(desktop);
-      return { ...desktop, hostUpdate: { ...views[desktop.id], batchProtocol: hostUpdateBatchProtocol, ...(lockStreamUpdate(desktop.kind, relay.hosts.get(desktop.id), views[desktop.id].latestVersion) ? { streamsLocked: true } : {}), ...(relay.hostAutoUpdate?.later(desktop.id) ? { auto: true } : {}) }, ...(missing ? { hostMissingAfterUpdate: missing } : {}), ...(desktop.kind === 'vm' ? { vmAudioProtocol, soundCardAddAllowed: false, ...withAudio(desktop.id, viewer) } : {}) };
+      return { ...desktop, hostUpdate: { ...views[desktop.id], batchProtocol: hostUpdateBatchProtocol, ...(lockStreamUpdate(desktop.kind, relay.hosts.get(desktop.id), views[desktop.id].latestVersion) ? { streamsLocked: true } : {}), ...(relay.hostAutoUpdate?.later(desktop.id) ? { auto: true } : {}) }, ...(missing ? { hostMissingAfterUpdate: missing } : {}), ...(desktop.kind === 'vm' ? { vmAudioProtocol, soundCardAddAllowed: false, ...withAudio(desktop, viewer) } : {}) };
     });
   }
   // vm-audio-v1 state for the list; omitted while unknown (a client shows no badge).
   // soundCardAddAllowed is false for every VM: released clients then do not offer
   // their sound-card dialog (vm-audio.mjs).
-  function withAudio(id, viewer) { const audio = vmAudio.listView(id, viewer); return audio ? { audio } : {}; }
+  // Also omitted while the connected Host says that it brings a speaker (virtual-speaker.mjs): released
+  // clients too then show no 소리 없음. Nothing is kept of a Host that is away: its VM reads as Proxmox has it.
+  function withAudio(desktop, viewer) { const audio = virtualSpeakerCapability(desktop.host?.capabilities) ? undefined : vmAudio.listView(desktop.id, viewer); return audio ? { audio } : {}; }
   async function desktopSnapshot(hash, { refresh = true, origin = publicOrigin, signinProtocol } = {}) {
     if (refresh) { await power.refreshSoon(); void vmAudio.refreshStale(); }
     const current = store.authenticate(hash);

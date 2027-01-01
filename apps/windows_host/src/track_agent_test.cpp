@@ -229,11 +229,14 @@ void keyFrames(){
 // A stream of two outputs that begins while Windows has no sound device, over substituted devices: its metadata says sound all the
 // same, because the relay and the client take no sound packet otherwise, and the sound of a device that comes during the stream goes out.
 void laterSound(){
-  soundfixture::Devices sound;Observations observations;std::mutex peer;std::condition_variable arrived;std::array<bool,2> keyed{};unsigned packets=0;std::optional<bool> told;std::vector<uint32_t> journal;
+  soundfixture::Devices sound;Observations observations;std::mutex peer;std::condition_variable arrived;std::array<bool,2> keyed{};unsigned packets=0;std::optional<bool> told;std::vector<uint32_t> journal;std::vector<host::Output> outputs;bool stats=false;
   host::Agent agent([](const std::wstring&){},
     [&](bool text,std::vector<uint8_t> bytes){
       std::lock_guard lock(peer);multitap::tracks::Packet packet;
-      if(text){const auto message=host::JsonParser::parse(std::string(bytes.begin(),bytes.end()));if(message.get("type").string()=="stream.tracks.info")told=message.get("audio").get("available").boolean();}
+      if(text){const auto message=host::JsonParser::parse(std::string(bytes.begin(),bytes.end()));if(message.get("type").string()=="stream.tracks.info")told=message.get("audio").get("available").boolean();
+        // virtual-speaker-v1: the service hears of the missing device, and of the one that came; the stats of several outputs stay as released servers check them.
+        if(const auto look=host::speakerOutput(message);look&&message.get("sessionId").string()=="12345678-1234-4234-8234-00000000f000")outputs.push_back(look->now);
+        if(!std::holds_alternative<std::nullptr_t>(message.get("soundDevice").value))stats=true;}
       else if(multitap::tracks::parse(bytes.data(),bytes.size(),packet)){if(packet.kind==multitap::tracks::audio)++packets;else if(packet.kind==multitap::tracks::video&&(packet.flags&1))keyed[packet.track]=true;}
       arrived.notify_all();
     },
@@ -248,7 +251,10 @@ void laterSound(){
   const bool silent=!wait([&]{return packets>0;},std::chrono::milliseconds(500));
   sound.state->device=true;
   const bool heard=wait([&]{return packets>=5;},std::chrono::seconds(10));
+  const bool word=wait([&]{return !outputs.empty()&&outputs.back()==host::Output::there;},std::chrono::seconds(5));
   agent.suspendStreaming();agent.stop();
+  // "stopped": a machine whose own sound service does not run.
+  require(!stats&&word&&outputs.size()==2&&(outputs[0]==host::Output::none||outputs[0]==host::Output::stopped),"The service did not hear of the missing sound device once, or several outputs' stats carry it");
   require(flowing&&silent,"The later sound fixture did not stream, or had sound without a device");
   require(told.has_value()&&*told,"A stream that asked for sound told the relay and the client that there is none");
   require(heard,"A sound device that came during a stream of two outputs stayed silent");

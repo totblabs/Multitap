@@ -191,12 +191,14 @@ These cases do not work yet or have not been checked:
 The desktop's sound always plays.
 
 1. Check the volume on your PC or phone.
-2. If the desktop card shows **No sound**, the desktop has no sound device. Ask the administrator.
-3. If it already has a sound device, check the Windows sound output on the desktop.
+2. Check the sound output and the volume in the desktop's Windows.
+3. If the card of a running desktop shows **No sound**, or the connected screen says **This desktop has no sound device**, tell the administrator.
 
-The administrator adds the sound device in Proxmox.
-In the Proxmox web interface, choose **Hardware → Add → Audio Device** for the VM.
-The Multitap apps and the admin console do not add sound devices.
+Sound works even on a desktop without a sound device (Host 1.1.123 or later, on Windows 10 (1809) or later, not Server). Administrators check this:
+
+- If the Host is older, update it.
+- If **USB** shows **Needs check** under **Devices** in Host settings, follow its advice first.
+- If a VM still has no sound, add a sound device in the Proxmox web interface: **Hardware → Add → Audio Device**.
 
 A **Restart needed** badge means the added device is not applied yet.
 Shut down the VM in Proxmox, then start it again.

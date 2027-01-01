@@ -92,6 +92,40 @@ class SessionMedia implements RemoteMedia {
   }
 }
 
+/// Real time, put forward by hand.
+class AheadClock extends Stopwatch {
+  AheadClock() {
+    start();
+  }
+  Duration ahead = Duration.zero;
+  final _answered = <Object?>{};
+  @override
+  int get elapsedMicroseconds =>
+      super.elapsedMicroseconds + ahead.inMicroseconds;
+
+  /// [seconds] go by on a desktop whose picture goes on and where nothing
+  /// plays: the Host answers the pings, and the session reads the engine
+  /// several times.
+  Future<void> pass(
+    int seconds,
+    SessionSocket socket,
+    LateSoundMedia media,
+  ) async {
+    for (var left = seconds; left > 0; left -= 5) {
+      socket.incoming.add(packet());
+      for (final ping in socket.sent.where((m) => m['type'] == 'ping')) {
+        if (_answered.add(ping['id'])) {
+          socket.incoming.add(jsonEncode({'type': 'pong', 'id': ping['id']}));
+        }
+      }
+      await flush();
+      ahead += Duration(seconds: left < 5 ? left : 5);
+      final readings = media.readings;
+      await until(() => media.readings > readings + 2);
+    }
+  }
+}
+
 /// Plays what the desktop's sound device gives, once there is one.
 class LateSoundMedia extends SessionMedia {
   int played = 0, readings = 0;
@@ -269,8 +303,10 @@ void main() {
     SessionMedia media, {
     StreamOptions options = const StreamOptions(),
     Duration mediaQueueWait = const Duration(seconds: 3),
+    Stopwatch? clock,
   }) => RemoteSession(
     mediaQueueWait: mediaQueueWait,
+    clock: clock,
     connection: BrokerConnection(
       sessionId: 'test-session',
       webSocketUrl: Uri.parse(
@@ -346,8 +382,9 @@ void main() {
     'A VM without a playback device says so instead of waiting for sound',
     () async {
       for (final available in [false, true]) {
-        final socket = SessionSocket(), media = SessionMedia();
-        final session = make(socket, media);
+        final socket = SessionSocket(), media = LateSoundMedia();
+        final clock = AheadClock();
+        final session = make(socket, media, clock: clock);
         unawaited(session.start());
         await flush();
         socket.incoming.add(
@@ -362,6 +399,13 @@ void main() {
           }),
         );
         await flush();
+        // Not at once: the Host brings a speaker within a few seconds.
+        expect(session.remoteAudioMissing, isFalse);
+        expect(session.audioStatus, '수신 대기');
+        await clock.pass(5, socket, media);
+        expect(session.remoteAudioMissing, isFalse);
+        await clock.pass(6, socket, media);
+        expect(session.closed, isFalse);
         expect(session.remoteAudioMissing, !available);
         expect(
           session.audioStatus,
@@ -373,9 +417,66 @@ void main() {
     },
   );
 
+  test(
+    'soundDevice of the Host decides on a desktop where nothing plays',
+    () async {
+      final socket = SessionSocket(), media = LateSoundMedia();
+      final clock = AheadClock();
+      final session = make(socket, media, clock: clock);
+      Map<String, dynamic> stats(Object? device) => {
+        'type': 'stream.stats',
+        'capturedFps': 1,
+        'encodedFps': 1,
+        'bitrateKbps': 10,
+        'soundDevice': ?device,
+      };
+      unawaited(session.start());
+      await flush();
+      // F1: the device is there as the stream begins and goes with the real
+      // display a moment later.
+      socket.incoming.add(
+        jsonEncode({
+          ...info,
+          'audio': {
+            'sampleRate': 48000,
+            'channels': 2,
+            'format': 's16le',
+            'available': true,
+          },
+        }),
+      );
+      socket.incoming.add(jsonEncode(stats(false)));
+      await clock.pass(5, socket, media);
+      expect(session.remoteAudioMissing, isFalse);
+      // The speaker is there, and the desktop stays silent.
+      socket.incoming.add(jsonEncode(stats(true)));
+      await clock.pass(15, socket, media);
+      expect(session.remoteAudioMissing, isFalse);
+      expect(session.audioStatus, '수신 대기');
+      // It went, and none came.
+      socket.incoming.add(jsonEncode(stats(false)));
+      await clock.pass(5, socket, media);
+      expect(session.remoteAudioMissing, isFalse);
+      await clock.pass(6, socket, media);
+      expect(session.remoteAudioMissing, isTrue);
+      expect(session.audioStatus, RemoteSession.remoteAudioMissingStatus);
+      // A Host that does not know at the moment says nothing new.
+      socket.incoming.add(jsonEncode(stats(null)));
+      await clock.pass(5, socket, media);
+      expect(session.remoteAudioMissing, isTrue);
+      socket.incoming.add(jsonEncode(stats(true)));
+      await until(() => !session.remoteAudioMissing);
+      expect(session.remoteAudioMissing, isFalse);
+      expect(session.closed, isFalse);
+      await session.close();
+      await media.events.close();
+    },
+  );
+
   test('Sound that plays after all takes a missing sound device back', () async {
     final socket = SessionSocket(), media = LateSoundMedia();
-    final session = make(socket, media);
+    final clock = AheadClock();
+    final session = make(socket, media, clock: clock);
     unawaited(session.start());
     await flush();
     socket.incoming.add(
@@ -391,7 +492,8 @@ void main() {
     );
     await flush();
     socket.incoming.add(packet());
-    await until(() => media.readings > 1);
+    clock.ahead = const Duration(seconds: 10);
+    await until(() => session.remoteAudioMissing);
     expect(session.remoteAudioMissing, isTrue, reason: 'nothing played yet');
     expect(session.audioStatus, RemoteSession.remoteAudioMissingStatus);
     media.played = 480;

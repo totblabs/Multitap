@@ -241,7 +241,7 @@ It uses 1 or 2 displays to match the client's monitors, and restores the previou
 | USB | The driver installs on its own the first time you connect. |
 | USB — in use by another program | Switch the controller with **Switch to Multitap**. |
 | Printer | If **Start print spooler** appears, you can start the Windows print service. |
-| Sound device | If the VM has no sound device, add one in Proxmox (**Hardware → Add → Audio Device**). |
+| Sound card | Sound works without one when you connect (Host 1.1.123 or later, on Windows 10 (1809) or later, not Server). Add one in Proxmox (**Hardware → Add → Audio Device**) only to a VM that shows **Setup needed**. |
 
 > Switching the USB controller disconnects other programs' USB connection features and the devices connected through them.
 > Read the confirmation window, then press **Switch**.

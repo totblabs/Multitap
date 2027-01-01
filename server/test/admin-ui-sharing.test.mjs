@@ -216,6 +216,21 @@ test('a desktop shows what its Host can provide for each device feature, from th
   assert.equal(f.content.querySelector('#desktop-people').closest('[role=tabpanel]').getAttribute('data-tab'), 'users');
 });
 
+test('a desktop without a sound device asks for one in Proxmox only where its Host brings no speaker', async t => {
+  const devices = { schema: 1, drives: { winfsp: true, package: true, webClient: 'usable' }, usb: { supported: true, package: true, controller: 'none' }, printers: { reason: '', spooler: 'running' }, audio: { output: 'absent' } };
+  const word = { virtualSpeakerProtocol: 'virtual-speaker-v1' }, brought = ['준비됨', /연결하면 소리가 나요/, /Proxmox/], asked = ['확인 필요', /Hardware → Add → Audio Device/, /연결하면 소리가/];
+  // A Host on Windows Server says no word. Another product's controller cannot carry the speaker, whatever the Host says.
+  for (const [name, capabilities, usb, [state, text, other]] of [['brought', word, {}, brought], ['older', {}, {}, asked], ['server', {}, { supported: false }, asked], ['foreign', word, { controller: 'foreign' }, asked]]) {
+    const { user, inventory } = workspaceFixture();
+    inventory.desktops.find(row => row.id === 'pve-170').host = { connected: true, capabilities };
+    const f = await loadAdmin(t, 'device-speaker-' + name, user, inventory, { hash: '#/desktops/pve-170', respond: url => /\/desktops\/pve-170\/diagnostics$/.test(url) ? { ok: true, status: 200, json: async () => ({ supported: true, connected: true, receivedAt: iso(0), stale: false,
+      report: { version: '1.1.123', display: { observed: true, monitorCount: 1, installed: true, deviceReady: true, owned: true, activeDisplay: true, reason: '' }, native: { available: false }, events: [], devices: { ...devices, usb: { ...devices.usb, ...usb } } } }) } : null });
+    await f.settle();
+    const row = f.content.querySelector('.device-panel [data-device="사운드카드"]');
+    assert.equal(row.querySelector('.state-dot').textContent, state, name); assert.match(row.textContent, text, name); assert.doesNotMatch(row.textContent, other, name);
+  }
+});
+
 test('데스크톱 배정 offers only registered desktops and approved local PCs; a new one starts with nothing shared and each change is one request', async t => {
   const { user, member, inventory } = permissionFixture();
   const pc = { id: 'pc-approved', name: '업무 로컬 PC', kind: 'pc', localPcApproved: true, os: 'Windows' };

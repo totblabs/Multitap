@@ -246,8 +246,8 @@ If the screen looks broken, turn **Hardware decoding** off and check again. Off 
 ### Sound
 
 The desktop's sound always plays on your PC's speakers. Set the volume on your PC.
-If a card shows **No sound**, the desktop has no sound device.
-Ask your administrator to add an audio device to the VM in Proxmox. The app does not add one.
+Sound works even if the desktop has no sound device (Host 1.1.123 or later, not on Windows Server).
+If the card of a running desktop shows **No sound**, tell your administrator. [No sound](09-troubleshooting.md#no-sound) says what to do.
 
 ### Mouse lock
 

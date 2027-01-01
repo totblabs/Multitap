@@ -1,6 +1,7 @@
 #include "media.hpp"
 #include "audio_stats.hpp"
 #include "audio_capture_control.hpp"
+#include "virtual_speaker.hpp"
 #include "opus_audio.hpp"
 #include "gpu_h264.hpp"
 #include "render_adapter_choice.hpp"
@@ -1484,7 +1485,7 @@ Loopback::~Loopback() = default;
 bool Loopback::available() const { return impl_->ready; }
 bool Loopback::processCapture() const { return impl_->ready && impl_->process; }
 uint32_t Loopback::failureRecord() const { return impl_->ready || impl_->failedStep == AudioCaptureStep::none ? 0 : audioCaptureFailed(impl_->failedStep, impl_->failedResult); }
-void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::function<void(std::vector<uint8_t>)>& output, AudioCaptureWindow* window, OpusAudioEncoder* opus, const std::function<void(uint32_t)>& record) {
+void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::function<void(std::vector<uint8_t>)>& output, AudioCaptureWindow* window, OpusAudioEncoder* opus, const std::function<void(uint32_t)>& record, OutputWatch* outputs) {
   Impl& impl = *impl_;
   AudioCaptureRestart restart; AudioCaptureUnopened unopened(failureRecord()); AudioPtsClock pts;
   const auto journal = [&](uint32_t value) { if (record && restart.record(Clock::now())) { try { record(value); } catch (...) {} } };
@@ -1561,9 +1562,11 @@ void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::
   if (impl.ready) (void)startCapture(); else restart.failed(Clock::now());
   while (!stop) {
     if (watch->changed.exchange(false)) {
+      if (outputs) outputs->changed();
       journal(audioCaptureDeviceChanged(impl.ready));
       flushHeld(); impl.close(); restart.changed(Clock::now()); pts.reset(); discontinuity = true;
     }
+    if (outputs) outputs->tick(Clock::now(), !impl.ready ? OutputWatch::Capture::none : impl.process ? OutputWatch::Capture::process : OutputWatch::Capture::endpoint);
     if (!impl.ready) {
       const auto now = Clock::now();
       if (now < restart.due()) { wait(std::min<std::chrono::microseconds>(std::chrono::duration_cast<std::chrono::microseconds>(restart.due() - now) + std::chrono::microseconds(1), std::chrono::milliseconds(10)), false); continue; }

@@ -225,6 +225,14 @@ List<HostDeviceRow> hostDeviceRows(Object? devices) {
         HostDeviceLevel.ready,
         l10n.deviceFactAudioPresent,
       ),
+      // The Host brings a speaker while it streams (virtual-speaker-v1), through its USB driver: installed, or its files are here
+      // and it installs itself. Another product's controller, or one that waits for a restart, cannot carry it.
+      'absent' when usb['supported'] == true && usb['package'] == true && const {'none', 'started', 'unmarked', 'duplicates'}.contains(usb['controller']) => HostDeviceRow(
+        'audio',
+        l10n.soundCard,
+        HostDeviceLevel.ready,
+        l10n.deviceFactAudioBrought,
+      ),
       'absent' => HostDeviceRow(
         'audio',
         l10n.soundCard,

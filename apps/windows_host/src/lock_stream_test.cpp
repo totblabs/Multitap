@@ -5,6 +5,7 @@
 #include "secure_desktop_service.hpp"
 #include "stream_prepare_diagnostics.hpp"
 #include "initial_viewport.hpp"
+#include "sound_device_fixture.hpp"
 #include <condition_variable>
 #include <deque>
 #include <iostream>
@@ -60,6 +61,12 @@ void words() {
   (void)lock.unlocked(2400); lock.leaving(); lock.returned(true); lock.again();
   require(lock.video(2410).said == Said::none && lock.held() && lock.last() == Said::unlocked, "another try of the capture");
   lock.leaving(); lock.returned(false); require(lock.video(2500).said == Said::displayFailed && !lock.held(), "the desktop, but not at the size asked for");
+  // That display is tried once more: unlocked again, with the input held back, and either word after it.
+  step = lock.retried(2600); require(step.said == Said::unlocked && step.ms == 100 && lock.held() && lock.retried(2610).said == Said::none, "another try of its display, once");
+  lock.leaving(); lock.returned(false); require(lock.video(2700).said == Said::displayFailed && !lock.held(), "told again where it failed again");
+  (void)lock.retried(2800); lock.leaving(); lock.returned(true); require(lock.video(2900).said == Said::ready && lock.retried(2950).said == Said::none && !lock.held(), "and ready where it worked: nothing to try any more");
+  (void)lock.locked(2960); (void)lock.unlocked(2970); lock.leaving(); lock.returned(false); (void)lock.video(2975); (void)lock.retried(2980); lock.leaving();
+  step = lock.locked(2985); lock.returned(false); require(step.said == Said::locked && lock.video(2990).said == Said::none && lock.held() && lock.retried(2995).said == Said::none, "a lock during that try");
   lock.begin(true, 3000); require(lock.last() == Said::none && !lock.held(), "the next stream begins anew");
 }
 
@@ -114,7 +121,7 @@ void displays() {
   uint64_t waited = 0;
   {
     LockedDisplay one; one.begin(false);
-    require(one.state() == State::none && !one.ready(true, true, 5, waited) && one.leave() == std::optional<bool>(false) && one.answered(true, false) == Answer::other && one.lockedAgain() == State::none, "every other stream: nothing to prepare, and the leave is an ordinary one");
+    require(one.state() == State::none && !one.ready(true, true, 5, waited) && one.leave() == std::optional<bool>(false) && one.answered(true, false, 6) == Answer::other && !one.retry(999999) && one.lockedAgain() == State::none, "every other stream: nothing to prepare, and the leave is an ordinary one");
   }
   {
     LockedDisplay one; one.begin(true);
@@ -122,7 +129,7 @@ void displays() {
     require(!one.ready(true, false, 1000, waited) && waited == 0 && !one.ready(false, true, 1700, waited) && waited == 700 && one.state() == State::waits, "not before this service has done its part, and not while something else is at work");
     require(one.ready(true, true, 2400, waited) && waited == 1400 && one.state() == State::preparing && !one.ready(true, true, 2500, waited), "then, once");
     require(one.leave() == std::optional<bool>(true) && one.told() && !one.leave(), "told once");
-    require(one.answered(true, false) == Answer::done && one.state() == State::none && !one.told() && one.leave() == std::optional<bool>(false), "it has its display, and the next lock is an ordinary one");
+    require(one.answered(true, false, 4000) == Answer::done && one.state() == State::none && !one.told() && one.leave() == std::optional<bool>(false) && !one.retry(999999), "it has its display, and the next lock is an ordinary one");
   }
   {
     LockedDisplay one; one.begin(true); (void)one.ready(true, false, 1, waited);
@@ -131,12 +138,28 @@ void displays() {
     require(one.lockedAgain() == State::preparing && one.state() == State::waits && !one.leave(), "locked again before the worker was told: the next unlock");
     require(one.ready(true, true, 90000, waited) && waited == 0 && one.leave() == std::optional<bool>(true), "counted anew");
     require(one.lockedAgain() == State::none && one.told(), "what it was told goes on, and it says what came of it");
-    require(one.answered(false, true) == Answer::again && one.state() == State::waits && !one.told(), "it was locked before that was done");
+    require(one.answered(false, true, 91000) == Answer::again && one.state() == State::waits && !one.told(), "it was locked before that was done");
     (void)one.ready(true, true, 1, waited); (void)one.leave();
-    require(one.answered(false, false) == Answer::done && one.state() == State::asItIs && !one.leave(), "Windows did not give the display: as it is");
-    one.resized(); require(one.state() == State::none, "a size asked for later gives it");
-    one.begin(true); (void)one.ready(true, true, 1, waited); (void)one.leave(); (void)one.answered(false, false);
+    require(one.answered(false, false, 100000) == Answer::done && one.state() == State::asItIs && !one.leave(), "Windows did not give the display: as it is");
+    // A size that is asked for tries it again, not the one that the client asks for with the word of the failure.
+    require(!one.retry(100050) && !one.retry(100000 + LockedDisplay::retryMs - 1) && one.state() == State::asItIs, "not at once");
+    require(one.retry(100000 + LockedDisplay::retryMs) && one.state() == State::preparing && !one.retry(200000) && one.leave() == std::optional<bool>(true) && !one.retry(200000), "a size asked for later, once");
+    require(one.answered(false, false, 200000) == Answer::done && one.state() == State::asItIs && !one.retry(200050) && one.retry(300000) && one.leave() == std::optional<bool>(true) && one.answered(true, false, 300500) == Answer::done && one.state() == State::none, "and again, until it has its display");
+    one.begin(true); (void)one.ready(true, true, 1, waited); (void)one.leave(); (void)one.answered(false, false, 2); (void)one.retry(50000);
+    require(one.lockedAgain() == State::preparing && one.state() == State::waits && !one.leave(), "locked again before the worker was told of that try");
+    (void)one.ready(true, true, 60000, waited); (void)one.leave(); (void)one.answered(false, false, 60001);
     require(one.lockedAgain() == State::asItIs && one.state() == State::waits && one.ready(true, true, 5, waited), "and so does the next unlock");
+  }
+  {
+    // Locked and opened again while the worker prepares it, and Windows does not give the display: the worker is about to be told to show the
+    // lock screen, over an open Windows, and says from there that the desktop is back. It waits for that, and is prepared anew.
+    LockedDisplay one; one.begin(true); (void)one.ready(true, true, 1, waited); (void)one.leave();
+    require(one.lockedAgain() == State::none && one.answered(false, false, 500) == Answer::again && one.state() == State::waits, "a lock that is over already counts where the display is missing");
+    require(one.ready(true, true, 600, waited) && waited == 0 && one.leave() == std::optional<bool>(true) && one.answered(false, false, 700) == Answer::done && one.state() == State::asItIs, "prepared anew, and that lock counts once");
+    (void)one.retry(50000); (void)one.leave(); (void)one.lockedAgain();
+    require(one.answered(false, false, 51000) == Answer::again && one.state() == State::waits, "so it does during another try");
+    (void)one.ready(true, true, 52000, waited); (void)one.leave(); (void)one.lockedAgain();
+    require(one.answered(true, false, 53000) == Answer::done && one.state() == State::none && one.leave() == std::optional<bool>(false), "with its display there is nothing to prepare after it");
   }
   require(parse(workerMessage(workerLeave, "s", std::nullopt, 12345)).get("workerDeadlineMs").number() == 12345 && workerMessage(workerLeave, "s") == R"({"type":"worker.lock.leave","sessionId":"s"})", "until when, only where there is something to prepare");
 }
@@ -444,6 +467,13 @@ void asItIs() {
   const size_t shown = [&] { std::lock_guard lock(w.mutex); return w.videos.size(); }(); w.desk = 200; require(w.wait([&] { return w.videos.size() > shown; }), "and it goes on with the desktop");
   std::this_thread::sleep_for(900ms); require(backs() == before && w.drawn > 15 && !w.has("stream.unavailable"), "nothing more is said of the unlock");
   { std::lock_guard lock(w.mutex); require(!w.has("worker.secure.request", texts) && !w.has("worker.lock.away", texts), "no helper, and nothing gives way"); }
+  // Its display is tried once more: the pictures go on, each second one that a client which skipped some can begin with. Before and after, none.
+  const auto keys = [&](size_t from) { std::lock_guard lock(w.mutex); int n = 0; for (size_t i = from; i < w.videos.size(); ++i) n += w.videos[i].key; return n; };
+  const auto count = [&] { std::lock_guard lock(w.mutex); return w.videos.size(); };
+  const auto paint = [&](int ms) { for (int i = 0; i < ms; i += 50) { w.desk = 100 + i / 50 % 100; std::this_thread::sleep_for(50ms); } };
+  size_t from = count(); paint(1300); require(keys(from) == 0 && count() > from, "no key frame by itself");
+  w.agent.lockPreparing(true); const auto asked = std::chrono::steady_clock::now(); from = count(); require(w.wait([&] { for (size_t i = from; i < w.videos.size(); ++i) if (w.videos[i].key) return true; return false; }, 900), "one at once"); paint(2300); const int most = 2 + int((std::chrono::steady_clock::now() - asked) / 1s); require(keys(from) >= 3 && keys(from) <= most && count() > from + 20, "then one a second");
+  w.agent.lockPreparing(false); paint(200); from = count(); paint(1300); require(keys(from) == 0 && count() > from, "and no more after it"); require(!w.has("stream.unavailable") && !w.has("worker.lock.away", texts), "the same stream all the while");
   // Locked again: the lock screen takes its place, and no picture of the desktop is made any more.
   w.unlocked = w.desktop = false; require(w.wait([&] { return w.has("worker.lock.away", texts); }), "it gives way to the lock"); require(!w.has("stream.unavailable") && !w.has("stream.resize.failed"), "and does not end");
   const int drawn = w.drawn; w.agent.lockScreen(command); require(w.wait([&] { return w.has("worker.secure.request", texts); }), "the lock screen again"); w.grant(); w.frame(51);
@@ -459,6 +489,22 @@ void crossed() {
   w.unlocked = w.desktop = false; for (int i = 0; i < 500 && !failing; ++i) std::this_thread::sleep_for(2ms); require(failing > 0, "its capture sees the lock");
   w.agent.lockScreen(command); require(w.wait([&] { return w.has("worker.secure.request"); }), "and the service has said so already");
   std::lock_guard lock(w.mutex); require(!w.has("stream.unavailable") && !w.has("stream.resize.failed"), "the stream does not end"); require(!w.has("worker.lock.away"), "and the lock screen is not asked for twice");
+}
+// A desktop without a sound device (substituted devices), opened at its lock screen: nothing is heard there, so nothing is said of a missing
+// device; the client would tell its user for good. It is said where the desktop itself is shown, and the service hears of it only then.
+void silentDesktop() {
+  const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED); struct Uninit { HRESULT com; ~Uninit() { if (SUCCEEDED(com)) CoUninitialize(); } } uninit{com};
+  soundfixture::Devices sound;
+  for (const bool asked : {true, false}) {
+    Worker w; auto text = start(true); if (asked) { const std::string off = "\"audio\":false"; text.replace(text.find(off), off.size(), "\"audio\":true"); } const auto command = parse(text);
+    const auto available = [&](size_t from) { std::lock_guard lock(w.mutex); for (size_t i = from; i < w.texts.size(); ++i) if (w.texts[i].find("\"stream.info\"") != std::string::npos) return int(parse(w.texts[i]).get("audio").get("available").boolean()); return -1; };
+    w.agent.lockScreen(command); require(w.wait([&] { return w.has("worker.secure.request"); }), "locked"); w.grant(); w.frame(50); require(w.wait([&] { return !w.videos.empty(); }), "the lock screen");
+    require(available(0) == int(asked), "the lock screen of a stream with sound said that there is none"); std::this_thread::sleep_for(600ms);
+    { std::lock_guard lock(w.mutex); require(!w.has("worker.speaker.output"), "a speaker was asked for at the lock screen"); }
+    w.unlocked = w.desktop = true; require(w.wait([&] { return w.has("worker.lock.back"); }), "unlocked"); w.agent.suspendStreaming(); const size_t texts = [&] { std::lock_guard lock(w.mutex); return w.texts.size(); }();
+    w.desk = 120; w.agent.desktopAsItIs(command); require(w.wait([&] { return w.has("\"stream.info\"", texts); }) && available(texts) == 0, "the desktop without a device");
+    if (asked) require(w.wait([&] { return w.has("worker.speaker.output", texts); }), "the service did not hear of the desktop's missing device");
+  }
 }
 void worker() {
   {
@@ -529,7 +575,8 @@ int main() {
   try {
     (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     using namespace lock_stream_test;
-    marker(); words(); sessions(); shapes(); around(); displays(); sas(); fingers(); clocks(); dark(); scopes(); helper(); feeds(); purposes(); worker(); opened(); asItIs(); crossed();
+    std::string silent;
+    marker(); words(); sessions(); shapes(); around(); displays(); sas(); fingers(); clocks(); dark(); scopes(); helper(); feeds(); purposes(); worker(); opened(); asItIs(); crossed(); std::thread([&] { try { silentDesktop(); } catch (const std::exception& error) { silent = error.what(); } }).join(); if (!silent.empty()) throw std::runtime_error(silent);
     std::cout << "lock stream: " << checks << " checks passed\n"; return 0;
   } catch (const std::exception& error) { std::cerr << "lock stream FAILED after " << lock_stream_test::checks << " checks: " << error.what() << '\n'; return 1; }
 }

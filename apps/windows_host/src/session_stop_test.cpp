@@ -106,6 +106,14 @@ struct SessionStopTestAccess {
     if(!bridge.lockDisplay_.ready(true,true,3,waited)||bridge.lockDisplay_.leave()!=true)throw std::runtime_error("The worker was not told to prepare the display");
     (void)bridge.windowsLock_.unlocked(4);bridge.windowsLock_.leaving();
   }
+  // The same answer from before the client may ask for it again.
+  static void failedLongAgo(ServiceBridge& bridge){(void)bridge.lockDisplay_.answered(false,false,GetTickCount64()-lockstream::LockedDisplay::retryMs);bridge.windowsLock_.returned(false);(void)bridge.windowsLock_.video(5);}
+  static void lockStep(ServiceBridge& bridge,bool locked){bridge.lockStep(locked);}
+  static std::string lockState(ServiceBridge& bridge){
+    using State=lockstream::LockedDisplay::State;const auto state=bridge.lockDisplay_.state();const int next=bridge.pendingLock_;
+    return std::string(state==State::none?"none":state==State::waits?"waits":state==State::preparing?"preparing":"asItIs")+(next==ServiceBridge::lockLeave?" leave":next==ServiceBridge::lockEnter?" enter":"")+
+      (bridge.windowsLock_.held()?" held":"")+(bridge.v2Rpc_?" rpc":"")+(bridge.resizeDeadline_>streamMonotonicMillis()?" until":"")+(bridge.pendingResize_?" size":"");
+  }
   // Its answer, and the first picture of the desktop after it.
   static void preparedAfterLock(ServiceBridge& bridge,const Json& answer){if(!bridge.lockWord(answer))throw std::runtime_error("The worker's answer was not taken");(void)bridge.windowsLock_.video(5);}
 };
@@ -286,28 +294,38 @@ void busyWorkerClipboardCases(){
   stopCheck(!SessionStopTestAccess::relayCommand(bridge,pipe.value,"{}")&&!SessionStopTestAccess::clipboardCommand(bridge,pipe.value,"{}"),"A command was taken after the end of the queue");
   stopCheck(PeekNamedPipe(peer.value,nullptr,0,nullptr,&after,nullptr)!=FALSE&&before==after,"Something was written behind what may be half a command");
 }
-// lock-stream-v1: after an unlock whose display could not be prepared, the stream shows the desktop as it is. The size the client asks for then
-// is what the worker tries it again with, so it has to get there, though the display says that it takes none.
+// lock-stream-v1: after an unlock whose display could not be prepared, the stream shows the desktop as it is. A size that the client asks for
+// then is answered at once, since the client shows no picture until it is, and has the worker try that display again.
 void failedLockDisplayCases(){
   const DWORD session=interactiveSession();
   if(!sessionUnlocked(session)||!sameInteractiveConsole(session)){std::cout<<"A size after an unlock without a display needs an unlocked console session; not reached here\n";return;}
-  const auto asked=[&](bool answered,bool prepared){
-    ServiceBridge bridge(Credentials{});std::string refused;
+  enum class Display{pending,ready,failed,failedLongAgo};struct Seen{std::string told,said,state;};
+  const auto answer=[](bool ok){DisplayState display;display.viewportProvisioning=ok;return JsonParser::parse("{\"type\":\"worker.lock.result\",\"sessionId\":"+jsonQuote(stopSessionId)+",\"ok\":"+(ok?"true":"false")+",\"waits\":false,\"nativeStage\":4,\"nativeError\":31,\"foreignCount\":0,\"desktopAvailable\":true,\"display\":"+workerDisplayJson(display)+'}');};
+  const auto asked=[&](Display display,std::function<void(ServiceBridge&)> after={}){
+    ServiceBridge bridge(Credentials{});Seen seen;
     const auto name=L"\\\\.\\pipe\\multitap-lock-display-"+std::to_wstring(GetCurrentProcessId());
     WinHandle pipe(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX|FILE_FLAG_OVERLAPPED,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT,1,workerPipeOutboundBytes,workerPipeInboundBytes,0,nullptr));
     WinHandle peer(CreateFileW(name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr));
     stopCheck(pipe.value!=INVALID_HANDLE_VALUE&&peer.value!=INVALID_HANDLE_VALUE,"Own lock display pipe unavailable");
     SessionStopTestAccess::commandsBegin(bridge,pipe.value,stopSessionId,false);
-    SessionStopTestAccess::openedAtLock(bridge,session,[&](bool,std::vector<uint8_t> bytes){const auto said=JsonParser::parse(std::string(bytes.begin(),bytes.end()));if(said.get("type").string()=="stream.resize.failed")refused=said.get("reason").string();});
-    DisplayState display;display.viewportProvisioning=prepared;
-    if(answered)SessionStopTestAccess::preparedAfterLock(bridge,JsonParser::parse("{\"type\":\"worker.lock.result\",\"sessionId\":"+jsonQuote(stopSessionId)+",\"ok\":"+(prepared?"true":"false")+",\"waits\":false,\"nativeStage\":4,\"nativeError\":31,\"foreignCount\":0,\"desktopAvailable\":true,\"display\":"+workerDisplayJson(display)+'}'));
+    SessionStopTestAccess::openedAtLock(bridge,session,[&](bool,std::vector<uint8_t> bytes){const auto said=JsonParser::parse(std::string(bytes.begin(),bytes.end()));if(said.get("type").string()=="stream.resize.failed")seen.said+=said.get("reason").string()+(said.get("unchanged").boolean()?" unchanged;":";");if(said.get("type").string()=="stream.lock")seen.said+=said.get("state").string()+';';});
+    if(display==Display::ready||display==Display::failed)SessionStopTestAccess::preparedAfterLock(bridge,answer(display==Display::ready));
+    if(display==Display::failedLongAgo)SessionStopTestAccess::failedLongAgo(bridge);
     bridge.control(JsonParser::parse("{\"type\":\"stream.resize\",\"sessionId\":"+jsonQuote(stopSessionId)+",\"requestId\":\"size-1\",\"resizeId\":"+jsonQuote(stopRequestId)+",\"epoch\":2,\"width\":1920,\"height\":1080,\"fps\":60,\"monitor\":\"0\"}"));
-    std::string told;DWORD waiting=0;if(PeekNamedPipe(peer.value,nullptr,0,nullptr,&waiting,nullptr)&&waiting){std::atomic<bool> never{false};bool text=false;std::vector<uint8_t> bytes;if(readPipePacket(peer.value,text,bytes,never,std::chrono::seconds(3)))told=JsonParser::parse(std::string(bytes.begin(),bytes.end())).get("type").string();}
-    SessionStopTestAccess::commandsEnd(bridge);return std::pair(told,refused);
+    if(after)after(bridge);
+    DWORD waiting=0;if(PeekNamedPipe(peer.value,nullptr,0,nullptr,&waiting,nullptr)&&waiting){std::atomic<bool> never{false};bool text=false;std::vector<uint8_t> bytes;if(readPipePacket(peer.value,text,bytes,never,std::chrono::seconds(3)))seen.told=JsonParser::parse(std::string(bytes.begin(),bytes.end())).get("type").string();}
+    seen.state=SessionStopTestAccess::lockState(bridge);SessionStopTestAccess::commandsEnd(bridge);return seen;
   };
-  stopCheck(asked(false,false)==std::pair<std::string,std::string>("","desktop_unavailable"),"A size was not refused while the desktop was not in the picture yet");
-  stopCheck(asked(true,true)==std::pair<std::string,std::string>("stream.resize",""),"A size after an unlock did not reach the worker");
-  stopCheck(asked(true,false)==std::pair<std::string,std::string>("stream.resize",""),"A size after an unlock without a display was refused before the worker could try that again");
+  const auto expect=[&](const Seen& seen,const char* told,const char* said,const char* state,const char* message){if(seen.told!=told||seen.said!=said||seen.state!=state)std::cerr<<"told \""<<seen.told<<"\", said \""<<seen.said<<"\", state \""<<seen.state<<"\"\n";stopCheck(seen.told==told&&seen.said==said&&seen.state==state,message);};
+  expect(asked(Display::pending),"","desktop_unavailable unchanged;","preparing held","A size was not refused while the desktop was not in the picture yet");
+  expect(asked(Display::ready),"stream.resize","","none until size","A size after an unlock did not reach the worker");
+  expect(asked(Display::failed),"","desktop_unavailable unchanged;","asItIs","The size that the client asks for by itself after a failure began another one");
+  expect(asked(Display::failedLongAgo),"","unlocked;desktop_unavailable unchanged;","preparing leave held rpc until","A size after an unlock without a display was not answered at once, or did not have that display tried again");
+  // No size is under way then, so a lock does not end the stream, and the display is prepared after the next unlock.
+  expect(asked(Display::failedLongAgo,[](ServiceBridge& bridge){SessionStopTestAccess::lockStep(bridge,true);}),"","unlocked;desktop_unavailable unchanged;locked;","waits enter held","A lock before that try began was lost");
+  // Locked and opened again while the worker prepares the display, which fails: the worker is to show the lock screen next, and say from there that
+  // the desktop is back. With the display taken as it is, nothing was told to it any more: black for ever.
+  expect(asked(Display::pending,[&](ServiceBridge& bridge){SessionStopTestAccess::lockStep(bridge,true);SessionStopTestAccess::lockStep(bridge,false);SessionStopTestAccess::preparedAfterLock(bridge,answer(false));}),"","desktop_unavailable unchanged;locked;unlocked;","waits enter held","A lock that came and went while the display was prepared left the stream without one");
 }
 // The Print Spooler hangs while a stream has its printer. The stream's end tells the worker at once (it gives the
 // original displays back) and lets go of the thread it came on: that one keeps the Host's channel to the Broker.

@@ -4,8 +4,9 @@ import '../data/video_geometry.dart';
 import '../l10n/l10n.dart';
 
 /// Said wherever a desktop has no sound device: the Host can only send the
-/// sound Windows plays on a device. Multitap does not add one: the
-/// administrator adds an audio device in Proxmox.
+/// sound Windows plays on a device. Host 1.1.123 brings a speaker of its own;
+/// where it could not, and with an older Host, the administrator adds an audio
+/// device in Proxmox.
 String get audioDeviceMissingText => l10n.desktopHasNoSoundDevice2;
 
 /// The desktop tile's 다시 시작 필요 badge: a sound device was added in

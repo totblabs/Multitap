@@ -36,6 +36,7 @@ struct Pc {
   std::optional<std::wstring> def = speakers;
   std::string record;
   std::vector<SpeakerMuteOwner> running;
+  std::set<std::wstring> own; bool ownRecorded = false;   // the Host's own speaker (virtual_speaker.hpp), and whether it was ever in the record
   bool loadFails = false, saveFails = false, muteFails = false, restoreFails = false;
   int32_t error = 0;
   struct Call { std::wstring id; bool mute; std::string recordThen; };
@@ -53,8 +54,9 @@ struct Pc {
       found->second = mute; return true;
     };
     a.lastError = [this] { std::lock_guard lock(mutex); return error; };
+    a.own = [this](const std::wstring& id) { std::lock_guard lock(mutex); return own.contains(id); };
     a.load = [this]() -> std::optional<std::string> { std::lock_guard lock(mutex); if (loadFails) return std::nullopt; return record; };
-    a.save = [this](const std::string& text) { std::lock_guard lock(mutex); if (saveFails) return false; record = text; ++saves; return true; };
+    a.save = [this](const std::string& text) { std::lock_guard lock(mutex); if (saveFails) return false; if (const auto written = text.empty() ? std::nullopt : parseSpeakerMuteRecord(text)) for (const auto& id : written->endpoints) ownRecorded = ownRecorded || own.contains(id); record = text; ++saves; return true; };
     a.self = [self] { return self; };
     a.alive = [this](const SpeakerMuteOwner& owner) { std::lock_guard lock(mutex); return std::find(running.begin(), running.end(), owner) != running.end(); };
     return a;
@@ -242,6 +244,43 @@ void deviceChange() {
   require(nothing.keep() == Events{speakerMuteFailed(S::endpoint, int32_t(0x800706BAu))} && nothing.keep().empty() && none.muted(speakers), "an enumerator that fails");
   none.def = speakers;
   require(nothing.keep().empty() && nothing.release(C::sessionEnded) == Events{ev(E::restored, C::sessionEnded)}, "asked again");
+}
+
+// virtual-speaker-v1: a physical PC whose sound device went with its picture (a television that is switched off) gets the Host's
+// speaker. Windows makes it the default one, and the real one again when that is back. The speaker in the room stays silent all along,
+// the Host's is never muted: it would take the stream's sound away where the capture is the endpoint's own loopback.
+void hostsOwnSpeaker() {
+  const auto own = monitor;
+  Pc pc; pc.own = {own}; SpeakerMuteKeeper keeper(pc.access(first)); pc.running = {first};
+  (void)keeper.keep();
+  require(pc.muted(speakers) && lists(pc.saved(), {speakers}), "The room's speaker was not muted");
+  // The television goes: no endpoint, then the Host's speaker.
+  { std::lock_guard lock(pc.mutex); pc.endpoints.erase(speakers); pc.def = L""; } (void)keeper.keep();
+  { std::lock_guard lock(pc.mutex); pc.endpoints[own] = false; pc.def = own; } const size_t before = pc.callCount();
+  for (int i = 0; i < 5; ++i) require(keeper.keep().empty(), "The Host's own speaker made a record of the mute");
+  require(!pc.muted(own) && pc.callCount() == before && lists(pc.saved(), {speakers}), "The Host's own speaker was muted, or the one that is away was forgotten");
+  // And it is back, as Windows kept it: still muted by us, so its sound would stay away after the stream if that were not known.
+  { std::lock_guard lock(pc.mutex); pc.endpoints[speakers] = true; } (void)keeper.keep();
+  require(!pc.muted(speakers) && pc.recordEmpty(), "A speaker that is there again and not the default one kept our mute");
+  { std::lock_guard lock(pc.mutex); pc.def = speakers; } (void)keeper.keep();
+  require(pc.muted(speakers) && lists(pc.saved(), {speakers}), "The room's speaker was not muted when it was the default one again");
+  // Back and forth.
+  for (int i = 0; i < 4; ++i) {
+    { std::lock_guard lock(pc.mutex); pc.def = own; } (void)keeper.keep(); require(!pc.muted(own) && !pc.muted(speakers) && pc.recordEmpty(), "Muted while the Host's speaker is the default one");
+    { std::lock_guard lock(pc.mutex); pc.def = speakers; } (void)keeper.keep(); require(!pc.muted(own) && pc.muted(speakers), "The room was heard after the default device came back");
+  }
+  (void)keeper.release(C::sessionEnded);
+  require(!pc.muted(speakers) && !pc.muted(own) && pc.recordEmpty(), "A mute was left after the session");
+  require(std::none_of(pc.calls.begin(), pc.calls.end(), [&](const Pc::Call& call) { return call.id == own; }), "The Host's own speaker was touched");
+  // It is gone after the stream, so a record of it would wait for it for good.
+  require(!pc.ownRecorded, "The Host's own speaker was in the record");
+  // A speaker of its own that a user muted in Windows is the user's.
+  Pc quiet; quiet.own = {own}; quiet.endpoints = {{own, true}}; quiet.def = own; SpeakerMuteKeeper second_(quiet.access(second)); quiet.running = {second};
+  (void)second_.keep(); (void)second_.release(C::sessionEnded); require(quiet.muted(own) && quiet.callCount() == 0, "The user's mute of the Host's speaker was changed");
+  // Taken for a device like any other first (Windows did not say what it is), and known later: it gets its sound back.
+  Pc late; late.endpoints = {{own, false}}; late.def = own; SpeakerMuteKeeper third(late.access(first)); late.running = {first};
+  (void)third.keep(); require(late.muted(own), "A device that is not known to be the Host's was not muted");
+  { std::lock_guard lock(late.mutex); late.own = {own}; } (void)third.keep(); require(!late.muted(own) && late.recordEmpty(), "The Host's speaker kept a mute after it was known");
 }
 
 void crashRecovery() {
@@ -502,7 +541,7 @@ void callSites() {
 
 int main() {
   try {
-    grantAndRecords(); recordText(); muteAndRestore(); usersOwnMute(); deviceChange(); crashRecovery(); handover(); failures(); session(); native(); callSites(); nativeRead();
+    grantAndRecords(); recordText(); muteAndRestore(); usersOwnMute(); deviceChange(); hostsOwnSpeaker(); crashRecovery(); handover(); failures(); session(); native(); callSites(); nativeRead();
     std::cout << "{\"kind\":\"speaker-mute\",\"passed\":" << checks << "}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "speaker mute check failed: " << error.what() << "\n"; return 1; }

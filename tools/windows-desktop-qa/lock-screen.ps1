@@ -1,6 +1,6 @@
 # From run.ps1 (-LockScreen): this machine is a PC of the server's (server.mjs, PROBE_PC). Its Windows is locked, and the lock screen is opened in the
 # stream the way a person does it in the apps (lock-screen.mjs): with a password by the places of the keys, by its characters, after a wrong one,
-# without a password, locked under the stream, with the real display taken away so that only the Host's own is left, with the screen turned off, and
+# without a password, locked under the stream, with a display that cannot be prepared, with the real display taken away so that only the Host's own is left, with the screen turned off, and
 # after a restart of the Host's service. After each unlock the desktop has to go on in the same stream. The password of the account that runs this is
 # changed: never on a machine somebody uses. A real Windows 11, with its clock and its modern standby, is tools/win11-qa/job-stream.ps1.
 Add-Type -Name Lock -Namespace Probe -MemberDefinition '[DllImport("user32", SetLastError=true)] public static extern bool LockWorkStation(); [DllImport("user32")] public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr first, IntPtr second, uint flags, uint ms, out IntPtr answer);'
@@ -46,6 +46,8 @@ $null = Step 'lockWrong' { Test-Lock 'wrong' 'click,wrong,letters' $lockWord }
 $null = Step 'lockUnder' { Look-At 'under' 'under,tap,places' $lockWord }
 # Only looked at and left: it stays locked, and is opened a second time.
 $null = Step 'lockTwice' { Test-Lock 'watch' 'watch' $lockWord; Look-At 'again' 'key,letters' $lockWord }
+# Its display cannot be prepared after the unlock, twice, and then it can.
+$null = Step 'lockNoDisplay' { Test-Lock 'failed' 'key,places,failed' $lockWord }
 }
 # The service stops under an open lock screen. No helper of it stays, and the PC is not shut afterwards: it is offered again, and opened.
 $null = Step 'lockRestart' {
@@ -86,5 +88,6 @@ $null = Step 'lockSas' { if ($unlocks) { Set-OwnPassword $lockWord }; Test-Lock 
 $null = Step 'lockRows' {
   $rows = Wait-For 'the Host to have told its record' 60 { ,@((Invoke-RestMethod "$control/state").hostRows | Where-Object { $_.values.action -eq 200 -and $_.values.stage -eq 266 }) }
   $told = @($rows | ForEach-Object { "$($_.time.ToString().Substring(11)) $($_.values | ConvertTo-Json -Compress)" }); $kinds = @($rows | ForEach-Object { [int]$_.values.error } | Sort-Object -Unique)
-  foreach ($one in @(1, 16, 20) + @(if ($unlocks) { 17, 18 })) { if ($kinds -notcontains $one) { throw "no row of $one`: $($told -join ' | ')" } }; if ($kinds -contains 19) { throw "a display that did not come: $($told -join ' | ')" }; $told
+  foreach ($one in @(1, 16, 20) + @(if ($unlocks) { 17, 18 })) { if ($kinds -notcontains $one) { throw "no row of $one`: $($told -join ' | ')" } }; $missing = @($rows | Where-Object { $_.values.error -eq 19 }).Count
+  if ($missing -ne $(if ($unlocks) { 2 } else { 0 })) { throw "$missing displays that did not come, and only 'lockNoDisplay' has two: $($told -join ' | ')" }; $told
 }

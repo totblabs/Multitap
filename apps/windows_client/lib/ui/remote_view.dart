@@ -4818,7 +4818,7 @@ class _RemoteViewState extends State<RemoteView>
         session.remoteAudioMissing &&
         session.frameReady) {
       _audioMissingShown = true;
-      // One plain line, no action: the administrator adds the device.
+      // One plain line, no action: the administrator has to look.
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => _showToast(
           audioDeviceMissingText,
@@ -4826,6 +4826,14 @@ class _RemoteViewState extends State<RemoteView>
           duration: const Duration(seconds: 10),
         ),
       );
+    } else if (session?.remoteAudioMissing == false &&
+        _toast == audioDeviceMissingText) {
+      // Sound after all: the line does not stay beside it.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _toast != audioDeviceMissingText) return;
+        _toastTimer?.cancel();
+        setState(() => _toast = null);
+      });
     }
     // Only a layout no timer waits for: session changes arrive about three
     // times a second, and restarting the 650 ms wait on each one postponed

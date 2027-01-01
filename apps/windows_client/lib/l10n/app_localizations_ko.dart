@@ -3153,6 +3153,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get deviceFactAudioAbsent => '소리 출력 장치 없음';
 
   @override
+  String get deviceFactAudioBrought => '장치 없어도 소리 나옴';
+
+  @override
   String get deviceFactAudioRemote => 'RDP 로그인 중';
 
   @override

@@ -3,7 +3,7 @@
 // diagnostics events. Each entry keeps its source; times are as reported by
 // that source (client/Host PCs use their own clocks).
 import { el, button, stateDot, facts, board, detailWindow, clock, day, date, emptyState, fixed, integer, ms } from './dom.js';
-import { own, messages, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, endReasons, eventLabel, windowsStopDetail, auditFailures, hostUpdateCodeText, serverUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostLiveReportKinds, hostLiveReportCodes, hostLiveReportText, hostLiveReportUsuallyText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostDisplayCallText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, loginFailureAdvice, consoleProofCodeText } from './labels.js';
+import { own, messages, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, endReasons, eventLabel, windowsStopDetail, auditFailures, hostUpdateCodeText, serverUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostLiveReportKinds, hostLiveReportCodes, hostLiveReportText, hostLiveReportUsuallyText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostDisplayCallText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostSpeakerText, hostSpeakerBarText, hostSpeakerCauseText, hostSpeakerFaultText, hostThumbnailText, hostBootStages, failureAdvice, loginFailureAdvice, consoleProofCodeText } from './labels.js';
 import { t } from './i18n.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -101,6 +101,9 @@ export function bootReadyDetail(v) {
   return [v.ok ? t('timeline.31') : t('timeline.32'), Number.isFinite(v.uptimeMs) ? t('timeline.33', { seconds: seconds(v.uptimeMs) }) : null,
     ...hostBootStages.filter(([key]) => Number.isFinite(v[key])).map(([key, label]) => `${label} +${seconds(v[key])}`)];
 }
+// Why one of the Host's own devices could not be plugged in (usb_driver.hpp Prepare 1..7, 20 its loopback server with the Windows
+// socket error, 21 the plug-in).
+const ownDeviceFailure = (error, socket) => error >= 1 && error <= 7 ? t('timeline.ownPrepare' + error) : error === 20 ? (Number.isFinite(socket) ? t('timeline.ownServerFailed', { code: socket }) : t('timeline.ownServerShut')) : error === 21 ? t('timeline.ownAttachFailed') : null;
 // Codes and identifiers (error numbers, stages) are shown without digit grouping.
 // Streaming USB redirection on the desktop (hostAction 250): the stage, then what the numbers of that stage mean (labels.js hostUsbText).
 export function usbHostDetail(v) {
@@ -119,13 +122,13 @@ export function usbHostDetail(v) {
     case 27: return [stage, t('timeline.44', { value: v.items ?? 0 }), t('timeline.45', { value: v.kib ?? 0 }), t('timeline.29', { value: v.cause ?? 0 }), t('timeline.46', { value: v.expected ?? 0 })];
     case 28: return [stage, v.error ? t('timeline.47', { error: v.error }) : t('timeline.48'), t('timeline.49', { expected: v.expected })];
     case 17: return [stage, valueText('error', v.error), request];
-    // The Host's own devices (pointer_device.hpp, gamepad_device.hpp): the controller port, the pad number, and
-    // why one could not be plugged in (usb_driver.hpp Prepare 1..7, 20 its loopback server with the Windows
-    // socket error in `expected`, 21 the plug-in). Never the session reason table or "to restore".
-    case 33: return [stage, v.expected > 0 ? t('timeline.ownPort', { port: v.expected }) : null];
+    // The Host's own devices (pointer_device.hpp, gamepad_device.hpp, speaker_device.hpp): the controller port, the pad number, and
+    // why one could not be plugged in (20 has the Windows socket error in `expected`). Never the session reason table or "to restore".
+    case 33: case 39: return [stage, v.expected > 0 ? t('timeline.ownPort', { port: v.expected }) : null];
     case 35: return [stage];
     case 36: case 38: return [stage, v.expected > 0 ? t('timeline.ownPad', { pad: v.expected }) : null];
-    case 34: case 37: return [stage, v.error >= 1 && v.error <= 7 ? t('timeline.ownPrepare' + v.error) : v.error === 20 ? t('timeline.ownServerFailed', { code: v.expected ?? 0 }) : v.error === 21 ? t('timeline.ownAttachFailed') : valueText('error', v.error)];
+    case 34: case 37: case 40: return [stage, ownDeviceFailure(v.error, v.expected) ?? valueText('error', v.error)];
+    case 41: return [stage, v.error === 1 ? t('timeline.ownLetGo') : v.error === 2 ? t('timeline.ownClosed') : null];
     default: return [stage, v.error ? (own(clientCodes, reason) ?? reason ?? valueText('error', v.error)) : null, v.expected && ![17, 24, 25, 26, 28].includes(v.stage) ? valueText('expected', v.expected) : null];
   }
 }
@@ -407,6 +410,15 @@ export function speakerMuteDetail(v) {
   if (v.stage === 4) return [what, v.cause ? valueText('cause', v.cause) : null, error];
   return [what, hostSpeakerMuteCauseText[v.cause] ?? (v.cause ? valueText('cause', v.cause) : null), v.stage === 6 && v.items ? valueText('items', v.items) : null];
 }
+// The speaker a Host brings (hostAction 313): plugged in, why and after how long Windows played on it; removed, after how long and
+// whether Windows used it; no sound from it and why, with the device's own number (that of hostAction 250 stage 40); not possible.
+// Without one the desktop has no sound, so stages 3 and 4 are problems whatever `ok` says.
+const speakerDetail = v => [hostSpeakerText[v.stage] ?? t('timeline.20', { stage: v.stage }),
+  { 1: hostSpeakerCauseText, 3: hostSpeakerFaultText, 4: hostSpeakerBarText }[v.stage]?.[v.cause] ?? (v.cause ? valueText('cause', v.cause) : null),
+  v.stage === 3 && v.error ? ownDeviceFailure(v.error) ?? valueText('error', v.error) : null,
+  v.stage === 1 && Number.isFinite(v.readyMs) ? t('timeline.speakerReady', { value: (v.readyMs / 1000).toFixed(1) }) : null,
+  v.stage === 2 && Number.isFinite(v.runSeconds) ? t('timeline.speakerStayed', { value: integer(v.runSeconds) }) : null,
+  v.stage === 2 && v.active === false ? t('timeline.speakerUnused') : null, v.stage === 2 && v.changed ? t('timeline.speakerForgotten') : null];
 // A Console park (hostAction 215, labels.js hostConsoleParkText): the Host stopped its own virtual outputs so that the
 // Proxmox console shows Windows, and why no worker could do it instead. Stages 3 and 4: the same for a local PC whose stream
 // ended with the desktop locked or signed out, so that its own monitor shows the sign-in screen.
@@ -491,6 +503,7 @@ export function hostEntries(hostList) {
       : v.action === 282 ? renderRearmDetail(v)
       : v.action === 291 ? [v.active ? t('timeline.201') : t('timeline.202')]
       : v.action === 298 ? speakerMuteDetail(v)
+      : v.action === 313 ? speakerDetail(v)
       : v.action === 273 ? displayInventoryDetail(v)
       : v.action === 274 ? bootReadyDetail(v)
       : v.action === 247 ? [hostDriveText[v.stage] ?? t('timeline.20', { stage: v.stage }), v.error ? hostDriveErrorText[v.error] ?? valueText('error', v.error) : null, v.expected ? valueText('expected', v.expected) : null, v.missing ? valueText('missing', v.missing) : null, v.cause ? t('timeline.200', { cause: v.cause }) : null]
@@ -578,7 +591,7 @@ export function hostEntries(hostList) {
     // 302: a desktop that does not show yet is no problem either.
     // 200 stage 260: a monitor left on beside the stream takes nothing from it.
     // 303: a report of long ago, which a Host tells once after its update, is no failure of today.
-    const rearmFailure = row.event === 'hostAction' && (v.action === 302 || layoutKept(v) === 'timeline.267' || v.action === 303 && v.reportAgeSeconds > 86400) ? false : row.event === 'hostAction' && lockScreenOf(v) ? lockScreenOf(v).failure : row.event === 'hostAction' && v.action === 282 ? (v.stage === 2 ? v.ok === false : v.stage === 3 && [2, 3, 7].includes(v.error)) : null;
+    const rearmFailure = row.event === 'hostAction' && (v.action === 302 || layoutKept(v) === 'timeline.267' || v.action === 303 && v.reportAgeSeconds > 86400) ? false : row.event === 'hostAction' && lockScreenOf(v) ? lockScreenOf(v).failure : row.event === 'hostAction' && v.action === 313 ? v.stage === 3 || v.stage === 4 : row.event === 'hostAction' && v.action === 282 ? (v.stage === 2 ? v.ok === false : v.stage === 3 && [2, 3, 7].includes(v.error)) : null;
     const rawDiagnostic = (gpuObservation ?? displayTrace)?.detail.find(value => typeof value === 'string' && value.startsWith(t('timeline.91')));
     const detail = update ? update.filter(value => value && value !== rawDiagnostic) : Object.entries(row.values ?? {}).filter(([key]) => !(action && key === 'action')).map(([key, value]) => valueText(key, value));
     out.push({ key: `host:${host.desktopId}:${index}:${row.time}`, time: Date.parse(row.time), source: 'host', event: row.event, title: gpuObservation?.title ?? displayTrace?.title ?? encoderUsage?.title ?? (action ? t('timeline.206', { action }) : own(hostEvents, row.event) ?? row.event), detail, ...(rawDiagnostic ? {rawDiagnostic} : {}), failure: gpuObservation ? gpuObservation.failure : displayTrace ? displayTrace.failure : rearmFailure !== null ? rearmFailure : !renderObservation && row.values?.ok === false, desktopId: host.desktopId, account: null, version: row.version ?? host.diagnostics.version });

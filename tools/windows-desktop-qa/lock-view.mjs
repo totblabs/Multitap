@@ -82,15 +82,16 @@ export async function look(what, width, height, shows) {
   else { const n = desk.findIndex(v => v === 4); told.firstRight = n; told.firstRightMs = n < 0 ? null : at[n] - at[0]; if (n < 0 || desk.at(-1) !== 4) throw Error(`the desktop does not come: ${JSON.stringify(told)}`); }
   return told;
 }
-// Has the PC its own displays again after a stream? `own`, `left`: the rows of layout.ps1 before and after it. The Host answers for its monitor only: where that
-// is on, it has to have the size it had. What another adapter shows is told, not judged: the machine at GitHub that has no monitor of its own gets QEMU's
-// back as soon as Windows lays the displays out anew. Nothing left, or another layout of the same displays, is a failure.
-const hosts = row => row.displays.filter((_, n) => row.adapters[n].toLowerCase() === 'root\\sunshinevirtualdisplay'), sizeOf = display => display.split(' ')[1];
+// Has the PC its own displays again after a stream? `own`, `left`: the rows of layout.ps1 before and after it. Every display on an adapter that showed one
+// before has to stand as it did: its size, its place, the first or not (Windows may number it anew). A display on an adapter that showed none before is told,
+// not judged: the machine at GitHub that has no monitor of its own gets QEMU's back as soon as Windows lays the displays out anew. Only then may the Host's
+// own monitor be off, which is on where there is no other, and where it was off before it has to be off.
+const hosts = 'root\\sunshinevirtualdisplay', standing = row => row.displays.map((d, n) => ({ adapter: row.adapters[n].toLowerCase(), at: d.slice(d.indexOf(' ') + 1), display: d }));
 export function ownAgain(own, left) {
-  if (JSON.stringify(left.displays) === JSON.stringify(own.displays)) return { left: left.displays };
-  const mine = hosts(left), had = hosts(own).map(sizeOf), others = left.displays.flatMap((d, n) => mine.includes(d) ? [] : [`${d} on ${left.adapters[n]}`]);
-  if (!others.length || mine.some(d => !had.includes(sizeOf(d)))) throw Error(`the displays are ${JSON.stringify(left.displays)}, not ${JSON.stringify(own.displays)}`);
-  return { left: left.displays, others };
+  const was = standing(own), now = standing(left), others = now.filter(d => d.adapter !== hosts && !was.some(w => w.adapter === d.adapter)), same = (a, b) => a.adapter === b.adapter && a.at === b.at;
+  if (now.some(d => !others.includes(d) && !was.some(w => same(w, d))) || was.some(w => !now.some(d => same(w, d)) && !(others.length && w.adapter === hosts)))
+    throw Error(`the displays are ${JSON.stringify(left.displays)}, not ${JSON.stringify(own.displays)}`);
+  return { left: left.displays, ...(others.length ? { others: others.map(d => `${d.display} on ${d.adapter}`) } : {}) };
 }
 // What the Host wrote down of it: hostAction 200 stage 266; 244 and 246, the prompts of Windows and a stream that ended there; 201 and 210, the displays.
 export const rows = async () => (await state()).hostRows.filter(r => r.event === 'hostAction' && (r.values?.action === 201 || (r.values?.action === 200 && [244, 246, 266].includes(r.values.stage)) || r.values?.action === 210));

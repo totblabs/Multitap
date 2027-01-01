@@ -2023,8 +2023,9 @@ class _ThumbMessage extends StatelessWidget {
 
 /// 소리 없음 (no sound device) or 다시 시작 필요 (one was added in Proxmox and
 /// is not applied yet) on the picture, in the chip style with a warning
-/// colour. An indicator only: Multitap adds no sound device, so
-/// it opens nothing; its tooltip says what the state means.
+/// colour. An indicator only: nothing can be added from here, so
+/// it opens nothing; its tooltip says what the state means. Never shown while
+/// the desktop's Host brings a speaker (the broker then sends no state).
 class _SoundBadge extends StatelessWidget {
   const _SoundBadge({super.key, required this.pending});
   final bool pending;

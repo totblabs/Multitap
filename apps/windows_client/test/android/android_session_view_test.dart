@@ -1441,6 +1441,27 @@ void main() {
     },
   );
 
+  testWidgets('A sound device that comes after all takes the notice away at once', (
+    tester,
+  ) async {
+    final h = await _open(tester);
+    try {
+      h.session.remoteAudioMissing = true;
+      h.session.notifyListeners();
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const Key('android-remote-notice')), findsOneWidget);
+      h.session.remoteAudioMissing = false;
+      h.session.notifyListeners();
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const Key('android-remote-notice')), findsNothing);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await _close(tester);
+    }
+  });
+
   testWidgets('With a sound device 화질 has no sound-device line', (
     tester,
   ) async {

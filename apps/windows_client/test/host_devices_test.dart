@@ -95,7 +95,7 @@ void main() {
         'Microsoft Print to PDF',
       ),
       (
-        devices(audio: 'absent'),
+        devices(audio: 'absent', usbSupported: false),
         'audio',
         HostDeviceLevel.setup,
         '관리자가 Proxmox에서 오디오 장치',
@@ -134,11 +134,38 @@ void main() {
     expect(
       hostDevicesSummary(
         hostDeviceRows(
-          devices(audio: 'absent', print: 'print_spooler_unavailable'),
+          devices(
+            audio: 'absent',
+            usbSupported: false,
+            print: 'print_spooler_unavailable',
+          ),
         ),
       ),
       '프린터 확인 필요 · 사운드카드 설정 필요',
     );
+  });
+
+  test('No sound device is no task where the Host brings a speaker', () {
+    for (final controller in ['none', 'started', 'unmarked', 'duplicates']) {
+      final value = devices(audio: 'absent', controller: controller);
+      final sound = row(value, 'audio');
+      expect(sound.level, HostDeviceLevel.ready, reason: controller);
+      expect(sound.status, '장치 없어도 소리 나옴');
+      expect(sound.next, isNull);
+      expect(hostDevicesSettled(hostDeviceRows(value)), isTrue);
+    }
+    // Without the USB driver there is no speaker either.
+    for (final value in [
+      devices(audio: 'absent', controller: 'stopped'),
+      devices(audio: 'absent', controller: 'foreign'),
+      devices(audio: 'absent', controller: 'multiple'),
+      devices(audio: 'absent', controller: 'unknown'),
+      devices(audio: 'absent', usbPackage: false),
+      devices(audio: 'absent', usbSupported: false),
+    ]) {
+      expect(row(value, 'audio').level, HostDeviceLevel.setup);
+      expect(row(value, 'audio').next, contains('Proxmox'));
+    }
   });
 
   test('Missing, older or hostile device replies are never shown as ready', () {
@@ -173,7 +200,7 @@ void main() {
     final report = hostDiagnosticsText({
       'devices': devices(audio: 'absent', print: 'canary-printer'),
     });
-    expect(report, contains('사운드카드: 설정 필요 · 소리 출력 장치 없음'));
+    expect(report, contains('사운드카드: 준비됨 · 장치 없어도 소리 나옴'));
     expect(report, contains('프린터: 확인 불가'));
     expect(report, isNot(contains('canary')));
     expect(hostDiagnosticsText({}), isNot(contains('사운드카드')));
@@ -342,10 +369,10 @@ void main() {
     },
   );
 
-  testWidgets('A VM without a sound card says where to add one', (t) async {
+  testWidgets('A VM without a sound card whose Host can bring no speaker says where to add one', (t) async {
     final api = FakeHostSettings(registered: true)
       ..displays = 1
-      ..devices = devices(audio: 'absent', controller: 'none');
+      ..devices = devices(audio: 'absent', usbSupported: false);
     await open(t, api);
     expect(badge(t), HostSetupState.setup);
     expect(find.text('사운드카드 설정 필요'), findsOneWidget);
@@ -357,7 +384,7 @@ void main() {
     );
     expect(
       t.widget<Text>(find.byKey(const Key('host-device-usb-level'))).data,
-      '자동 설치',
+      '미지원',
     );
     expect(t.takeException(), isNull);
   });

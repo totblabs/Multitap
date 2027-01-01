@@ -2280,6 +2280,8 @@
   "@deviceFactAudioPresent": {},
   "deviceFactAudioAbsent": "소리 출력 장치 없음",
   "@deviceFactAudioAbsent": {},
+  "deviceFactAudioBrought": "장치 없어도 소리 나옴",
+  "@deviceFactAudioBrought": {},
   "deviceFactAudioRemote": "RDP 로그인 중",
   "@deviceFactAudioRemote": {},
   "checkDeviceStatus": "장치 상태 확인 필요",

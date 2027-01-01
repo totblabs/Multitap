@@ -3364,6 +3364,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get deviceFactAudioAbsent => 'No sound output device';
 
   @override
+  String get deviceFactAudioBrought => 'Sound works without a device';
+
+  @override
   String get deviceFactAudioRemote => 'Signed in over RDP';
 
   @override

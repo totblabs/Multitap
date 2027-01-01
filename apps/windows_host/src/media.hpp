@@ -562,6 +562,7 @@ void bgraToNv12(const uint8_t* source, uint8_t* target, int width, int height);
 std::vector<uint8_t> mediaPacket(uint8_t kind, uint64_t ptsUs, const std::vector<uint8_t>& payload, bool key = false, bool recovery = false);
 class AudioCaptureWindow;
 class OpusAudioEncoder;
+class OutputWatch;
 struct AudioProcessCapture;
 class Loopback {
  public:
@@ -580,7 +581,8 @@ class Loopback {
   // `window` (optional): each packet's capture -> handed-on time (audio_stats.hpp).
   // `opus` (optional, audio-opus-v1): packets are 10 ms Opus frames instead of PCM.
   // `record` (optional): each fixed audio_capture_control.hpp record (started, failed, restarting, device changed).
-  void run(std::atomic<bool>& stop, Clock::time_point start, const std::function<void(std::vector<uint8_t>)>& output, AudioCaptureWindow* window = nullptr, OpusAudioEncoder* opus = nullptr, const std::function<void(uint32_t)>& record = {});
+  // `outputs` (optional, virtual-speaker-v1): hears on every turn what the capture reads, and each change of the default endpoint.
+  void run(std::atomic<bool>& stop, Clock::time_point start, const std::function<void(std::vector<uint8_t>)>& output, AudioCaptureWindow* window = nullptr, OpusAudioEncoder* opus = nullptr, const std::function<void(uint32_t)>& record = {}, OutputWatch* outputs = nullptr);
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

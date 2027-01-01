@@ -49,7 +49,7 @@ the lists are the same for both kinds of account.
 | Printing | Queue, port, document storage, removal | service | Works. Only the session's account may print (`printerSecurityDescriptor`). |
 | | Default printer claim and restore | `--print-default`, user's ordinary token | Works: a per-user setting. |
 | | A stopped Print Spooler | Host settings → 장치 | **Administrator**: starting a service. The client already says so. |
-| Sound | WASAPI loopback of the default output | worker | Works: no privilege. A desktop without an audio device has no sound for anyone. |
+| Sound | WASAPI loopback of the default output | worker | Works: no privilege. A desktop without an audio device gets a speaker from the Host service (virtual-speaker-v1, Host 1.1.123, not on Windows Server); with an older Host or on Windows Server it has no sound for anyone. |
 | Preview picture | One capture of the unlocked desktop | `--thumbnail-capture`, user's ordinary token | Works. |
 | Host settings | The whole window | `MultitapHostSettings.exe` (requires an administrator) | **Administrator**: it changes the service, drivers and the server connection. A standard user gets Windows' own prompt for an administrator's name and password; the stream shows it and takes the answer as it does any UAC prompt ([system-input.md](system-input.md); with the prompt on the secure desktop that path has not run for real yet). The tray icon's status line needs nothing. |
 
@@ -130,7 +130,7 @@ start (problem 10, which ends the attachment as before).
 | USB HID 장치 | 바코드 스캐너나 서명 패드처럼 키보드·마우스가 아닌 HID 장치 연결 | 데스크톱 장치 관리자에 나타나고 동작해요 | `hostAction 250` 단계 28(`error` 28: 드라이버 없음 → 관리자가 데스크톱에 드라이버를 한 번 설치) |
 | 인쇄 | 데스크톱 메모장에서 인쇄(프린터를 고르지 않고) | "Multitap 프린터 (PC)"가 기본 프린터이고, PC에 인쇄 창이 떠요 | `hostAction 242` 단계 16·17(프린터 못 만듦), 18(사용자 확인 못 함), 30(기본 프린터, `error`·`cause`) |
 | 인쇄 뒤 | 연결을 끊고 데스크톱의 프린터 목록 보기 | Multitap 프린터가 없고 기본 프린터가 원래대로예요 | `hostAction 242` 단계 2·28·29 |
-| 소리 | 데스크톱에서 동영상 재생 | PC에서 소리가 나요 | Host 설정 → 장치 → 소리(출력 장치 없음이면 Proxmox에서 오디오 장치 추가), 클라이언트 통계의 `audioCapture` |
+| 소리 | 데스크톱에서 동영상 재생 | PC에서 소리가 나요 | Host 설정 → 장치 → 소리(**설정 필요**면 USB 드라이버나 Proxmox의 오디오 장치), 기록 `hostAction 313`, 클라이언트 통계의 `audioCapture` |
 | 미리보기 | 연결을 끊고 PC 목록 화면에서 1분 기다리기 | 카드에 데스크톱 화면이 보여요 | `hostAction 280` (단계 0 실패, 3 잠김) |
 | 다른 계정 | 데스크톱에 다른 일반 계정으로 로그인한 세션을 하나 더 두고(사용자 전환) 위 폴더·프린터가 그쪽에서 보이는지 보기 | 드라이브가 없고 프린터로 인쇄가 거부돼요 | 기록 없음. 보이거나 인쇄되면 알려 주세요 |
 | 관리자 권한 프로그램 | UAC 창에 관리자 암호를 넣어 프로그램을 열고 글자 붙여넣기 | 글자는 붙어요. 그 프로그램에서 공유 드라이브·Multitap 프린터·PC 파일 붙여넣기는 안 돼요(위 한계) | 기록 없음 |

@@ -49,8 +49,9 @@ inline DWORD loopbackPeerProcess(SOCKET socket) {
 inline constexpr DWORD systemProcessId = 4;
 
 // --- the loopback USB/IP server --------------------------------------------------------
-// [Core]: a session's devices (UsbSessionCore) or the Host's own pointer device (pointer_device.hpp); both
-// answer importDevice / submit / unlink / kernelClosed the same way.
+// [Core]: a session's devices (UsbSessionCore) or one of the Host's own (pointer_device.hpp, gamepad_device.hpp, speaker_device.hpp);
+// all answer importDevice / submit / unlink / kernelClosed the same way. Only a core that says so (`isochronous`, the speaker's) is
+// given isochronous transfers, with their packets; any other core refuses one by its number of packets, and the connection ends.
 struct UsbIpAccess { std::function<bool(SOCKET)> trusted = [](SOCKET socket) { return loopbackPeerProcess(socket) == systemProcessId; }; };
 template <class Core> class BasicUsbIpServer {
  public:
@@ -74,7 +75,9 @@ template <class Core> class BasicUsbIpServer {
     stopped_ = true;
     {
       std::lock_guard lock(mutex_);
-      for (auto& connection : connections_) shutdown(connection->socket, SD_BOTH);
+      // A read that already waits does not see its own side's shutdown: it would end when the kernel closes its side, or 120 s later
+      // when it never does. It is ended here; one that begins now fails by the shutdown.
+      for (auto& connection : connections_) { shutdown(connection->socket, SD_BOTH); CancelIoEx(reinterpret_cast<HANDLE>(connection->socket), nullptr); }
     }
     if (thread_.joinable()) thread_.join();
     std::vector<std::shared_ptr<Connection>> done;
@@ -179,7 +182,17 @@ template <class Core> class BasicUsbIpServer {
         data.resize(size_t(urb->length));
         if (!receiveAll(connection->socket, data.data(), data.size(), stopped_)) break;
       }
-      if (!core_->submit(id, *urb, std::move(data))) break;
+      if constexpr (requires { Core::isochronous; }) {
+        std::vector<IsoPacket> packets;
+        if (urb->packets > 0) {
+          if (urb->packets > usbipMaxIsoPackets) break;
+          Bytes described(size_t(urb->packets) * usbipIsoPacketSize);
+          if (!receiveAll(connection->socket, described.data(), described.size(), stopped_)) break;
+          auto decoded = decodeIsoPackets(described.data(), described.size(), urb->packets); if (!decoded) break;
+          packets = std::move(*decoded);
+        }
+        if (!core_->submit(id, *urb, std::move(data), std::move(packets))) break;
+      } else if (!core_->submit(id, *urb, std::move(data))) break;
     }
     core_->kernelClosed(id);
   }

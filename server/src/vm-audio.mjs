@@ -2,9 +2,10 @@ import { HttpError } from './errors.mjs';
 
 export const vmAudioProtocol = 'vm-audio-v1';
 
-// The VM sound card, observed only. Multitap does not add one: the
-// administrator adds an audio device to the VM in Proxmox (Hardware → Add →
-// Audio Device), and the integration role does not ask for
+// The VM sound card, observed only. Multitap does not add one: a Host from
+// 1.1.123 on brings its own speaker (virtual-speaker.mjs); for an older one
+// the administrator adds an audio device to the VM in Proxmox (Hardware →
+// Add → Audio Device). The integration role does not ask for
 // VM.Config.HWType.
 //
 // What stays: each VM's observed state (present, pending, absent) for the

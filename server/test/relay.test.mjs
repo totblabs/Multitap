@@ -620,6 +620,20 @@ test('resize-accept-v1: a Host refusal that changed nothing keeps the session; t
   assert.equal((await client.take(value => value.type === 'session.ended')).reason, 'resize_failed');
 });
 
+// An app asks a second time a quarter of a second after the first refusal. It skipped pictures then as well.
+test('resize-accept-v1: two refusals of the Host close together are each followed by a whole picture', async t => {
+  const f = await fixture(t), { host } = await serviceHost(f, { ...resizeCapabilities, resizeAcceptProtocol: 'resize-accept-v1', keyFrameProtocol: 'keyframe-v1' });
+  const { client, start } = await epochController(f, host), began = Date.now();
+  for (const requestId of ['first', 'second']) {
+    client.json({ type: 'stream.resize', width: 1280, height: 720, fps: 30, monitor: '0', requestId });
+    const request = await host.take(value => value.type === 'stream.resize' && value.requestId === requestId);
+    host.json({ type: 'stream.resize.failed', sessionId: request.sessionId, requestId, resizeId: request.resizeId, epoch: request.epoch, reason: 'desktop_unavailable', unchanged: true });
+    assert.equal((await client.take(value => value.type === 'stream.resize.failed' && value.requestId === requestId)).unchanged, true);
+    assert.deepEqual(await host.take(value => value.type === 'stream.keyframe'), { type: 'stream.keyframe', sessionId: start.sessionId });
+  }
+  t.diagnostic(`both within ${Date.now() - began} ms`);
+});
+
 // The client skips what comes between its question and any answer: a refusal of the relay's own needs the whole picture too.
 test('A size the relay itself refuses is followed by one whole picture, except while a change runs', async t => {
   const f = await fixture(t), { host } = await serviceHost(f, { ...resizeCapabilities, viewportProvisioning: true, resizeAcceptProtocol: 'resize-accept-v1', keyFrameProtocol: 'keyframe-v1' });

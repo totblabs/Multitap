@@ -561,7 +561,9 @@ function displayAdapterRow(a) {
   const more = el('details', { class: 'device-more' }, el('summary', {}, t('common.80')), el('p', {}, [t('hosts.243', { legacy: a.legacy, duplicate: a.duplicate, unproven: a.unproven, foreign: a.foreign }), t('hosts.244', { value: a.currentStarted ? t('hosts.189') : t('hosts.190') }), t('hosts.245', { value: cleanupText[a.cleanup] }), a.blocker ? t('hosts.246', { value: blockerText[a.blocker] }) : null].filter(Boolean).join('\n')));
   return [a.current >= 1 && a.currentStarted && !left ? 'ready' : 'check', [summary, more]];
 }
-export function deviceReadiness({ drives, usb, printers, audio, displayAdapters, usbController }) {
+// `speaker`: the connected Host says that it brings a speaker where there is none (virtual-speaker-v1). Another product's USB
+// controller, or one that waits for a restart, cannot carry it (the same rule as the Host settings, host_devices.dart).
+export function deviceReadiness({ drives, usb, printers, audio, displayAdapters, usbController }, speaker = false) {
   const spooler = { disabled: t('hosts.247'), missing: t('hosts.248') }[printers?.spooler] ?? t('hosts.249');
   const usbRow = usb && !usb.supported ? ['check', t('hosts.250')] : usbController ? usbControllerRow(usbController)
     : !usb ? null : usb.controller === 'started' ? ['ready', t('hosts.251')]
@@ -574,7 +576,7 @@ export function deviceReadiness({ drives, usb, printers, audio, displayAdapters,
     usbRow ? ['USB', usbRow] : null,
     printers ? [t('common.124'), printers.reason === '' ? ['ready', t('hosts.262')] : printers.reason === 'print_spooler_unavailable' ? ['check', spooler]
       : printers.reason === 'print_driver_unavailable' ? ['check', t('hosts.263')] : ['unknown', t('hosts.264')]] : null,
-    audio ? [t('hosts.265'), audio.output === 'present' ? ['ready', t('hosts.266')] : audio.output === 'absent' ? ['check', t('hosts.267')]
+    audio ? [t('hosts.265'), audio.output === 'present' ? ['ready', t('hosts.266')] : audio.output === 'absent' ? (speaker && ['none', 'started', 'unmarked', 'duplicates'].includes(usbController ?? usb?.controller) ? ['ready', t('hosts.speaker')] : ['check', t('hosts.267')])
       : audio.output === 'remote' ? ['unknown', t('hosts.268')] : ['unknown', t('hosts.269')]] : null,
   ].filter(Boolean);
 }export function devicePanel(ctx, desktop) {
@@ -583,7 +585,7 @@ export function deviceReadiness({ drives, usb, printers, audio, displayAdapters,
   if (!value) return panel(head, entry?.error ? errorState(t('hosts.272'), entry.error, () => ctx.load(name, { force: true })) : loadingState(t('hosts.273')));
   if (!devices) return panel(head, emptyState(t('hosts.274'), !value.connected ? t('hosts.275') : t('hosts.276'), { compact: true, iconName: 'server' }));
   return panel(head, value.stale ? el('p', { class: 'panel-status' }, stateDot(t('hosts.171'), 'amber'), t('hosts.277'), timeTag(value.receivedAt)) : null,
-    el('div', { class: 'device-list' }, deviceReadiness(devices).map(([label, [state, detail]]) =>
+    el('div', { class: 'device-list' }, deviceReadiness(devices, desktop.host?.capabilities?.virtualSpeakerProtocol === 'virtual-speaker-v1').map(([label, [state, detail]]) =>
       el('div', { class: 'device-row', 'data-device': label }, el('strong', {}, label), stateDot(...deviceStates[state]), el('div', { class: 'device-detail' }, detail)))));
 }
 

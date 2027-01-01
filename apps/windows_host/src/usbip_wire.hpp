@@ -91,6 +91,35 @@ inline Bytes encodeRetUnlink(uint32_t seq, uint32_t devid, int32_t status) {
   out.resize(usbipHeaderSize, 0); return out;
 }
 
+// Isochronous transfers (the Host's own speaker only, speaker_device.hpp: a redirected device never has one). number_of_packets
+// counts packet descriptors of 16 bytes, which follow the buffer of a CMD_SUBMIT OUT and the header of its RET_SUBMIT.
+inline constexpr size_t usbipIsoPacketSize = 16;
+inline constexpr int32_t usbipMaxIsoPackets = 1024;   // the driver sends no more in one transfer (usbip-win2 max_iso_packets)
+struct IsoPacket { uint32_t offset = 0, length = 0, actual = 0; int32_t status = 0; bool operator==(const IsoPacket&) const = default; };
+inline std::optional<std::vector<IsoPacket>> decodeIsoPackets(const uint8_t* data, size_t size, int32_t count) {
+  if (count <= 0 || count > usbipMaxIsoPackets || size != size_t(count) * usbipIsoPacketSize) return std::nullopt;
+  std::vector<IsoPacket> out(size_t(count), IsoPacket{});
+  for (auto& packet : out) { packet = {get32(data), get32(data + 4), get32(data + 8), int32_t(get32(data + 12))}; data += usbipIsoPacketSize; }
+  return out;
+}
+// The packets of one OUT transfer as the driver describes them: one behind the other, none longer than the endpoint takes, together
+// exactly the buffer.
+inline bool isoPacketsFill(const std::vector<IsoPacket>& packets, size_t length, uint32_t maxPacket) {
+  size_t at = 0;
+  for (const auto& packet : packets) { if (packet.offset != at || packet.length > maxPacket) return false; at += packet.length; }
+  return at == length;
+}
+// The answer to an OUT transfer whose packets all went out: no buffer, every packet with its whole length.
+inline Bytes encodeRetIsoOut(uint32_t seq, uint32_t devid, uint32_t endpoint, uint32_t startFrame, const std::vector<IsoPacket>& packets) {
+  uint32_t actual = 0; for (const auto& packet : packets) actual += packet.length;
+  Bytes out; out.reserve(usbipHeaderSize + packets.size() * usbipIsoPacketSize);
+  put32(out, retSubmit); put32(out, seq); put32(out, devid); put32(out, 0); put32(out, endpoint);
+  put32(out, 0); put32(out, actual); put32(out, startFrame); put32(out, uint32_t(packets.size())); put32(out, 0);
+  out.resize(usbipHeaderSize, 0);
+  for (const auto& packet : packets) { put32(out, packet.offset); put32(out, packet.length); put32(out, packet.length); put32(out, 0); }
+  return out;
+}
+
 // --- usb-v1 relay frames -----------------------------------------------------
 inline constexpr size_t frameHeaderSize = 24;
 inline constexpr uint8_t frameSubmit = 1, frameReturn = 2, frameUnlink = 3, frameUnlinkReturn = 4;

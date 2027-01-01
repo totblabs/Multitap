@@ -166,7 +166,8 @@ The dedicated account gets inherited privileges on current and future VMs under 
 | `VM.GuestAgent.Audit` (Proxmox VE 9) or `VM.Monitor` (Proxmox VE 8) | Checking that Windows is up |
 
 It gets no privilege that changes VM hardware.
-Add a sound device (audio device) to the VM yourself in Proxmox: **Hardware → Add → Audio Device**.
+Sound also works on a VM without a sound device (Host 1.1.123 or later, on Windows 10 (1809) or later, not Server).
+For a VM with an older Host or Windows Server, add one yourself in Proxmox: **Hardware → Add → Audio Device**.
 Multitap does not use `VM.Config.HWType`. If a role has it, you may remove it in Proxmox.
 
 These Proxmox privileges are separate from Multitap user assignments.

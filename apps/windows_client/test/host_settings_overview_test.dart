@@ -450,7 +450,8 @@ void main() {
           ..devices = {
             'schema': 1,
             'drives': {'winfsp': true, 'webClient': 'usable'},
-            'usb': {'supported': true, 'package': true, 'controller': 'started'},
+            // No speaker from the Host before Windows restarted.
+            'usb': {'supported': true, 'package': true, 'controller': 'stopped'},
             'printers': {'reason': ''},
             'audio': {'output': 'absent'},
           };

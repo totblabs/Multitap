@@ -60,7 +60,7 @@ if (-not $SkipTests) {
     # pointer-hold-v1: places become the movement of that device (against a model of Windows' pointer), and the way of its reports.
     'MultitapHostHeldPointerTest','MultitapHostPointerHoldTest',
     # gamepad-v1: the virtual Xbox 360 controllers (fake kernel over loopback, substituted controller).
-    'MultitapHostGamepadDeviceTest',
+    'MultitapHostGamepadDeviceTest', 'MultitapHostSpeakerDeviceTest',
     # The UAC helper's scope: SYSTEM on Winlogon of the unlocked session, and a security prompt in front.
     'MultitapHostSecureDesktopScopeTest','MultitapHostSecureDesktopBridgeTest',
     # lock-stream-v1: a stream that goes through Windows' lock: who may look and press when, and the worker's own lock loop.
@@ -76,6 +76,9 @@ if (-not $SkipTests) {
     # A physical PC's speakers while it is streamed: muted only after the record, the user's own mute left alone,
     # restored at the session's end and after a crashed worker (substituted endpoints; none is read or changed).
     'MultitapHostSpeakerMuteTest',
+    # A desktop without a sound device: when Windows is asked, what the service does with it, every end of a stream (substituted speaker
+    # and sound devices; nothing is plugged in), then a look at this PC's outputs, read only.
+    'MultitapHostVirtualSpeakerTest',
     # Korean and English: every text of the installers, tray and service in both languages (docs/i18n.md).
     'MultitapHostUiTextTest',
     # A registration copied with the disk (full clone) is not used on another machine (host-machine-v1).

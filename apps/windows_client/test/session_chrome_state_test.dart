@@ -1337,6 +1337,14 @@ void main() {
         await tester.pump();
         expect(stream.session.frameReady, isTrue);
         final toast = find.byKey(const Key('pointer-confinement-toast'));
+        // The Host may still bring a speaker (sound_device_test.dart): told
+        // only of a device that stays away.
+        expect(toast, findsNothing);
+        stream.session.remoteAudioMissing = true;
+        stream.socket.incoming.add(packet());
+        await tester.pump();
+        await tester.pump();
+        await tester.pump();
         expect(toast, findsOneWidget);
         expect(
           find.descendant(

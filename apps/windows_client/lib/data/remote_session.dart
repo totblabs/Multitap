@@ -43,6 +43,7 @@ import 'stream_size.dart';
 import 'stream_capacity.dart';
 import 'host_loop_stats.dart';
 import 'stream_stall.dart';
+import 'sound_device.dart';
 import 'stream_stats_report.dart';
 import 'audio_stats.dart';
 import 'stream_observability.dart';
@@ -1544,9 +1545,13 @@ class RemoteSession extends ChangeNotifier {
   /// from a Host without moves).
   int? losslessMoves;
 
-  /// The Host found no playback device to take sound from. It goes on looking
-  /// (Host 1.1.108): sound that plays after all takes this back.
-  bool remoteAudioMissing = false;
+  /// The desktop has had no sound device for a while (SoundDeviceWatch): its
+  /// Host brought no speaker either. A device that comes after all, or sound
+  /// that plays, takes this back.
+  bool get remoteAudioMissing => _soundDevice.missing;
+  @visibleForTesting
+  set remoteAudioMissing(bool value) => _soundDevice.missing = value;
+  final _soundDevice = SoundDeviceWatch();
   num _lastAudioPlayed = 0;
   static String get remoteAudioMissingStatus => l10n.desktopHasNoSoundDevice;
   int _lastFrames = 0, _lastStatsUs = 0, _lastMediaUs = 0;
@@ -3669,9 +3674,12 @@ class RemoteSession extends ChangeNotifier {
         if (!connection.options.audio) {
           audioStatus = l10n.off;
         } else if (event['audio'] is Map) {
-          // The host found no playback device to capture: a Proxmox VM
-          // without an audio device has nothing to send.
-          remoteAudioMissing = (event['audio'] as Map)['available'] == false;
+          // Windows may have no playback device as the stream begins. The Host
+          // brings a speaker then (1.1.123), or there is nothing to send.
+          _soundDevice.told(
+            (event['audio'] as Map)['available'] != false,
+            _clock.elapsedMicroseconds,
+          );
           if (remoteAudioMissing) audioStatus = remoteAudioMissingStatus;
         }
         _videoConfiguration(
@@ -3828,6 +3836,9 @@ class RemoteSession extends ChangeNotifier {
         if (telemetry == null) return;
         hostTelemetry = telemetry;
         _audioStats.host(event, nowUs: _clock.elapsedMicroseconds);
+        if (connection.options.audio) {
+          _soundDevice.told(event['soundDevice'], _clock.elapsedMicroseconds);
+        }
         _stallWatch.host(event, _clock.elapsedMicroseconds);
         _hostLoop.add(HostLoopTally.reading(event));
         final hostRtt = telemetry.relayHostRttMaxMs;
@@ -4613,7 +4624,11 @@ class RemoteSession extends ChangeNotifier {
             ? audioError & 0xffffffff
             : null;
         final audioPlayed = stats['audioPlayedFrames'] as num? ?? 0;
-        if (audioPlayed > _lastAudioPlayed) remoteAudioMissing = false;
+        if (audioPlayed > _lastAudioPlayed) {
+          _soundDevice.heard();
+        } else {
+          _soundDevice.look(statsAt);
+        }
         _lastAudioPlayed = audioPlayed;
         audioStatus = !connection.options.audio
             ? l10n.off

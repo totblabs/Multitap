@@ -1,12 +1,13 @@
 // speaker-mute-v1: the Windows audio objects (speaker_mute_native.hpp).
 #include "speaker_mute_native.hpp"
+#include "virtual_speaker_native.hpp"
 #include "display_scale.hpp"
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 
 namespace host {
 SpeakerMuteAccess nativeSpeakerMuteAccess() {
-  struct State { Com<IMMDeviceEnumerator> enumerator; HRESULT error = S_OK; std::filesystem::path path; };
+  struct State { Com<IMMDeviceEnumerator> enumerator; HRESULT error = S_OK; std::filesystem::path path; std::wstring asked; std::optional<bool> own; unsigned looks = 0; };
   const auto state = std::make_shared<State>();
   state->path = speakerMuteRecordPath();
   const auto devices = [state]() -> IMMDeviceEnumerator* {
@@ -51,6 +52,13 @@ SpeakerMuteAccess nativeSpeakerMuteAccess() {
     return SUCCEEDED(state->error);
   };
   access.lastError = [state] { return int32_t(state->error); };
+  // Asked once for each endpoint that becomes the default one. Where Windows does not say what it is, it is left alone for ten looks
+  // (5 s: it may only just have come), and then it is a device like any other.
+  access.own = [state](const std::wstring& id) {
+    if (!sameSpeakerEndpoint(state->asked, id)) { state->asked = id; state->own.reset(); state->looks = 0; }
+    if (!state->own && state->looks < 10) { ++state->looks; state->own = virtualSpeakerEndpoint(id); return state->own.value_or(true); }
+    return state->own.value_or(false);
+  };
   access.load = [state]() -> std::optional<std::string> { try { return DisplayScaleRecordFile(state->path).load(); } catch (...) { return std::nullopt; } };
   access.save = [state](const std::string& text) { try { return DisplayScaleRecordFile(state->path).save(text); } catch (...) { return false; } };
   access.self = speakerMuteSelf;

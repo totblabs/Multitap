@@ -391,6 +391,7 @@ request and the grant. Sections below give the details.
 | `start-primary-v1` | `startPrimaryProtocol` | - (broker admission only) | a physical PC's [initial viewport](#initial-viewport-epoch-v1) with `'0'` not primary at rest |
 | `lock-stream-v1` | `lockStreamProtocol` (broker shows it, with `windowsLocked` while locked) | `lockStreamProtocol` | [a local PC's lock screen in the stream](#lock-screen-in-the-stream-lock-stream-v1) |
 | `speaker-mute-v1` | `speakerMuteProtocol` | - (the broker adds `speakerMuteProtocol` to a physical PC's `session.start`) | [a physical PC's speakers are silent](#speaker-mute-speaker-mute-v1) while it is streamed |
+| `virtual-speaker-v1` | `virtualSpeakerProtocol` | - (in `stream.stats`: `soundDevice`) | [a desktop without a sound device is heard](#virtual-speaker-virtual-speaker-v1) |
 | `display-scale-v1`, `display-scale-outputs-v1` | `displayScaleProtocol`, `displayScaleOutputsProtocol` | `displayScaleProtocol`, `displayScale`, `displayScaleOutputsProtocol` | [Windows display scale](#display-scale-display-scale-v1) of the owned output |
 | `tiles-v1` | in band | `lt1-` ping nonces | [lossless tiles](#lossless-tiles-tiles-v1) |
 | `clipboard-v1`, `clipboard-sync-v1` | `clipboard`, `clipboardSync` | `clipboardProtocol` | [clipboard](#clipboard) channel and automatic sharing |
@@ -1800,15 +1801,20 @@ the unlock.
 the first `stream.info`. `unlocked` means that the person opened it and the Host
 is getting the desktop ready; `ready` that everything works as in an ordinary
 stream; `display_failed` that the desktop is in the picture but not in the size
-asked for. After `host.session.resume` the Host says the present state again. The
+asked for, and it may be followed by another `unlocked`. After `host.session.resume` the Host says the present state again. The
 broker takes exactly these three fields of the session's own Host, drops a state
 it does not know, passes a state on once, and only to a client that asked. It
 repeats the last one when that client comes back.
 
-After `display_failed` the Host's report says that its display takes no size. The
-Host tries the display again with the next `stream.resize`, so the broker sends
-that on whatever the report says, always with `resizeAcceptProtocol`, and the
-Host's refusal (`desktop_unavailable`, `unchanged: true`) leaves the stream as it is.
+After `display_failed` the Host's report says that its display takes no size. A
+`stream.resize` makes the Host try that display again, so the broker sends it on
+whatever the report says, always with `resizeAcceptProtocol`. The size itself is
+refused at once (`desktop_unavailable`, `unchanged: true`) and the stream goes on:
+Windows may need longer than a client waits for an answer. Where the Host tries, it
+says `unlocked` before that refusal and `ready` or `display_failed` after it, and
+with `ready` a client that named the protocol asks for its size (an older one keeps the
+size it has until the next change). Within 10 s of a failure it only refuses, since a
+client asks for its size by itself with the word of each.
 
 From `locked` until `ready` or `display_failed`:
 
@@ -1855,7 +1861,9 @@ for it nor see it.
   endpoint that is already muted is left alone. Every 500 ms the worker looks
   again: an endpoint that was unmuted is muted again, and after a default
   device change the previous endpoint is unmuted and the new one muted. A
-  stream that restarts inside its session (a resize) keeps the mute.
+  stream that restarts inside its session (a resize) keeps the mute. The
+  Host's [own speaker](#virtual-speaker-virtual-speaker-v1) makes no sound and
+  is never muted; while it is the default one, nothing is.
 - Record and restore: before an endpoint is muted its id is written to
   `speaker-mute.state` in the signed-in user's local application data, with
   the worker that holds it. The session's end unmutes what the session muted
@@ -1873,6 +1881,72 @@ for it nor see it.
   record not written, 3 record full, 4 default endpoint, 5 mute state, 6 mute
   refused, 7 unmute refused, 8 unexpected); for stage 4 the capture step of
   hostAction 297. `error`: the HRESULT.
+
+## Virtual speaker (virtual-speaker-v1)
+
+A streamed desktop on which Windows has no sound output device gets one from
+its Host for as long as it is streamed: a USB speaker on the Host's own USB/IP
+server (as its mouse and controllers), plugged in through the usbip-win2
+controller and driven by Windows' own USB audio driver. What Windows plays into
+it is captured as from any other device. There is no setting and no question.
+A desktop whose device stays is not touched: nothing is plugged in and nothing
+is sent.
+
+- Host capability `virtualSpeakerProtocol:'virtual-speaker-v1'`, while the
+  controller is there to plug into. Nothing is negotiated.
+- Need: a stream that asked for sound, and Windows answering for 300 ms that it
+  has no output device (for 1.5 s where the stream had one before, or where
+  Windows gave no answer before: such a device often comes back). An answer that does not come is no need, and neither is
+  this one while Windows' sound service (Audiosrv) does not run: it gives the
+  same answer then, and a speaker would not help. The service is only asked for
+  its state. The kind of capture plays no part: process loopback (a physical PC)
+  runs without a device as well, so Windows is asked at the stream's start, at
+  every change of the default device and every two seconds.
+- Plugged in once for a stream, and never waited for: picture and input start as
+  ever, and the sound begins when Windows has the speaker. A stream that
+  restarts inside its session (a resize, a lock) or goes on after a network cut
+  is the same stream. A speaker that cannot be had, does not come within 120 s,
+  brings no output within 30 s or goes away is one record and the silence of
+  before; the next stream tries again.
+- Remembered: a desktop that needed it has it from the first moment of its next
+  stream, before the display changes that take a monitor's or a television's
+  sound device along. Kept in the Host's private folder
+  (`virtual-speaker.json`), not used while Windows' sound service does not run,
+  and dropped by a stream with sound of at least 60 s in which another device
+  was there all the time.
+- The end: with the stream, however it ended (a worker that crashed too). It
+  stays for two seconds first, so that a stream that follows at once takes it
+  over; a stop of the service unplugs it at once.
+- A device that comes during the stream is the user's: Windows chooses between
+  the two as ever, the capture follows, and the speaker stays until the end.
+- `stream.stats` of a stream of one picture that asked for sound carries
+  `soundDevice`: true while the worker reads a default output device (the
+  desktop's own or this speaker), false once that time without one is over.
+  It is left out while that is not known (Windows' sound service does not run),
+  while the lock screen is shown and without sound; `stream.tracks.stats` never has it. `stream.info`'s
+  `audio.available` stays what it was: whether there was a device when the
+  stream began; at the lock screen it says true, as nothing is known there yet.
+- Inside the Host: the worker tells the service what Windows plays into
+  (`{"type":"worker.speaker.output","sessionId":...,"output":"none|stopped|
+  there|own|other","others":false}`, `others`: a device that is not the
+  Host's speaker is there; `there`: Windows does not say whose it is, and after
+  ten looks it counts as another device), a device that stays never. The
+  service asks a worker whose stream has the speaker from its start whose the
+  output is (`{"type":"worker.speaker.whose","sessionId":...}`, right before the
+  stream's start command). Neither leaves the PC. A worker of the display
+  manager v1 cannot be asked, and has no speaker from memory.
+- Journal: hostAction 313, numbers only. `stage`: 1 plugged in and heard
+  (`cause` 1 the device was missing, 2 remembered; `readyMs` since the stream
+  needed it until it was Windows' output), 2 unplugged (`runSeconds` how long it
+  was plugged in, `active` whether Windows played into it, `changed` whether
+  the desktop needs it no more), 3 it did not work out (`cause` 1 the device
+  refused, 2 it was not plugged in, `error` as of hostAction 250's speaker
+  stage, 3 Windows did not take it in time, 4 Windows took it and has no output
+  all the same, 5 it went away during the stream), 4 nothing was plugged in
+  (`cause` 1 no USB controller, 2 Windows' sound service does not run).
+  Streams that take the speaker over from one another share the record of its
+  end. Stage 4 is not written on a Windows that cannot have the controller at
+  all (a Windows Server).
 
 ## Display scale (display-scale-v1)
 

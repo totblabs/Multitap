@@ -100,6 +100,9 @@
 #include "pointer_device.hpp"
 #include "pointer_hold.hpp"
 #include "gamepad_device.hpp"
+#include "speaker_device.hpp"
+#include "virtual_speaker_native.hpp"
+#include "virtual_speaker_store.hpp"
 #include "desktop_name.hpp"
 #include "ime_state_native.hpp"
 #include "drag_files_native.hpp"
@@ -235,6 +238,28 @@ inline constexpr DWORD workerDisplayProbeReplyTimeoutMs =
 inline void recordSpeakerMuteEvent(uint32_t value) noexcept {
   const auto row=speakerMuteJournal(value);if(!row.valid)return;
   recordHostEvent("hostAction",{{"action",int64_t(speakerMuteAction)},{"ok",row.ok},{"stage",row.stage},{"cause",row.cause},{"error",row.error},{"items",row.items}});
+}
+// virtual-speaker-v1 (virtual_speaker.hpp): hostAction 313, a number that no other record has.
+static_assert([] {
+  constexpr uint32_t taken[]{audioCaptureAction, bootReadyAction, brokerRouteAction, cardWatchAction, clipboardDiagnosticAction, displayV2TraceAction, drive::diagnosticAction, heldAction, liveReportAction, nativeRenderRearmAction,
+                             officeRateAction, pathEdgeAction, pathFloorAction, processExitAction, qemuConsoleParkAction, refreshCeilingAction, speakerMuteAction, thumbnailAction, udpPathAction, udpProbeAction, windowsStopAction,
+                             310, 311, 312};
+  for (const auto action : taken) if (action == virtualSpeakerAction) return false;
+  return true;
+}(), "the virtual speaker's record shares its number");
+static_assert(usb::uac::vendor == virtualSpeakerVendor && usb::uac::product == virtualSpeakerProduct, "the worker would not know the Host's own speaker");
+inline void recordVirtualSpeaker(const SpeakerRow& row) noexcept {
+  switch(row.stage){
+    case SpeakerStage::heard:recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"cause",row.cause},{"readyMs",int64_t(row.readyMs)}});break;
+    case SpeakerStage::unplugged:recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"runSeconds",int64_t(row.runSeconds)},{"active",row.active},{"changed",row.changed}});break;
+    case SpeakerStage::failed:recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"cause",row.cause},{"error",row.error},{"readyMs",int64_t(row.readyMs)}});break;
+    case SpeakerStage::impossible:recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"cause",row.cause}});break;
+  }
+}
+inline VirtualSpeaker::Access virtualSpeakerAccess(usb::SpeakerDevice& device) {
+  return {[]{return soundServiceState()==SERVICE_RUNNING;},[&device]{return device.possible();},[&device]{return device.plug();},[&device]{device.unplug();},
+          [&device]{return speakerSeen(device);},
+          loadSpeakerNeeded,saveSpeakerNeeded,recordVirtualSpeaker,[]{return usb::platformSupported();}};
 }
 struct WorkerDisplayProbeResult {
   DisplayState display;
@@ -824,7 +849,7 @@ class ServiceBridge final : public AgentBridge {
     // rdpSupported and rdpEnabled are always false: the Host has no RDP, and the
     // broker requires both booleans in every capability report.
     // keyframe-v1: stream.keyframe reaches the worker as an IDR request (keyFrame()).
-    const auto original="{\"observabilityProtocol\":\"stream-observability-v1\",\"streamSizeProtocol\":\"stream-size-v1\",\"streamSizeProtocols\":[\"stream-size-v1\",\"stream-size-v2\"],\"sessionStopProtocol\":\"stop-v1\",\"keyFrameProtocol\":\"" + std::string(keyFrameProtocol) + "\",\"hostResumeProtocol\":\"" + std::string(hostResumeProtocol) + "\",\"hostChannelResumeProtocol\":\"" + std::string(channelResumeProtocol) + "\",\"udpMediaProtocol\":\"" + std::string(udpMediaProtocol) + "\",\"udpDirectHostProtocol\":\"udp-direct-v1\",\"udpTracksHostProtocol\":\"udp-tracks-v1\",\"audioCodecProtocol\":\"" + std::string(audioOpusProtocol) + "\",\"audioCodecTracksProtocol\":\"" + std::string(audioOpusTracksProtocol) + "\",\"trackResumeProtocol\":\"" + std::string(trackResumeProtocol) + "\",\"bitrateProtocol\":\"" + std::string(bitrateAdaptiveProtocol) + "\",\"maxBitrate\":" + std::to_string(adaptiveMaximumBitrate) + ",\"bitrateTracksHostProtocol\":\"" + std::string(bitrateTracksProtocol) + "\",\"inputLatencyProtocol\":\"" + std::string(inputLatencyProtocol) + "\",\"cursorProtocol\":\"" + std::string(cursor::protocol) + "\",\"cursorTracksProtocol\":\"" + std::string(cursor::tracksProtocol) + "\",\"cursorEchoProtocol\":\"" + std::string(cursor::echoProtocol) + "\",\"cursorComposeProtocol\":\"" + std::string(cursor::composeProtocol) + "\",\"backgroundVideoProtocol\":\"" + std::string(backgroundVideoProtocol) + "\",\"textInputProtocol\":\"" + std::string(textInputProtocol) + "\",\"displayScaleProtocol\":\"" + std::string(displayScaleProtocolName) + "\",\"displayScaleOutputsProtocol\":\"" + std::string(displayScaleOutputsProtocolName) + "\",\"touchInputProtocol\":\"" + std::string(touchInputProtocol) + "\"" + (penInjectionAvailable() ? ",\"penInputProtocol\":\"" + std::string(penInputProtocol) + "\"" : std::string()) + ",\"horizontalWheelProtocol\":\"" + std::string(horizontalWheelProtocol) + "\",\"relativeMouseProtocol\":\"" + std::string(relativeMouseProtocol) + "\",\"relativeMouseTracksProtocol\":\"" + std::string(relativeMouseTracksProtocol) + "\",\"pointerHoldProtocol\":\"" + std::string(host::held::pointerHoldProtocol) + "\",\"caretProtocol\":\"" + std::string(caretProtocol) + "\",\"speakerMuteProtocol\":\"" + std::string(speakerMuteProtocol) + "\"" + printCapabilityFields() + usbCapabilityFields() + gamepadCapabilityFields() + (interactive && driveCapable() ? ",\"driveProtocol\":\"" + std::string(drive::protocol) + "\"" + (driveFsCapable() ? ",\"driveFs\":true" : "") : std::string()) + (interactive && !driveCapable() ? ",\"driveUnavailableReason\":\"drive_webclient_unavailable\"" : std::string()) + ",\"diagnosticsSupported\":true,\"imeStateProtocol\":\"" + std::string(ime::protocol) + "\",\"service\":true,\"interactiveSession\":" + std::string(interactive ? "true" : "false") + ",\"streaming\":" + (!maintenance&&interactive && display.streamable() && captureAvailable ? "true" : "false") + ",\"rdpSupported\":false,\"rdpEnabled\":false,\"virtualDisplayReady\":" + (!maintenance&&display.streamable() ? "true" : "false") + ",\"clipboard\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"clipboardSync\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"virtualMonitorControl\":" + (!maintenance&&interactive && captureAvailable && console && display.streamable() && display.monitorControlSupported ? "true" : "false") + ",\"dynamicResolution\":"+(viewport?"true":"false")+",\"viewportProvisioning\":"+(viewport?"true":"false")+",\"viewportFailureReason\":"+jsonQuote(viewportReason)+(viewport?std::string(",\"resizeProtocol\":\"epoch-v1\",\"resizeAcceptProtocol\":\"")+resizeAcceptProtocol+'"':std::string())+consoleFields+lockFields+thumbnailFields+",\"monitors\":"+monitors+'}';
+    const auto original="{\"observabilityProtocol\":\"stream-observability-v1\",\"streamSizeProtocol\":\"stream-size-v1\",\"streamSizeProtocols\":[\"stream-size-v1\",\"stream-size-v2\"],\"sessionStopProtocol\":\"stop-v1\",\"keyFrameProtocol\":\"" + std::string(keyFrameProtocol) + "\",\"hostResumeProtocol\":\"" + std::string(hostResumeProtocol) + "\",\"hostChannelResumeProtocol\":\"" + std::string(channelResumeProtocol) + "\",\"udpMediaProtocol\":\"" + std::string(udpMediaProtocol) + "\",\"udpDirectHostProtocol\":\"udp-direct-v1\",\"udpTracksHostProtocol\":\"udp-tracks-v1\",\"audioCodecProtocol\":\"" + std::string(audioOpusProtocol) + "\",\"audioCodecTracksProtocol\":\"" + std::string(audioOpusTracksProtocol) + "\",\"trackResumeProtocol\":\"" + std::string(trackResumeProtocol) + "\",\"bitrateProtocol\":\"" + std::string(bitrateAdaptiveProtocol) + "\",\"maxBitrate\":" + std::to_string(adaptiveMaximumBitrate) + ",\"bitrateTracksHostProtocol\":\"" + std::string(bitrateTracksProtocol) + "\",\"inputLatencyProtocol\":\"" + std::string(inputLatencyProtocol) + "\",\"cursorProtocol\":\"" + std::string(cursor::protocol) + "\",\"cursorTracksProtocol\":\"" + std::string(cursor::tracksProtocol) + "\",\"cursorEchoProtocol\":\"" + std::string(cursor::echoProtocol) + "\",\"cursorComposeProtocol\":\"" + std::string(cursor::composeProtocol) + "\",\"backgroundVideoProtocol\":\"" + std::string(backgroundVideoProtocol) + "\",\"textInputProtocol\":\"" + std::string(textInputProtocol) + "\",\"displayScaleProtocol\":\"" + std::string(displayScaleProtocolName) + "\",\"displayScaleOutputsProtocol\":\"" + std::string(displayScaleOutputsProtocolName) + "\",\"touchInputProtocol\":\"" + std::string(touchInputProtocol) + "\"" + (penInjectionAvailable() ? ",\"penInputProtocol\":\"" + std::string(penInputProtocol) + "\"" : std::string()) + ",\"horizontalWheelProtocol\":\"" + std::string(horizontalWheelProtocol) + "\",\"relativeMouseProtocol\":\"" + std::string(relativeMouseProtocol) + "\",\"relativeMouseTracksProtocol\":\"" + std::string(relativeMouseTracksProtocol) + "\",\"pointerHoldProtocol\":\"" + std::string(host::held::pointerHoldProtocol) + "\",\"caretProtocol\":\"" + std::string(caretProtocol) + "\",\"speakerMuteProtocol\":\"" + std::string(speakerMuteProtocol) + "\"" + printCapabilityFields() + usbCapabilityFields() + gamepadCapabilityFields() + virtualSpeakerCapabilityField([]{const auto* speaker=usb::serviceSpeakerDevice().load();return speaker&&speaker->possible();}()) + (interactive && driveCapable() ? ",\"driveProtocol\":\"" + std::string(drive::protocol) + "\"" + (driveFsCapable() ? ",\"driveFs\":true" : "") : std::string()) + (interactive && !driveCapable() ? ",\"driveUnavailableReason\":\"drive_webclient_unavailable\"" : std::string()) + ",\"diagnosticsSupported\":true,\"imeStateProtocol\":\"" + std::string(ime::protocol) + "\",\"service\":true,\"interactiveSession\":" + std::string(interactive ? "true" : "false") + ",\"streaming\":" + (!maintenance&&interactive && display.streamable() && captureAvailable ? "true" : "false") + ",\"rdpSupported\":false,\"rdpEnabled\":false,\"virtualDisplayReady\":" + (!maintenance&&display.streamable() ? "true" : "false") + ",\"clipboard\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"clipboardSync\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"virtualMonitorControl\":" + (!maintenance&&interactive && captureAvailable && console && display.streamable() && display.monitorControlSupported ? "true" : "false") + ",\"dynamicResolution\":"+(viewport?"true":"false")+",\"viewportProvisioning\":"+(viewport?"true":"false")+",\"viewportFailureReason\":"+jsonQuote(viewportReason)+(viewport?std::string(",\"resizeProtocol\":\"epoch-v1\",\"resizeAcceptProtocol\":\"")+resizeAcceptProtocol+'"':std::string())+consoleFields+lockFields+thumbnailFields+",\"monitors\":"+monitors+'}';
     return original;
   }
   // thumbnail-capture-v1 (thumbnail_capture.hpp). The privacy ticket is taken
@@ -1319,6 +1344,9 @@ class ServiceBridge final : public AgentBridge {
     }
     const auto encoderTicket=encoderDiagnostics_.begin();
     workerQuiescent_=false;worker_ = std::thread([this, request,trackSession,wantsProfile,initial,initialGroup,v2,encoderTicket,startLease=profileLease,startSnapshot=profileSnapshot,received,lockedStart,lockedVerified,lockedStep] {
+      // virtual-speaker-v1 (virtual_speaker.hpp): first in and last out. A desktop that needed the Host's speaker before has it before its display
+      // changes, which can take its own sound device along; and every way out of this thread, a crashed worker's too, ends the stream there.
+      const SpeakerStream speakerStream(request.get("sessionId").string(),request.get("audio").boolean(true),v2);
       struct UdpWorkerExit{std::shared_ptr<UdpTracksSession> session;~UdpWorkerExit(){if(session)session->close();}}udpExit{udpTracks_.load()};
       // connect_stages.hpp: where this start's time goes (diagnostics only).
       ConnectStages stages;stages.received=received;stages.admitted=ConnectStages::Clock::now();bool firstVideo=false;std::optional<MediaStartStages> mediaStages;std::optional<DisplayV2RetryDiagnostic> displayStages;
@@ -1496,6 +1524,9 @@ class ServiceBridge final : public AgentBridge {
           const auto digest=nativeDisplay_->saveStreamProfileLaunch(std::move(launch));if(!digest)throw std::runtime_error("native_stream_launch_save_failed");
           streamField(command,"profileOperation",profileOperation_);streamField(command,"profileLaunchSha256",*digest);
         }
+        // virtual-speaker-v1: before the start, which the worker checks against what it has prepared and so stays as it is. Never with the display
+        // manager v1, whose worker reads answers from this pipe.
+        if(speakerStream.whose()){const auto whose=speakerWhoseMessage(id_);requireWorker(pipePacket(pipe,true,{whose.begin(),whose.end()},stopped_,writeMutex_),"Cannot start worker session");}
         const auto commandText = lockedStart?lockstream::startMessage(jsonObject(command)):jsonObject(command);prepareStage=7;startDispatched=true;stages.dispatched=ConnectStages::Clock::now();requireWorker(pipePacket(pipe, true, {commandText.begin(), commandText.end()}, stopped_, writeMutex_), "Cannot start worker session");
         // worker-commands-v1 (worker_commands.hpp): from here on every command of this stream goes through its queue,
         // behind the start. Only the queue's thread waits for a worker that is busy; the relay and control() never do.
@@ -1725,6 +1756,8 @@ class ServiceBridge final : public AgentBridge {
               if(value.get("type").string()==mediaStartStagesType){if(!mediaStages)mediaStages=mediaStartStagesFrom(value,id_);return ControlAction::handled;}
               // pointer_device.hpp: no mouse on this PC, so Windows hides the pointer. The Host's own mouse is plugged in off this thread.
               if(value.get("type").string()=="worker.pointer.absent"){if(value.get("sessionId").string()==id_)if(auto* pointer=usb::servicePointerDevice().load())pointer->ask();return ControlAction::handled;}
+              // virtual_speaker.hpp: what Windows plays into. A desktop without a sound device gets the Host's own speaker, off this thread.
+              if(value.get("type").string()==speakerOutputType){if(const auto look=speakerOutput(value);look&&value.get("sessionId").string()==id_)if(auto* speaker=serviceVirtualSpeaker().load())speaker->output(id_,*look);return ControlAction::handled;}
               // Role::secure: request / active / stop, and anything else under worker.secure.*, end here.
               // Those of the lock screen's helper name their purpose (lock-stream-v1).
               if(lockService&&value.get("purpose").string()==lockstream::purpose&&lockService->consume(value))return ControlAction::handled;
@@ -1958,7 +1991,7 @@ class ServiceBridge final : public AgentBridge {
   }
   // The worker's answer, with the display's as from an ordinary start. False: Windows was locked again before the worker was done.
   bool lockPrepared(const Json& value){
-    const bool ok=value.get("ok").boolean();const auto answer=lockDisplay_.answered(ok,value.get("waits").boolean());
+    const bool ok=value.get("ok").boolean();const auto answer=lockDisplay_.answered(ok,value.get("waits").boolean(),GetTickCount64());
     if(answer==lockstream::LockedDisplay::Answer::other)return true;
     resizeDeadline_=0;
     const auto stage=value.get("nativeStage").number(-1),error=value.get("nativeError").number(-1);
@@ -1970,6 +2003,17 @@ class ServiceBridge final : public AgentBridge {
     readinessChanged_=true;
     if(answer==lockstream::LockedDisplay::Answer::again){v2Rpc_=false;return false;}
     return true;
+  }
+  // A size is asked for, and the desktop is shown as it is because its display could not be prepared. That is tried once more, as after the
+  // unlock, and the client is not kept waiting for it: it shows no picture until its request is answered, and ends the stream after 15 s, while
+  // Windows may take longer. So the size is refused like every other at a lock, and the client asks for it again once it hears "ready".
+  void lockRetry(){
+    const auto now=GetTickCount64();lockstream::StreamLock::Step step;
+    {
+      std::lock_guard lock(resizeMutex_);if(probing_||profileRecoveryRunning_||!lockDisplay_.retry(now))return;
+      v2Rpc_=true;streamLayout_=true;resizeDeadline_=streamMonotonicMillis()+streamResizeTimeoutMs;step=windowsLock_.retried(now);pendingLock_=lockLeave;
+    }
+    lockSaid(step);SetEvent(relayWake_.value);
   }
   // Whether this start opens its stream at the lock screen.
   bool opensLocked(const Json& request)noexcept{
@@ -2042,12 +2086,13 @@ class ServiceBridge final : public AgentBridge {
     if(type!="stream.resize"&&type!="input"&&type!="input.reset"&&type!="stream.lossless")return;
     // lock-stream-v1: no size is changed while the desktop is not in the picture, as under a UAC prompt.
     const bool lockHeld=windowsLock_.held();
-    if(type=="stream.resize"&&lockHeld){const auto refused=streamResizeUnchanged(streamResizeRequest(value),"desktop_unavailable");send_(true,{refused.begin(),refused.end()});return;}
+    if(type=="stream.resize"&&(lockHeld||lockDisplay_.state()==lockstream::LockedDisplay::State::asItIs)){
+      const auto request=streamResizeRequest(value);if(!lockHeld&&request.sessionId==id_)lockRetry();
+      const auto refused=streamResizeUnchanged(request,"desktop_unavailable");send_(true,{refused.begin(),refused.end()});return;
+    }
     if(type=="stream.resize") {
-      // A display that could not be prepared after the unlock says that it takes no size. This one is what the worker tries it again with.
-      const bool retries=lockDisplay_.state()==lockstream::LockedDisplay::State::asItIs;
       const auto request=streamResizeRequest(value);(void)resizeDecoderLimits(value,streamSizesV2_);const bool sizeAllowed=streamSizesV2_||legacyStreamOutputSize(uint64_t(request.width),uint64_t(request.height));bool allowed=false;
-      {std::lock_guard lock(resizeMutex_);bool capture=false;const auto display=displayCache_.snapshot(session_,sessionUnlocked(session_),&capture);allowed=sizeAllowed&&epochMedia_&&request.sessionId==id_&&request.monitor==streamMonitor_&&request.epoch>currentEpoch_&&!pendingResize_&&capture&&(display.viewportProvisioning||retries)&&sameInteractiveConsole(session_)&&sessionUnlocked(session_);
+      {std::lock_guard lock(resizeMutex_);bool capture=false;const auto display=displayCache_.snapshot(session_,sessionUnlocked(session_),&capture);allowed=sizeAllowed&&epochMedia_&&request.sessionId==id_&&request.monitor==streamMonitor_&&request.epoch>currentEpoch_&&!pendingResize_&&capture&&display.viewportProvisioning&&sameInteractiveConsole(session_)&&sessionUnlocked(session_);
         if(allowed){pendingEncoderLimits_=resizeViewportEncoderLimits(encoderLimits_,value,streamSizesV2_);encoderDiagnostics_.invalidate();pendingResize_=request;resizeVerified_=false;resizeTicket_=displayCache_.begin(session_);resizeDeadline_=streamMonotonicMillis()+streamResizeTimeoutMs;streamField(command,"workerDeadlineMs",double(resizeDeadline_.load()));}}
       if(!allowed){const auto response="{\"type\":\"stream.resize.failed\","+streamResizeFields(request)+",\"reason\":\"unsupported_display_mode\",\"unchanged\":true}";send_(true,{response.begin(),response.end()});return;}
     }else if(type=="input") {std::lock_guard lock(resizeMutex_);if(pendingResize_)return;}
@@ -2374,8 +2419,6 @@ class ServiceBridge final : public AgentBridge {
         // v2 resolves a failed resize by restoring its own state file; it never
         // latches the SDK service into viewport recovery.
         const auto display=parseDisplayState(value.get("display"));if(!v2Session_&&nativeDisplay_&&nativeDisplaySelected()&&display.recoveryRequired)nativeDisplay_->cancelViewportSession(id_,true);resizeVerified_=displayCache_.complete(resizeTicket_,display,Clock::now(),value.get("desktopAvailable").boolean())&&std::holds_alternative<bool>(value.get("ok").value)&&value.get("ok").boolean()&&display.ready();readinessChanged_=true;
-        // lock-stream-v1: with this size the stream has the display that it could not have after the unlock.
-        if(resizeVerified_)lockDisplay_.resized();
       }return 1;
     }
     // resize-accept-v1: only the pending change's acceptance reaches the broker.
@@ -3764,24 +3807,27 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     if(command.get("type").string()==lockstream::workerEnter){if(command.get("sessionId").string()==streamSession&&!streamSession.empty()){scaling.settle();worker.lockScreen(streamCommand);}continue;}
     if(command.get("type").string()==lockstream::workerLeave){
       if(streamSession.empty()||command.get("sessionId").string()!=streamSession)continue;
-      bool ok=true,waits=false;std::string detail;
+      // again: this stream shows the desktop as it is, because this failed after the unlock. Its pictures go on meanwhile and after another
+      // failure, and there is one attempt: nobody waits for it.
+      const bool again=lockDisplay&&!worker.lockShown();bool ok=true,waits=false;std::string detail;
       if(lockDisplay){
         DisplayV2Result result;DisplayState display;
         int64_t deadline=0;try{deadline=workerResizeDeadline(command,streamMonotonicMillis());}catch(...){deadline=streamMonotonicMillis()+30000;}
+        if(again){deadline=std::min<int64_t>(deadline,streamMonotonicMillis()+15000);worker.lockPreparing(true);}
         const auto prepared=openLockedDisplay(streamCommand,DWORD(streamCommand.get("captureWidth").number()),DWORD(streamCommand.get("captureHeight").number()),deadline,result,display);
-        ok=prepared.has_value();
+        ok=prepared.has_value();worker.lockPreparing(false);
         // Locked again before that was done: the lock screen stays, and the service asks once more after the next unlock.
         DWORD ownSession=UINT32_MAX;ProcessIdToSessionId(GetCurrentProcessId(),&ownSession);waits=!ok&&!sessionUnlocked(ownSession);
         if(ok){streamCommand=*prepared;lockDisplay=false;}
         detail=",\"waits\":"+std::string(waits?"true":"false")+",\"nativeStage\":"+std::to_string(ok?0u:std::min<uint32_t>(result.stage?result.stage:9u,9u))+",\"nativeError\":"+std::to_string(ok?DWORD(0):result.stage==displayV2Stage::foreign?DWORD(result.foreignDifference):result.error)+
           ",\"foreignCount\":"+std::to_string(std::min<uint32_t>(result.foreignBefore,64))+",\"desktopAvailable\":"+(interactiveDesktopAvailable()?"true":"false")+displayV2RetryFields(result,0)+",\"display\":"+workerDisplayJson(display);
       }
-      const bool shown=worker.lockShown();if(shown&&!waits)worker.suspendStreaming();
+      const bool next=again?ok:worker.lockShown();if(next&&!waits)worker.suspendStreaming();
       auto result=lockstream::workerMessage(lockstream::workerResult,streamSession,ok);result.pop_back();result+=detail+'}';
       if(!pipePacket(pipe.value,true,{result.begin(),result.end()},stopped,writeMutex))break;
       if(waits)continue;
       if(!clipboard){clipboardSession=streamSession;clipboard=makeClipboard();while(!lockClips.empty()){const auto offer=std::move(lockClips.front());lockClips.pop_front();clipPacket(offer);}}
-      if(shown){if(ok){worker.localControl(jsonObject(streamCommand));applyScale(streamCommand);}else worker.desktopAsItIs(streamCommand);}
+      if(next){if(ok){worker.localControl(jsonObject(streamCommand));applyScale(streamCommand);}else worker.desktopAsItIs(streamCommand);}
       continue;
     }
     if(command.get("type").string()=="stream.resize") {
@@ -3792,25 +3838,9 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       // shows from the secure desktop) goes on; the acceptance the broker asked
       // for follows those checks.
       const auto reply=[&](const std::string& packet){return pipePacket(pipe.value,true,{packet.begin(),packet.end()},stopped,writeMutex);};
-      // lock-stream-v1: this stream shows the desktop as it is, because its display could not be prepared after the unlock. A size that is asked
-      // for tries that again, and until it has worked nothing stops and nothing is accepted.
-      if(lockDisplay){
-        DisplayV2Result result;DisplayState display;std::optional<Json> ready;
-        try{
-          if(request.sessionId==streamSession&&request.monitor=="0"&&streamCommand.get("resizeProtocol").string()=="epoch-v1"&&request.epoch>streamCommand.get("epoch").number(0)&&!worker.lockShown()){
-            auto next=resizeDecoderCommand(streamCommand,command);const auto limits=viewportEncoderLimits(next);
-            streamField(next,"type",std::string("session.start"));streamField(next,"requestId",request.requestId);streamField(next,"resizeId",request.resizeId);streamField(next,"epoch",double(request.epoch));
-            streamField(next,"width",double(limits?limits->width:request.width));streamField(next,"height",double(limits?limits->height:request.height));streamField(next,"fps",double(request.fps));streamField(next,"monitor",std::string("0"));
-            ready=openLockedDisplay(next,DWORD(request.width),DWORD(request.height),workerResizeDeadline(command,streamMonotonicMillis()),result,display);
-          }
-        }catch(...){ready.reset();}
-        if(!ready){if(!reply(streamResizeUnchanged(request,result.modeUnsupported?"unsupported_display_mode":"desktop_unavailable")))break;continue;}
-        if(streamResizeAcceptAsked(command)&&!reply(streamResizeAccepted(request)))break;
-        endCapture();lockDisplay=false;streamCommand=std::move(*ready);
-        const auto response="{\"type\":\"worker.resize.result\","+streamResizeFields(request)+",\"ok\":true,\"nativeStage\":0,\"nativeError\":0,\"nativeReason\":0,\"consoleReturned\":false,\"profileStage\":0,\"desktopAvailable\":"+(interactiveDesktopAvailable()?"true":"false")+displayV2RetryFields(result,0)+",\"display\":"+workerDisplayJson(display)+'}';
-        if(!reply(response))break;
-        worker.localControl(jsonObject(streamCommand));applyScale(streamCommand);continue;
-      }
+      // lock-stream-v1: this stream shows the desktop as it is, because its display could not be prepared after the unlock. The service refuses
+      // every size meanwhile, and has the display tried again (lockRetry).
+      if(lockDisplay){if(!reply(streamResizeUnchanged(request,"desktop_unavailable")))break;continue;}
       if(displayV2){
         if(request.sessionId==streamSession)if(const auto refusal=displayV2->resizeRefusal(DWORD(request.width),DWORD(request.height));refusal&&refusal->unchanged){if(!reply(streamResizeUnchanged(request,refusal->modeUnsupported?"unsupported_display_mode":"desktop_unavailable")))break;continue;}
         if(streamResizeAcceptAsked(command)&&!reply(streamResizeAccepted(request)))break;
@@ -4058,6 +4088,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       }continue;
     }
     if(command.get("type").string()=="session.stop"||command.get("type").string()=="session.ended"){if(command.get("sessionId").string()==streamSession||(streamSession.empty()&&command.get("sessionId").string()==initialSession))break;continue;}
+    if(command.get("type").string()==speakerWhoseType){if(streamSession.empty()||command.get("sessionId").string()==streamSession)worker.speakerWhose();continue;}
     // display-scale-v1: a runtime request of this worker's session.
     if(command.get("type").string()=="display.scale"){if(const auto percent=displayScaleMessage(command);percent&&!streamSession.empty()&&command.get("sessionId").string()==streamSession)scaling.run([&,scale=*percent]{if(trackScale.granted())publishTrackScale(trackScale.request(scale));else publishScale(displayScale.request(scale));});continue;}
     worker.localControl(jsonObject(command));
@@ -4176,6 +4207,9 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
   std::unique_ptr<usb::PointerDevice> pointerDevice;
   // gamepad_device.hpp: the virtual controllers of gamepad-v1 sessions (likewise).
   std::unique_ptr<usb::GamepadDevices> gamepads;
+  // virtual_speaker.hpp: the speaker of a desktop without a sound device, and who has it plugged in (likewise).
+  std::unique_ptr<usb::SpeakerDevice> speakerDevice;std::unique_ptr<VirtualSpeaker> virtualSpeaker;
+  const auto endSpeaker=[&]{serviceVirtualSpeaker()=nullptr;virtualSpeaker.reset();usb::serviceSpeakerDevice()=nullptr;speakerDevice.reset();};
   // Guards bridge replacement against the administrator reset conversation.
   std::mutex bridgeLifetime;
 #ifdef MULTITAP_NATIVE_DISPLAY
@@ -4246,6 +4280,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     if(!qaService)usbSweep->start();
     if(!qaService){pointerDevice=std::make_unique<usb::PointerDevice>();usb::servicePointerDevice()=pointerDevice.get();}
     if(!qaService){gamepads=std::make_unique<usb::GamepadDevices>();usb::serviceGamepads()=gamepads.get();}
+    if(!qaService){speakerDevice=std::make_unique<usb::SpeakerDevice>();usb::serviceSpeakerDevice()=speakerDevice.get();virtualSpeaker=std::make_unique<VirtualSpeaker>(virtualSpeakerAccess(*speakerDevice));serviceVirtualSpeaker()=virtualSpeaker.get();}
     // The display probe's change signals (display_change_signals.hpp).
     std::optional<DisplayChangeSignals> displaySignals;if(!qaService)displaySignals.emplace();
     bool loaded = false; HANDLE events[] = {serviceStopEvent, serviceChangeEvent};if(!qaService){PendingConnectionWatch watch;watch.notified=committedConnectionHost();pendingConnection=std::make_unique<PendingConnectionWorker>([]{serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);},std::move(watch));}
@@ -4323,7 +4358,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();liveReports.reset();if(runMarker)runMarker->stopped();recordHostEvent("serviceState",{{"running",0},{"pending",0}});(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
+    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();endSpeaker();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();liveReports.reset();if(runMarker)runMarker->stopped();recordHostEvent("serviceState",{{"running",0},{"pending",0}});(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
   } catch (...) {
     nativeDisplay.setRenderRearmIdle({});
     physicalWorkers.closeAdmission();serviceStopRequested=true;SetEvent(serviceStopEvent);
@@ -4332,7 +4367,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();liveReports.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
+    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();endSpeaker();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();liveReports.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
   CloseHandle(serviceStopEvent); CloseHandle(serviceChangeEvent); serviceStopEvent = serviceChangeEvent = nullptr;
 }
 inline int runService(const std::wstring& name, bool qa) { if (name.empty() || name.size() > 64 || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::wstring::npos) throw std::runtime_error("Invalid host service name"); serviceName = name; qaService = qa; SERVICE_TABLE_ENTRYW table[] = {{serviceName.data(), serviceMain}, {nullptr, nullptr}}; winCheck(StartServiceCtrlDispatcherW(table), "Start Windows service dispatcher"); serviceEnd.process(serviceEndWaitMs); }

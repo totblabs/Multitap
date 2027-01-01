@@ -5531,6 +5531,12 @@ abstract class AppLocalizations {
   /// **'소리 출력 장치 없음'**
   String get deviceFactAudioAbsent;
 
+  /// No description provided for @deviceFactAudioBrought.
+  ///
+  /// In ko, this message translates to:
+  /// **'장치 없어도 소리 나옴'**
+  String get deviceFactAudioBrought;
+
   /// No description provided for @deviceFactAudioRemote.
   ///
   /// In ko, this message translates to:

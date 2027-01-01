@@ -284,7 +284,8 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
         ),
         const SizedBox(height: 6),
         // The Host can only send a device Windows has. One plain line, no
-        // action: the administrator adds the device in Proxmox.
+        // action: its Host brought no speaker, and the administrator has to
+        // look.
         if (widget.audioDeviceMissing)
           Padding(
             padding: const EdgeInsets.only(left: 2, top: 4, bottom: 4),

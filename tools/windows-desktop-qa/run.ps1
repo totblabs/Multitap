@@ -384,8 +384,9 @@ try {
     $null = Step 'remove' {
       $v = Remove-Host 'remove.log'
       # Windows that stays locked (GitHub's Windows Server 2022, lock-screen.ps1): a display is put back at an open desktop only, and before that
-      # nothing of it is taken away (host_removal.hpp, display_restore_pending). Told, with what is left.
-      if ($LockScreen -and -not $unlocks -and $v.exit -eq 0 -and "$($v.cleanup)" -match '"error":7,') { return [ordered]@{ exit = 0; seconds = $v.seconds; lockedDisplay = $v.left } }
+      # nothing of it is taken away (host_removal.hpp, display_restore_pending): the display, its driver and its certificate stay, and are told.
+      # Anything else that is left is a fault there too.
+      if ($LockScreen -and -not $unlocks -and $v.exit -eq 0 -and "$($v.cleanup)" -match '"error":7,' -and -not @($v.left.Keys | Where-Object { $_ -notin 'displays', 'driver', 'certificate' })) { return [ordered]@{ exit = 0; seconds = $v.seconds; lockedDisplay = $v.left } }
       if ($v.exit -ne 0 -or $v.left.Count) { throw ($v | ConvertTo-Json -Compress -Depth 5) }
       [ordered]@{ exit = $v.exit; seconds = $v.seconds; winfsp = [bool](Get-Service WinFsp.Launcher -ErrorAction SilentlyContinue); screens = @([Windows.Forms.Screen]::AllScreens).Count }
     }

@@ -166,7 +166,8 @@ Proxmox 관리자가 그 계정의 `/vms` 권한에 `VM.Console`을 직접 추�
 | `VM.GuestAgent.Audit` (Proxmox VE 9) 또는 `VM.Monitor` (Proxmox VE 8) | Windows가 켜졌는지 확인 |
 
 VM 하드웨어를 바꾸는 권한은 받지 않습니다.
-소리 장치(오디오 장치)는 Proxmox에서 VM의 **Hardware → Add → Audio Device**로 직접 추가하세요.
+소리 장치가 없는 VM에서도 소리가 납니다(Host 1.1.123부터, Windows 10(1809) 이상, Server 제외).
+이전 Host나 Windows Server를 쓰는 VM에는 Proxmox의 **Hardware → Add → Audio Device**로 소리 장치를 직접 추가하세요.
 Multitap은 `VM.Config.HWType`을 쓰지 않습니다. 역할에 들어 있다면 Proxmox에서 빼도 됩니다.
 
 이 Proxmox 권한과 Multitap 사용자 배정은 별개입니다.
