@@ -55,6 +55,45 @@ void main() {
     },
   );
 
+  testWidgets(
+    '종료 of a PC that nobody could start again says so, by the list as it is by then',
+    (tester) async {
+      final broker = await _signedIn(tester);
+      Future<void> ask() async {
+        await tester.tap(find.byKey(const Key('desktop-power-$hangingPcId')));
+        await pumpWork(tester);
+        await tester.tap(find.byKey(const Key('power-shutdown-$hangingPcId')));
+        await pumpWork(tester);
+      }
+
+      final warning = find.textContaining('지금 끄면 앱에서는 다시 켤 수 없어요.');
+      await ask();
+      expect(warning, findsNothing);
+      // The only other PC of its network is shut down while this is answered.
+      broker.wakeSender = 'none';
+      await tester.tap(
+        find.byKey(const Key('confirm-power-shutdown-$hangingPcId')),
+      );
+      await tester.pump();
+      broker.tell(0, 'stopped', 'machine_locked', true);
+      await tester.pump(const Duration(seconds: 1));
+      await pumpWork(tester);
+      expect(
+        find.byKey(const Key('confirm-force-shutdown-$hangingPcId')),
+        findsOneWidget,
+      );
+      expect(warning, findsOneWidget);
+      await tester.tap(
+        find.byKey(const Key('cancel-force-shutdown-$hangingPcId')),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await pumpWork(tester);
+      await ask();
+      expect(warning, findsOneWidget);
+      expect(broker.forced, isEmpty);
+    },
+  );
+
   for (final action in ['reboot', 'shutdown']) {
     testWidgets(
       'A locked PC asks once more before it is ended by force: $action',

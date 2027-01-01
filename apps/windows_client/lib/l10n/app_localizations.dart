@@ -20361,6 +20361,72 @@ abstract class AppLocalizations {
   /// **'PC가 켜져 있을 때 전원 메뉴에서 ‘절전하지 않기’를 켜 두면 스스로 절전하지 않아요.'**
   String get keepAwakeHint;
 
+  /// No description provided for @keepUnlocked.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동으로 잠그지 않기'**
+  String get keepUnlocked;
+
+  /// No description provided for @keepUnlockedHostHint.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜 두면 자리를 비우거나 절전에서 깨어나도 Windows가 잠기지 않아 밖에서 계속 연결할 수 있어요. 대신 PC 앞에 있는 사람은 누구나 쓸 수 있어요.'**
+  String get keepUnlockedHostHint;
+
+  /// No description provided for @keepUnlockedPolicy.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC에 잠그는 정책이 있어, 켜 두어도 잠길 수 있어요.'**
+  String get keepUnlockedPolicy;
+
+  /// No description provided for @keepUnlockedRefused.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows가 일부 설정을 받아들이지 않아 잠길 수 있어요.'**
+  String get keepUnlockedRefused;
+
+  /// No description provided for @keepUnlockedWaiting.
+  ///
+  /// In ko, this message translates to:
+  /// **'Host 서비스가 켜져 있고 Windows에 로그인하면 적용돼요.'**
+  String get keepUnlockedWaiting;
+
+  /// No description provided for @keepUnlockedLeft.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows 설정 일부를 되돌리지 못했어요.'**
+  String get keepUnlockedLeft;
+
+  /// No description provided for @turningKeepUnlockedOn.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동으로 잠그지 않기를 켜는 중'**
+  String get turningKeepUnlockedOn;
+
+  /// No description provided for @turningKeepUnlockedOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동으로 잠그지 않기를 끄는 중'**
+  String get turningKeepUnlockedOff;
+
+  /// No description provided for @keepUnlockedTurnedOn.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동으로 잠그지 않기를 켰어요. Windows가 스스로 잠기지 않아요.'**
+  String get keepUnlockedTurnedOn;
+
+  /// No description provided for @keepUnlockedTurnedOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동으로 잠그지 않기를 껐어요. Windows 설정대로 잠겨요.'**
+  String get keepUnlockedTurnedOff;
+
+  /// No description provided for @couldntSaveKeepUnlocked.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동으로 잠그지 않기를 저장하지 못했어요. 다시 해 보세요.'**
+  String get couldntSaveKeepUnlocked;
+
   /// No description provided for @dropCopyTo.
   ///
   /// In ko, this message translates to:
@@ -21548,6 +21614,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'로컬 PC가 잠겨 있어요.\n저장하지 않은 작업은 사라져요.'**
   String get lockedPcForceLosesWork;
+
+  /// No description provided for @offCannotStartFromApp.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 끄면 앱에서는 다시 켤 수 없어요.'**
+  String get offCannotStartFromApp;
 
   /// No description provided for @forceAskedTooLate.
   ///

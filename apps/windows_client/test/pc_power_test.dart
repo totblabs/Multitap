@@ -40,6 +40,8 @@ Map<String, dynamic> pcJson({
 };
 
 BrokerDesktop pc({
+  String id = pcId,
+  String name = 'TOWER-PC',
   bool online = true,
   Set<String> actions = const {'shutdown', 'reboot'},
   bool wake = true,
@@ -47,8 +49,8 @@ BrokerDesktop pc({
   String? wakeSender,
   String? wakeNetwork,
 }) => BrokerDesktop(
-  id: pcId,
-  name: 'TOWER-PC',
+  id: id,
+  name: name,
   kind: 'pc',
   description: '',
   os: 'Windows',
@@ -390,6 +392,131 @@ void main() {
           agrees ? findsOneWidget : findsNothing,
         );
         expect(find.textContaining('잠겨'), findsNothing);
+      },
+    );
+  }
+
+  for (final (sender, warns) in [
+    ('none', true),
+    ('host', false),
+    ('server', false),
+    (null, false),
+  ]) {
+    testWidgets(
+      '종료 of a PC that nobody could start again says so first: $sender',
+      (tester) async {
+        final api = PcBroker()
+          ..assigned = [pc(wakeSender: sender, wakeNetwork: 'known')];
+        await login(tester, api);
+        await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+        await pumpWork(tester);
+        // A restart brings it back by itself: no such word there.
+        await tester.tap(find.byKey(const Key('power-reboot-$pcId')));
+        await pumpWork(tester);
+        expect(find.textContaining('다시 켤 수 없어요'), findsNothing);
+        await tester.tap(find.byKey(const Key('cancel-power-reboot-$pcId')));
+        await pumpWork(tester);
+        await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+        await pumpWork(tester);
+        await tester.tap(find.byKey(const Key('power-shutdown-$pcId')));
+        await pumpWork(tester);
+        expect(
+          find.textContaining('지금 끄면 앱에서는 다시 켤 수 없어요.'),
+          warns ? findsOneWidget : findsNothing,
+        );
+        expect(find.textContaining('먼저 저장하세요'), findsOneWidget);
+        expect(api.requested, isEmpty);
+        await tester.tap(find.byKey(const Key('confirm-power-shutdown-$pcId')));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await pumpWork(tester);
+        expect(api.requested, ['shutdown'], reason: 'the person decides');
+      },
+    );
+  }
+
+  testWidgets('A PC without a wake address says it too', (tester) async {
+    final api = PcBroker()..assigned = [pc(wake: false)];
+    await login(tester, api);
+    await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+    await pumpWork(tester);
+    await tester.tap(find.byKey(const Key('power-shutdown-$pcId')));
+    await pumpWork(tester);
+    expect(find.textContaining('지금 끄면 앱에서는 다시 켤 수 없어요.'), findsOneWidget);
+  });
+
+  testWidgets('The second question of a locked PC goes by the list as it is by then', (
+    tester,
+  ) async {
+    final api = LockedPcBroker()
+      ..assigned = [pc(wakeSender: 'host')]
+      ..finalExit = 'machine_locked';
+    await login(tester, api);
+    await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+    await pumpWork(tester);
+    await tester.tap(find.byKey(const Key('power-shutdown-$pcId')));
+    await pumpWork(tester);
+    expect(find.textContaining('다시 켤 수 없어요'), findsNothing);
+    // The only other PC of its network is shut down meanwhile.
+    api.assigned = [pc(wakeSender: 'none', wakeNetwork: 'known')];
+    await tester.tap(find.byKey(const Key('confirm-power-shutdown-$pcId')));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await pumpWork(tester);
+    expect(find.text('강제로 종료할까요?'), findsOneWidget);
+    expect(find.textContaining('지금 끄면 앱에서는 다시 켤 수 없어요.'), findsOneWidget);
+    expect(api.forced, isEmpty);
+  });
+
+  // 01-01: two PCs that could only wake each other were shut down two seconds
+  // apart. The list stands still while the first request runs.
+  for (final answers in [true, false]) {
+    testWidgets(
+      '종료 of the second PC while the first is still going off: ${answers ? 'says so' : 'the list cannot be read'}',
+      (tester) async {
+        const otherId = 'pc-b1234567-89ab-cdef-8123-0123456789ab';
+        final api = LockedPcBroker()
+          ..assigned = [
+            pc(wakeSender: 'host'),
+            pc(id: otherId, name: 'OTHER-PC', wakeSender: 'host'),
+          ]
+          ..finalStatus = 'running';
+        await login(tester, api);
+        await tester.tap(find.byKey(const Key('desktop-power-$otherId')));
+        await pumpWork(tester);
+        await tester.tap(find.byKey(const Key('power-shutdown-$otherId')));
+        await pumpWork(tester);
+        expect(find.textContaining('다시 켤 수 없어요'), findsNothing);
+        await tester.tap(
+          find.byKey(const Key('confirm-power-shutdown-$otherId')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(api.requested, ['shutdown']);
+        // The server does not count on a PC that is going off.
+        api
+          ..assigned = [
+            pc(wakeSender: 'none', wakeNetwork: 'known'),
+            pc(id: otherId, name: 'OTHER-PC', wakeSender: 'host'),
+          ]
+          ..listFails = !answers;
+        await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+        await pumpWork(tester);
+        await tester.tap(find.byKey(const Key('power-shutdown-$pcId')));
+        await pumpWork(tester);
+        expect(find.textContaining('먼저 저장하세요'), findsOneWidget);
+        expect(
+          find.textContaining('지금 끄면 앱에서는 다시 켤 수 없어요.'),
+          answers ? findsOneWidget : findsNothing,
+        );
+        await tester.tap(find.byKey(const Key('cancel-power-shutdown-$pcId')));
+        await pumpWork(tester);
+        api
+          ..listFails = false
+          ..finalStatus = 'stopped';
+        await tester.pump(const Duration(seconds: 1));
+        await pumpWork(tester);
+        expect(api.requested, ['shutdown']);
       },
     );
   }

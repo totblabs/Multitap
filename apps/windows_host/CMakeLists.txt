@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.121 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.122 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -179,6 +179,11 @@ if(MULTITAP_X264_SRC OR MULTITAP_NASM)
   target_include_directories(MultitapHostGpuH264FallbackTest PRIVATE ../windows_client/windows/runner)
   target_link_libraries(MultitapHostGpuH264FallbackTest PRIVATE host_engine)
   target_compile_options(MultitapHostGpuH264FallbackTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+  # amf-open-v1: gpu_h264_amf.cpp against a scripted AMF runtime (gpu_h264_amf_fake.hpp); no AMD card or driver is used.
+  add_executable(MultitapHostAmfEncoderTest EXCLUDE_FROM_ALL src/gpu_h264_amf_test.cpp ../windows_client/windows/runner/remote_decoder.cpp)
+  target_include_directories(MultitapHostAmfEncoderTest PRIVATE ../windows_client/windows/runner "${CMAKE_CURRENT_SOURCE_DIR}/third_party/amf/include")
+  target_link_libraries(MultitapHostAmfEncoderTest PRIVATE host_engine)
+  target_compile_options(MultitapHostAmfEncoderTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
   # encoder_gpu_retry.hpp: the bounded way back to the GPU encoder (injected backend, clock and factory).
   add_executable(MultitapHostGpuRetryTest EXCLUDE_FROM_ALL src/gpu_retry_test.cpp ../windows_client/windows/runner/remote_decoder.cpp)
   target_include_directories(MultitapHostGpuRetryTest PRIVATE ../windows_client/windows/runner)
@@ -882,6 +887,12 @@ target_compile_options(MultitapHostRefreshCeilingStoreTest PRIVATE /W4 /permissi
 add_executable(MultitapHostAwakeStoreTest EXCLUDE_FROM_ALL src/host_awake_store_test.cpp)
 target_link_libraries(MultitapHostAwakeStoreTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
 target_compile_options(MultitapHostAwakeStoreTest PRIVATE /W4 /permissive- /EHsc /utf-8)
+# keep-unlocked-v1: every rule of "자동으로 잠그지 않기" on a Windows that is only a table in the test, its two files (real
+# private ones when started as an administrator), and that no program but the two below can touch a real setting.
+add_executable(MultitapHostKeepUnlockedTest EXCLUDE_FROM_ALL src/keep_unlocked_test.cpp)
+target_compile_definitions(MultitapHostKeepUnlockedTest PRIVATE "MULTITAP_KEEP_UNLOCKED_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src\"" "MULTITAP_HOST_CMAKE=\"${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt\"")
+target_link_libraries(MultitapHostKeepUnlockedTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
+target_compile_options(MultitapHostKeepUnlockedTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 add_executable(MultitapHostEncoderFrameRateTest EXCLUDE_FROM_ALL src/encoder_frame_rate_test.cpp)
 target_link_libraries(MultitapHostEncoderFrameRateTest PRIVATE host_engine)
 target_compile_options(MultitapHostEncoderFrameRateTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
@@ -1107,6 +1118,10 @@ target_compile_options(MultitapClientSetup PRIVATE /W4 /permissive- /EHsc /utf-8
 target_link_libraries(MultitapClientSetup PRIVATE comctl32 shell32 advapi32 ole32 user32 gdi32 gdiplus uxtheme crypt32 wtsapi32)
 set_property(TARGET MultitapClientSetup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 target_compile_definitions(MultitapHostTool PRIVATE HOST_CONSOLE_ENTRY)
+# keep-unlocked-v1 (keep_unlocked_native.hpp): only the two programs that are installed have the calls that change how
+# Windows locks. Never give this to a test.
+target_compile_definitions(MultitapHost PRIVATE MULTITAP_HOST_PRODUCT=1)
+target_compile_definitions(MultitapHostTool PRIVATE MULTITAP_HOST_PRODUCT=1)
 # main.cpp includes the whole service (adaptive bitrate + remote update made it
 # exceed the default COFF section limit, C1128).
 target_compile_options(MultitapHost PRIVATE /bigobj)

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {parseHTML} from 'linkedom';
 import {hostEntries, logBoard, entryFacts, streamGpuObservation} from '../admin/js/timeline.js';
+import {safeHostEvent} from '../src/host-diagnostics.mjs';
 
 // A record as a row of the 기록 board and as its detail (the form table its row opens).
 const boardRow = (ctx, entry) => [logBoard(ctx, [entry], {cause: false})].flat()[0].querySelector('tbody tr[data-entry]');
@@ -132,6 +133,24 @@ test('capability, other preparation, USB and display failures are not suppressed
     assert.equal(row(input).failure, true);
   }
   assert.equal(row(values(243, 1), 'streamStart').failure, true, 'different events cannot borrow the hostAction interpretation');
+});
+
+test('an AMD encoder: what it opened without, what it takes for a picture, and where it was given up', () => {
+  const used = {action: 254, stage: 4, format: 0x1002, fallback: 0, error: 0, items: 0, expected: 1, ok: true, owned: true, active: true};
+  assert.match(row(used).title, /AMD AMF/); assert.doesNotMatch(row(used).detail.join(' '), /받지 않아/, 'a Host of before says nothing of settings');
+  const some = row({...used, missing: (1 << 6) | (1 << 10), cause: 710, win32: 0xe0122a});
+  assert.equal(some.failure, false); assert.match(some.detail.join(' '), /빼고 연 설정 2개/);
+  assert.doesNotMatch(row({...used, missing: 0, cause: 0, win32: 0xe0122a}).detail.join(' '), /받지 않아/);
+  assert.doesNotMatch(row({...used, stage: 3, format: 0x10de, missing: 3}).detail.join(' '), /받지 않아/, 'the word is that of an AMD card only');
+  // The server keeps every field of these rows as the Host wrote it: no new name, no value beyond 32 bits.
+  for (const values of [{...used, missing: 0x40000440, cause: 3101, win32: 0x1e0122a}, {action: 255, stage: 205, win32: 4410, format: 0x1002, cause: 0x1900, error: 37, fallback: 1, items: 0, expected: 1, ok: false}, {action: 200, stage: 265, error: 0xffffffff, ok: true}])
+    assert.deepEqual(safeHostEvent({time: '2026-11-04T15:00:00.000Z', event: 'hostAction', values})?.values, values);
+  const pace = row({action: 200, stage: 265, error: (123 << 16) | 456, ok: true});
+  assert.equal(pace.failure, false); assert.match(pace.detail.join(' '), /평균 4\.6 ms, 최대 12\.3 ms/);
+  const refused = row({action: 255, stage: 205, win32: 4410, format: 0x1002, cause: 0x1900, error: 37, fallback: 1, items: 0, expected: 1, ok: false});
+  assert.equal(refused.failure, true); assert.match(refused.detail.join(' '), /AMD GPU 인코더가 열리지 않음 · CPU 인코더로 스트리밍.*요청한 H\.264 형식 미지원.*205.*4,?410/);
+  assert.match(row({action: 255, stage: 211, win32: 4, format: 0x1002, cause: 0x1900, error: 42, fallback: 1, ok: false}).detail.join(' '), /AMD GPU 인코더가 화면을 만들지 못함/);
+  for (const other of [{action: 255, stage: 109, format: 0x10de, error: 38, ok: false}, {action: 255, stage: 1, format: 0x1002, error: 37, cause: 6400, ok: false}]) assert.doesNotMatch(row(other).detail.join(' '), /AMD GPU 인코더/, 'the rows of before read as before');
 });
 
 test('original records are immutable and unrecognized text never enters diagnostic descriptions', () => {

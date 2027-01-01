@@ -61,16 +61,10 @@ void main() {
   const panel = Key('host-keep-awake'),
       state = Key('host-keep-awake-state'),
       toggle = Key('host-keep-awake-toggle');
-  // The row's value is a text that can be selected; the button's words are
-  // the app's own text widget.
-  String shown(WidgetTester t) => t
-      .widget<SelectableText>(
-        find.descendant(
-          of: find.byKey(state),
-          matching: find.byType(SelectableText),
-        ),
-      )
-      .data!;
+  // The state is a text that can be selected; the button's words are the
+  // app's own text widget.
+  String shown(WidgetTester t) =>
+      t.widget<SelectableText>(find.byKey(state)).data!;
   String label(WidgetTester t) => t
       .widget<Text>(
         find.descendant(

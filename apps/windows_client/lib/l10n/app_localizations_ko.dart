@@ -11788,6 +11788,40 @@ class AppLocalizationsKo extends AppLocalizations {
       'PC가 켜져 있을 때 전원 메뉴에서 ‘절전하지 않기’를 켜 두면 스스로 절전하지 않아요.';
 
   @override
+  String get keepUnlocked => '자동으로 잠그지 않기';
+
+  @override
+  String get keepUnlockedHostHint =>
+      '켜 두면 자리를 비우거나 절전에서 깨어나도 Windows가 잠기지 않아 밖에서 계속 연결할 수 있어요. 대신 PC 앞에 있는 사람은 누구나 쓸 수 있어요.';
+
+  @override
+  String get keepUnlockedPolicy => 'PC에 잠그는 정책이 있어, 켜 두어도 잠길 수 있어요.';
+
+  @override
+  String get keepUnlockedRefused => 'Windows가 일부 설정을 받아들이지 않아 잠길 수 있어요.';
+
+  @override
+  String get keepUnlockedWaiting => 'Host 서비스가 켜져 있고 Windows에 로그인하면 적용돼요.';
+
+  @override
+  String get keepUnlockedLeft => 'Windows 설정 일부를 되돌리지 못했어요.';
+
+  @override
+  String get turningKeepUnlockedOn => '자동으로 잠그지 않기를 켜는 중';
+
+  @override
+  String get turningKeepUnlockedOff => '자동으로 잠그지 않기를 끄는 중';
+
+  @override
+  String get keepUnlockedTurnedOn => '자동으로 잠그지 않기를 켰어요. Windows가 스스로 잠기지 않아요.';
+
+  @override
+  String get keepUnlockedTurnedOff => '자동으로 잠그지 않기를 껐어요. Windows 설정대로 잠겨요.';
+
+  @override
+  String get couldntSaveKeepUnlocked => '자동으로 잠그지 않기를 저장하지 못했어요. 다시 해 보세요.';
+
+  @override
   String get dropCopyTo => '%1에 복사';
 
   @override
@@ -12474,6 +12508,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get lockedPcForceLosesWork => '로컬 PC가 잠겨 있어요.\n저장하지 않은 작업은 사라져요.';
+
+  @override
+  String get offCannotStartFromApp => '지금 끄면 앱에서는 다시 켤 수 없어요.';
 
   @override
   String get forceAskedTooLate => '그사이 상황이 바뀌어 요청하지 않았어요. 다시 눌러 주세요.';

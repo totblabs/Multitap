@@ -19,6 +19,7 @@ struct EncoderDiagnostic {
   uint64_t adapterLuid=0;
   uint32_t vendorId=0,deviceId=0,gpuFallbackCode=0,softwareFallbackCode=0;
   EncoderGpuFailure gpuFailure;  // Private worker detail; never in h264-encoder-v1.
+  EncoderOpening opening;        // amf-open-v1, the same: what an AMD encoder opened without, and what it is.
 };
 inline bool encoderGpuCode(uint32_t code){return !code||(code>=32&&code<=44);}
 inline bool encoderBackendKnown(const std::string& value){return value=="x264"||value=="mft"||value=="nvenc"||value=="amf"||value=="qsv-mft";}
@@ -43,7 +44,7 @@ inline bool encoderDiagnosticValid(const EncoderDiagnostic& value){
 }
 template<class Info> inline EncoderDiagnostic encoderDiagnostic(const std::string& backend,const Info& raw,uint32_t softwareFallback){
   EncoderDiagnostic value;value.backend=backend;value.initialized=raw.initialized;value.gpuFallbackCode=raw.gpuFallbackCode;value.softwareFallbackCode=softwareFallback;value.gpuFailure=raw.gpuFailure;
-  if(encoderVendor(backend)&&raw.initialized){value.hardwareVerified=raw.hardwareVerified;value.adapterLuid=raw.adapterLuid;value.vendorId=raw.vendorId;value.deviceId=raw.deviceId;if(encoderAdapterName(raw.adapterName))value.adapterName=raw.adapterName;}
+  if(encoderVendor(backend)&&raw.initialized){value.hardwareVerified=raw.hardwareVerified;value.adapterLuid=raw.adapterLuid;value.vendorId=raw.vendorId;value.deviceId=raw.deviceId;if(encoderAdapterName(raw.adapterName))value.adapterName=raw.adapterName;if constexpr(requires{raw.opening;})if(backend=="amf"&&raw.hardwareVerified)value.opening=raw.opening;}
   return value;
 }
 inline std::string encoderDiagnosticQuote(const std::string& value){std::string out="\"";for(const auto c:value){if(c=='"'||c=='\\')out+='\\';out+=c;}return out+'"';}
@@ -86,20 +87,31 @@ inline bool encoderUsageOutputValid(const EncoderDiagnosticTrack& track){return 
 inline bool encoderUsageGpuFailure(const EncoderDiagnosticTrack& track){
  return (track.info.backend=="x264"||track.info.backend=="mft")&&track.info.initialized&&!track.info.hardwareVerified&&track.info.gpuFallbackCode>=32&&encoderGpuCode(track.info.gpuFallbackCode)&&encoderGpuFailureDetailKnown(track.info.gpuFailure);
 }
+// amf-open-v1: only beside the verified output of an AMD encoder, which always says something of itself (facts).
+inline bool encoderUsageOpening(const EncoderDiagnosticTrack& track){return track.info.backend=="amf"&&track.info.hardwareVerified&&track.info.opening.facts!=0;}
+inline std::string encoderOpeningJson(const EncoderOpening& value){return "{\"refused\":"+std::to_string(value.refused)+",\"first\":"+std::to_string(value.first)+",\"facts\":"+std::to_string(value.facts)+'}';}
+template<class JsonValue>inline std::optional<EncoderOpening> parseEncoderOpening(const JsonValue& raw){
+ const auto* fields=std::get_if<typename JsonValue::Object>(&raw.value);if(!fields||fields->size()!=3)return {};
+ EncoderOpening result;const auto number=[&](const char* key,uint32_t& target){const auto* n=std::get_if<double>(&raw.get(key).value);if(!n||!std::isfinite(*n)||*n<0||*n>4294967295.0||std::floor(*n)!=*n)return false;target=uint32_t(*n);return true;};
+ if(!number("refused",result.refused)||!number("first",result.first)||!number("facts",result.facts))return {};
+ return result;
+}
 inline std::string encoderUsagePacket(const EncoderUsageObservation& value){
  if(!encoderUsageSession(value.session)||value.topology>65535||!encoderUsageOutputValid(value.track)||(!value.topology&&value.track.id!="0")||(value.topology&&!value.track.epoch))return {};
  auto out="{\"type\":\"worker.encoder.usage\",\"sessionId\":"+encoderDiagnosticQuote(value.session)+",\"topologyEpoch\":"+std::to_string(value.topology)+",\"id\":"+encoderDiagnosticQuote(value.track.id)+",\"epoch\":"+std::to_string(value.track.epoch)+",\"encoderInfo\":"+encoderDiagnosticJson(value.track.info);
  if(encoderUsageGpuFailure(value.track))out+=",\"gpuFailure\":"+encoderGpuFailureJson(value.track.info.gpuFailure);
+ if(encoderUsageOpening(value.track))out+=",\"opening\":"+encoderOpeningJson(value.track.info.opening);
  return out+'}';
 }
 template<class JsonValue>inline std::optional<EncoderUsageObservation> parseEncoderUsagePacket(const JsonValue& value){
  const auto* fields=std::get_if<typename JsonValue::Object>(&value.value);constexpr std::array<const char*,6> keys{"type","sessionId","topologyEpoch","id","epoch","encoderInfo"};
  if(!fields||(fields->size()!=keys.size()&&fields->size()!=keys.size()+1))return {};for(const auto key:keys)if(!fields->contains(key))return {};
- const bool detail=fields->contains("gpuFailure");if(fields->size()!=keys.size()+size_t(detail))return {};
+ const bool detail=fields->contains("gpuFailure"),opening=fields->contains("opening");if(fields->size()!=keys.size()+size_t(detail)+size_t(opening))return {};
  if(value.get("type").string()!="worker.encoder.usage")return {};const auto info=parseEncoderDiagnostic(value.get("encoderInfo"));if(!info)return {};
  const auto topology=value.get("topologyEpoch").number(-1),epoch=value.get("epoch").number(-1);if(!std::isfinite(topology)||!std::isfinite(epoch)||topology<0||topology>65535||epoch<0||epoch>65535||std::floor(topology)!=topology||std::floor(epoch)!=epoch)return {};
  EncoderUsageObservation result{value.get("sessionId").string(),uint32_t(topology),{value.get("id").string(),uint32_t(epoch),*info}};
  if(detail){const auto failure=parseEncoderGpuFailure(value.get("gpuFailure"));if(!failure)return {};result.track.info.gpuFailure=*failure;if(!encoderUsageGpuFailure(result.track))return {};}
+ if(opening){const auto said=parseEncoderOpening(value.get("opening"));if(!said)return {};result.track.info.opening=*said;if(!encoderUsageOpening(result.track))return {};}
  return encoderUsagePacket(result).empty()?std::nullopt:std::optional(result);
 }
 inline bool encoderUsageMatches(const EncoderUsageObservation& value,const std::string& session,uint32_t topology,std::span<const EncoderDiagnosticTrack> expected){
@@ -110,6 +122,8 @@ inline bool encoderUsageMatches(const EncoderUsageObservation& value,const std::
 // The existing protected numeric-only journal carries action254: stage is
 // backend (1 x264,2 software MFT,3 NVENC,4 AMF,5 Intel MFT), format is vendor,
 // fallback/error are the existing GPU/CPU enums. No frame, account or key data.
+// AMF only (amf-open-v1, encoder_gpu_failure.hpp EncoderOpening): missing = the optional settings the driver refused, a
+// bit each; cause = the first of them * 100 + its AMF_RESULT; win32 = what the encoder is (gpu_h264_amf_policy.hpp openingFacts).
 inline uint32_t encoderUsageBackend(const std::string& backend){return backend=="x264"?1:backend=="mft"?2:backend=="nvenc"?3:backend=="amf"?4:backend=="qsv-mft"?5:0;}
 inline const char* encoderUsageBackend(uint32_t backend){return backend==1?"x264":backend==2?"mft":backend==3?"nvenc":backend==4?"amf":backend==5?"qsv-mft":"";}
 // action255: stage=site, win32=raw uint32 native status, format/cause=
@@ -127,7 +141,7 @@ class EncoderUsageJournalPolicy {
     if(!current||ticket!=current||!actualOutput||!encoderDiagnosticValid(track.info)||!track.info.initialized||
         (encoderVendor(track.info.backend)&&!track.info.hardwareVerified)||(track.id!="0"&&track.id!="1"))return false;
     const size_t index=track.id=="0"?0:1;
-    const auto key=std::to_string(ticket)+":"+std::to_string(track.epoch)+":"+encoderDiagnosticJson(track.info)+(encoderUsageGpuFailure(track)?":"+encoderGpuFailureJson(track.info.gpuFailure):"");
+    const auto key=std::to_string(ticket)+":"+std::to_string(track.epoch)+":"+encoderDiagnosticJson(track.info)+(encoderUsageGpuFailure(track)?":"+encoderGpuFailureJson(track.info.gpuFailure):"")+(encoderUsageOpening(track)?":"+encoderOpeningJson(track.info.opening):"");
     if(keys_[index]==key)return false;keys_[index]=key;return true;
   }
  private:std::array<std::string,2> keys_;

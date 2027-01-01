@@ -3,6 +3,7 @@
 #include "support.hpp"
 #include "audio_capture_control.hpp"
 #include "display_call_watch.hpp"
+#include "encode_pace.hpp"
 #include "layout_keep.hpp"
 #include "speaker_mute.hpp"
 namespace host {
@@ -64,6 +65,8 @@ inline bool streamObservationOk(uint32_t stage,uint32_t error)noexcept{
   if(stage==layoutKeepRecordStage)return layoutKeepRecordOk(error);
   // 63: a monitor was switched on during the stream (layout_keep.hpp): an observation.
   if(stage==displayArrivedStage)return true;
+  // 65: what an AMD card takes for a picture (encode_pace.hpp): an observation.
+  if(stage==encodePaceRecordStage)return true;
   // 62: a call of Windows' display part that takes long (display_call_watch.hpp): a failure while it stands, an observation once it
   // came back.
   if(stage==displayCallStage)return displayCallCameBack(error);

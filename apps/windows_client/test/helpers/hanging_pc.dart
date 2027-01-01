@@ -10,6 +10,9 @@ const hangingPcId = 'pc-a1234567-89ab-cdef-8123-0123456789ab';
 /// A server with one local PC whose Windows takes what it is asked and does
 /// nothing by itself: a request stays as the test last told it ([tell]).
 mixin HangingPc on BrokerApi {
+  /// Who would wake it once it is off, as the list tells (wake-relay-v1).
+  String? wakeSender;
+
   /// Every request so far, as the server has it now.
   final tasks = <BrokerPowerTask>[];
   List<String> get asked => [for (final task in tasks) task.action];
@@ -55,10 +58,11 @@ mixin HangingPc on BrokerApi {
         RemoteMonitor(id: '0', width: 1920, height: 1080, primary: true),
       ],
       power: const BrokerPowerSnapshot(state: 'running', stale: false),
-      pcPower: const PcPowerState(
+      pcPower: PcPowerState(
         supported: true,
-        actions: {'shutdown', 'reboot'},
+        actions: const {'shutdown', 'reboot'},
         wake: true,
+        wakeSender: wakeSender,
       ),
       powerTask: listed,
       powerBusy: listed?.isActive == true,

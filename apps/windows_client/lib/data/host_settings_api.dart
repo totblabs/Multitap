@@ -277,6 +277,41 @@ const hostSettingsNotStarted = 'host_settings_not_started';
   );
 }
 
+/// What stands beside 자동으로 잠그지 않기 (keep-unlocked-v1) when Windows is
+/// not as the switch says: the helper's word for it
+/// (keep_unlocked.hpp, stateWord). Empty: it is as the switch says.
+String hostKeepUnlockedNote(Object? state) => switch (state) {
+  'policy' => l10n.keepUnlockedPolicy,
+  'refused' => l10n.keepUnlockedRefused,
+  'waiting' => l10n.keepUnlockedWaiting,
+  'left' => l10n.keepUnlockedLeft,
+  _ => '',
+};
+
+/// What the switch reports from the helper's answer to setKeepUnlocked
+/// ({keepUnlocked: {enabled, serviceTold, state}}). The choice is written
+/// first; the service changes Windows, and the answer says how far it got.
+({bool ok, String message}) hostKeepUnlockedResult(
+  Map<String, dynamic> reply,
+  bool wanted,
+) {
+  final result = reply['keepUnlocked'];
+  if (result is! Map || result['enabled'] != wanted) {
+    return (ok: false, message: l10n.couldntSaveKeepUnlocked);
+  }
+  if (result['serviceTold'] != true) {
+    return (ok: true, message: l10n.keepAwakeSavedAppliesLater);
+  }
+  final state = result['state'], note = hostKeepUnlockedNote(state);
+  if (note.isNotEmpty) {
+    return (ok: state != 'refused' && state != 'left', message: note);
+  }
+  return (
+    ok: true,
+    message: wanted ? l10n.keepUnlockedTurnedOn : l10n.keepUnlockedTurnedOff,
+  );
+}
+
 class HostSettingsException implements Exception {
   const HostSettingsException(this.message, {this.code});
   final String message;
@@ -324,6 +359,8 @@ String hostTransportFailure(String value) {
     'broker_incompatible' => l10n.couldntVerifyMultitapServerResponse,
     // 절전하지 않기: the choice could not be written (host_awake_store.hpp).
     'host_awake_save_failed' => l10n.couldntSaveKeepAwake,
+    // 자동으로 잠그지 않기 (keep_unlocked_store.hpp).
+    'host_keep_unlocked_save_failed' => l10n.couldntSaveKeepUnlocked,
     _ => value,
   };
 }
@@ -411,6 +448,8 @@ class NativeHostSettingsApi
       'installNativeDisplay',
       // 절전하지 않기 at the PC itself (host-awake-v1).
       'setKeepAwake',
+      // 자동으로 잠그지 않기 (keep-unlocked-v1).
+      'setKeepUnlocked',
     ];
     final code = actions.indexOf(action);
     try {

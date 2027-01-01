@@ -172,3 +172,21 @@ test('the lock screen of a PC opened from the app is told in words, and only wha
   assert.deepEqual(of({ stage: 3, error: 1, cause: 1, kib: 3000, runSeconds: 5, ok: true }), [['잠금이 풀림, 5초 동안 열려 있었음', '덮고 있던 시계 화면을 치움'], false]);
   assert.deepEqual([0, 2, 4, 3, 2460].map(error => of({ stage: 3, error, cause: 0, runSeconds: 1, ok: false })), [[['잠금을 풀지 않고 닫음, 1초 동안 열려 있었음'], false], [['로그아웃됐거나 다른 곳에서 Windows를 씀'], false], [['잠금 화면이 보이지 않음'], true], [['오류로 끝남 (3)'], true], [['오류로 끝남 (2460)'], true]]);
 });
+
+test('what 자동으로 잠그지 않기 did and how Windows was locked are told in words, and only a refusal is a problem', () => {
+  const shown = values => hostEntries([{ desktopId: 'pc-1', diagnostics: { version: '1.1.122', events: [{ time: '2027-01-01T02:00:00.000Z', event: 'hostAction', values: { action: 312, ...values } }] } }])[0], of = values => [shown(values).detail, shown(values).failure];
+  assert.match(shown({ stage: 1, ok: true, items: 3 }).title, /자동으로 잠그지 않기/);
+  assert.deepEqual(of({ stage: 1, format: 2, items: 3, expected: 15, missing: 0, cause: 0, win32: 0, changed: false, active: true, ok: true }), [['켜짐, Windows 설정 3개를 바꿈'], false]);
+  assert.deepEqual(of({ stage: 1, format: 5, items: 2, expected: 15, missing: 0, cause: 4, win32: 0, changed: true, active: true, ok: true }), [['켜짐, Windows 설정 2개를 바꿈', '다른 곳에서 바뀌어 다시 맞춤', '그래도 잠그는 정책: 입력이 없는 시간 제한'], false]);
+  assert.deepEqual(of({ stage: 1, format: 1, items: 0, expected: 3, missing: 0, cause: 0, win32: 0, changed: false, active: false, ok: true }), [['켜짐, 바꿀 것이 없었음', '로그인한 사람이 없어 로그인하면 마저 적용됨'], false]);
+  const refused = of({ stage: 1, format: 2, items: 0, expected: 12, missing: 3, cause: 19, win32: 1260, changed: false, active: true, ok: false });
+  assert.deepEqual([refused[0].slice(0, 2), refused[1]], [['그래도 잠그는 정책: 절전에서 깨어날 때(전원 연결), 절전에서 깨어날 때(배터리), 화면 보호기', 'Windows가 받아들이지 않음: 절전에서 깨어날 때(전원 연결), 절전에서 깨어날 때(배터리)'], true]);
+  assert.match(refused[0][2], /1,?260/);
+  assert.deepEqual(of({ stage: 2, format: 2, items: 2, dropped: 1, missing: 0, win32: 0, pending: true, ok: true }), [['꺼짐, Windows 설정 2개를 되돌림', '그사이 바뀐 설정 1개는 그대로 둠', '로그아웃한 사람의 설정은 다음 로그인 때 되돌림'], false]);
+  assert.deepEqual(of({ stage: 3, format: 6, items: 4, dropped: 0, missing: 0, win32: 0, pending: false, ok: true }), [['Host 제거, Windows 설정 4개를 되돌림'], false]);
+  // A lock: how it was found, not who did it.
+  assert.match(shown({ stage: 4, format: 3, stale: 1000 }).title, /Windows가 잠김/);
+  assert.deepEqual(of({ stage: 4, format: 3, stale: 400, runSeconds: 7, expected: 5, items: 60, cause: 0, active: false }), [['화면이 꺼져 있었음(0.4초째)', '절전에서 깨어난 지 7초', '잠그게 되어 있는 설정: 절전에서 깨어날 때(전원 연결), 자리를 비울 때'], false]);
+  assert.deepEqual(of({ stage: 4, format: 1, stale: 60000, expected: 0, cause: 0, active: true }), [['화면이 켜져 있었음(60.0초째)', '자동으로 잠그지 않기가 켜져 있었음'], false]);
+  assert.deepEqual(of({ stage: 4, format: 0 }), [[], false], 'a display nobody knows is not guessed at');
+});

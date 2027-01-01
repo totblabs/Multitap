@@ -164,8 +164,17 @@ function encoderHostUsage(v) {
     title: verified ? t('timeline.74', { value: names[v.stage] }) : t('timeline.76', { value: known ? names[v.stage] : t('timeline.75') }),
     detail: [verified ? (hardware ? t('timeline.77') : t('timeline.78')) : t('timeline.79'),
       [0, 1].includes(v.items) ? t('timeline.80', { value: v.items + 1 }) : null,
-      Number.isInteger(v.fallback) ? gpuFailures[v.fallback] ?? null : null, Number.isInteger(v.error) ? cpuFailures[v.error] ?? null : null, t('timeline.81')].filter(Boolean),
+      Number.isInteger(v.fallback) ? gpuFailures[v.fallback] ?? null : null, Number.isInteger(v.error) ? cpuFailures[v.error] ?? null : null,
+      // amf-open-v1: an AMD encoder's row says which optional settings its driver refused, a bit each (gpu_h264_amf_policy.hpp).
+      v.stage === 4 && Number.isInteger(v.missing) && v.missing > 0 ? t('timeline.360', { count: v.missing.toString(2).replaceAll('0', '').length }) : null, t('timeline.81')].filter(Boolean),
   };
+}
+// amf-open-v1 (encoder_gpu_failure.hpp, the amf sites): where an AMD card was given up (255), and the time it takes for a
+// picture (200 stage 265, encode_pace.hpp: hundredths of a millisecond, and the longest in tenths << 16). Null for another record.
+export function amdEncoderDetail(v) {
+  if (v?.action === 200 && v.stage === 265 && Number.isInteger(v.error) && v.error > 0) return [t('timeline.361', { value: ((v.error & 0xffff) / 100).toFixed(1), longest: ((v.error >>> 16) / 10).toFixed(1) })];
+  if (v?.action !== 255 || v.format !== 0x1002 || !Number.isInteger(v.stage) || v.stage < 200 || v.stage > 213) return null;
+  return [t(v.stage < 208 ? 'timeline.362' : 'timeline.363'), own(gpuFailures, v.error) ?? null, ...['stage', 'win32', 'cause', 'items'].filter(key => Number.isInteger(v[key])).map(key => valueText(key, v[key]))].filter(Boolean);
 }
 // service.hpp recordRenderObservation: these fields are adapter identities.
 // `ok` says whether the compositor used a known hardware vendor; it does not
@@ -318,6 +327,19 @@ const lockScreenOf = v => {
   if (v.stage === 2) return { detail: [t({ 1: 'timeline.303', 2: 'timeline.304', 3: 'timeline.305', 4: 'timeline.306' }[v.error] ?? 'timeline.311', { code: v.error })], failure: ![1, 4].includes(v.error) };
   return { detail: [t({ 0: 'timeline.308', 1: 'timeline.307', 2: 'timeline.309', 4: 'timeline.310' }[v.error] ?? 'timeline.311', { value, code: v.error }), v.cause === 1 ? t('timeline.312') : null], failure: ![0, 1, 2].includes(v.error) };
 };
+// hostAction 312 (apps/windows_host/src/keep_unlocked.hpp): what 자동으로 잠그지 않기 did, and (stage 4) what Windows was locked beside.
+// The settings and the policies come as bits. A lock is told as it was found: who or what locked it is not known.
+const lockBits = (bits, names) => names.filter((_, index) => bits >> index & 1).map(name => t(name)).join(', ');
+const lockSettings = ['timeline.320', 'timeline.321', 'timeline.322', 'timeline.323'], lockPolicies = ['timeline.320', 'timeline.321', 'timeline.324', 'timeline.325', 'timeline.323'];
+const keepUnlockedDetail = v => {
+  const refused = v.missing ? [t('timeline.330', { value: lockBits(v.missing, lockSettings) }), v.win32 ? valueText('win32', v.win32) : null] : [];
+  const policies = v.cause ? t('timeline.329', { value: lockBits(v.cause, lockPolicies) }) : null;
+  if (v.stage === 1) return [v.items ? t('timeline.326', { count: v.items }) : v.missing ? null : t('timeline.327'), v.changed === true ? t('timeline.328') : null, policies, ...refused, v.active === false ? t('timeline.331') : null];
+  if (v.stage === 2 || v.stage === 3) return [t(v.stage === 2 ? 'timeline.332' : 'timeline.333', { count: v.items ?? 0 }), v.dropped ? t('timeline.334', { count: v.dropped }) : null, ...refused, v.pending === true ? t('timeline.335') : null];
+  const display = { 1: 'timeline.337', 2: 'timeline.339', 3: 'timeline.338' }[v.format];
+  return [display && Number.isFinite(v.stale) ? t(display, { value: (v.stale / 1000).toFixed(1) }) : null, Number.isFinite(v.runSeconds) ? t('timeline.340', { value: v.runSeconds }) : null,
+    v.expected ? t('timeline.341', { value: lockBits(v.expected, lockSettings) }) : null, policies, v.active === true ? t('timeline.342') : null];
+};
 const arrivalRateDetail = error => {
   const told = error & 0xff, paced = (error >>> 8) & 0xff;
   return [told < paced ? t('timeline.225', { told, paced }) : t('timeline.226', { paced }), t('timeline.227', { count: (error >>> 16) & 0xff, run: error >>> 24 })];
@@ -454,7 +476,7 @@ export function hostEntries(hostList) {
     const displayTrace = row.event === 'hostAction' && v.action === 280 ? displayOrThumbnail(v) : null;
     // Hosts 0.2.73-0.2.76 sent print records as 240 too; those carry `ok`.
     const print = v.action === 242 || (v.action === 240 && Object.hasOwn(v, 'ok'));
-    const action = row.event !== 'hostAction' ? null : v.action === 215 && v.stage > 2 ? t('timeline.278') : hostActions[print ? 242 : v.action];
+    const action = row.event !== 'hostAction' ? null : v.action === 215 && v.stage > 2 ? t('timeline.278') : v.action === 312 && v.stage === 4 ? t('timeline.336') : hostActions[print ? 242 : v.action];
     // A remote Host update names its state and reason instead of index numbers.
     const update = gpuObservation ? gpuObservation.detail : renderObservation ? renderGpuDetail(v) : encoderUsage ? encoderUsage.detail : v.action === 230 ? [hostUpdateStateText[hostUpdateEventStates[v.stage - 1]], hostUpdateCodeText[hostUpdateEventCodes[v.error]]]
       // The spooler that did not answer (242 stage 35) did after all: `expected` seconds after it was asked.
@@ -519,6 +541,7 @@ export function hostEntries(hostList) {
       // A report Windows wrote about itself while it went on running (hostAction 303, apps/windows_host/src/live_report.hpp).
       : v.action === 303 ? liveReportDetail(v)
       : lockScreenOf(v) ? lockScreenOf(v).detail
+      : v.action === 312 && v.stage >= 1 && v.stage <= 4 ? keepUnlockedDetail(v)
       // The highest frame rate the Host says its encoder takes (hostAction 279, apps/windows_host/src/refresh_ceiling.hpp).
       : v.action === 279 ? refreshCeilingDetail(v)
       // The desktop's own frame rate, as the encoder is told it.
@@ -535,6 +558,7 @@ export function hostEntries(hostList) {
       : layoutKept(v) ? [t(layoutKept(v), { value: ((v.error >>> 16) / 1000).toFixed(1) })]
       : v.action === 212 && v.stage === 412 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.268', { value: v.error })]
       : displayCallDetail(v) ? displayCallDetail(v)
+      : amdEncoderDetail(v) ? amdEncoderDetail(v)
       // The Host's session program has no Windows rights to open copied files with (apps/windows_host/src/worker_service_binding.hpp).
       : v.action === 200 && v.stage === 264 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.284'), valueText('error', v.error)]
       // The capture's graphics device went (a driver reset or update) and the stream goes on with a new one; `error` is Windows' reason.

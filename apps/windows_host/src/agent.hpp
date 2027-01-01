@@ -100,7 +100,7 @@ static_assert([] {
   constexpr uint32_t stages[]{streamStartCheckStage, workerLoopExceptionStage, 41, 42, gpucapture::gpuPathStage, secureDesktopNoticeStage, 45,
                               secure::inputRecordStage, audioCaptureRecordStage, cursor::cursorRecordStage, speakerMuteRecordStage,
                               captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage, arrivalRateRecordStage, displayScaleSlowStage, slowCommandStage,
-                              trackCaptureStartStage, trackCaptureRunStage, trackSettledStage, layoutKeepRecordStage, captureDeviceLostStage, displayCallStage, displayArrivedStage, personTokenStage};
+                              trackCaptureStartStage, trackCaptureRunStage, trackSettledStage, layoutKeepRecordStage, captureDeviceLostStage, displayCallStage, displayArrivedStage, personTokenStage, encodePaceRecordStage};
   for (size_t i = 0; i < std::size(stages); ++i) for (size_t j = i + 1; j < std::size(stages); ++j) if (stages[i] == stages[j]) return false;
   return true;
 }(), "two worker records share a stage");
@@ -1587,7 +1587,8 @@ class Agent {
         // encoder_gpu_retry.hpp: each step of a way back to the GPU encoder, as a fixed
         // record (hostAction 200 stage 245, error = kind | attempt << 8 | GPU code << 16).
         const auto observeGpuRetry=[this](uint32_t kind,uint32_t attempt,uint32_t code){try{if(captureDiagnostic_)captureDiagnostic_(45,gpuRetryRecordValue(kind,attempt,code));}catch(...){ }};
-        if(local_)try{encoder.setOutputObserver(observeEncoderOutput);encoder.setGpuRetryObserver(observeGpuRetry);}catch(...){ }
+        const auto observePace=[this](uint32_t value){if(captureDiagnostic_)captureDiagnostic_(encodePaceRecordStage,value);};
+        if(local_)try{encoder.setOutputObserver(observeEncoderOutput);encoder.setGpuRetryObserver(observeGpuRetry);encoder.setPaceObserver(observePace);}catch(...){ }
         // gpu-capture-v1 (gpu_capture.hpp): with NVENC on the capture's own device
         // a tick's picture stays on the GPU whenever nothing reads its pixels.
         // Armed again after every capture/encoder rebuild. Fixed record:
@@ -2124,7 +2125,7 @@ class Agent {
                 failureReason="capture_failed";captureStage=3;{auto kept=captureDevices_.take();captureSlot.emplace(width,height,current,kept);retryWgcStart(current,std::move(kept));}if(cursorSeparated)capture.composeCursor(false);capture.observeReadback(observability_.enabled());raiseCaptureGpu();
                 floorBitrate=std::min(adaptiveBitrateFloor(width,height,pathRate?pathRate->lowest():fps),rate.maximum);if(rate.adaptive){applied=std::clamp(applied,floorBitrate,rate.maximum);autoBitrate_=applied;}
                 failureReason="encoder_failed";captureStage=4;encoderSlot.emplace(width,height,fps,applied,EncoderTuning{},EncoderBackend::automatic,capture.adapterLuid(),capture.gpuDevice());
-                if(local_)try{encoder.setOutputObserver(observeEncoderOutput);encoder.setGpuRetryObserver(observeGpuRetry);}catch(...){ }
+                if(local_)try{encoder.setOutputObserver(observeEncoderOutput);encoder.setGpuRetryObserver(observeGpuRetry);encoder.setPaceObserver(observePace);}catch(...){ }
                 armGpu();
                 followPath();
                 policySlot.emplace(size_t(width)*height*3/2,FrameRefinement::forCbr(applied,pacedFps));

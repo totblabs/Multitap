@@ -281,6 +281,44 @@ test('The list tells a client why nobody would send: the PC\'s Host is too old t
   assert.equal((await f.until(power, value => value.wakeSender === 'none', 'the relay gone')).wakeNetwork, 'known');
 });
 
+// 2027-01-01: two PCs of one network, nobody else on it. The first was shut down, the second two seconds later, while the first
+// was still connected. The list still called it a waker, and afterwards nothing could start either of them.
+test('A PC that is being shut down is no longer counted as the one that could start another', async t => {
+  const f = await fixture(t);
+  f.store.replaceVmAssignments('alice', [tower, pcs.one.id], 'fixture');
+  const power = async () => (await f.listed()).pcPower, ask = (id, action) => f.client('POST', `/desktops/${id}/power`, { action });
+  await (await f.host('tower', hello([home], [home]))).take(v => v.type === 'host.wake.ready');
+  const other = await f.host('one', hello([home], [home])); await other.take(v => v.type === 'host.wake.ready');
+  assert.deepEqual((await f.until(power, v => v.wakeSender === 'host', 'the other PC as the waker')).actions, ['shutdown', 'reboot']);
+  // A restart brings it back: it stays the waker.
+  const again = await ask(pcs.one.id, 'reboot'); assert.equal(again.status, 202);
+  const asked = await other.take(v => v.type === 'host.power.request');
+  assert.equal((await power()).wakeSender, 'host', 'one that restarts');
+  other.json({ type: 'host.power.result', requestId: asked.requestId, state: 'refused', code: 'machine_locked' });
+  await f.until(async () => f.audit(), log => log.includes(`pc_power_refused:${pcs.one.id}:reboot:machine_locked`), 'the refusal');
+  // Its shutdown, from the request on and while it is still connected: nobody would start the tower.
+  assert.equal((await ask(pcs.one.id, 'shutdown')).status, 202);
+  assert.deepEqual([(await power()).wakeSender, (await power()).wakeNetwork], ['none', 'known'], 'asked');
+  const off = await other.take(v => v.type === 'host.power.request');
+  other.json({ type: 'host.power.result', requestId: off.requestId, state: 'accepted', code: '' });
+  await f.until(async () => f.audit(), log => log.includes(`pc_power_accepted:${pcs.one.id}:shutdown`), 'taken by Windows');
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM pc_wake').get().n, 2);
+  assert.equal((await power()).wakeSender, 'none', 'taken, and still connected');
+});
+
+test('A shutdown that Windows refused leaves the PC the waker it was', async t => {
+  const f = await fixture(t);
+  f.store.replaceVmAssignments('alice', [tower, pcs.one.id], 'fixture');
+  const power = async () => (await f.listed()).pcPower;
+  await (await f.host('tower', hello([home], [home]))).take(v => v.type === 'host.wake.ready');
+  const other = await f.host('one', hello([home], [home])); await other.take(v => v.type === 'host.wake.ready');
+  await f.client('POST', `/desktops/${pcs.one.id}/power`, { action: 'shutdown' });
+  const off = await other.take(v => v.type === 'host.power.request');
+  assert.equal((await power()).wakeSender, 'none');
+  other.json({ type: 'host.power.result', requestId: off.requestId, state: 'refused', code: 'machine_locked' });
+  await f.until(power, v => v.wakeSender === 'host', 'the waker again');
+});
+
 test('A broker that sends by itself names no reason beside the sender', async t => {
   const f = await fixture(t, { blocked: false, sendWake: async () => {} });
   const old = await f.host('tower', { type: 'host.power.hello', protocol: 'pc-power-v1', actions: ['shutdown', 'reboot'], wake: [{ mac, wakeEnabled: true, magicPacket: true }] });

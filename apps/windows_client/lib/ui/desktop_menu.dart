@@ -68,6 +68,8 @@ enum PowerAnswer {
 /// power may be cut. [connects]: this list can also connect to the desktop,
 /// so 켜기 comes with 켜고 연결 beside it (its main button). [cutsOff]: whose
 /// connection ends with it ([DesktopMachine.cutsOff]), said first.
+/// [noWayBack]: once off, this PC cannot be started from the app
+/// ([PcPowerState.noWayBack]), so 종료 says so and asks in the danger tone.
 Future<PowerAnswer> confirmPowerAction(
   BuildContext context, {
   required String action,
@@ -76,9 +78,11 @@ Future<PowerAnswer> confirmPowerAction(
   bool pc = false,
   bool unreachable = false,
   bool connects = false,
+  bool noWayBack = false,
   String? cutsOff,
 }) async {
   final label = powerActionLabel(action);
+  final stranded = noWayBack && action == 'shutdown';
   final noun = pc ? l10n.localPc2 : l10n.desktop3;
   if (action == 'start' && connects) {
     return await showDialog<PowerAnswer>(
@@ -101,11 +105,12 @@ Future<PowerAnswer> confirmPowerAction(
       'stop' => Icons.power_off_rounded,
       _ => Icons.power_settings_new_rounded,
     },
-    tone: action == 'stop' ? AppTone.danger : AppTone.accent,
+    tone: action == 'stop' || stranded ? AppTone.danger : AppTone.accent,
     title: action == 'start' ? l10n.start2(noun) : l10n.the(noun, label),
     subtitle: name,
     message: [
       if (action != 'start' && cutsOff != null) cutsOff,
+      if (stranded) l10n.offCannotStartFromApp,
       switch (action) {
         'start' when pc => l10n.startsLocalPcOverNetwork,
         'start' => l10n.youCanConnectOnceIts,
@@ -116,6 +121,7 @@ Future<PowerAnswer> confirmPowerAction(
         'power-cycle' => l10n.frozenWindowsPowerIsCutIfNeeded,
         'reboot' when unreachable => l10n.getsVirtualDisplayReadyUnsaved,
         'reboot' => l10n.saveAnyUnsavedWorkFirst,
+        _ when stranded => l10n.saveAnyUnsavedWorkFirst,
         _ => l10n.asksWindowsShutDownNormally,
       },
     ].join('\n'),
@@ -128,19 +134,24 @@ Future<PowerAnswer> confirmPowerAction(
 
 /// The second question, for a local PC whose Windows refused 종료 or 다시 시작
 /// because it is locked (pc-power-force-v1): by force, its programs are
-/// closed without asking. Danger tone, Enter stays on 취소.
+/// closed without asking. Danger tone, Enter stays on 취소. [noWayBack] as in
+/// [confirmPowerAction].
 Future<bool> confirmForcedPower(
   BuildContext context, {
   required String action,
   required String desktopId,
   required String name,
+  bool noWayBack = false,
 }) => showAppConfirm(
   context,
   icon: Icons.lock_rounded,
   tone: AppTone.danger,
   title: action == 'reboot' ? l10n.forceRestartAsk : l10n.forceShutDownAsk,
   subtitle: name,
-  message: l10n.lockedPcForceLosesWork,
+  message: [
+    l10n.lockedPcForceLosesWork,
+    if (noWayBack && action == 'shutdown') l10n.offCannotStartFromApp,
+  ].join('\n'),
   confirmLabel: action == 'reboot' ? l10n.forceRestart : l10n.forceShutDown,
   confirmKey: Key('confirm-force-$action-$desktopId'),
   cancelKey: Key('cancel-force-$action-$desktopId'),

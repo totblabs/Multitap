@@ -109,6 +109,8 @@ if (-not $SkipTests) {
     'MultitapHostRefreshCeilingStoreTest',
     # host-awake-v1: the file of the keep-awake choice (the same two ways as the store above).
     'MultitapHostAwakeStoreTest',
+    # keep-unlocked-v1: every rule on a Windows that is a table, its files, and that no test can reach a real setting.
+    'MultitapHostKeepUnlockedTest',
     # The picture's size and capture rate under load: the Host's own and the client decoder's (stream_size.hpp).
     'MultitapHostStreamSizeTest')
   & $cmake --build $tree --config Release --parallel $Parallel --target @tests; if ($LASTEXITCODE) { throw 'test build failed' }

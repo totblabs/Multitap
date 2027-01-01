@@ -269,6 +269,9 @@ export class PcPower {
     }
     return out;
   }
+  // A Host whose own PC is being shut down now wakes nobody once it has gone: two PCs that could only wake each other were
+  // both shut down within two seconds, and then nothing could start either of them.
+  leaving(desktopId) { const operation = this.operations.get(desktopId); return operation?.action === 'shutdown' && active(operation); }
   blocked() { try { return this.wakeBlocked(); } catch { return 'unknown'; } }
   // How a wake packet would leave now, for the administrator console: whether this broker sends on its own
   // networks, how many connected Hosts on the PC's network would be asked to, and whether the PC named its network.
@@ -474,7 +477,7 @@ export class PcPower {
   // What a client may do now. Online: the actions the Host announced (none
   // for a Host before pc-power-v1). Offline: 켜기 when a wake address is known.
   // wakeSender (wake-relay-v1), with a known address: who would send the packet
-  // now, this broker ('server'), a connected Host on the PC's network ('host')
+  // now, this broker ('server'), a connected Host on the PC's network that is not being shut down itself ('host')
   // or nobody ('none': 켜기 would end as wake_send_failed, and a client can say
   // so before asking). The address itself goes only to the administrator
   // console and to such a Host, which broadcasts it on the PC's own network.
@@ -486,7 +489,7 @@ export class PcPower {
     const online = this.relay.hostConnected(desktopId), host = this.relay.hosts.get(desktopId), operation = this.operations.get(desktopId);
     const wake = this.adapters(desktopId).length > 0;
     const actions = online ? hostActions.filter(action => host.pcPower?.has(action)) : wake ? ['start'] : [];
-    const wakeSender = !wake ? null : !this.blocked() ? 'server' : this.relays(desktopId).length ? 'host' : 'none';
+    const wakeSender = !wake ? null : !this.blocked() ? 'server' : this.relays(desktopId).some(({ id }) => !this.leaving(id)) ? 'host' : 'none';
     const awake = online && typeof host?.awake === 'boolean' ? host.awake : null;
     return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), ...(wakeSender === 'none' ? { wakeNetwork: this.network(desktopId) } : {}), ...(awake === null ? {} : { awake }), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
   }

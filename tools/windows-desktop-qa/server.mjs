@@ -63,7 +63,7 @@ const directory = mkdtempSync(join(tmpdir(), 'multitap-probe-')); let server;
 async function start() {
 const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true, ...(accessConfig ? { accessConfig, trustedProxies: accessConfig.trustedProxies } : {}), downloadDir: process.env.PROBE_DOWNLOADS || undefined, pcPowerOptions: { wakeBlocked: () => 'NO_LAN_SENDER' },
   relayOptions: { carried: takeCarried(directory), udp: { host: '127.0.0.1', port: port + 2, media: true, logger: console,
-    relays: { host: [{ host: '127.0.0.1', port: port + 2 }], client: [{ host: '127.0.0.1', port: line ? port + 3 : port + 2 }] } } },
+    relays: { host: [{ host: '127.0.0.1', port: port + 2 }], client: [{ host: process.env.PROBE_CLIENT_RELAY || '127.0.0.1', port: line ? port + 3 : port + 2 }] } } },
   logger: { error: (...a) => say('broker error', ...a) } });
 next.prependListener('request', q => say('http', q.method, q.url.split('?')[0]));
 next.prependListener('upgrade', q => say('upgrade', q.url.split('?')[0].replace(/[0-9a-f-]{36}/, ':id')));
@@ -216,6 +216,7 @@ setInterval(() => {
   if (!locks.since || !server) return; const host = server.relay.hosts.get(desk), row = { host: server.relay.hostConnected(desk), reason: host?.capabilities?.consoleRecoveryReason ?? null, offered: server.relay.lockConsoles?.offered(desk) === true, open: server.relay.console.blocked(desk) };
   const key = JSON.stringify(row); if (locks.key === key) return; locks.key = key; locks.rows.push({ ms: Math.round(performance.now() - locks.since), ...row }); say('lock', key);
 }, 20).unref();
+let hostWord; setInterval(() => { const c = server?.relay.hosts.get(desk)?.capabilities, word = c ? JSON.stringify({ display: c.virtualDisplayReady, monitors: c.monitors?.length, reason: c.viewportFailureReason ?? '' }) : 'away'; if (word !== hostWord) say('host', hostWord = word); }, 250).unref();
 createServer(async (q, r) => {
   const answer = (status, value) => { r.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); r.end(JSON.stringify(value)); };
   try {

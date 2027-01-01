@@ -560,6 +560,7 @@ void Encoder::encode(const uint8_t* nv12, uint64_t ptsUs, const std::function<vo
   } else if (hardwareEncoderBackend(backend_)) {
     uint32_t failure = 0;
     EncoderGpuFailure detail;
+    const auto began = std::chrono::steady_clock::now();
     try { impl_->encode(nv12, ptsUs, pending_); }
     catch (const std::exception& error) { failure = gpu::failureCode(error); detail = gpu::failureInfo(error); }
     catch (...) { failure = encoderGpuSubmissionFailed; }
@@ -569,7 +570,7 @@ void Encoder::encode(const uint8_t* nv12, uint64_t ptsUs, const std::function<vo
     }
     // Auto may reject the first candidate's output and select another vendor
     // before publishing anything. Report the identity of that actual output.
-    backend_ = gpu::backendForVendor(impl_->hardwareInfo().vendorId);
+    backend_ = gpu::backendForVendor(impl_->hardwareInfo().vendorId); measured(began);
   } else if (backend_ == EncoderBackend::x264 && !strict_) {
 #ifdef MULTITAP_X264
     uint32_t failure = 0;
@@ -588,6 +589,7 @@ void Encoder::encode(const EncoderPicture& picture, uint64_t ptsUs, const std::f
   pending_.clear(); tellFrameRate();
   uint32_t failure = 0;
   EncoderGpuFailure detail;
+  const auto began = std::chrono::steady_clock::now();
   try { impl_->encodePicture(picture, ptsUs, pending_); }
   catch (const std::exception& error) { failure = gpu::failureCode(error); detail = gpu::failureInfo(error); }
   catch (...) { failure = encoderGpuSubmissionFailed; }
@@ -596,7 +598,7 @@ void Encoder::encode(const EncoderPicture& picture, uint64_t ptsUs, const std::f
     // The CPU encoder codes this same picture (read back) as its first IDR.
     pending_.clear(); fallBackGpu(failure, detail); encode(picture.bytes(), ptsUs, output); return;
   }
-  backend_ = gpu::backendForVendor(impl_->hardwareInfo().vendorId);
+  backend_ = gpu::backendForVendor(impl_->hardwareInfo().vendorId); measured(began);
   for (auto& frame : pending_) deliverOutput(std::move(frame),output);
   pending_.clear();
 }
@@ -604,6 +606,11 @@ ID3D11Device* Encoder::textureDevice() const { return hardwareEncoderBackend(bac
 void Encoder::finish(const std::function<void(Frame)>& output) {
   std::vector<Frame> frames; impl_->finish(frames);
   for (auto& frame : frames) deliverOutput(std::move(frame),output);
+}
+void Encoder::measured(std::chrono::steady_clock::time_point began) noexcept {
+  if (backend_ != EncoderBackend::amf || !paceObserver_) return;
+  const auto took = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
+  if (const auto record = pace_.add(outputGeneration_, uint64_t(std::max<int64_t>(0, took)))) try { paceObserver_(*record); } catch (...) { }
 }
 void Encoder::deliverOutput(Frame frame,const std::function<void(Frame)>& output) {
   std::optional<EncoderOutputObservation> observation;

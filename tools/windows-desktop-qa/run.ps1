@@ -5,12 +5,16 @@
 #   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops,drags]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '', [switch]$LockScreen)
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [string]$Phone = '', [string]$PhoneGames = '', [string]$PhoneApi = '34', [string]$PhoneGpu = 'swangle_indirect', [string]$KeyEater = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '', [switch]$LockScreen)
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
 if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_MACHINE=yes on a machine made for this.' }
 if ($Browsers -and ($Devices -or $From)) { throw '-Browsers belongs to the plain run: not with -Devices or -From' }
+# -Phone: the released Android app in Android's emulator, and through it games.json's games and Edge (../whole-chain-qa/chain.mjs), instead of the plain run's other streams.
+if ($Phone) { if ($Browsers -or $Devices -or $From -or $App -or $LockScreen) { throw '-Phone stands alone' }; $Phone = (Resolve-Path $Phone).Path; $PhoneGames = (Resolve-Path $PhoneGames).Path; if ($KeyEater) { $KeyEater = (Resolve-Path $KeyEater).Path } }
+# These run other streams than the plain run's.
+$special = $Devices -or $Phone -or $LockScreen
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }; if ($Before) { $Before = (Resolve-Path $Before).Path }; $appInstaller = if ($App) { (Resolve-Path $App).Path }
 # A notification of Windows would lie on the test picture. The one about a program that starts with Windows comes from Windows itself and
 # has its own switch; the notification service reads them when it starts.
@@ -99,7 +103,7 @@ if ($From -and $Catalog) {
 }
 # -LockScreen: this machine is approved as a local PC, and the server has an HTTPS address too, where alone it opens a Console (lock-screen.ps1).
 $env:PROBE_PC = if ($LockScreen) { '1' } else { '' }; $env:PROBE_HTTPS_ORIGIN = if ($LockScreen) { 'https://desk.invalid' } else { '' }
-$env:PROBE_DEVICES = $Devices; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
+$env:PROBE_DEVICES = $Devices; $env:PROBE_CLIENT_RELAY = if ($Phone) { '10.0.2.2' } else { '' }; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 # A helper that has ended leaves its number to any other program, and then the end of this script would stop that one (2026-12-27: a part of
 # Windows, which refused). With its handle open the number stays its own.
@@ -162,14 +166,14 @@ try {
       [ordered]@{ networks = $v.networks; sender = $v.listed.wakeSender; status = $v.status; listeners = $v.listeners; heard = $v.heard }
     } }
     # The tests of folders and printing stream through the app only.
-    if (-not $Devices -and -not $LockScreen) { $null = Step 'stream' {
+    if (-not $special) { $null = Step 'stream' {
       $env:HOST_VERSION = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion
       & node (Join-Path $here 'client.mjs') $origin $control $Out | Write-Host
       # The Host keeps its last rows only: what it wrote up to a failure is taken now, not after the steps that follow.
       if ($LASTEXITCODE) { $exit = $LASTEXITCODE; try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log-stream.json') -Encoding UTF8 } catch { "no Host log: $_" }; throw "client exit $exit" }; 'see client.json'
     } }
     # The mouse lock (a Host from 1.1.111 on): hold.ps1 is a program at the desktop that treats the pointer as games do.
-    if (-not $Devices -and -not $From -and -not $LockScreen -and ($hostVersion -ge [version]'1.1.111' -or (Invoke-RestMethod "$control/state").host.capabilities.pointerHoldProtocol)) { $null = Step 'mouseLock' {
+    if (-not $special -and -not $From -and ($hostVersion -ge [version]'1.1.111' -or (Invoke-RestMethod "$control/state").host.capabilities.pointerHoldProtocol)) { $null = Step 'mouseLock' {
       # The first window of the test goes away meanwhile: both cover the screen above all others, and once the first one stayed over
       # hold.ps1's and got every click (GitHub 52314046404, windows-2022).
       Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)
@@ -180,7 +184,7 @@ try {
       }
     } }
     # The pen (a Host that takes one, pen-input-v1): pen.ps1 is a window at the desktop that writes down what Windows gives it of a pen.
-    if (-not $Devices -and -not $From -and -not $LockScreen -and (Invoke-RestMethod "$control/state").host.capabilities.penInputProtocol) { $null = Step 'pen' {
+    if (-not $special -and -not $From -and (Invoke-RestMethod "$control/state").host.capabilities.penInputProtocol) { $null = Step 'pen' {
       Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)
       $penned = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\pen.ps1`"", '-Port', '8185' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'pen-errors.txt'))
       try { & node (Join-Path $here 'pen.mjs') $origin $control $Out 8185 | Write-Host; if ($LASTEXITCODE) { $exit = $LASTEXITCODE; try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log-pen.json') -Encoding UTF8 } catch { "no Host log: $_" }; throw "pen exit $exit" }; 'see pen.json' } finally {
@@ -189,7 +193,7 @@ try {
       }
     } }
     # A phone's keyboard: keys.ps1 is a window at the desktop that takes keys as games do.
-    if (-not $Devices -and -not $From -and -not $LockScreen) { $null = Step 'keys' {
+    if (-not $special -and -not $From) { $null = Step 'keys' {
       Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)
       $keyed = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\keys.ps1`"", '-Port', '8187' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'keys-errors.txt'))
       try { & node (Join-Path $here 'keys.mjs') $origin $control $Out 8187 | Write-Host; if ($LASTEXITCODE) { throw "keys exit $LASTEXITCODE" }; 'see keys.json' } finally {
@@ -197,6 +201,20 @@ try {
         $script:screen = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt'))
       }
     } }
+    # A Host that was just installed and never started again said "mode_catalog_failed" until its next start (up to 1.1.118), and the phone waited for it
+    # in vain. An earlier Host is started again here; from 1.1.119 on the word must not come.
+    if ($Phone) { $null = Step 'freshHost' {
+      $word = { "$((Invoke-RestMethod "$control/state").host.capabilities.viewportFailureReason)" }; Start-Sleep 5; $said = & $word
+      if ($said -like 'mode_catalog*') { if ($hostVersion -ge [version]'1.1.119') { throw $said }; Restart-Service MultitapHost -Force; Start-Sleep 2; $null = Wait-For 'the Host after its restart' 90 { $h = (Invoke-RestMethod "$control/state").host; $h.connected -and $h.capabilities.streaming -and -not $h.capabilities.viewportFailureReason } }
+      [ordered]@{ said = $said; now = & $word }
+    }; $null = Step 'android' { (& (Join-Path $here '..\whole-chain-qa\emulator.ps1') -Gpu $PhoneGpu -Api $PhoneApi -Out (Join-Path $Out 'android')) -join '; ' }; $null = Step 'phone' {
+      Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000); Get-Process MultitapHostSettings -ErrorAction SilentlyContinue | Stop-Process -Force
+      try { & node (Join-Path $here '..\whole-chain-qa\chain.mjs') $origin $control (Join-Path $Out 'phone') $Phone $PhoneGames $KeyEater | Write-Host; if ($LASTEXITCODE) { throw "chain exit $LASTEXITCODE" }; 'see phone\chain.json' } finally {
+        $script:screen = Hold (Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt'))
+      }
+    } }
+    # What follows is the plain run's.
+    if ($Phone) { exit [int][bool]$failed }
     # Browsers under the pen's side button (-Browsers, files with commas): each has to select, also the one that takes the button for gestures.
     if ($Browsers) { foreach ($browser in $Browsers -split ',') { $null = Step "browser-$([IO.Path]::GetFileNameWithoutExtension($browser))" {
       Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000)

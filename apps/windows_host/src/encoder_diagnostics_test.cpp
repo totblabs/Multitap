@@ -7,6 +7,7 @@
 using namespace host;
 namespace {int checks=0,failures=0;void check(bool value,const char* label){++checks;if(!value){++failures;std::cerr<<"FAIL "<<label<<'\n';}}
 struct Info{bool initialized=true,hardwareVerified=false;uint64_t adapterLuid=0;uint32_t vendorId=0,deviceId=0,gpuFallbackCode=0;std::string adapterName;EncoderGpuFailure gpuFailure;};
+struct AmdInfo:Info{EncoderOpening opening;};
 // Memory-only JSON value for the production templated private parser.
 struct DiagnosticJson {
  using Object=std::map<std::string,DiagnosticJson>;
@@ -107,6 +108,23 @@ int main(){
  check(parseEncoderUsagePacket(unknownSite).has_value(),"unknown site0 is allowed only with a known candidate vendor");
  for(const auto family:std::array<std::pair<uint32_t,uint32_t>,3>{{{112,0x10de},{200,0x1002},{300,0x8086}}}){check(encoderGpuFailureDetailKnown({family.first,0,family.second,1}),"fixed provider site family matches its known vendor");check(!encoderGpuFailureDetailKnown({family.first,0,family.second==0x10de?0x1002u:0x10deu,1}),"cross-vendor provider site rejected");}
  if(detailedPrivate){auto late=*detailedPrivate;check(!encoderUsageMatches(late,"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",0,expectedLegacy),"detailed late foreign session cannot enter current journal");late.topology=1;check(!encoderUsageMatches(late,usageSession,0,expectedLegacy),"detailed late topology cannot enter current journal");late.topology=0;late.track.epoch=1;check(!encoderUsageMatches(late,usageSession,0,expectedLegacy),"detailed old epoch cannot enter current journal");}
+
+ // amf-open-v1: what an AMD encoder opened without, beside its verified output only.
+ {AmdInfo amd;amd.adapterLuid=7;amd.vendorId=0x1002;amd.deviceId=0x1900;amd.adapterName="Fixture AMD adapter";amd.opening={(1u<<6)|(1u<<30),710,0x8e0122a};
+  check(encoderDiagnostic("amf",amd,0).opening==EncoderOpening{},"an encoder that gave no output yet says nothing of itself");
+  amd.hardwareVerified=true;const auto info=encoderDiagnostic("amf",amd,0);check(info.opening==amd.opening&&encoderDiagnosticValid(info),"what the encoder said is kept whole");
+  check(encoderDiagnostic("x264",amd,0).opening==EncoderOpening{}&&encoderDiagnostic("nvenc",amd,0).opening==EncoderOpening{},"it is nobody else's");
+  auto bare=info;bare.opening={};check(encoderDiagnosticJson(info)==encoderDiagnosticJson(bare)&&encoderDiagnosticJson(info).find("opening")==std::string::npos,"the released ten-field JSON does not change");
+  const auto packet=encoderUsagePacket({usageSession,0,{"0",0,info}});check(packet.find(",\"opening\":{\"refused\":1073741888,\"first\":710,\"facts\":148902442}}")!=std::string::npos,"the private packet carries it");
+  check(encoderUsagePacket({usageSession,0,{"0",0,bare}}).find("opening")==std::string::npos,"without it the packet is that of before");
+  const auto value=[&](){J fields(J::Object{{"protocol",J("h264-encoder-v1")},{"backend",J("amf")},{"initialized",J(true)},{"hardwareVerified",J(true)},{"adapterLuid",J("00000000:00000007")},{"vendorId",J(4098.0)},{"deviceId",J(6400.0)},{"adapterName",J("Fixture AMD adapter")},{"gpuFallbackCode",J(0.0)},{"softwareFallbackCode",J(0.0)}});
+   return J(J::Object{{"type",J("worker.encoder.usage")},{"sessionId",J(usageSession)},{"topologyEpoch",J(0.0)},{"id",J("0")},{"epoch",J(0.0)},{"encoderInfo",std::move(fields)},{"opening",J(J::Object{{"refused",J(1073741888.0)},{"first",J(710.0)},{"facts",J(148902442.0)}})}});};
+  const auto parsed=parseEncoderUsagePacket(value());check(parsed&&parsed->track.info.opening==amd.opening&&encoderUsageOpening(parsed->track),"the service reads the same numbers");
+  for(unsigned scenario=0;scenario<6;++scenario){auto hostile=value();auto& top=std::get<J::Object>(hostile.value);auto& opening=std::get<J::Object>(top["opening"].value);
+   switch(scenario){case 0:opening["extra"]=J(1.0);break;case 1:opening.erase("first");break;case 2:opening["facts"]=J(0.0);break;case 3:opening["refused"]=J(-1.0);break;case 4:opening["facts"]=J(4294967296.0);break;case 5:std::get<J::Object>(top["encoderInfo"].value)["backend"]=J("nvenc");std::get<J::Object>(top["encoderInfo"].value)["vendorId"]=J(4318.0);break;}
+   check(!parseEncoderUsagePacket(hostile),"a packet with a wrong opening is refused");}
+  EncoderUsageJournalPolicy policy;check(policy.observe(second,second,{"0",0,info},true)&&!policy.observe(second,second,{"0",0,info},true),"one row for one opening");
+  auto later=info;later.opening.refused=0;check(policy.observe(second,second,{"0",0,later},true),"another opening is another row");}
 
  EncoderDiagnosticCache exhausted(UINT64_MAX);check(exhausted.begin()==0,"ticket generation overflow fails closed");
  check(appendEncoderDiagnostic("{}",cache.json(100)).find("encoder")!=std::string::npos,"optional Host diagnostic appended");

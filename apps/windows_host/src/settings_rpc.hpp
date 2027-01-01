@@ -17,6 +17,7 @@
 #include "host_prerequisites_native.hpp"
 #include "settings_progress.hpp"
 #include "host_awake_store.hpp"
+#include "keep_unlocked_store.hpp"
 #include <mmdeviceapi.h>
 #include <iostream>
 #include "desktop_name.hpp"
@@ -237,7 +238,7 @@ inline std::string settingsStatus() {
     ",\"service\":{\"installed\":" + (service.presenceKnown?booleanJson(service.installed):"null") + ",\"running\":" + (service.runningKnown?booleanJson(service.running):"null") + ",\"state\":" + jsonQuote(service.key()) + ",\"queryError\":" + std::to_string(service.error) + ",\"restartProtocol\":"+jsonQuote(service_restart::protocol)+"},\"broker\":"+publicBrokerStatus()+",\"interactiveSession\":" + booleanJson(sessionUnlocked(interactiveSession())) +
     ",\"windowsAutologon\":"+autologon::windowsAutologonStatus()+",\"display\":{\"installed\":" + booleanJson(display.installed) + ",\"deviceReady\":" + booleanJson(display.deviceReady) + ",\"activeDisplay\":" + booleanJson(display.active) + ",\"owned\":" + booleanJson(display.owned) + ",\"ready\":" + booleanJson(display.streamable()) + ",\"standby\":" + booleanJson(display.standby) + ",\"foreignDeviceCount\":" + std::to_string(display.foreign) + ",\"remoteSession\":" + booleanJson(display.remoteSession) + ",\"configurationPending\":" + booleanJson(display.configurationPending) + ",\"recoveryRequired\":" + booleanJson(display.recoveryRequired) + ",\"rebootRequired\":" + booleanJson(display.rebootRequired) + ",\"error\":" + jsonQuote(display.error) + ",\"monitors\":" + monitors +
     ",\"provider\":"+jsonQuote(native?"native":"legacy")+",\"monitorControlSupported\":"+booleanJson(display.monitorControlSupported)+",\"viewportProvisioning\":"+booleanJson(display.viewportProvisioning)+
-    "},\"consoleTransfer\":"+publicConsoleTransfer(observeConsoleTransfer(display,native))+",\"connectionRequest\":" + connectionRequestStatus() + ",\"windowsAccount\":{\"configured\":"+booleanJson(account.configured)+",\"username\":"+jsonQuote(account.username)+",\"error\":"+jsonQuote(account.error)+",\"clearProtocol\":"+jsonQuote(account.clearProtocol)+",\"clearRevision\":"+jsonQuote(account.clearRevision)+"},\"devices\":"+observeDevices()+",\"displayAdapters\":"+observeDisplayAdapters()+",\"keepAwake\":"+keepAwakeStatus(elevated(),loadHostAwake)+'}';
+    "},\"consoleTransfer\":"+publicConsoleTransfer(observeConsoleTransfer(display,native))+",\"connectionRequest\":" + connectionRequestStatus() + ",\"windowsAccount\":{\"configured\":"+booleanJson(account.configured)+",\"username\":"+jsonQuote(account.username)+",\"error\":"+jsonQuote(account.error)+",\"clearProtocol\":"+jsonQuote(account.clearProtocol)+",\"clearRevision\":"+jsonQuote(account.clearRevision)+"},\"devices\":"+observeDevices()+",\"displayAdapters\":"+observeDisplayAdapters()+",\"keepAwake\":"+keepAwakeStatus(elevated(),loadHostAwake)+",\"keepUnlocked\":"+unlocked::status(elevated(),unlocked::loadChoice,unlocked::loadState)+'}';
 }
 #ifdef MULTITAP_NATIVE_DISPLAY
 inline std::string nativeRecoveryResetRpc(const Json& request){
@@ -324,6 +325,8 @@ inline int settingsRpc() {
       }
       else if (action == "saveRdpCredentials") {std::string password=request.get("password").string(),confirmation=request.get("passwordConfirmation").string();SettingsTextScrubber passwordScrubber{password},confirmationScrubber{confirmation};std::cout<<settingsApplyWithCapabilitiesRefresh([&]{saveWindowsAccount(request.get("username").string(),password,confirmation);},requestHostCapabilitiesRefresh)<<'\n';return 0;}
       else if (action == "setKeepAwake") {std::cout<<keepAwakeRpc(request,saveHostAwake,requestHostCapabilitiesRefresh)<<'\n';return 0;}
+      // keep-unlocked-v1 (keep_unlocked_store.hpp): the service writes Windows' values, never this program.
+      else if (action == "setKeepUnlocked") {std::cout<<unlocked::rpc(request,unlocked::saveChoice,requestHostCapabilitiesRefresh,unlocked::loadState,unlocked::waitAMoment())<<'\n';return 0;}
       else if (action == "clearRdpCredentials") {std::cout<<"{\"ok\":false,\"error\":\"windows_login_clear_update_required\"}\n";return 0;}
       else if (action == "clearWindowsLoginV1") {std::cout<<windows_login_record::rpc(request,windows_login_record::nativeAccess(),requestHostCapabilitiesRefresh)<<'\n';return 0;}
       // A first password for a local account that has none (windows_account_password.hpp).

@@ -12666,6 +12666,46 @@ class AppLocalizationsEn extends AppLocalizations {
       'While the PC is on, turn on Keep awake in its power menu and it won\'t go to sleep by itself.';
 
   @override
+  String get keepUnlocked => 'Don\'t lock automatically';
+
+  @override
+  String get keepUnlockedHostHint =>
+      'While it is on, Windows doesn\'t lock when you are away or the PC wakes from sleep, so it stays reachable from outside. Anyone at the PC can then use it.';
+
+  @override
+  String get keepUnlockedPolicy =>
+      'A policy on the PC locks it, so it can still lock.';
+
+  @override
+  String get keepUnlockedRefused =>
+      'Windows didn\'t accept every setting, so it can still lock.';
+
+  @override
+  String get keepUnlockedWaiting =>
+      'It applies once the Host service runs and someone is signed in to Windows.';
+
+  @override
+  String get keepUnlockedLeft => 'Some Windows settings couldn\'t be put back.';
+
+  @override
+  String get turningKeepUnlockedOn => 'Turning Don\'t lock automatically on';
+
+  @override
+  String get turningKeepUnlockedOff => 'Turning Don\'t lock automatically off';
+
+  @override
+  String get keepUnlockedTurnedOn =>
+      'Don\'t lock automatically is on. Windows won\'t lock by itself.';
+
+  @override
+  String get keepUnlockedTurnedOff =>
+      'Don\'t lock automatically is off. Windows locks as it is set to.';
+
+  @override
+  String get couldntSaveKeepUnlocked =>
+      'Couldn\'t save Don\'t lock automatically. Try again.';
+
+  @override
   String get dropCopyTo => 'Copy to %1';
 
   @override
@@ -13389,6 +13429,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get lockedPcForceLosesWork =>
       'The local PC is locked.\nUnsaved work will be lost.';
+
+  @override
+  String get offCannotStartFromApp =>
+      'Once off, it can\'t be started from the app.';
 
   @override
   String get forceAskedTooLate =>

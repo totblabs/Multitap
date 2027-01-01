@@ -1,0 +1,82 @@
+# The whole way at once: the released Android app in an emulator with a simulated keyboard, mouse and pen, this repository's server, the released
+# Host at a real Windows desktop, and there two real games and Edge (tools/whole-chain-qa). Nothing is published.
+name: Whole chain
+on:
+  workflow_dispatch:
+    inputs:
+      release: { description: 'Release whose app and Host are tested (vX.Y.Z)', type: string, default: 'v1.2.133' }
+      draft: { description: 'Tag of a draft whose Host (and Android app, if it has one) is tested instead, before it is published', type: string, default: '' }
+      api: { description: Android's API level, type: string, default: '34' }
+  push:
+    branches: ['whole-chain-*']
+permissions:
+  contents: read
+jobs:
+  eater:
+    name: The keyboard app of the test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: PATH="$JAVA_HOME_21_X64/bin:$PATH" bash tools/android-device-qa/key-eater/build.sh key-eater.apk; ls -l key-eater.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: eater, path: key-eater.apk, retention-days: 1 }
+  # A draft can be read only with the right to write; the machine that runs the installer never has it.
+  candidate:
+    name: The draft's Host
+    if: inputs.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          [[ "$DRAFT" =~ ^[a-z0-9][a-z0-9.-]{0,60}$ ]]
+          gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --pattern '*android-x86_64.apk' --dir installer
+          sha256sum installer/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: candidate, path: installer, retention-days: 1 }
+  chain:
+    name: The whole chain (${{ matrix.gpu }} ${{ matrix.n }})
+    needs: [eater, candidate]
+    if: ${{ !cancelled() && needs.eater.result == 'success' && needs.candidate.result != 'failure' }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    # The emulator's own drawing ends with an access violation in some runs (0xc0000005 in code it made itself): two ways of drawing, side by side.
+    strategy:
+      fail-fast: false
+      matrix: { gpu: [swangle_indirect, swiftshader_indirect], n: [1, 2] }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: eater, path: eater }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.draft
+        with: { name: candidate, path: candidate }
+      - name: The release, the server's packages and the games
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release || 'v1.2.133' }}
+        run: |
+          gh release download $env:RELEASE --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --pattern '*android-x86_64.apk' --dir release; if ($LASTEXITCODE) { exit $LASTEXITCODE }; if (Test-Path candidate) { Get-ChildItem candidate -File | ForEach-Object { Remove-Item ("release\*" + $_.Extension); Move-Item $_.FullName release } }; Get-FileHash release\* | Format-List Hash, Path
+          Push-Location server; npm ci --ignore-scripts --no-audit --no-fund; Pop-Location
+          & tools\whole-chain-qa\games.ps1 -To $env:RUNNER_TEMP\games
+      - name: Install, approve, play
+        shell: powershell
+        env:
+          MULTITAP_THROWAWAY_MACHINE: 'yes'
+        run: |
+          & tools\windows-desktop-qa\run.ps1 -Installer (Get-Item release\Multitap-Host-*.exe).FullName -Out desktop -Phone (Get-Item release\*.apk).FullName -PhoneGames $env:RUNNER_TEMP\games\games.json -PhoneApi "${{ inputs.api || '34' }}" -PhoneGpu ${{ matrix.gpu }} -KeyEater eater\key-eater.apk
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: chain-${{ matrix.gpu }}-${{ matrix.n }}
+          retention-days: 7
+          path: desktop

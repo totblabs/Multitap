@@ -84,6 +84,7 @@
 #include "stream_refresh.hpp"
 #include "refresh_ceiling_store.hpp"
 #include "host_awake_store.hpp"
+#include "keep_unlocked_native.hpp"
 #include <dxgi1_4.h>
 #include "qemu_console.hpp"
 #include "qemu_console_protocol.hpp"
@@ -2043,7 +2044,10 @@ class ServiceBridge final : public AgentBridge {
       // No statistics inference. This snapshot came from the actual output
       // callback, so CPU initialization without a new CPU frame cannot log use.
       const auto& track=observation->track;
-      if(record&&encoderDiagnostics_.current(ticket))recordHostEvent("hostAction",{{"action",254},{"stage",encoderUsageBackend(track.info.backend)},{"format",track.info.vendorId},{"fallback",track.info.gpuFallbackCode},{"error",track.info.softwareFallbackCode},{"items",track.id=="0"?0:1},{"expected",track.epoch},{"ok",1},{"owned",track.info.hardwareVerified},{"active",1}});
+      if(record&&encoderDiagnostics_.current(ticket)){
+        if(encoderUsageOpening(track))recordHostEvent("hostAction",{{"action",254},{"stage",encoderUsageBackend(track.info.backend)},{"format",track.info.vendorId},{"fallback",track.info.gpuFallbackCode},{"error",track.info.softwareFallbackCode},{"items",track.id=="0"?0:1},{"expected",track.epoch},{"ok",1},{"owned",track.info.hardwareVerified},{"active",1},{"missing",track.info.opening.refused},{"cause",track.info.opening.first},{"win32",track.info.opening.facts}});
+        else recordHostEvent("hostAction",{{"action",254},{"stage",encoderUsageBackend(track.info.backend)},{"format",track.info.vendorId},{"fallback",track.info.gpuFallbackCode},{"error",track.info.softwareFallbackCode},{"items",track.id=="0"?0:1},{"expected",track.epoch},{"ok",1},{"owned",track.info.hardwareVerified},{"active",1}});
+      }
       if(record&&encoderDiagnostics_.current(ticket))if(const auto failure=encoderGpuFailureJournalRecord(*observation))recordHostEvent("hostAction",{{"action",255},{"stage",failure->site},{"win32",failure->nativeStatus},{"format",failure->vendorId},{"cause",failure->deviceId},{"error",failure->gpuFallbackCode},{"fallback",failure->cpuBackend},{"items",failure->track},{"expected",failure->epoch},{"ok",0},{"active",1}});
     }catch(...){/* Optional diagnostic must not fail streaming. */}
   }
@@ -3918,6 +3922,8 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     reportService(SERVICE_RUNNING);recordHostEvent("serviceState",{{"running",1}});
     // host-awake-v1: a saved "절전하지 않기" holds from here on, whether a broker is connected or not.
     if(!qaService)try{serviceHostAwake().start();}catch(...){ }
+    // keep-unlocked-v1: a saved "자동으로 잠그지 않기" the same way, and what Windows says of its display and its lock from now on.
+    if(!qaService)try{unlocked::listen(unlocked::serviceWatch());unlocked::serviceGuard().start(GetTickCount64());}catch(...){ }
     // hostAction 299: the service could not set its own failure actions (fixed record, ok:false only).
     if(!qaService)if(const DWORD recovery=ensureServiceRecovery())recordHostEvent("hostAction",{{"action",uint32_t(299)},{"ok",false},{"error",uint32_t(recovery)}});
 #if defined(MULTITAP_NATIVE_DISPLAY) && defined(MULTITAP_PRIVATE_SIGNIN_DIAGNOSTIC_TRIAL)
@@ -3981,6 +3987,8 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
       if(event==WAIT_OBJECT_0+1){std::vector<SessionEvent> changes;{std::lock_guard lock(sessionEventsMutex);changes.swap(sessionEvents);}
         // A printer that waits for its user (print_redirection.hpp, PrintLeftoverSweep).
         if(std::any_of(changes.begin(),changes.end(),[](const auto& change){return change.type==WTS_SESSION_LOGON||change.type==WTS_CONSOLE_CONNECT;}))printUserSignedIn();
+        // keep-unlocked-v1: another user at the computer has settings of their own; a lock is written down.
+        for(const auto& change:changes)try{unlocked::serviceGuard().session(change.type,change.session==WTSGetActiveConsoleSessionId(),GetTickCount64());}catch(...){ }
         serviceConfigurationChanges.processSessionChanges(!changes.empty(),[&]{loopGuard.run(ServiceLoopStep::reload,[&]{
 #ifdef MULTITAP_NATIVE_DISPLAY
           if(privateDiagnostics)privateDiagnostics->coordinator().cancelForward();
@@ -4007,7 +4015,8 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
       loopGuard.run(ServiceLoopStep::displayAdapters,[&]{if(bridge)bridge->maintainDisplayAdapters();});loopPart(ServiceLoopPart::displayAdapters);
       loopGuard.run(ServiceLoopStep::renderObservation,[&]{renderObservation.post(bridge&&bridge->streaming(),GetTickCount64());});loopPart(ServiceLoopPart::renderObservation);
       // host-awake-v1: Host settings wrote the choice and told the service (control 129); read with or without a broker.
-      if(serviceConfigurationChanges.takeSettingsRequest())try{serviceHostAwake().reload();}catch(...){ }
+      if(serviceConfigurationChanges.takeSettingsRequest()){try{serviceHostAwake().reload();}catch(...){ }try{unlocked::serviceGuard().chosen(GetTickCount64());}catch(...){ }}
+      try{unlocked::serviceGuard().tick(GetTickCount64());}catch(...){ }
       loopGuard.run(ServiceLoopStep::capabilities,[&]{if(agent&&bridge){const bool changed=bridge->readinessChanged(),requested=serviceConfigurationChanges.takeCapabilitiesRequest();if(requested)bridge->refreshDeviceObservations();if(changed||requested)agent->announceCapabilities();if(boot.window(GetTickCount64())||bridge->activationEnded())bridge->bootProbe();}});loopPart(ServiceLoopPart::capabilities);
       if(const auto record=boot.take(GetTickCount64()))recordBootTimeline(*record);
       {const auto now=awakeMillis();loopPass.part(ServiceLoopPart::boot,now);if(const auto slow=loopPass.ended(now))if(const auto row=heldPass.held(slow->passMs,now,slow->partMs,uint32_t(slow->part)))recordHeld(HeldStage::loopPass,*row);}

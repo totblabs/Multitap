@@ -9,6 +9,7 @@
 #include "host_removal.hpp"
 #include "host_prerequisites_native.hpp"
 #include "installed_host_layout.hpp"
+#include "keep_unlocked_native.hpp"
 #include "native_display_trust.hpp"
 #include "operational_log.hpp"
 #include "print_redirection.hpp"
@@ -108,6 +109,11 @@ class Machine final:public Access {
       CloseServiceHandle(service);
     }else stopped=GetLastError()==ERROR_SERVICE_DOES_NOT_EXIST;
     CloseServiceHandle(manager);return stopped;
+  }
+  bool restoreLock()override{
+    const bool previous=operationalLogEnabled;operationalLogEnabled=true;bool restored=false;
+    try{restored=unlocked::putBackForRemoval();}catch(...){ }
+    operationalLogEnabled=previous;return restored;
   }
   // What the service leaves when it stopped normally: no saved stream layout
   // (display-v2.state), a stream profile that was restored, outputs stopped.

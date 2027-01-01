@@ -3678,6 +3678,8 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
     children: [
       _serverPanel(),
       if (_section('keepAwake').containsKey('enabled')) _keepAwakePanel(),
+      if (_section('keepUnlocked').containsKey('enabled'))
+        _keepUnlockedPanel(),
     ],
   );
 
@@ -3685,40 +3687,98 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
   // an administrator and changed here too, so a PC that left its server is
   // not kept awake with nothing to turn it off. Anybody else is told
   // nothing (the helper cannot read the choice without the rights).
-  Widget _keepAwakePanel() {
-    final on = _section('keepAwake')['enabled'];
-    return _panel(
-      key: const Key('host-keep-awake'),
-      title: l10n.keepAwake,
-      subtitle: l10n.keepAwakeHostHint,
+  Widget _keepAwakePanel() => _choicePanel(
+    'host-keep-awake',
+    title: l10n.keepAwake,
+    hint: l10n.keepAwakeHostHint,
+    on: _section('keepAwake')['enabled'],
+    set: _setKeepAwake,
+  );
+
+  /// A switch of the PC itself: its name, its state and its button in one
+  /// line, and under them what it does. Short, so that all of them are in
+  /// sight when the page opens. [on] is no bool when this window was not
+  /// told (no administrator rights).
+  Widget _choicePanel(
+    String id, {
+    required String title,
+    required String hint,
+    required Object? on,
+    String note = '',
+    required Future<void> Function(bool) set,
+  }) => Padding(
+    key: Key(id),
+    padding: const EdgeInsets.only(bottom: 20),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        ..._rows([
-          _info(
-            l10n.status,
-            on == true
-                ? l10n.onLabel
-                : on == false
-                ? l10n.off
-                : '—',
-            key: const Key('host-keep-awake-state'),
-          ),
-        ]),
-        const SizedBox(height: 10),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: OutlinedButton(
-            key: const Key('host-keep-awake-toggle'),
-            onPressed: _busy || !_admin || on is! bool
-                ? null
-                : () => unawaited(_setKeepAwake(!on)),
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  KeepAllText(
+                    title,
+                    style: TextStyle(
+                      color: _palette.ink,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 15,
+                      height: 1.35,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  SelectableText(
+                    key: Key('$id-state'),
+                    on is! bool
+                        ? '—'
+                        : on
+                        ? l10n.onLabel
+                        : l10n.off,
+                    style: TextStyle(
+                      color: on == true ? _palette.green : _palette.muted,
+                      fontSize: 13,
+                      height: 1.45,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            OutlinedButton(
+              key: Key('$id-toggle'),
+              onPressed: _busy || !_admin || on is! bool
+                  ? null
+                  : () => unawaited(set(!on)),
+              child: KeepAllText(
+                on == true ? l10n.keepAwakeTurnOff : l10n.keepAwakeTurnOn,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        // What is not as the switch says comes before what it is for.
+        if (note.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
             child: KeepAllText(
-              on == true ? l10n.keepAwakeTurnOff : l10n.keepAwakeTurnOn,
+              note,
+              key: Key('$id-note'),
+              style: TextStyle(
+                color: _palette.ink,
+                fontSize: 13,
+                height: 1.55,
+              ),
             ),
           ),
+        KeepAllText(
+          hint,
+          style: TextStyle(color: _palette.muted, fontSize: 13, height: 1.55),
         ),
       ],
-    );
-  }
+    ),
+  );
 
   Future<void> _setKeepAwake(bool on) async {
     await _action(
@@ -3727,6 +3787,28 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
       on ? l10n.turningKeepAwakeOn : l10n.turningKeepAwakeOff,
       '',
       outcome: (reply) => hostKeepAwakeResult(reply, on),
+      notify: false,
+    );
+  }
+
+  // keep-unlocked-v1: the same kind of switch for how Windows locks. Windows
+  // may still lock the PC with it on (a policy), and the panel says so.
+  Widget _keepUnlockedPanel() => _choicePanel(
+    'host-keep-unlocked',
+    title: l10n.keepUnlocked,
+    hint: l10n.keepUnlockedHostHint,
+    on: _section('keepUnlocked')['enabled'],
+    note: hostKeepUnlockedNote(_section('keepUnlocked')['state']),
+    set: _setKeepUnlocked,
+  );
+
+  Future<void> _setKeepUnlocked(bool on) async {
+    await _action(
+      'setKeepUnlocked',
+      {'enabled': on},
+      on ? l10n.turningKeepUnlockedOn : l10n.turningKeepUnlockedOff,
+      '',
+      outcome: (reply) => hostKeepUnlockedResult(reply, on),
       notify: false,
     );
   }

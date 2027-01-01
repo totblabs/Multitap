@@ -187,6 +187,9 @@ void main() {
     _Fit('endsConsoleOf', 13.5, 286, sample: 'hong.gildong'),
     _Fit('endsOpenConsole', 13.5, 286),
     _Fit('endsOwnConsole', 13.5, 286),
+    // Above or below them: that nothing here could start the PC again.
+    _Fit('offCannotStartFromApp', 13.5, 286),
+    _Fit('lockedPcForceLosesWork', 13.5, 286),
     _Fit('noDesktopsMatch2', 16, 236, sample: 'no match'),
     _Fit('serverIsntRespondingTryAgain', 13, 188, bold: true),
     _Fit('serverCantCheckUpdatePermission', 12, 214, sample: 'Documents'),

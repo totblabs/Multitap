@@ -7,6 +7,32 @@
 namespace {
 int checks = 0;
 void require(bool value, const char* reason) { ++checks; if (!value) throw std::runtime_error(reason); }
+// An SPS written bit by bit, as a driver would, for the reader of gpu_h264_amf_policy.hpp.
+struct Bits {
+  std::vector<uint8_t> bytes; size_t at = 0;
+  Bits& put(uint32_t value, int count) { while (count--) { if (at % 8 == 0) bytes.push_back(0); if (value >> count & 1) bytes.back() |= uint8_t(128 >> at % 8); ++at; } return *this; }
+  Bits& ue(uint32_t value) { int length = 0; while ((uint64_t(value) + 1) >> (length + 1)) ++length; return put(0, length).put(value + 1, length + 1); }
+};
+struct Wanted { uint32_t profile = 66, level = 42, countType = 2, references = 1, width = 1920, height = 1080; bool interlaced = false, described = true, colours = true, full = false; uint32_t matrix = 6; bool hrd = true; };
+std::vector<uint8_t> spsUnit(const Wanted& want) {
+  Bits out; out.put(want.profile, 8).put(0xc0, 8).put(want.level, 8).ue(0).ue(0).ue(want.countType); if (!want.countType) out.ue(0);
+  const uint32_t columns = (want.width + 15) / 16, rows = (want.height + 15) / 16;
+  out.ue(want.references).put(0, 1).ue(columns - 1).ue((want.interlaced ? (rows + 1) / 2 : rows) - 1).put(!want.interlaced, 1); if (want.interlaced) out.put(0, 1);
+  const uint32_t right = (columns * 16 - want.width) / 2, bottom = ((want.interlaced ? (rows + 1) / 2 * 2 : rows) * 16 - want.height) / (want.interlaced ? 4 : 2);
+  out.put(1, 1).put(right || bottom, 1); if (right || bottom) out.ue(0).ue(right).ue(0).ue(bottom);
+  out.put(want.described, 1);
+  if (want.described) {
+    out.put(1, 1).put(1, 8).put(0, 1).put(1, 1).put(5, 3).put(want.full, 1).put(want.colours, 1); if (want.colours) out.put(want.matrix, 8).put(want.matrix, 8).put(want.matrix, 8);
+    out.put(0, 1).put(1, 1).put(0, 32 - 1).put(1, 1).put(0, 24).put(120, 8).put(1, 1);  // time scale: words with runs of zeros
+    out.put(want.hrd, 1); if (want.hrd) out.ue(0).put(0x22, 8).ue(312499).ue(6666).put(1, 1).put(0xfffff, 20); out.put(0, 1); if (want.hrd) out.put(0, 1);
+    out.put(0, 1).put(1, 1).put(1, 1).ue(0).ue(0).ue(16).ue(16).ue(0).ue(want.references);
+  }
+  out.put(1, 1); while (out.at % 8) out.put(0, 1);
+  std::vector<uint8_t> unit{0, 0, 0, 1, 0x67}; int zeros = 0;
+  for (const auto byte : out.bytes) { if (zeros >= 2 && byte <= 3) { unit.push_back(3); zeros = 0; } unit.push_back(byte); zeros = byte ? 0 : zeros + 1; }
+  for (const auto byte : {0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 1, 0x65, 0x88, 0x84, 0x12}) unit.push_back(uint8_t(byte));
+  return unit;
+}
 }
 int main() {
   try {
@@ -58,6 +84,56 @@ int main() {
       require(amf::levelBoundedRate(30000000, *full, 100000000) == 30000000, "A target within the level did not run as asked");
       require(amf::levelBoundedRate(80000000, *full, 100000000) == 50000000 && amf::levelBoundedRate(25000000, *small, 100000000) == 20000000, "A target above the opening level left the GPU instead of running at the level's limit");
       require(amf::levelBoundedRate(80000000, *full, 40000000) == 40000000, "A target above the GPU's reported maximum was not held at it");
+    }
+    // amf-open-v1: a card that does not say its highest level, or says one below the pictures a second, is asked all the same.
+    {
+      namespace amf = host::gpu::amf_detail;
+      const auto level = [](uint32_t width, uint32_t height, uint32_t fps, int64_t maximum) { const auto found = amf::selectLevel(width, height, fps, 20000000, 20000000 / fps, maximum); return found ? found->value : 0; };
+      for (const int64_t unsaid : {int64_t(0), int64_t(-1), int64_t(255), INT64_MAX}) require(level(1920, 1080, 60, unsaid) == 42 && level(3840, 2160, 60, unsaid) == 52, "A highest level that is not known gave the card up");
+      require(level(1920, 1080, 240, 42) == 42 && level(3840, 2160, 120, 52) == 52, "A rate above the card's highest level was refused before the card was asked");
+      require(level(3840, 2160, 60, 42) == 0 && level(8192, 4320, 30, 52) == 0, "A picture no level of the card holds was let through");
+    }
+    // What an answer to a setting means.
+    {
+      using namespace host::gpu::amf_detail;
+      for (const int result : {1, resultDenied, resultInvalid, resultRange, resultNoInterface, resultNotImplemented, resultNotSupported, resultNotFound}) {
+        require(verdict(Need::may, result, Holds::unknown) == Verdict::without && verdict(Need::may, result, Holds::other) == Verdict::without, "A setting the stream can do without gave the card up");
+        require(verdict(Need::must, result, Holds::unknown) == Verdict::giveUp && verdict(Need::must, result, Holds::other) == Verdict::giveUp, "A setting the stream needs was gone on without");
+        require(verdict(Need::never, result, Holds::other) == Verdict::giveUp && verdict(Need::never, result, Holds::unknown) == (unknownToRuntime(result) ? Verdict::without : Verdict::giveUp), "What the encoder must not do was left to chance");
+        for (const auto need : {Need::must, Need::never, Need::may}) require(verdict(need, result, Holds::asked) == Verdict::taken, "A refused setting that stands right already");
+      }
+      for (const auto need : {Need::must, Need::never, Need::may}) require(verdict(need, 0, Holds::asked) == Verdict::taken && verdict(need, 0, Holds::unknown) == Verdict::taken, "A taken setting");
+      require(verdict(Need::must, 0, Holds::other) == Verdict::giveUp && verdict(Need::may, 0, Holds::other) == Verdict::without, "Taken, and another value is held");
+      require(endsEverything(resultMemory) && endsEverything(resultNoDevice) && endsEverything(resultDirectX) && !endsEverything(1) && !endsEverything(resultNotFound), "Which answers end everything");
+      require(askRecord(Ask::rateControl, resultNotSupported) == 4410 && askRecord(Ask::profileLevel, 0) == 100 && askRecord(Ask::usage, -5) == 3199, "The number in the record");
+      uint32_t bits = 0; for (uint8_t ask = 1; ask <= 31; ++ask) { require(askBit(Ask(ask)) && !(bits & askBit(Ask(ask))), "Two settings share a bit"); bits |= askBit(Ask(ask)); }
+      require(!askBit(Ask::none) && !askBit(Ask::profile) && !askBit(Ask::capabilities), "A setting the stream needs has a bit among the others");
+      require(toldRate(8000000, 60, 30) == 16000000 && toldRate(8000000, 60, 60) == 8000000 && toldRate(8000000, 60, 0) == 8000000 && toldRate(8000000, 60, 144) == 8000000, "The target told at a lower pace");
+    }
+    // What the SPS says, and its colours put right.
+    {
+      using namespace host::gpu::amf_detail;
+      const auto said = [](const std::vector<uint8_t>& unit) { const auto place = findSps(unit); return place ? readSps(place->payload) : std::nullopt; };
+      const auto plain = said(spsUnit({}));
+      require(plain && plain->profile == 66 && plain->level == 42 && plain->references == 1 && plain->countType == 2 && plain->progressive && plain->width == 1920 && plain->height == 1080 && plain->matrix == 6 && !plain->fullRange && plain->reorder == 0u && coloursAsCoded(*plain), "A plain SPS was misread");
+      require(openingFacts(*plain, factLiveRate) == (42u | 1u << 8 | 2u << 12 | factLiveRate), "The facts of it");
+      Wanted other; other.width = 320; other.height = 180; other.countType = 0; other.references = 4; other.described = false; const auto bare = said(spsUnit(other));
+      require(bare && bare->width == 320 && bare->height == 180 && bare->countType == 0 && bare->references == 4 && !bare->matrixBit && coloursAsCoded(*bare) && !describedAsCoded(spsUnit(other)), "An SPS that says no colours");
+      Wanted fields; fields.interlaced = true; const auto interlaced = said(spsUnit(fields)); require(interlaced && !interlaced->progressive && interlaced->width == 1920 && interlaced->height == 1080, "An interlaced SPS");
+      for (const bool full : {false, true}) for (const uint32_t matrix : {0u, 1u, 2u, 5u, 6u, 9u}) for (const bool colours : {false, true}) for (const bool hrd : {false, true}) {
+        Wanted want; want.full = full; want.matrix = matrix; want.colours = colours; want.hrd = hrd; const auto unit = spsUnit(want); const auto before = said(unit);
+        require(before && before->fullRange == full && before->matrix == (colours ? matrix : 2), "The colours an SPS says");
+        const auto after = describedAsCoded(unit); require(after.has_value(), "An SPS that says colours cannot be corrected"); const auto right = said(*after);
+        require(right && coloursAsCoded(*right) && right->width == 1920 && right->height == 1080 && right->level == 42 && right->references == 1 && right->reorder == before->reorder, "A corrected SPS says something else besides");
+        const auto checked = inspectAnnexB(*after, 1024); require(checked.valid && checked.idr && checked.sps && checked.pps && checked.spsProfile == 66, "A corrected access unit is broken");
+        require(std::equal(unit.end() - 14, unit.end(), after->end() - 14), "A corrected SPS changed what follows it");
+        if (coloursAsCoded(*before) && matrix == 6) require(!colours || *after == unit, "An SPS that is right came out otherwise");
+      }
+      // Cut short or damaged, it is refused or read, and never beyond its end.
+      const auto whole = findSps(spsUnit({}))->payload; size_t read = 0;
+      for (size_t length = 0; length <= whole.size(); ++length) if (const auto part = readSps(std::span(whole).first(length))) { ++read; require(part->width <= 65536 && part->height <= 65536, "A cut SPS"); }
+      for (size_t at = 0; at < whole.size() * 8; ++at) { auto damaged = whole; damaged[at / 8] ^= uint8_t(128 >> at % 8); if (const auto part = readSps(damaged)) { ++read; require(part->width && part->height && part->rangeBit < whole.size() * 8 && part->matrixBit + 8 <= whole.size() * 8, "A damaged SPS"); } }
+      require(read > 0 && !findSps(std::vector<uint8_t>{0, 0, 1, 0x65, 0x88}), "Nothing of a damaged SPS could be read");
     }
     std::cout << "{\"kind\":\"gpu-h264-policy\",\"checks\":" << checks << ",\"actualGpu\":false,\"actualEncoder\":false,\"passed\":true}\n";
     return 0;

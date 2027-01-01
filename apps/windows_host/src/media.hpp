@@ -1,6 +1,7 @@
 #pragma once
 #include "encoder_gpu_failure.hpp"
 #include "encoder_gpu_retry.hpp"
+#include "encode_pace.hpp"
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -106,6 +107,7 @@ struct EncoderHardwareInfo {
   uint8_t level = 0;
   std::string adapterName;
   EncoderGpuFailure gpuFailure;
+  EncoderOpening opening;  // AMD only (encoder_gpu_failure.hpp)
 };
 enum EncoderFallback : uint32_t {
   encoderFallbackNone = 0,
@@ -272,6 +274,8 @@ class Encoder {
   // thread. Observer failures cannot fail a media transaction.
   using GpuRetryObserver = std::function<void(uint32_t kind, uint32_t attempt, uint32_t code)>;
   void setGpuRetryObserver(GpuRetryObserver observer) { gpuRetryObserver_ = std::move(observer); }
+  // encode_pace.hpp: what an AMD card takes for a picture, as its record. On the encoding thread; its failures are its own.
+  void setPaceObserver(std::function<void(uint32_t)> observer) { paceObserver_ = std::move(observer); }
  private:
   friend struct EncoderGpuTestAccess; // Injected in-memory backend fixtures only; no wire/configuration hook.
   void fallBack(uint32_t code);
@@ -285,6 +289,7 @@ class Encoder {
   uint64_t gpuRetryNow() const;
   void deliverOutput(Frame frame,const std::function<void(Frame)>& output);
   bool tellFrameRate();
+  void measured(std::chrono::steady_clock::time_point began) noexcept;
   std::unique_ptr<EncoderImplementation> impl_;
   int width_, height_, fps_, bitrate_;
   int paced_ = 0;  // 0: the encoder's own rate
@@ -312,6 +317,7 @@ class Encoder {
   std::function<uint64_t()> gpuRetryClock_;
   GpuRetrySchedule gpuRetry_;
   GpuRetryObserver gpuRetryObserver_;
+  std::function<void(uint32_t)> paceObserver_; EncodePace pace_;
   int gpuCandidateBitrate_ = 0;
   std::future<std::unique_ptr<EncoderImplementation>> gpuCandidate_;
 };

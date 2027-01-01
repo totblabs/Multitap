@@ -19,6 +19,30 @@ enum class EncoderGpuFailureSite : uint32_t {
   nvencOutputTimestamp = 114, nvencOutputPictureType = 115,
   nvencOutputBaseline = 116, nvencOutputHeaders = 117,
   nvencOutputForcedIdr = 118, nvencOutputLongTerm = 119,
+  // amf-open-v1 (gpu_h264_amf.cpp). nativeStatus: a plain number, an AMF_RESULT, or for a setting and an ability its
+  // number * 100 + the AMF_RESULT (gpu_h264_amf_policy.hpp Ask; 0: taken, but another value is held).
+  amfLibrary = 200,     // amfrt64.dll did not load: Windows' error
+  amfVersion = 201,     // the installed runtime is older than the headers used: major << 24 | minor << 16 | sub
+  amfContext = 202,     // step * 100 + AMF_RESULT: 1 version query, 2 AMFInit, 3 CreateContext, 4 InitDX11
+  amfComponent = 203,   // the H.264 encoder could not be made: AMF_RESULT
+  amfCapability = 204,  // what the card says of itself does not hold the picture: Ask 50-56
+  amfSetting = 205,     // a setting the stream needs was refused: Ask
+  amfInitialize = 206,  // Init: AMF_RESULT
+  amfHeld = 207,        // after Init the encoder holds another value for a setting the stream needs: Ask
+  amfInput = 208,       // a picture could not be brought to the card: AMF_RESULT
+  amfSubmit = 209,      // SubmitInput: AMF_RESULT; the picture's own settings: Ask 47-49
+  amfOutputWait = 210,  // nothing came before the deadline (0), or QueryOutput: AMF_RESULT
+  amfOutput = 211,      // what came is not the stream asked for: OutputFault
+  amfReconfigure = 212, // a live change was refused: Ask
+  amfDevice = 213,      // the D3D11 device was lost: Windows' reason (HRESULT)
+};
+// amf-open-v1: what an encoder that opened went on without, told with its first picture (hostAction 254: missing, cause
+// and win32). 0 throughout for every card that is not AMD's.
+struct EncoderOpening {
+  uint32_t refused = 0;  // bit n-1: the driver did not take setting n (gpu_h264_amf_policy.hpp Ask)
+  uint32_t first = 0;    // the first of them * 100 + its AMF_RESULT; bit 30 set (Ask::usage): why ultra low latency was left
+  uint32_t facts = 0;    // what the encoder is (openingFacts there)
+  bool operator==(const EncoderOpening&) const = default;
 };
 inline constexpr bool validEncoderGpuFailureSite(uint32_t site) {
   // Fixed provider ranges; unused slots stay reserved for source-defined

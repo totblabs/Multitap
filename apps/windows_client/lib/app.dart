@@ -2260,6 +2260,29 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     if (!released) throw const BrokerException('invalid_response');
   }
 
+  /// A PC's power state for the question before its 종료. The list stands
+  /// still while a power request runs, and that one may be the 종료 of the
+  /// last PC that could have started this one: it is read anew then.
+  Future<PcPowerState?> _pcPowerNow(String desktopId) async {
+    PcPowerState? shown() =>
+        _desktops.where((m) => m.id == desktopId).firstOrNull?.pcPower;
+    final session = _session, api = _api;
+    if (_powerRequests.isEmpty || session == null || api == null) {
+      return shown();
+    }
+    try {
+      final values = await api
+          .desktops(session.token)
+          .timeout(const Duration(seconds: 3));
+      return values.where((v) => v.id == desktopId).firstOrNull?.pcPower ??
+          shown();
+    } catch (_) {
+      // What the person agrees to is asked of the same server next, which
+      // then says by itself what is wrong.
+      return shown();
+    }
+  }
+
   Future<DesktopMachine> _readStreamDesktop(String desktopId) async {
     final session = _session, api = _api, origin = _origin;
     final revision = _authenticationRevision;
@@ -3199,6 +3222,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
                 ? null
                 : _prepareConsole,
             onPower: _previewOpen ? null : _power,
+            pcPowerNow: _pcPowerNow,
             onForcedPower: _previewOpen
                 ? null
                 : (desktopId, action) =>

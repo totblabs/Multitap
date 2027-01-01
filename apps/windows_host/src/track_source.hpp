@@ -342,7 +342,8 @@ class TrackSourcePipeline {
   }
   // Captured only after an actual output passes the track packet gate. Agent
   // sends this after media commits to the private pipe; stats are untouched.
-  void enableOutputUsage(){for(size_t i=0;i<states_.size();++i){auto* state=states_[i].get();state->encoder.setOutputObserver([this,state,i](const EncoderOutputObservation& output){outputUsage_[i]=EncoderDiagnosticTrack{std::to_string(state->output.media.id),state->output.media.epoch,encoderDiagnostic(output.backend,output.hardware,output.softwareFallbackCode)};});}}
+  void enableOutputUsage(){for(size_t i=0;i<states_.size();++i){auto* state=states_[i].get();state->encoder.setOutputObserver([this,state,i](const EncoderOutputObservation& output){outputUsage_[i]=EncoderDiagnosticTrack{std::to_string(state->output.media.id),state->output.media.epoch,encoderDiagnostic(output.backend,output.hardware,output.softwareFallbackCode)};});
+    if(record_)state->encoder.setPaceObserver([this](uint32_t value){record_(encodePaceRecordStage,value);});}}
   void enableObservability(){observability_=true;for(auto& state:states_)state->capture->observeReadback(true);}
   std::optional<std::pair<uint64_t,uint64_t>> takeReadbackObservation(){return readback_.take();}
   std::vector<EncoderDiagnosticTrack> takeOutputUsage(){std::vector<EncoderDiagnosticTrack> result;for(auto& track:outputUsage_)if(track){result.push_back(std::move(*track));track.reset();}return result;}

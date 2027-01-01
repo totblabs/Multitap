@@ -70,6 +70,10 @@ class PcPowerState {
       ? 'pc_wake_no_network'
       : 'pc_wake_no_sender';
 
+  /// Said before 종료 of a PC that is on: nobody could start it from here
+  /// afterwards.
+  bool get noWayBack => wakeRefusal != null;
+
   /// Lenient like the other optional list fields: anything unexpected is
   /// [absent], so the PC simply shows no power actions.
   factory PcPowerState.fromJson(Object? data) {

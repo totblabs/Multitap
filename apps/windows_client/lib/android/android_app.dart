@@ -4126,6 +4126,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       pc: pc,
       unreachable: _machine(desktop).unreachable,
       cutsOff: _machine(desktop).cutsOff,
+      noWayBack: pc && desktop.pcPower.noWayBack,
       connects: !_machine(desktop).samePc,
     );
     if (answer == PowerAnswer.no || !current()) return;
@@ -4151,11 +4152,13 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         if (error.reason != pcPowerForceOffered || !current() || !mounted) {
           rethrow;
         }
+        // As the list is by now: another PC may have been shut down since.
         final agreed = await confirmForcedPower(
           context,
           action: action,
           desktopId: desktop.id,
           name: desktop.name,
+          noWayBack: (_find(desktop.id) ?? desktop).pcPower.noWayBack,
         );
         if (!agreed || !current()) return;
         await _runPower(desktop, action, force: true);

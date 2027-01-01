@@ -122,6 +122,7 @@ class WorkspaceShell extends StatefulWidget {
     this.localMonitors = 0,
     this.onPower,
     this.onForcedPower,
+    this.pcPowerNow,
     this.onConfigureDisplays,
     this.onPrepareConsole,
     this.onOpenWindow,
@@ -318,6 +319,10 @@ class WorkspaceShell extends StatefulWidget {
 
   /// 종료 or 다시 시작 of a locked local PC, by force (pc-power-force-v1).
   final Future<void> Function(String desktopId, String action)? onForcedPower;
+
+  /// A PC's power state as it is now: [machines] only shows a list from the
+  /// next frame on, and none while another desktop's power request runs.
+  final Future<PcPowerState?> Function(String desktopId)? pcPowerNow;
   final Future<DesktopMachine> Function(String desktopId, int count)?
   onConfigureDisplays;
   final Future<DesktopMachine> Function(String desktopId)? onPrepareConsole;
@@ -1913,6 +1918,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (confirmed && mounted) widget.onSignOut();
   }
 
+  /// The PCs whose state is being read for the question before 종료.
+  final _askingPower = <String>{};
+
   Future<void> _power(DesktopMachine machine, String action) async {
     final pc = machine.kind == MachineKind.pc;
     if (pc ? !machine.pcPower.supported : machine.kind != MachineKind.vm) {
@@ -1933,6 +1941,18 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
     // The same words as the tile menu and the attention button.
     final label = powerActionLabel(action);
+    var noWayBack = false;
+    if (pc && action == 'shutdown') {
+      // A second press while the server is asked opens no second question.
+      if (!_askingPower.add(machine.id)) return;
+      try {
+        final now = await widget.pcPowerNow?.call(machine.id);
+        noWayBack = (now ?? machine.pcPower).noWayBack;
+      } finally {
+        _askingPower.remove(machine.id);
+      }
+      if (!mounted) return;
+    }
     final answer = await confirmPowerAction(
       context,
       action: action,
@@ -1941,6 +1961,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       pc: pc,
       unreachable: machine.unreachable,
       cutsOff: machine.cutsOff,
+      noWayBack: noWayBack,
       connects:
           !machine.samePc &&
           (!pc || machine.localPcApproved) &&
@@ -1972,11 +1993,16 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             !mounted) {
           rethrow;
         }
+        // As it is by now: another PC may have been shut down since.
+        final now =
+            await widget.pcPowerNow?.call(machine.id) ?? machine.pcPower;
+        if (!mounted) return;
         final agreed = await confirmForcedPower(
           context,
           action: action,
           desktopId: machine.id,
           name: machine.name,
+          noWayBack: now.noWayBack,
         );
         if (!agreed || !mounted) return;
         await widget.onForcedPower!(machine.id, action);

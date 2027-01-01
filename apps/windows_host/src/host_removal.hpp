@@ -39,7 +39,9 @@
 //     driver package naming it);
 //   - the provider selection and the display state records;
 //   - the Multitap printer and its ports, also one that waits for a user who is signed out (print_redirection.hpp): nobody
-//     would take it away any more.
+//     would take it away any more;
+//   - what "자동으로 잠그지 않기" changed in Windows (keep_unlocked.hpp): every value goes back to what it was, whatever else
+//     waits. The choice itself stays with the Host's other settings.
 // Never touched: WinFsp (a separate product other programs may use), the Host's
 // registration and settings, Windows accounts and automatic login, any other
 // certificate, any Windows security setting. The signed driver files are only
@@ -121,6 +123,8 @@ class Access {
   virtual void closePrograms()=0;
   // The Host service is stopped or no longer registered; a stop under way is waited for, within limits.
   virtual bool serviceStopped()=0;
+  // Puts back what keep-unlocked-v1 changed in Windows; true: nothing of it is left.
+  virtual bool restoreLock()=0;
   // Removes the Multitap printers and ports, waiting ones too; how many.
   virtual unsigned removePrinters()=0;
   // No stream display layout waits to be restored (unknown counts as waiting).
@@ -164,6 +168,7 @@ struct Result {
   unsigned certificateEntries=0;   // entries removed
   const char* state="kept";        // kept | removed | failed
   unsigned printers=0;             // printers and ports removed
+  bool lockRestored=false;         // Windows locks as it did before keep-unlocked-v1 (its own record: hostAction 312 stage 3)
   bool foreignLock=false;          // a lock that is not ours was ignored (hostAction 285 `fallback`)
 };
 // A named lock Multitap checks before it removes anything. Only one that
@@ -213,6 +218,8 @@ inline Result cleanup(Access& access,const Request& request){
   // The service's own worker in the user's session puts the display back while the service stops: it is one of the
   // programs that end, so the stop comes first.
   const bool stopped=access.serviceStopped();access.closePrograms();
+  // Needs nothing else to be at rest, and nobody would do it later: also when the rest is blocked.
+  out.lockRestored=access.restoreLock();
   const auto blocked=[&](const char* reason){out.outcome="blocked";out.reason=reason;return out;};
   if(!stopped)return blocked("service_running");
   out.printers=access.removePrinters();
@@ -292,6 +299,6 @@ inline std::string resultJson(const Result& value){
   return std::string("{\"kind\":\"host-removal-cleanup\",\"outcome\":\"")+value.outcome+"\",\"reason\":\""+reason+
     "\",\"nodes\":{\"removed\":"+number(value.nodesRemoved)+",\"gone\":"+number(value.nodesGone)+",\"pending\":"+number(value.nodesPending)+",\"unknown\":"+number(value.nodesUnknown)+",\"foreign\":"+number(value.nodesForeign)+
     "},\"packages\":{\"removed\":"+number(value.packagesRemoved)+",\"kept\":"+number(value.packagesKept)+",\"failed\":"+number(value.packagesFailed)+
-    "},\"certificate\":\""+value.certificate+"\",\"certificateEntries\":"+number(value.certificateEntries)+",\"state\":\""+value.state+"\",\"printers\":"+number(value.printers)+"}";
+    "},\"certificate\":\""+value.certificate+"\",\"certificateEntries\":"+number(value.certificateEntries)+",\"state\":\""+value.state+"\",\"printers\":"+number(value.printers)+",\"lockRestored\":"+(value.lockRestored?"true":"false")+"}";
 }
 }  // namespace host::removal

@@ -15,6 +15,7 @@ int main(){using namespace host;try{
   {const auto wrote=[](LayoutKept last){return layoutKeepRecord(last,LayoutPlace::running,2,std::chrono::milliseconds(340));};
    require(streamObservationOk(60,wrote(LayoutKept::again))&&streamObservationOk(60,wrote(LayoutKept::right))&&!streamObservationOk(60,wrote(LayoutKept::refused))&&!streamObservationOk(60,wrote(LayoutKept::failed)));++cases;}
   // 64: nothing can be copied out of the desktop: a failure, whatever its error says.
+  require(streamObservationOk(encodePaceRecordStage,0)&&streamObservationOk(encodePaceRecordStage,UINT32_MAX)&&encodePaceRecord(4567,12345)==((123u<<16)|456u)&&encodePaceRecord(UINT64_MAX,UINT64_MAX)==UINT32_MAX);++cases;
   require(!streamObservationOk(personTokenStage,1)&&!streamObservationOk(personTokenStage,2));++cases;
   require(streamCaptureFailureCode("No initial virtual display frame")==1&&streamCaptureFailureCode("PRIVATE_SENTINEL")==0&&streamPreparationReasonCode("worker_failed")==1&&streamPreparationReasonCode("capture_failed")==2&&streamPreparationReasonCode("PRIVATE_SENTINEL")==0);++cases;
   require(streamCaptureFailureCode("Invalid stream epoch")==25&&streamCaptureFailureCode("capture_failed")==26&&streamCaptureFailureCode("capture_backend_changed")==31);++cases;
