@@ -10,13 +10,15 @@ import { Vault } from '../src/vault.mjs';
 import { snapshotDatabase, sanitizeSnapshot, rebuildFromBackup, backupIncludedTables, backupExcludedTables, backupExcludedSettings, restorePendingSetting } from '../src/backup-database.mjs';
 import { BackupError } from '../src/backup-format.mjs';
 import { spawnBackupHelper } from '../src/backup.mjs';
-import { seedServer, temporaryDirectory, travellingRows, tableCount, fixtureProxmox, fixtureTotp, ids } from './backup-fixture.mjs';
+import { addConnection, connectionList, sealedConnection } from '../src/proxmox-connections.mjs';
+import { addFurtherProxmox, furtherProxmox, seedServer, temporaryDirectory, travellingRows, tableCount, fixtureProxmox, fixtureTotp, ids } from './backup-fixture.mjs';
 
 const code = expected => error => error instanceof BackupError && error.code === expected;
 const schema = path => { const db = new DatabaseSync(path, { readOnly: true }); try { return db.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all().map(row => ({ ...row })); } finally { db.close(); } };
 // A cleaned snapshot of a seeded server, as an export makes it.
 async function snapshot(t, options) {
   const directory = temporaryDirectory(t), server = seedServer(directory, options), path = join(directory, 'snapshot.sqlite');
+  options?.prepare?.(server);
   await snapshotDatabase(server.store.db, path);
   const info = sanitizeSnapshot(path, { now: 1794300999000 });
   const key = Buffer.from(server.vault.key); server.store.close();
@@ -151,7 +153,7 @@ test('a damaged file, a write-ahead-log file, a newer schema, broken references 
   const cut = join(state.directory, 'cut.sqlite'); writeFileSync(cut, readFileSync(state.path).subarray(0, 4096 * 4 + 100));
   assert.throws(() => rebuild(state, cut), code('backup_database_invalid'));
   assert.throws(() => rebuild(state, variant(state, db => db.exec('PRAGMA journal_mode=WAL'))), code('backup_database_invalid'));
-  assert.throws(() => rebuild(state, variant(state, db => db.exec('PRAGMA user_version=20'))), code('backup_schema_newer'));
+  assert.throws(() => rebuild(state, variant(state, db => db.exec('PRAGMA user_version=21'))), code('backup_schema_newer'));
   assert.throws(() => rebuild(state, variant(state, db => db.exec("PRAGMA foreign_keys=OFF; INSERT INTO assignments(user_id,desktop_id) VALUES('nobody','pve-101')"))), code('backup_database_invalid'));
   assert.throws(() => rebuild(state, variant(state, db => db.exec("UPDATE users SET role='user'"))), code('backup_no_administrator'));
   assert.throws(() => rebuild(state, variant(state, db => db.exec("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON; UPDATE users SET role='root' WHERE username='membera'"))), code('backup_database_invalid'));
@@ -210,4 +212,34 @@ test('the helper process answers one JSON line with a fixed code and nothing of 
   assert.deepEqual(JSON.parse(run({ mode: 'shell', command: 'id' }).lines[0]), { ok: false, code: 'backup_unavailable' });
   const cleaned = run({ mode: 'sanitize', path: variant(state, () => {}), now: 5 });
   assert.equal(JSON.parse(cleaned.lines[0]).result.schemaVersion, 19);
+});
+
+const versionOf = path => { const db = new DatabaseSync(path, { readOnly: true }); try { return db.prepare('PRAGMA user_version').get().user_version; } finally { db.close(); } };
+test('several Proxmox connections travel with their numbers, names and desktops, and the restored database says that it is the newer one', async t => {
+  const state = await snapshot(t, { prepare: server => { addFurtherProxmox(server); server.store.transaction(() => { const gone = addConnection(server.store, { name: '지운 것', sealed: server.vault.seal(furtherProxmox(4)) }); assert.equal(gone, 4); }); server.store.db.prepare("DELETE FROM settings WHERE key GLOB '*:4'").run(); } });
+  assert.equal(state.info.schemaVersion, 20);
+  const { output, summary } = rebuild(state);
+  assert.deepEqual([summary.schemaVersion, summary.currentSchemaVersion, summary.migrated, summary.unreadableSecrets, versionOf(output)], [20, 20, false, 0, 20]);
+  assert.deepEqual(summary.proxmox, { configured: true, readable: true, endpoint: fixtureProxmox.endpoint }, 'the first one, as before');
+  assert.deepEqual(summary.proxmoxConnections, [{ connection: 1, name: '본사', endpoint: fixtureProxmox.endpoint, readable: true }, { connection: 2, name: '지점', endpoint: 'https://pve2.fixture.example:8006', readable: true }, { connection: 3, name: '연구소', endpoint: 'https://pve3.fixture.example:8006', readable: true }]);
+  assert.equal(JSON.stringify(summary).includes('further-fixture-secret'), false);
+  assert.deepEqual(travellingRows(output), travellingRows(state.path));
+  const store = new Store(output), vault = new Vault(state.key);
+  try {
+    assert.deepEqual(connectionList(store), [{ n: 1, name: '본사', off: false }, { n: 2, name: '지점', off: false }, { n: 3, name: '연구소', off: true }]);
+    for (const n of [2, 3]) assert.deepEqual(vault.open(sealedConnection(store, n)), furtherProxmox(n));
+    assert.deepEqual(store.db.prepare('SELECT id,pve_conn FROM desktops WHERE pve_vmid=101 ORDER BY pve_conn').all().map(row => ({ ...row })), [{ id: 'pve-101', pve_conn: 1 }, { id: 'd_fixture101', pve_conn: 2 }]);
+    assert.equal(store.transaction(() => addConnection(store, { name: '새 것', sealed: 'x' })), 5, 'the number of a removed one is not given again');
+  } finally { store.close(); }
+});
+test('a backup of one connection stays one that released servers open; settings of any connection that do not open are told', async t => {
+  const one = await snapshot(t), plain = rebuild(one); assert.deepEqual([plain.summary.currentSchemaVersion, versionOf(plain.output), plain.summary.proxmoxConnections], [19, 19, [{ connection: 1, name: null, endpoint: fixtureProxmox.endpoint, readable: true }]]);
+  const foreign = await snapshot(t, { prepare: server => addFurtherProxmox(server, { sealedWith: new Vault(Buffer.alloc(32, 7)) }) }), { summary } = rebuild(foreign);
+  assert.deepEqual([summary.proxmox.readable, summary.unreadableSecrets, summary.proxmoxConnections.map(({ connection, readable, endpoint }) => [connection, readable, endpoint])], [true, 1, [[1, true, fixtureProxmox.endpoint], [2, false, null], [3, true, 'https://pve3.fixture.example:8006']]]);
+  // Whatever the file says of itself: with a second connection in it, it is the newer one.
+  const understated = rebuild(foreign, variant(foreign, db => db.exec('PRAGMA user_version=19'))); assert.deepEqual([understated.summary.schemaVersion, understated.summary.currentSchemaVersion, versionOf(understated.output)], [19, 20, 20]);
+  // One that lacks something of this server's is brought up to date, and stays the newer one.
+  const lacking = rebuild(foreign, variant(foreign, db => db.exec('DROP TABLE desktop_groups'))); assert.deepEqual([lacking.summary.migrated, lacking.summary.currentSchemaVersion, versionOf(lacking.output)], [true, 20, 20]);
+  // A name that is none of this server's own is not shown.
+  const named = rebuild(foreign, variant(foreign, db => db.prepare("UPDATE settings SET value=? WHERE key='proxmox_connections'").run(JSON.stringify({ next: 4, items: { 1: { name: 'x'.repeat(5000) }, 2: { name: 'a\nb' }, 3: { name: '연구소' } } })))); assert.deepEqual(named.summary.proxmoxConnections.map(({ name }) => name), [null, null, '연구소']);
 });

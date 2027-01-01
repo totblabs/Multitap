@@ -905,11 +905,15 @@ restore() {
   [ -n "$(kv origin "$out")" ] && note "$(t "백업한 서버의 주소: $(kv origin "$out") (이 서버 주소는 바뀌지 않아요)" "Address of the server it came from: $(kv origin "$out") (this server's address does not change)")"
   note "$(t "계정 $(kv accounts "$out")개 (관리자 $(kv admins "$out")) · 데스크톱 $(kv desktops "$out")개 · 배정 $(kv assignments "$out")개 · Host $(kv hosts "$out")개" \
             "$(kv accounts "$out") accounts ($(kv admins "$out") admins) · $(kv desktops "$out") desktops · $(kv assignments "$out") assignments · $(kv hosts "$out") Hosts")"
-  case "$(kv proxmox "$out")" in
+  # From the second Proxmox on: how many, and where they are.
+  if [ "$(kv proxmoxCount "$out")" -gt 1 ] 2>/dev/null; then
+    note "$(t "Proxmox 연결 $(kv proxmoxCount "$out")개:" "$(kv proxmoxCount "$out") Proxmox connections:")$(sed -n 's/^proxmoxEndpoint[0-9]*=/ /p' <<< "$out" | tr -d '\n')"
+    [ "$(kv proxmoxUnreadable "$out")" = 0 ] || warn "$(t "그중 $(kv proxmoxUnreadable "$out")개는 연결 정보를 열 수 없어요. 복원한 뒤 다시 연결해 주세요." "$(kv proxmoxUnreadable "$out") of them cannot be opened. Connect them again after the restore.")"
+  else case "$(kv proxmox "$out")" in
     readable) note "$(t "Proxmox 연결: $(kv proxmoxEndpoint "$out")" "Proxmox connection: $(kv proxmoxEndpoint "$out")")" ;;
     unreadable) warn "$(t "Proxmox 연결 정보를 열 수 없어요. 복원한 뒤 다시 연결해 주세요." "The Proxmox connection cannot be opened. Connect it again after the restore.")" ;;
     *) note "$(t "Proxmox 연결: 없음" "Proxmox connection: none")" ;;
-  esac
+  esac; fi
   [ "$(kv unreadableSecrets "$out")" -gt 0 ] 2>/dev/null && warn "$(t "열 수 없는 비밀 값이 $(kv unreadableSecrets "$out")개 있어요. 그 값은 다시 설정해야 해요." "$(kv unreadableSecrets "$out") secret values cannot be opened. They need to be set again.")"
   [ "$(kv migrated "$out")" = 1 ] && note "$(t "이전 버전의 데이터예요. 이 버전 형식으로 바꿔서 복원해요." "Data from an earlier version. It is brought up to this version.")"
   if [ "$kind" = console ]; then

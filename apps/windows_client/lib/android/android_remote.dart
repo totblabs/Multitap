@@ -202,6 +202,7 @@ class AndroidRemoteView extends StatefulWidget {
     this.heldMouseNative,
     this.driveUnavailable,
     this.localPc = false,
+    this.noConsole = false,
     this.onConnectStep,
     this.driveFiles,
     this.share,
@@ -355,6 +356,10 @@ class AndroidRemoteView extends StatefulWidget {
 
   /// An approved local PC, not a VM: it has no Console to sign in with.
   final bool localPc;
+
+  /// A VM that had none either when this connection was made
+  /// ([DesktopMachine.withoutProxmox]).
+  final bool noConsole;
 
   /// Records one step of this view that makes no request (the launcher's
   /// connection record, HttpBrokerApi.recordConnectStep): 30 closing (reason
@@ -6108,9 +6113,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             said != const BrokerException('no_interactive_session').message
         ? said
         : _error == null && session?.nextUnlocks == true
-        ? (widget.localPc ? lockedLocalPcMessage : lockedVmMessage)
+        ? (widget.localPc || widget.noConsole
+              ? lockedLocalPcMessage
+              : lockedVmMessage)
         : widget.localPc
         ? signedOutLocalPcMessage
+        : widget.noConsole
+        ? signedOutWithoutConsoleMessage
         : said;
     // While the resolution changes, or the connection is made again, the
     // previous picture stays up at its own size until the new texture has a

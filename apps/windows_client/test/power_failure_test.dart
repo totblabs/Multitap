@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/desktop_mapping.dart';
+import 'package:multitap_client/l10n/app_localizations.dart';
 import 'package:multitap_client/l10n/l10n.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
 import 'package:multitap_client/models/session_display_mode.dart';
@@ -424,5 +425,16 @@ void main() {
       await row(failed, dense: true);
       expect(link, findsOneWidget);
     }
+  });
+
+  test('a start refused because the same Windows runs elsewhere says so', () {
+    expect(
+      const BrokerException('desktop_runs_elsewhere', 409).message,
+      '이 데스크톱은 지금 다른 곳에서 켜져 있어요.\n관리자에게 알려 주세요.',
+    );
+    expect(
+      lookupAppLocalizations(const Locale('en')).desktopRunsElsewhere,
+      'This desktop is running somewhere else right now.\nTell your administrator.',
+    );
   });
 }

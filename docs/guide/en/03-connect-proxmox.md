@@ -105,12 +105,13 @@ When the Proxmox connection has a problem or an expiry is near, a warning appear
 
 | Warning | What to do |
 | --- | --- |
-| **The Proxmox certificate changed** | Power, Console and status checks have stopped. Run the command on the **Proxmox connection** page again in the **Shell** of a Proxmox node, and paste the printed connection settings into **Change connection settings**. |
+| **The Proxmox certificate changed** | Power, Console and status checks have stopped. Run the command on the **Proxmox connection** page again in the **Shell** of a Proxmox node, and paste the printed connection settings into **Change connection settings**. With two or more Proxmox servers, that is the **Connection settings** tab in that server's detail window. |
 | **The Proxmox certificate has expired** | Renew it in Proxmox, then paste the connection settings again the same way. |
 | **Couldn't verify the Proxmox certificate** | Check the address and certificate with the [If it does not connect](#if-it-does-not-connect) table above. |
 | **Proxmox certificate expires in N days** | The node certificate pinned in the connection settings expires soon. Renewing it in Proxmox stops the connection, so paste the connection settings again after renewing. |
-| **Proxmox token expires in N days** | Extend it with **Renew token** below. |
-| **Check the Proxmox token or access permissions** | Proxmox refuses the saved token (removed in Proxmox, or a backup restored from another server, for example). **Renew token** only extends its expiry, so press **Reconnect**, make a new integration account with the command shown, and paste the connection settings. |
+| **Proxmox token expires in N days**<br>**The Proxmox token is past its expiry date** | Extend it with **Renew token** below and paste the result it prints. Without the result the warning stays. |
+| **The token has expired** | Its date has passed and Proxmox no longer takes the token. Extend it with **Renew token** below. |
+| **Proxmox refused a request with this token** | The token may have been deleted or disabled, or may lack permissions (removed in Proxmox, or a backup restored from another server, for example). **Renew token** only extends its expiry, so press **Reconnect**, make a new integration account with the command shown, and paste the connection settings. |
 | **Can't connect to Proxmox because of a wrong clock** | Set the date and time of the Multitap server. If they are right, check the clock of the Proxmox server. |
 | **Couldn't connect to the Proxmox server** | Check that the Proxmox server is on. If its address changed, use **Change address** below. |
 | **The token may not see VMs (VM.Audit)** | Connect again with **Reconnect**, or grant `VM.Audit` at `/vms` in Proxmox. |
@@ -132,6 +133,28 @@ Assignments stay. An open Console ends, and the result of a running power action
 The token is sent only when the certificate at the new address matches the saved certificate or CA. With a public certificate you enter the API token secret once more.
 If the certificate couldn't be verified, use **Reconnect** with the Proxmox at the new address.
 
+## More than one Proxmox server
+
+1. Press **Add Proxmox server** on the **Proxmox connection** page.
+2. Enter a name for the one to add. When you add the second one, name the one you connected first as well.
+3. Run the command shown in the **Shell** of the Proxmox to add, and paste the connection settings it prints.
+
+For a cluster, one node is enough. If it shows the same VMs as a server you already connected, you are asked before it is added.
+
+With two or more, **Proxmox connection** is a list. Select a row to open that server's detail window.
+If one of them does not answer, the desktops of the others keep working, with power and the Console.
+
+| Button | What it does |
+| --- | --- |
+| **Stop using** | That Proxmox server is not read and gives no warnings. You can still connect to its desktops; only power and the Console are off. **Use again** brings it back. |
+| **Remove Proxmox server** | Removes only the connection from Multitap. For each desktop left, you choose to find it in another Proxmox, keep it as a local PC or delete it. The last one can't be removed. |
+
+## VMs registered as local PCs
+
+If a VM of a connected Proxmox server is registered as a local PC, **Home** and **Proxmox connection** say so.
+Press **Connect to Proxmox** to switch it on and off through Proxmox and to use its Console. Its name, assignments and permissions stay.
+A real PC outside Proxmox stays a local PC.
+
 <details>
 <summary>Later: check and renew the token's validity</summary>
 
@@ -148,6 +171,16 @@ At the top of **Proxmox connection** in the left menu, you can see the expiry da
 
 Renewal keeps using the existing account and token.
 You do not need to enter a new password or token secret.
+
+Proxmox does not tell the Multitap server the new expiry date of this token.
+The new date is saved only when you paste the result in step 6.
+
+If the Shell says the following, nothing was changed.
+
+> Only an active Multitap integration account made by this helper can be renewed. The existing account was not changed.
+
+With several Proxmox servers, check that you ran it on the one whose name and address the renewal window shows.
+If it is the right one, the integration account was deleted or disabled. Make a new one with **Reconnect**.
 
 </details>
 

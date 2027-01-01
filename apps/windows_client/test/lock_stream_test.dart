@@ -820,6 +820,42 @@ void main() {
       });
     }
 
+    // A VM whose Proxmox is not used now has none either: no button, and no
+    // word about one that is not there.
+    for (final two in [false, true]) {
+      testWidgets('the same of a VM without a Proxmox and ${two ? 2 : 1}', (
+        tester,
+      ) async {
+        final view = _View(tester, two: two);
+        await view.mount(
+          machine: _machine(initial: false, kind: 'vm').withPower(
+            state: 'unknown',
+            checkedAt: null,
+            stale: true,
+            busy: false,
+            error: 'proxmox_not_configured',
+          ),
+          console: () async => fail('no Console is offered'),
+        );
+        if (!two) await view.picture();
+        await view.say({
+          'type': 'stream.unavailable',
+          'sessionId': 'lock-session',
+          'reason': 'no_interactive_session',
+        });
+        await tester.pump(const Duration(seconds: 1));
+        expect(
+          find.text(
+            'Windows가 로그아웃됐거나 잠겨 있어요.\n'
+            '${two ? '잠겼으면 다시 연결해 잠금을 해제하세요.' : 'Console은 관리자에게 문의하세요.'}',
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('Console로 열기'), findsNothing);
+        await view.close();
+      });
+    }
+
     testWidgets('a size refused on the way into the lock is asked for again, '
         'without a word about it', (tester) async {
       final view = _View(tester);

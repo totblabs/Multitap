@@ -21,7 +21,8 @@ import { BackupService } from '../src/backup.mjs';
 import { normalizeServerAccess } from '../update/server-access-policy.mjs';
 import { ServerRestoreEngine } from '../update/restore-engine.mjs';
 import { ServerRestoreDeployment } from '../update/restore-deployment.mjs';
-import { seedServer, temporaryDirectory, travellingRows, fixtureProxmox, fixtureTotp, ids } from './backup-fixture.mjs';
+import { connectionList } from '../src/proxmox-connections.mjs';
+import { addFurtherProxmox, seedServer, temporaryDirectory, travellingRows, fixtureProxmox, fixtureTotp, ids } from './backup-fixture.mjs';
 
 const origin = 'https://backup.fixture.example', fast = { name: 'scrypt', N: 32768, r: 8, p: 1 };
 const password = { a: 'Owner-of-server-A-71!', b: 'Owner-of-server-B-82!' }, passphrase = '백업 암호는 열두 글자 이상';
@@ -49,7 +50,7 @@ async function site(t, { seed = 'a', fresh = false, updater = true, options = {}
   const accessClient = { status: async () => ({ protocol: 'server-access-v1', managed: true, applySupported: true, deploymentKind: 'systemd', revision: 'c'.repeat(64), config: null, pendingConfig: null, ...state.accessState }),
     test: async (input, context) => { state.accessCalls.push({ kind: 'test', input, context }); return { testId: 'b'.repeat(64), baseRevision: input.baseRevision }; },
     save: async (input, context) => { state.accessCalls.push({ kind: 'save', input, context: { managementOrigin: context.managementOrigin } }); state.accessState = { state: 'succeeded', operationId: context.fence.operationId }; return { accepted: true, operationId: context.fence.operationId, state: 'waiting_idle' }; } };
-  const proxmox = { call: async (config, path) => { state.proxmoxCalls.push({ endpoint: config.endpoint, secret: config.secret, path }); if (proxmoxFails) throw new HttpError(502, 'proxmox_permission_denied'); return proxmoxRights; } };
+  const proxmox = { call: async (config, path) => { state.proxmoxCalls.push({ endpoint: config.endpoint, secret: config.secret, path }); if (typeof proxmoxFails === 'function' ? proxmoxFails(config) : proxmoxFails) throw new HttpError(502, 'proxmox_permission_denied'); return proxmoxRights; } };
   let engine = null;
   const restoreClient = updater ? { status: async () => engine.status(), apply: async (input, context) => { state.restoreCalls.push({ input, context }); return engine.apply(input, context); } } : null;
   state.start = async () => {
@@ -452,7 +453,7 @@ test('a file from a newer server, a hostile database and a helper that takes too
   const tried = async bytes => { b.server.backup.limits.uploads.entries.clear(); b.server.backup.limits.inspections.entries.clear(); const begun = await b.upload(bytes); return b.call('/backup/restore/inspect', 'POST', { uploadId: begun.body.uploadId, passphrase }); };
   const clean = () => { assert.deepEqual(readdirSync(join(b.data, 'backup-work')).filter(name => name !== 'restore'), []); assert.deepEqual(readdirSync(join(b.data, 'backup-work', 'restore')), []); };
   assert.deepEqual([(await tried(await make('newer', { serverVersion: '99.0.0' }))).status, (await tried(await make('newer2', { serverVersion: '99.0.0' }))).code], [422, 'backup_from_newer_server']); clean();
-  assert.equal((await tried(await make('schema', { change: 'PRAGMA user_version=20' }))).code, 'backup_schema_newer'); clean();
+  assert.equal((await tried(await make('schema', { change: 'PRAGMA user_version=21' }))).code, 'backup_schema_newer'); clean();
   assert.equal((await tried(await make('view', { change: 'CREATE VIEW spy AS SELECT password_hash FROM users' }))).code, 'backup_database_unsupported'); clean();
   assert.equal((await tried(await make('virtual', { change: 'CREATE VIRTUAL TABLE notes USING fts5(body)' }))).code, 'backup_database_unsupported'); clean();
   assert.equal((await tried(await make('noadmin', { change: "UPDATE users SET disabled=1 WHERE role='admin'" }))).code, 'backup_no_administrator'); clean();
@@ -513,4 +514,36 @@ test('the broker empties its working directory when it starts', { skip: rootStor
   await a.stop(); await a.start(); await a.server.backup.prepare();
   assert.deepEqual(readdirSync(work).sort(), ['keep-me.txt', 'restore']); assert.deepEqual(readdirSync(join(work, 'restore')), []);
   assert.equal(existsSync(join(a.data, 'broker.sqlite')), true);
+});
+
+test('every Proxmox of a backup is named before the restore, comes back with it, and is asked afterwards on its own', { skip: rootStorage }, async t => {
+  const a = await site(t, { seed: 'a' }), b = await site(t, { seed: 'b', proxmoxFails: config => config.endpoint.includes('pve2') });
+  await a.login('ownera', password.a); await b.login('ownerb', password.b);
+  const old = await exported(t, a); addFurtherProxmox(a); const file = await exported(t, a);
+  const restore = async (bytes, secret) => {
+    const begun = await b.upload(bytes), shown = await b.call('/backup/restore/inspect', 'POST', { uploadId: begun.body.uploadId, passphrase }); assert.equal(shown.status, 200, JSON.stringify(shown.body));
+    assert.equal((await b.call('/backup/restore/apply', 'POST', { uploadId: begun.body.uploadId, confirm: true, restoreAccess: false, password: secret })).status, 202);
+    await b.settled(); assert.equal(b.engine.status().state, 'succeeded', JSON.stringify(b.engine.status())); await b.login('ownera', password.a);
+    return { preview: shown.body.preview, last: (await b.call('/backup')).body.last, schema: b.store.db.prepare('PRAGMA user_version').get().user_version };
+  };
+  const { preview, last, schema } = await restore(file.bytes, password.b);
+  assert.deepEqual([preview.proxmoxNow, preview.proxmox.endpoint, preview.proxmoxConnections.map(({ connection, name, readable }) => [connection, name, readable])], [1, fixtureProxmox.endpoint, [[1, '본사', true], [2, '지점', true], [3, '연구소', true]]]);
+  assert.deepEqual([b.restoreCalls[0].input.schemaVersion, schema, connectionList(b.store).length], [20, 20, 3]);
+  // The one that is not used is not asked, and each of the others with its own token. The worst of them stands for all on an older page.
+  assert.deepEqual(b.proxmoxCalls.map(({ endpoint, secret }) => [endpoint, secret]).sort(), [[fixtureProxmox.endpoint, fixtureProxmox.secret + 'a'], ['https://pve2.fixture.example:8006', 'further-fixture-secret-2']]);
+  assert.deepEqual([last.proxmox.state, last.proxmox.errorCode, last.proxmoxConnections.map(({ connection, name, state, errorCode }) => [connection, name, state, errorCode])], ['error', 'proxmox_permission_denied', [[1, '본사', 'ok', undefined], [2, '지점', 'error', 'proxmox_permission_denied']]]);
+  // Back to the backup from before the second one: this server has three now, the file one, and a released server opens it again.
+  const back = await restore(old.bytes, password.a);
+  assert.deepEqual([back.preview.proxmoxNow, back.preview.proxmoxConnections.length, back.schema, connectionList(b.store)], [3, 1, 19, [{ n: 1, name: null, off: false }]]);
+  assert.deepEqual([back.last.proxmox.state, back.last.proxmoxConnections.map(({ connection, name, state }) => [connection, name, state])], ['ok', [[1, null, 'ok']]]);
+  assert.equal(b.store.db.prepare('SELECT count(*) n FROM desktops WHERE pve_conn<>1').get().n, 0);
+});
+test('a restored connection whose settings do not open is said, and does not keep the others from being asked', { skip: rootStorage }, async t => {
+  const a = await site(t, { seed: 'a' }), b = await site(t, { seed: 'b' }); addFurtherProxmox(a, { sealedWith: new Vault(Buffer.alloc(32, 7)) });
+  await a.login('ownera', password.a); await b.login('ownerb', password.b);
+  const file = await exported(t, a), begun = await b.upload(file.bytes), { preview } = (await b.call('/backup/restore/inspect', 'POST', { uploadId: begun.body.uploadId, passphrase })).body;
+  assert.deepEqual([preview.proxmox.readable, preview.unreadableSecrets, preview.proxmoxConnections.map(({ readable }) => readable)], [true, 1, [true, false, true]]);
+  assert.equal((await b.call('/backup/restore/apply', 'POST', { uploadId: begun.body.uploadId, confirm: true, restoreAccess: false, password: password.b })).status, 202);
+  await b.settled(); await b.login('ownera', password.a);
+  const { last } = (await b.call('/backup')).body; assert.deepEqual([last.proxmox.errorCode, last.proxmoxConnections.map(({ state }) => state), b.proxmoxCalls.length], ['proxmox_settings_unreadable', ['ok', 'error'], 1]);
 });

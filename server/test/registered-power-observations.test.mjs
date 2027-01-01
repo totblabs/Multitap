@@ -41,7 +41,7 @@ test('an installation with no registered VM makes no upstream observation reques
   f.setReader(() => assert.fail('no VM request without a registration'));
   await f.power.refresh();
   assert.equal(f.calls.length, 0);
-  assert.equal(f.power.snapshotError, null);
+  assert.equal(f.power.roundError(1), null);
 });
 
 test('late status read cannot write after that Host registration is removed', async t => {
@@ -51,16 +51,16 @@ test('late status read cannot write after that Host registration is removed', as
   const refresh = f.power.refresh();
   f.store.removeHostRegistration(target.desktopId, target.hostId, f.actor, () => {});
   hold.resolve([f.row(810), f.row(811)]); await refresh;
-  assert.equal(f.power.snapshotError, 'proxmox_targets_changed');
+  assert.equal(f.power.roundError(1), 'proxmox_targets_changed');
   assert.equal(JSON.stringify(f.store.db.prepare('SELECT * FROM desktops ORDER BY id').all()), before);
-  assert.equal(f.power.resources.size, 0);
+  assert.equal(f.power.reading(1).resources.size, 0);
 });
 
 test('replacing a registration invalidates a fresh status cache', async t => {
   const f = fixture(t); await f.power.refresh();
   f.enroll(810); await f.power.refresh();
   assert.equal(f.calls.length, 2);
-  assert.equal(f.power.snapshotError, null);
+  assert.equal(f.power.roundError(1), null);
 });
 
 test('one failed registered target retains an explicitly stale sample while another target updates', async t => {
@@ -78,7 +78,7 @@ test('an upstream response outside the captured registered target set never writ
   const f = fixture(t), before = JSON.stringify(f.store.db.prepare('SELECT * FROM desktops ORDER BY id').all());
   f.setReader(async () => [f.row(810), f.row(811), f.row(812)]);
   await f.power.refresh();
-  assert.equal(f.power.snapshotError, 'proxmox_invalid_response');
+  assert.equal(f.power.roundError(1), 'proxmox_invalid_response');
   assert.equal(JSON.stringify(f.store.db.prepare('SELECT * FROM desktops ORDER BY id').all()), before);
 });
 

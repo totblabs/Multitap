@@ -4,8 +4,9 @@ import { X509Certificate, createHash } from 'node:crypto';
 // before every desktop shows a generic error (vm-config-sweep items 2 and 7).
 // - A Proxmox call (API or console WebSocket) refused on the certificate is
 //   remembered for exactly the connection settings it used, and a later call
-//   that gets through with them clears it. Kept in memory: after a restart the
-//   next Proxmox read finds it again.
+//   that gets through with them clears it. Every Proxmox server this broker
+//   knows has its own. Kept in memory: after a restart the next Proxmox read
+//   finds it again.
 // - The pinned certificate (the setup script pins a node's own certificate
 //   when it lacks the address) expires, or Proxmox renews it: both end every
 //   call. Its expiry is read from the stored certificate itself, nothing is
@@ -37,20 +38,25 @@ export function certificateFailureKind(config, error) {
 }
 
 export class ProxmoxHealth {
-  constructor({ now = Date.now } = {}) { this.now = now; this.failure = null; }
+  // failures, answers: by trustKey, the last certificate refusal and when (performance.now) any answer came last. Settings that were only
+  // tried leave theirs behind, so the oldest go at 64: more than the connections there can be, each with the settings before.
+  constructor({ now = Date.now } = {}) { this.now = now; this.failures = new Map(); this.answers = new Map(); }
+  keep(map, key, value) { map.delete(key); map.set(key, value); if (map.size > 64) map.delete(map.keys().next().value); }
   // A refused handshake; anything else is not this module's business.
   observe(config, error) {
     if (!certificateFailure(error)) return;
     const key = trustKey(config), kind = certificateFailureKind(config, error), now = this.now();
-    const since = this.failure?.key === key && this.failure.kind === kind ? this.failure.since : now;
-    this.failure = { key, kind, since, lastAt: now };
+    const before = this.failures.get(key);
+    this.keep(this.failures, key, { kind, since: before?.kind === kind ? before.since : now, lastAt: now });
   }
   // A handshake with these settings got through (any HTTP answer at all).
-  reached(config) { if (this.failure?.key === trustKey(config)) this.failure = null; }
+  reached(config) { const key = trustKey(config); this.failures.delete(key); this.keep(this.answers, key, performance.now()); }
+  // When this Proxmox last answered anything, by performance.now(); -Infinity when it never did.
+  answeredAt(config) { return this.answers.get(trustKey(config)) ?? -Infinity; }
   // The failure of the settings stored now, or null.
   status(config) {
-    const failure = this.failure;
-    if (!config || !failure || failure.key !== trustKey(config)) return null;
+    const failure = config ? this.failures.get(trustKey(config)) : null;
+    if (!failure) return null;
     return { kind: failure.kind, since: new Date(failure.since).toISOString(), lastAt: new Date(failure.lastAt).toISOString() };
   }
 }

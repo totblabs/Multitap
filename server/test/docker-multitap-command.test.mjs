@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VERSION } from '../src/restore-cli.mjs';
 import { bash, commandMachine, posix } from './docker-command-fixture.mjs';
+import { addFurtherProxmox, seedServer, travellingRows } from './backup-fixture.mjs';
 
 const skip = !bash && 'no bash';
 const lan = 'http://192.0.2.20:18480', secure = 'https://vdi.example.com', publicAddress = 'http://203.0.113.7:18480';
@@ -301,6 +302,19 @@ test('going back to a release from before the saved policy gives it the saved ad
   const again = s.run(['update', VERSION]);
   assert.equal(again.status, 0, again.out); assert.equal(again.state, 'running');
   assert.doesNotMatch(again.out, /Removed an old server image/); assert.deepEqual(s.read('images').split('\n').filter(Boolean), ['1.0.0', VERSION]);
+});
+
+// A release from before several Proxmox connections would look for the VMs of the second one in the first, and switch on whatever has
+// their number there. It does not open such a database (released-server-database.test.mjs, with its own code): here, what the command makes of that.
+test('a server with a second Proxmox does not go back to a release that knows one only: that one does not start, and this one runs again with its data', { skip }, t => {
+  const older = ['update', '1.2.136'], opens = { FAKE_OPENS_TO: '1.2.136:19' };
+  const one = commandMachine(t, { version: '1.3.0', env: seeded() }); seedServer(one.volume).store.close();
+  const went = one.run(older, opens); assert.equal(went.status, 0, went.out); assert.equal(one.dotenv().MULTITAP_VERSION, '1.2.136', 'with one Proxmox it goes back as ever');
+  const two = commandMachine(t, { version: '1.3.0', env: seeded() }), server = seedServer(two.volume); addFurtherProxmox(server); server.store.close();
+  const before = travellingRows(join(two.volume, 'broker.sqlite')), refused = two.run(older, opens);
+  assert.equal(refused.status, 1, refused.out); assert.match(refused.out, /1\.2\.136 did not start\. Went back to 1\.3\.0 and the server is running again\./);
+  assert.deepEqual([two.dotenv().MULTITAP_VERSION, two.read('container-version').trim(), refused.state], ['1.3.0', '1.3.0', 'running']);
+  assert.deepEqual(travellingRows(join(two.volume, 'broker.sqlite')), before); assert.equal(two.backups().length, 1, 'the copy from before stays too');
 });
 
 test('update without a version never takes the server back: a release newer than the latest public one stays as it is', { skip }, t => {

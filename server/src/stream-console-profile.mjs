@@ -1,5 +1,6 @@
 import { HttpError } from './errors.mjs';
 import { relocatableErrors } from './vm-relocate.mjs';
+import { sealedConnection } from './proxmox-connections.mjs';
 
 export const streamConsoleProfileProtocol = 'console-profile-v1';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -82,7 +83,7 @@ export const consoleProofMissingCodes = Object.freeze([
 ]);
 // Proxmox read failures (proxmox.mjs) that only mean "not known right now".
 const proxmoxReadCodes = new Map([
-  ['proxmox_not_configured', 'proxmox_not_configured'], ['proxmox_unreachable', 'proxmox_unreachable'],
+  ['proxmox_not_configured', 'proxmox_not_configured'], ['proxmox_settings_unreadable', 'proxmox_not_configured'], ['proxmox_unreachable', 'proxmox_unreachable'],
   ['proxmox_permission_denied', 'proxmox_permission_denied'], ['proxmox_certificate_error', 'proxmox_certificate_error'],
   ['proxmox_request_failed', 'proxmox_request_failed'], ['proxmox_invalid_response', 'proxmox_invalid_response'],
   ['proxmox_vm_not_found', 'proxmox_vm_not_found'], ['stream_profile_vm_unavailable', 'proxmox_vm_not_running'],
@@ -105,10 +106,12 @@ export function prefetchStreamConsoleIdentity(relay, session) {
     const desktop = relay.store.assignedDesktop(session.userId, session.desktopId);
     // Without a recorded VM UUID the proof reads with the Host's own UUID.
     if (desktop?.kind !== 'vm' || !desktop.pve_available || !Number.isSafeInteger(desktop.pve_vmid) || !uuid.test(desktop.pve_machine_uuid ?? '')) return;
-    const revision = relay.store.setting('proxmox');
-    const promise = Promise.resolve(relay.proxmox.consoleIdentity(relay.config(), desktop.pve_vmid, { node: desktop.pve_node, expectedUuid: desktop.pve_machine_uuid }));
+    // A Proxmox that is known not to answer is not asked (power.mjs): the proof says so at once.
+    if (relay.connectionDown?.(desktop.pve_conn)) return;
+    const conn = desktop.pve_conn, revision = sealedConnection(relay.store, conn);
+    const promise = Promise.resolve(relay.proxmox.consoleIdentity(relay.config(conn), desktop.pve_vmid, { node: desktop.pve_node, expectedUuid: desktop.pve_machine_uuid }));
     promise.catch(() => {}); // Read (and its failure reported) by the proof only.
-    session.consoleIdentity = { promise, revision, node: desktop.pve_node, vmid: desktop.pve_vmid, expectedUuid: desktop.pve_machine_uuid };
+    session.consoleIdentity = { promise, conn, revision, node: desktop.pve_node, vmid: desktop.pve_vmid, expectedUuid: desktop.pve_machine_uuid };
   } catch { /* The proof reads it itself. */ }
 }
 
@@ -135,21 +138,22 @@ export async function streamConsoleProof(relay, session) {
   if (!host || host.id !== session.host.identity.id) throw new HttpError(409, 'desktop_changed');
   const prefetched = session.consoleIdentity; session.consoleIdentity = null;
   if (!uuid.test(host.machine_uuid ?? '')) return { proof: null, missing: 'machine_uuid_unknown' };
-  const revision = relay.store.setting('proxmox');
+  const conn = desktop.pve_conn, revision = sealedConnection(relay.store, conn), down = relay.connectionDown?.(conn) ?? null;
   // Where the VM was read: the desktop's place, or the new one when it moved
   // (migration, HA, restore to a new VM ID) and was found again by its UUID
   // within this same wait (vm-relocate.mjs).
   const located = { node: desktop.pve_node, vmid: desktop.pve_vmid };
   let identity = null, failure = null, timer;
   try {
-    const first = prefetched?.vmid === desktop.pve_vmid && prefetched.node === desktop.pve_node && prefetched.expectedUuid === desktop.pve_machine_uuid && prefetched.revision === revision
+    if (down) throw new HttpError(502, down);
+    const first = prefetched?.conn === conn && prefetched.vmid === desktop.pve_vmid && prefetched.node === desktop.pve_node && prefetched.expectedUuid === desktop.pve_machine_uuid && prefetched.revision === revision
       ? prefetched.promise
-      : Promise.resolve().then(() => relay.proxmox.consoleIdentity(relay.config(), desktop.pve_vmid, { node: desktop.pve_node, expectedUuid: host.machine_uuid }));
+      : Promise.resolve().then(() => relay.proxmox.consoleIdentity(relay.config(conn), desktop.pve_vmid, { node: desktop.pve_node, expectedUuid: host.machine_uuid }));
     const waitMs = relay.consoleProofReadMs ?? proofReadMs;
     const read = first.catch(async error => {
-      if (!relay.vmRelocation || !relocatableErrors.has(error?.code) || relay.store.setting('proxmox') !== revision) throw error;
-      const config = relay.config();
-      const moved = await relay.vmRelocation.relocateDesktop(config, session.desktopId, located, error.code, { revision, signal: AbortSignal.timeout(waitMs) });
+      if (!relay.vmRelocation || !relocatableErrors.has(error?.code) || sealedConnection(relay.store, conn) !== revision) throw error;
+      const config = relay.config(conn);
+      const moved = await relay.vmRelocation.relocateDesktop(conn, config, session.desktopId, located, error.code, { revision, signal: AbortSignal.timeout(waitMs) });
       if (!moved) throw error;
       located.node = moved.node; located.vmid = moved.vmid;
       return relay.proxmox.consoleIdentity(config, moved.vmid, { node: moved.node, expectedUuid: host.machine_uuid });
@@ -164,8 +168,8 @@ export async function streamConsoleProof(relay, session) {
   const currentDesktop = relay.store.assignedDesktop(session.userId, session.desktopId);
   if (!current() || !currentDesktop) throw new HttpError(409, 'stream_profile_not_authorized');
   if (!refreshed || refreshed.id !== host.id || refreshed.machine_uuid !== host.machine_uuid ||
-      currentDesktop.pve_vmid !== located.vmid || currentDesktop.pve_node !== located.node || currentDesktop.pve_machine_uuid !== desktop.pve_machine_uuid) throw new HttpError(409, 'desktop_changed');
-  if (relay.store.setting('proxmox') !== revision) return { proof: null, missing: 'proxmox_settings_changed' };
+      currentDesktop.pve_conn !== conn || currentDesktop.pve_vmid !== located.vmid || currentDesktop.pve_node !== located.node || currentDesktop.pve_machine_uuid !== desktop.pve_machine_uuid) throw new HttpError(409, 'desktop_changed');
+  if (sealedConnection(relay.store, conn) !== revision) return { proof: null, missing: 'proxmox_settings_changed' };
   if (failure) {
     if (failure instanceof HttpError && identityRefusals.has(failure.code)) throw new HttpError(409, 'host_machine_mismatch');
     return { proof: null, missing: (failure instanceof HttpError && proxmoxReadCodes.get(failure.code)) || 'proxmox_read_failed' };

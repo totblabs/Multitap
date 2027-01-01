@@ -40,6 +40,8 @@
 //           `restartMs` is the reason host_not_back.
 // Both are reasons of host_lost, which released clients already draw.
 
+import { desktopConnection } from './proxmox-connections.mjs';
+
 const SCHEDULE = [1000, 1000, 1500, 2000, 2000, 3000, 5000];
 
 // What the Host says is still missing before it can stream, as the clients
@@ -135,7 +137,7 @@ export const awaySetting = 'vm_away';
 export class VmStates {
   constructor({ store, power, relay, onChange = () => {}, now = Date.now, schedule = SCHEDULE, watchMs = 180000, bootMs = 300000, preparingMs = 180000, maxWatches = 64, agentRetryMs = 600000, lostMs = 180000, restartMs = 1800000, followMs = 60000, followForMs = 86400000, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
     Object.assign(this, { store, power, relay, onChange, now, schedule, watchMs, bootMs, preparingMs, maxWatches, lostMs, restartMs, followMs, followForMs, sleep });
-    this.agentDeniedAt = 0;
+    this.agentDenied = new Map(); // number of a connection -> when its Proxmox last refused the guest agent
     this.agentRetryMs = agentRetryMs;
     this.mem = new Map();
     this.watches = new Map();
@@ -170,9 +172,10 @@ export class VmStates {
   }
   // The identity's refusal is remembered (no error spam) but retried after a
   // while, so an administrator who adds the privilege is picked up without a
-  // broker restart; saving the Proxmox connection also clears it.
-  agentRefused() { return this.agentDeniedAt > 0 && this.now() - this.agentDeniedAt < this.agentRetryMs; }
-  resetAgentDenial() { this.agentDeniedAt = 0; }
+  // broker restart; saving the Proxmox connection also clears it. Each
+  // Proxmox server has an identity of its own (n: its connection).
+  agentRefused(n) { return this.agentDenied.has(n) && this.now() - this.agentDenied.get(n) < this.agentRetryMs; }
+  resetAgentDenial(n) { this.agentDenied.delete(n); }
   memory(id) {
     let value = this.mem.get(id);
     if (!value) { value = { revision: 0, key: null, agent: null, agentEnabled: null, droppedAt: null, dropKind: null, beforeReboot: null }; this.mem.set(id, value); }
@@ -217,8 +220,10 @@ export class VmStates {
     if (this.closed) return;
     const existing = this.watches.get(id);
     if (existing) { existing.until = this.now() + this.watchMs; return existing.done; }
-    if (this.watches.size >= this.maxWatches) return undefined;
-    const watch = { until: this.now() + this.watchMs, done: null };
+    // So many at once for each Proxmox: those of one that does not answer stay open longest.
+    const n = desktopConnection(this.store, id);
+    if ([...this.watches.values()].filter(other => other.n === n).length >= this.maxWatches) return undefined;
+    const watch = { until: this.now() + this.watchMs, done: null, n };
     this.watches.set(id, watch);
     watch.done = this.run(id, watch).catch(() => {}).finally(() => { if (this.watches.get(id) === watch) this.watches.delete(id); });
     return watch.done;
@@ -292,14 +297,15 @@ export class VmStates {
   // for VMs whose Proxmox config enables it, and never again after the
   // identity was refused (no error spam; see docs).
   async checkAgent(id, memory, probe) {
-    if (this.agentRefused() || typeof this.power.proxmox.agentPing !== 'function') return false;
-    const config = this.power.config();
+    if (this.agentRefused(probe.conn) || typeof this.power.proxmox.agentPing !== 'function') return false;
     try {
+      const config = this.power.config(probe.conn);
       if (memory.agentEnabled === null) memory.agentEnabled = await this.power.proxmox.agentEnabled(config.value, probe.node, probe.vmid);
       if (!memory.agentEnabled) return false;
       const result = await this.power.proxmox.agentPing(config.value, probe.node, probe.vmid);
-      if (result === 'denied') { this.agentDeniedAt = this.now(); memory.agent = null; return false; }
-      this.agentDeniedAt = 0;
+      this.power.current(config); // other settings by now: this was about the ones before
+      if (result === 'denied') { this.agentDenied.set(probe.conn, this.now()); memory.agent = null; return false; }
+      this.resetAgentDenial(probe.conn);
       const before = memory.agent;
       memory.agent = result;
       return before !== result;

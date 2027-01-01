@@ -159,7 +159,7 @@ MULTITAP_UDP_MEDIA=on
 | --- | --- | --- |
 | `github.com`(프로젝트의 릴리스) | 관리자 페이지가 열려 있는 동안 최대 10분에 한 번, 서버 자동 업데이트를 켜 두면 30분에 한 번, 서명된 새 버전 정보 확인 | `.env`에 `MULTITAP_DOCKER_UPDATE_FEED=off` |
 | `https://1.1.1.1/cdn-cgi/trace` | 공인 IP 따라가기가 켜져 있을 때만 10분마다, 서버의 공인 IPv4 확인 | 서버 접속 설정에서 공인 IP 따라가기 끄기 |
-| 연결한 Proxmox | 데스크톱 목록, 전원, Console | 끄는 단추 없음. Proxmox에서 Multitap 연동 사용자를 지우면 끊김 |
+| 연결한 Proxmox | 데스크톱 목록, 전원, Console | 둘 이상이면 관리자 페이지 **Proxmox 연결**의 **쓰지 않음**. 하나면 Proxmox에서 Multitap 연동 사용자를 지우면 끊김 |
 | 저장한 자기 주소 | 서버 접속 설정을 저장한 직후, 새 주소로 자기 자신에게 닿는지 확인 | (저장할 때만) |
 
 `install.sh`, `multitap update`, 관리자 페이지의 서버 업데이트(도우미)는 실행할 때 `github.com`·`raw.githubusercontent.com`(버전 확인, `compose.yaml`과 `multitap`), `ghcr.io`(이미지), `download.docker.com`(Docker가 없을 때)에서 받습니다. `install.sh`는 밖에서 접속하는 주소를 묻기 위해 공인 IP를 한 번 확인합니다.

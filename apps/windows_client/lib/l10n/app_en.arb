@@ -638,6 +638,7 @@
   "tooManyConnectionSwitchRequests": "Too many connection switch requests. Try again in a moment.",
   "powerActionProgressTryAgain": "A power action is in progress. Try again when it's done.",
   "cantDoneCurrentPowerState": "This can't be done in the current power state. Refresh the list to check the state.",
+  "desktopRunsElsewhere": "This desktop is running somewhere else right now.\nTell your administrator.",
   "couldntCheckVmsPowerState": "Couldn't check the VM's power state in Proxmox. Refresh in a moment.",
   "couldntFinishPowerActionRefresh": "Couldn't finish the power action. Refresh the list to check the state, and if it keeps happening, tell your administrator.",
   "windowsDidntShutDownStillOn": "Windows didn't shut down, so the desktop is still on.\nIf it seems frozen, choose Stop in the power menu.",
@@ -3586,5 +3587,8 @@
   "lockedPcForceLosesWork": "The local PC is locked.\nUnsaved work will be lost.",
   "offCannotStartFromApp": "Once off, it can't be started from the app.",
   "forceAskedTooLate": "Things changed meanwhile, so nothing was sent. Press again.",
-  "connectThenUnlock": "Connect, then unlock it."
+  "connectThenUnlock": "Connect, then unlock it.",
+  "desktopWithoutProxmox": "This desktop isn't connected to Proxmox right now.",
+  "powerConsoleAskAdministrator": "For power and Console, ask your administrator.",
+  "signedOutConsoleAskAdministrator": "Windows is signed out or locked.\nFor Console, ask your administrator."
 }

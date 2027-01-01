@@ -71,17 +71,17 @@ test('resources: running desktops with their numbers, unknown as null, node sums
   const f = await fixture(t, { dataDir });
   const first = (await f.admin('GET', '/resources')).body;
   assert.equal(first.protocol, adminResourcesProtocol);
-  assert.deepEqual(first.proxmox, { configured: true, reachable: true });
+  assert.deepEqual(first.proxmox, { configured: true, reachable: true, connections: [{ connection: 1, name: null, reachable: true, off: false }] });
   assert.equal(f.reads, 1, 'the read let the shared Proxmox read run once');
   const byId = Object.fromEntries(first.desktops.map(row => [row.id, row]));
   assert.deepEqual(Object.keys(byId).sort(), ['pve-710', 'pve-711', 'pve-720'], 'only running desktops');
-  assert.deepEqual({ ...byId['pve-710'], uptimeSeconds: null }, { id: 'pve-710', kind: 'vm', node: 'pve-a', cpuPercent: 25, vcpus: 4, memoryUsedBytes: 6 * gib, memoryTotalBytes: 8 * gib, uptimeSeconds: null, measuredBy: 'proxmox' });
+  assert.deepEqual({ ...byId['pve-710'], uptimeSeconds: null }, { id: 'pve-710', kind: 'vm', connection: 1, node: 'pve-a', cpuPercent: 25, vcpus: 4, memoryUsedBytes: 6 * gib, memoryTotalBytes: 8 * gib, uptimeSeconds: null, measuredBy: 'proxmox' });
   assert.ok(byId['pve-710'].uptimeSeconds >= 3600 && byId['pve-710'].uptimeSeconds < 3700);
-  assert.deepEqual(byId['pve-711'], { id: 'pve-711', kind: 'vm', node: 'pve-a', cpuPercent: null, vcpus: null, memoryUsedBytes: null, memoryTotalBytes: null, uptimeSeconds: null, measuredBy: 'proxmox' }, 'unknown stays null, never 0');
+  assert.deepEqual(byId['pve-711'], { id: 'pve-711', kind: 'vm', connection: 1, node: 'pve-a', cpuPercent: null, vcpus: null, memoryUsedBytes: null, memoryTotalBytes: null, uptimeSeconds: null, measuredBy: 'proxmox' }, 'unknown stays null, never 0');
   assert.deepEqual(first.nodes, [
-    { node: 'pve-a', running: 2, vcpusUsed: 1, vcpusAssigned: 4, memoryUsedBytes: 6 * gib, memoryTotalBytes: 8 * gib },
-    { node: 'pve-b', running: 1, vcpusUsed: 7.6, vcpusAssigned: 8, memoryUsedBytes: Math.round(15.5 * gib), memoryTotalBytes: 16 * gib }]);
-  for (const node of first.nodes) assert.deepEqual(Object.keys(node).sort(), ['memoryTotalBytes', 'memoryUsedBytes', 'node', 'running', 'vcpusAssigned', 'vcpusUsed'], 'no node capacity');
+    { connection: 1, node: 'pve-a', running: 2, vcpusUsed: 1, vcpusAssigned: 4, memoryUsedBytes: 6 * gib, memoryTotalBytes: 8 * gib },
+    { connection: 1, node: 'pve-b', running: 1, vcpusUsed: 7.6, vcpusAssigned: 8, memoryUsedBytes: Math.round(15.5 * gib), memoryTotalBytes: 16 * gib }]);
+  for (const node of first.nodes) assert.deepEqual(Object.keys(node).sort(), ['connection', 'memoryTotalBytes', 'memoryUsedBytes', 'node', 'running', 'vcpusAssigned', 'vcpusUsed'], 'no node capacity');
   const server = first.server;
   assert.equal(server.cpuPercent, null, 'the first read has no window to measure CPU over');
   assert.ok(Number.isSafeInteger(server.cpuCount) && server.cpuCount >= 1);
@@ -101,7 +101,7 @@ test('resources: running desktops with their numbers, unknown as null, node sums
   f.fail(true); f.advance(11000);
   const failed = (await f.admin('GET', '/resources')).body;
   assert.equal(f.reads, 2);
-  assert.deepEqual(failed.proxmox, { configured: true, reachable: false });
+  assert.deepEqual(failed.proxmox, { configured: true, reachable: false, connections: [{ connection: 1, name: null, reachable: false, off: false }] });
   assert.deepEqual(failed.desktops.map(row => row.id).sort(), ['pve-710', 'pve-711', 'pve-720']);
   for (const row of failed.desktops) for (const key of ['cpuPercent', 'vcpus', 'memoryUsedBytes', 'memoryTotalBytes', 'uptimeSeconds']) assert.equal(row[key], null, `${row.id} ${key}`);
   assert.deepEqual(failed.nodes.map(node => [node.node, node.vcpusUsed, node.memoryUsedBytes]), [['pve-a', null, null], ['pve-b', null, null]]);
@@ -114,35 +114,36 @@ test('resources: without a data directory the disk is unknown', async t => {
 
 // The pieces without a server: the Host's own numbers, a PC, and the server process.
 function fakeStore(rows, { configured = true } = {}) {
-  return { setting: key => key === 'proxmox' && configured ? 'revision' : null, registeredHostIds: () => new Set(rows.map(row => row.id)), db: { prepare: () => ({ all: () => rows }) } };
+  return { setting: key => key === 'proxmox' && configured ? 'revision' : null, registeredHostIds: () => new Set(rows.map(row => row.id)),
+    db: { prepare: sql => ({ all: () => !sql.includes('FROM settings') ? rows : configured ? [{ key: 'proxmox' }] : [] }) } };
 }
 test('resources: Host-reported CPU and memory win as clients see them; a PC shows its Host report only', async () => {
   const now = Date.parse('2026-11-11T00:00:00Z');
   const rows = [{ id: 'pc-a', kind: 'pc', pve_node: null, pve_vmid: null, pve_power_status: null, pve_power_error: null },
     { id: 'pc-b', kind: 'pc', pve_node: null, pve_vmid: null, pve_power_status: null, pve_power_error: null },
-    { id: 'pve-1', kind: 'vm', pve_node: 'n', pve_vmid: 1, pve_power_status: 'running', pve_power_error: null },
-    { id: 'pve-2', kind: 'vm', pve_node: 'n', pve_vmid: 2, pve_power_status: 'running', pve_power_error: null }];
+    { id: 'pve-1', kind: 'vm', pve_conn: 1, pve_node: 'n', pve_vmid: 1, pve_power_status: 'running', pve_power_error: null },
+    { id: 'pve-2', kind: 'vm', pve_conn: 1, pve_node: 'n', pve_vmid: 2, pve_power_status: 'running', pve_power_error: null }];
   const sample = { source: 'proxmox', checkedAt: new Date(now - 4000).toISOString(), cpuUsagePercent: 50, vcpus: 4, memoryUsedBytes: 8 * gib, memoryTotalBytes: 8 * gib, uptimeSeconds: 100 };
-  const power = { snapshotError: null, latestSample: vmid => vmid === 1 ? sample : null, refresh: async () => {} };
+  const power = { connectionError: () => null, latestSample: id => id === 'pve-1' ? sample : null, refresh: async () => {} };
   const reports = { 'pve-1': { cpuPercent: 12.25, cpuCount: 4, memoryUsedBytes: 3 * gib, memoryTotalBytes: 8 * gib, at: now }, 'pc-a': { cpuPercent: 5, cpuCount: 12, memoryUsedBytes: 4 * gib, memoryTotalBytes: 16 * gib, uptimeSeconds: 600, at: now } };
   const resources = new AdminResources({ store: fakeStore(rows), power, relay: { hostResources: id => reports[id] ?? null }, now: () => now, server: { sample: async () => ({}) } });
   const value = await resources.read();
   assert.deepEqual(value.desktops, [
     { id: 'pc-a', kind: 'pc', node: null, cpuPercent: 5, vcpus: 12, memoryUsedBytes: 4 * gib, memoryTotalBytes: 16 * gib, uptimeSeconds: 600, measuredBy: 'host' },
-    { id: 'pve-1', kind: 'vm', node: 'n', cpuPercent: 12.3, vcpus: 4, memoryUsedBytes: 3 * gib, memoryTotalBytes: 8 * gib, uptimeSeconds: 104, measuredBy: 'host' },
-    { id: 'pve-2', kind: 'vm', node: 'n', cpuPercent: null, vcpus: null, memoryUsedBytes: null, memoryTotalBytes: null, uptimeSeconds: null, measuredBy: null }],
+    { id: 'pve-1', kind: 'vm', connection: 1, node: 'n', cpuPercent: 12.3, vcpus: 4, memoryUsedBytes: 3 * gib, memoryTotalBytes: 8 * gib, uptimeSeconds: 104, measuredBy: 'host' },
+    { id: 'pve-2', kind: 'vm', connection: 1, node: 'n', cpuPercent: null, vcpus: null, memoryUsedBytes: null, memoryTotalBytes: null, uptimeSeconds: null, measuredBy: null }],
   'a PC without a fresh report is not listed; Proxmox\'s uptime moves on with the time since its sample');
-  assert.deepEqual(value.nodes, [{ node: 'n', running: 2, vcpusUsed: 0.5, vcpusAssigned: 4, memoryUsedBytes: 3 * gib, memoryTotalBytes: 8 * gib }], 'a PC is not on a Proxmox node');
+  assert.deepEqual(value.nodes, [{ connection: 1, node: 'n', running: 2, vcpusUsed: 0.5, vcpusAssigned: 4, memoryUsedBytes: 3 * gib, memoryTotalBytes: 8 * gib }], 'a PC is not on a Proxmox node');
   // No Proxmox connection: nothing is read and it says so.
   let refreshed = false;
   const bare = new AdminResources({ store: fakeStore([], { configured: false }), power: { refresh: async () => { refreshed = true; } }, relay: null, server: { sample: async () => ({}) } });
   const empty = await bare.read();
-  assert.deepEqual([empty.proxmox, empty.desktops, empty.nodes, refreshed], [{ configured: false, reachable: null }, [], [], false]);
+  assert.deepEqual([empty.proxmox, empty.desktops, empty.nodes, refreshed], [{ configured: false, reachable: null, connections: [] }, [], [], false]);
 });
 
 test('resources: a slow Proxmox is waited for at most waitMs', async () => {
   let release;
-  const power = { snapshotError: null, latestSample: () => null, refresh: () => new Promise(resolve => { release = resolve; }) };
+  const power = { connectionError: () => null, latestSample: () => null, refresh: () => new Promise(resolve => { release = resolve; }) };
   const resources = new AdminResources({ store: fakeStore([]), power, relay: null, waitMs: 30, server: { sample: async () => ({}) } });
   const started = Date.now();
   await resources.read();

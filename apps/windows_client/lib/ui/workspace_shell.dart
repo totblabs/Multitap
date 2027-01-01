@@ -13,6 +13,7 @@ import 'desktop_groups.dart';
 import '../data/launcher_memory.dart';
 import 'launcher_view_menu.dart';
 import 'launcher_scenes.dart';
+import '../models/desktop_id.dart' show desktopNamed;
 import '../models/desktop_machine.dart';
 import 'app_progress.dart';
 import 'app_theme.dart';
@@ -917,17 +918,17 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     void say(String text) => ScaffoldMessenger.maybeOf(
       context,
     )?.showSnackBar(noticeBar(text));
+    // The tray menu may still hold the id from before the desktop became a VM
+    // or a local PC.
+    final machine = _named(widget.machines, desktopId);
     // The question about this very desktop is on screen already.
-    if (_streamConnectPromptFor == desktopId) return;
+    if (_streamConnectPromptFor == (machine?.id ?? desktopId)) return;
     if (_confirming ||
         _streamConnectPromptOpen ||
         ModalRoute.of(context)?.isCurrent == false) {
       widget.onConnectRefused?.call(desktopId, 1);
       return say(l10n.trayCloseFirst);
     }
-    final machine = widget.machines
-        .where((value) => value.id == desktopId)
-        .firstOrNull;
     if (machine == null) return say(l10n.connectionReadinessChangedCheckList);
     final readiness = _readiness(machine);
     final primary = _actionsFor(machine, readiness).primary;
@@ -1199,6 +1200,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
     _prefsLoaded = true;
     if (_viewEdited) _savePreferences(_prefs);
+    if (mounted && _takeOver()) setState(() {});
     final early = Map.of(_modesBeforeLoad);
     _modesBeforeLoad.clear();
     if (mounted) early.forEach(_leftIn);
@@ -1235,6 +1237,27 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     setState(() => _prefs = next);
     _savePreferences(next);
   }
+
+  /// Desktops listed under a new id open as they were left under the one they
+  /// had before ([LauncherPreferences.takingOver]). True when one does now.
+  bool _takeOver() {
+    if (!_prefsLoaded || widget.isDemo) return false;
+    final next = _prefs.takingOver({
+      for (final machine in widget.machines) machine.id: ?machine.formerId,
+    });
+    if (identical(next, _prefs)) return false;
+    _prefs = next;
+    _savePreferences(next);
+    return true;
+  }
+
+  /// The desktop that an id kept elsewhere names (desktop_id.dart).
+  static DesktopMachine? _named(Iterable<DesktopMachine> list, String id) =>
+      desktopNamed(
+        list,
+        has: (machine) => machine.id == id,
+        had: (machine) => machine.formerId == id,
+      );
 
   // session-mode-v1: the ordinary connection opens a desktop the way its
   // window was left, full screen or a window (LauncherPreferences.modes). A
@@ -1294,8 +1317,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     _preselected = true;
     final shown = _shownMachines();
     if (shown.isEmpty) return;
-    final last = shown.where((m) => m.id == _prefs.lastDesktop);
-    final target = last.isNotEmpty ? last.first : shown.first;
+    final last = _prefs.lastDesktop;
+    final target = (last == null ? null : _named(shown, last)) ?? shown.first;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
       // Never take focus from a control the user is already on.
@@ -1334,6 +1357,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     _groupOverride.removeWhere((id, _) => !ids.contains(id));
     _groupSending.removeWhere((id) => !ids.contains(id));
     _normalizeChip();
+    if (listed) _takeOver();
     // The time of the last successful check.
     if (read) _listReceived = DateTime.now();
     if (listed ||
@@ -2442,9 +2466,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       builder: (_) => ListenableBuilder(
         listenable: _listChanges,
         builder: (_, _) {
-          final current =
-              widget.machines.where((m) => m.id == machine.id).firstOrNull ??
-              machine;
+          final current = _named(widget.machines, machine.id) ?? machine;
           final readiness = _readiness(current);
           final actions = _actionsFor(current, readiness);
           return ReadinessDialog(
@@ -2508,7 +2530,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       working: isDemo ? null : _workingText(m.id),
       powerSince: isDemo ? null : widget.powerStarted[m.id],
       console:
-          !isDemo && m.kind == MachineKind.vm && widget.onOpenConsole != null
+          !isDemo &&
+              m.kind == MachineKind.vm &&
+              !m.withoutProxmox &&
+              widget.onOpenConsole != null
           ? () => unawaited(_openConsole(m))
           : null,
       // Main controls and menu choices recheck current assignment/readiness
@@ -2569,6 +2594,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       showPower:
           !isDemo &&
           widget.onPower != null &&
+          !m.withoutProxmox &&
           (m.kind == MachineKind.vm ||
               (m.pcPower.supported &&
                   (m.hostOnline != true || m.pcPower.actions.isNotEmpty))),
@@ -3306,7 +3332,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           chips: [(DesktopChip.all, base.length), ...chipsFor(base)],
           selectedChip: _effectiveChip(base),
           onChip: _selectChip,
-          initialDesktop: _prefs.lastDesktop,
+          initialDesktop: switch (_prefs.lastDesktop) {
+            final last? => _named(shown, last)?.id,
+            null => null,
+          },
           preview: widget.isDemo,
           showPreviews: _prefs.showPreviews,
         ),

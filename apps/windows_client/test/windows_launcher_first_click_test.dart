@@ -81,6 +81,17 @@ class _IdleLauncherBroker extends _LauncherBroker {
   }
 }
 
+/// Counts the list reads.
+class _CountingBroker extends _LauncherBroker {
+  _CountingBroker(super.clock);
+  int reads = 0;
+  @override
+  Future<List<BrokerDesktop>> desktops(String token) {
+    reads++;
+    return super.desktops(token);
+  }
+}
+
 /// The windows channel of a sign-in whose remote window is still closing:
 /// the native side refuses a new owner until it is gone.
 class _ClosingWindows {
@@ -249,6 +260,88 @@ void main() {
       expect(payload['authenticationOwner'], owner);
       expect(payload['desktopId'], 'qa-vm');
       expect(api.mediaRequests, 0);
+      expect(t.takeException(), isNull);
+      await _finish(t);
+    },
+  );
+
+  // lib/models/desktop_id.dart: a local PC that became a VM has a new id.
+  testWidgets(
+    'the window of a desktop with a new id is told where the old one was, and a window of the old id still reaches its Console',
+    (t) async {
+      const vm = 'pve-10000000101';
+      const pc = 'pc-00000000-0000-4000-8000-000000000001';
+      final calls = <MethodCall>[];
+      SessionWindows.listen(); // as main.dart does
+      addTearDown(() => SessionWindows.channel.setMethodCallHandler(null));
+      messenger.setMockMethodCallHandler(SessionWindows.channel, (call) async {
+        calls.add(call);
+        return call.method == 'open' ? {'opened': true} : null;
+      });
+      final clock = VirtualClock();
+      final api = _CountingBroker(clock)
+        ..assigned = [
+          for (final (id, former) in [(vm, pc), ('pve-7', null)])
+            BrokerDesktop(
+              id: id,
+              name: id,
+              kind: 'vm',
+              description: '',
+              os: 'Windows 11',
+              status: 'ready',
+              canConnect: true,
+              canStream: true,
+              hostConnected: true,
+              interactiveSession: true,
+              virtualDisplayReady: true,
+              formerId: former,
+              power: const BrokerPowerSnapshot(state: 'running', stale: false),
+              monitors: const [
+                RemoteMonitor(id: '0', width: 1920, height: 1080, primary: true),
+              ],
+            ),
+        ];
+      await _mount(t, api, clock);
+      int opens() => calls.where((call) => call.method == 'open').length;
+      for (final (id, former) in [(vm, pc), ('pve-7', null)]) {
+        calls.clear();
+        await t.tap(find.byKey(Key('open-$id')));
+        // The window is made while the question is on the screen.
+        await t.pump();
+        await t.pump(prepareWindowAfter);
+        await acceptStreamConnect(t, id);
+        for (var n = 0; n < 10 && opens() == 0; n++) {
+          await t.pump(const Duration(milliseconds: 20));
+        }
+        for (final method in ['prepare', 'open']) {
+          final sent = calls.singleWhere((v) => v.method == method).arguments;
+          expect((sent as Map)['key'], '$fixtureOrigin|$id', reason: method);
+          expect(
+            sent['formerKey'],
+            former == null ? isNull : '$fixtureOrigin|$former',
+            reason: '$method $id',
+          );
+          expect(sent.containsKey('formerKey'), former != null);
+        }
+      }
+      // A window that was opened while it was still a local PC asks for the
+      // Console of the VM it is now; one of a desktop nobody knows does not.
+      Future<int> asks(String id) async {
+        final before = api.reads;
+        await messenger.handlePlatformMessage(
+          SessionWindows.channel.name,
+          SessionWindows.channel.codec.encodeMethodCall(
+            MethodCall('consoleRequested', {'desktopId': id}),
+          ),
+          (_) {},
+        );
+        await t.pumpAndSettle();
+        return api.reads - before;
+      }
+
+      expect(await asks(pc), 1);
+      expect(await asks(vm), 1);
+      expect(await asks('pve-8'), 0);
       expect(t.takeException(), isNull);
       await _finish(t);
     },

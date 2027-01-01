@@ -11,6 +11,12 @@ import { reachesAll } from './proxmox-access.mjs';
 const validNode = node => typeof node === 'string' && node.length <= 128 && /^[A-Za-z0-9_.-]+$/.test(node) && node !== '.' && node !== '..';
 const validVmid = vmid => Number.isSafeInteger(vmid) && vmid >= 100 && vmid <= 999999999;
 const validMachineUuid = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) && !/^(?:0{32}|f{32})$/i.test(value.replaceAll('-', ''));
+// UUIDs that mainboards report when nobody wrote one into them: many physical PCs carry the same one, so it says nothing about
+// which machine this is. Every byte alike, counted up, the sample of an AMI BIOS as Windows and as the board spells it, the
+// one of an American Megatrends kit, and a Dell without a service tag.
+const sampleUuids = new Set(['03000200-0400-0500-0006-000700080009', '00020003-0004-0005-0006-000700080009', '00010203-0405-0607-0809-0a0b0c0d0e0f', '03020100-0504-0706-0809-0a0b0c0d0e0f',
+  '12345678-1234-5678-90ab-cddeefaabbcc', '78563412-3412-7856-90ab-cddeefaabbcc', '4c4c4544-0000-2010-8020-80c04f202020', '44454c4c-0000-1020-8020-80c04f202020']);
+export const tellingUuid = value => validMachineUuid(value) && !/^(..)\1{15}$/.test(value.toLowerCase().replaceAll('-', '')) && !sampleUuids.has(value.toLowerCase());
 function registeredTarget(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 3 ||
       !['node', 'vmid', 'expectedUuid'].every(key => Object.hasOwn(value, key)) ||
@@ -321,7 +327,8 @@ export class Proxmox {
           const value = await this.vmConfig(config, row.node, row.vmid, { current: true, signal });
           if (value.template === 1 || value.template === true) continue;
           const machineUuid = smbiosUuid(value.smbios1);
-          if (!validMachineUuid(machineUuid)) continue;
+          // A VM can be given one of those by hand, too: it is not the PC that reports it.
+          if (!tellingUuid(machineUuid)) continue;
           const name = [value.name, row.name].find(text => typeof text === 'string' && text.length > 0 && text.length <= 256) ?? null;
           if (!machines.has(machineUuid)) machines.set(machineUuid, []);
           machines.get(machineUuid).push({ node: row.node, vmid: row.vmid, name, ...(['running', 'stopped'].includes(row.status) ? { status: row.status } : {}) });
@@ -343,9 +350,15 @@ export class Proxmox {
   //   VM that is no template (moved); several, or a template, is ambiguous.
   // The listing still showing the VM on its node means the failure was
   // something else (present). Nothing here changes anything.
+  // `reused` in a target: its exact read found ANOTHER machine under its number (V3 of docs/design-multi-proxmox.md chapter
+  // 5), so there is no such thing as present: every VM is read, as for a number that is gone. So it is for a number that
+  // turns up on another node as another machine. Here the machine may also be one the token does not see, and somebody else's
+  // is running under its number: only a token that sees every VM settles it.
+  // A machine found under another number carries `status`, asked at that moment: whoever moves a desktop there by itself
+  // needs to know that it is on (vm-relocate.mjs).
   async locateMachines(config, wanted, { signal, maxVms = 1000 } = {}) {
     if (!Array.isArray(wanted) || wanted.length > 10000) throw new HttpError(400, 'invalid_proxmox_target');
-    const scoped = Array.from(wanted, registeredTarget);
+    const scoped = Array.from(wanted, value => { const { reused: _reused, ...target } = value ?? {}; return registeredTarget(target); }), reused = new Set([...wanted.keys()].filter(index => wanted[index].reused === true));
     const resources = await this.call(config, '/cluster/resources?type=vm', 'GET', '', { signal });
     if (!Array.isArray(resources)) throw new HttpError(502, 'proxmox_invalid_response');
     // vmid -> listed VM, or null when the listing names one VM ID twice.
@@ -367,12 +380,13 @@ export class Proxmox {
     for (const [index, target] of scoped.entries()) {
       const row = listed.get(target.vmid);
       if (row === null) results[index] = { state: 'unavailable' };
-      else if (!row) gone.push(index);
-      else if (row.node === target.node) results[index] = { state: 'present' };
+      else if (!row) { gone.push(index); reused.delete(index); }
+      else if (row.node === target.node) { if (reused.has(index)) gone.push(index); else results[index] = { state: 'present' }; }
       else {
         try {
           const found = await read(row);
-          results[index] = found.uuid !== target.expectedUuid ? { state: 'replaced' } : found.template ? { state: 'ambiguous' } : { state: 'moved', node: row.node, vmid: row.vmid };
+          if (found.uuid !== target.expectedUuid) { gone.push(index); reused.add(index); continue; }
+          reused.delete(index); results[index] = found.template ? { state: 'ambiguous' } : { state: 'moved', node: row.node, vmid: row.vmid };
         } catch (error) {
           if (signal?.aborted) throw error;
           results[index] = { state: 'unavailable' };
@@ -381,6 +395,7 @@ export class Proxmox {
     }
     if (gone.length) {
       const rows = [...listed.values()].filter(Boolean), scanned = rows.slice(0, maxVms), carriers = new Map();
+      const whole = !reused.size || await this.call(config, '/access/permissions?path=%2Fvms', 'GET', '', { signal }).then(rights => reachesAll(rights, 'VM.Audit'), () => false);
       let unread = rows.length - scanned.length, next = 0;
       await Promise.all(Array.from({ length: Math.min(4, scanned.length) }, async () => {
         while (next < scanned.length) {
@@ -397,9 +412,13 @@ export class Proxmox {
       for (const index of gone) {
         const found = carriers.get(scoped[index].expectedUuid) ?? [];
         results[index] = found.length > 1 || found.some(vm => vm.template) ? { state: 'ambiguous', count: found.length }
-          : unread ? { state: 'unavailable' }
+          : reused.has(index) && !found.length ? { state: 'replaced' }
+          : unread || (reused.has(index) && !whole) ? { state: 'unavailable' }
           : found.length === 1 ? { state: 'moved', node: found[0].node, vmid: found[0].vmid }
           : { state: 'not_found' };
+        if (results[index].state !== 'moved') continue;
+        try { results[index].status = (await this.call(config, `/nodes/${encodeURIComponent(results[index].node)}/qemu/${results[index].vmid}/status/current`, 'GET', '', { signal }))?.status === 'running' ? 'running' : 'stopped'; }
+        catch (error) { if (signal?.aborted) throw error; results[index] = { state: 'unavailable' }; }
       }
     }
     return results;
@@ -409,8 +428,8 @@ export class Proxmox {
     const token = await this.call(config, `/access/users/${encodeURIComponent(userId)}/token/${encodeURIComponent(tokenName)}`);
     if (!token || typeof token !== 'object' || !Number.isSafeInteger(token.expire) || token.expire < 0) throw new HttpError(502, 'proxmox_invalid_response');
     const tokenExpiresAt = token.expire ? new Date(token.expire * 1000).toISOString() : null;
-    // /access/users always includes the authenticated owner, without extra
-    // User.Modify rights. Older PVE versions may still refuse token metadata.
+    // Only root's token without privilege separation gets this far (measured on 8.4 and 9.3): a token is not its user for Proxmox, so
+    // the one our setup script makes is refused above, and the date shown is the one of the pasted block.
     let accountExpiresAt = null, accountExpiryKnown = false;
     try {
       const users = await this.call(config, '/access/users');

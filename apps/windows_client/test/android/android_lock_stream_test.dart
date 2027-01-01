@@ -136,6 +136,7 @@ Future<_Harness> _open(
   bool granted = true,
   bool hold = false,
   bool localPc = false,
+  bool noConsole = false,
   bool two = false,
   Size picture = const Size(540, 1200),
 }) async {
@@ -152,6 +153,7 @@ Future<_Harness> _open(
         name: 'TOWER-PC',
         token: 'not-persisted',
         localPc: localPc,
+        noConsole: noConsole,
         options: const StreamOptions(),
         density: () async => null,
         settings: const AndroidSessionSettings(
@@ -388,6 +390,27 @@ void main() {
           find.text(
             'Windows가 로그아웃됐거나 잠겨 있어요.\n'
             '${two ? '다시 연결하거나 Console로 여세요.' : 'Console로 열어 로그인하세요.'}',
+          ),
+          findsOneWidget,
+        );
+        await _close(t);
+      });
+    }
+
+    for (final two in [false, true]) {
+      testWidgets('the same of a VM without a Proxmox and ${two ? 2 : 1}: its '
+          'Console is the administrator\'s', (t) async {
+        final h = await _open(t, two: two, noConsole: true);
+        await _say(t, h, {
+          'type': 'stream.unavailable',
+          'sessionId': 'android-session',
+          'reason': 'no_interactive_session',
+        });
+        await t.pump(const Duration(seconds: 1));
+        expect(
+          find.text(
+            'Windows가 로그아웃됐거나 잠겨 있어요.\n'
+            '${two ? '잠겼으면 다시 연결해 잠금을 해제하세요.' : 'Console은 관리자에게 문의하세요.'}',
           ),
           findsOneWidget,
         );

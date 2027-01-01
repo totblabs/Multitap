@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { backupIncludedTables } from '../src/backup-database.mjs';
+import { addConnection, renameConnection, useConnection } from '../src/proxmox-connections.mjs';
 
 // The pin (a node certificate pinned by the setup script) is part of the
 // sealed connection, so backup and restore carry it as they carry `ca`.
@@ -87,6 +88,18 @@ export function seedServer(directory, { seed = 'a', passwordHash = null, withSec
   db.prepare('INSERT INTO host_diagnostics(host_id,received_at,report) VALUES(?,?,?)').run('aaaaaaaa-0000-4000-8000-000000000101', now, '{"report":true}');
   db.prepare("INSERT INTO host_diagnostic_events(host_id,received_at,version,row) VALUES(?,?,'1.0.49','{\"e\":1}')").run('aaaaaaaa-0000-4000-8000-000000000101', now);
   return { store, vault, path, keyPath, directory, tokens: { live: liveToken, admin: adminToken } };
+}
+
+// Two more Proxmox connections for a seeded server: 지점 (2), with a VM whose number is also one of the first one's, and 연구소
+// (3), which is not used for now. `sealedWith`: the vault that seals the second.
+export const furtherProxmox = n => ({ ...fixtureProxmox, endpoint: `https://pve${n}.fixture.example:8006`, tokenId: `multitap-${n}@pve!broker`, secret: 'further-fixture-secret-' + n });
+export function addFurtherProxmox({ store, vault }, { sealedWith = vault } = {}) {
+  store.transaction(() => {
+    renameConnection(store, 1, '본사');
+    addConnection(store, { name: '지점', sealed: sealedWith.seal(furtherProxmox(2)) }); addConnection(store, { name: '연구소', sealed: vault.seal(furtherProxmox(3)) }); useConnection(store, 3, false);
+    store.db.prepare("INSERT INTO desktops(id,name,kind,description,os,enabled,created_at,pve_vmid,pve_available,pve_node,pve_machine_uuid,pve_conn) VALUES('d_fixture101','지점 101','vm','','Windows 11',1,1,101,1,'pve','00000002-1234-4234-8234-000000000101',2)").run();
+    store.db.prepare("INSERT INTO hosts(id,desktop_id,token_hash,hostname,machine_uuid,version,created_at,revoked) VALUES('aaaaaaaa-0000-4000-8000-000000002101','d_fixture101',?,'BRANCH-101','00000002-1234-4234-8234-000000000101','1.1.124',1,0)").run(sha('host-token-branch'));
+  });
 }
 
 // Every row of every table that travels, in a comparable form.

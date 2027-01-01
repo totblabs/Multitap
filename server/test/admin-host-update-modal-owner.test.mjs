@@ -69,6 +69,8 @@ test('Late immediate Host update ' + outcome + ' cannot change a pending ' + rep
  // Escape is blocked while a submitted operation is in flight.
  if (replacement !== 'modal') { h.qa.showLogin(); await h.login(replacement === 'same-object-login' ? h.user : administrator('admin-b')); }
  h.qa.modal('Unrelated draft', [{ name: 'draft', label: 'Draft', value: 'new draft' }], () => fresh.promise, { reload: false });
+ // A question that took the place of another answers nothing until there was time to read it.
+ if (replacement === 'modal') await new Promise(resolve => setTimeout(resolve, 750));
  const freshPending = h.node('#modal-form').onsubmit({ preventDefault() {} });
  assert.equal(h.node('#modal-save').disabled, true);
  const before = h.node('#notice').textContent;
@@ -109,6 +111,8 @@ test('Independent Hosts retain independent accepted results while the current mo
  const h = await app(t), a = deferred(), b = deferred(), other = { ...desktop, id: 'pve-other', pve_vmid: 701 }; seed(h, [desktop, other]);
  const first = begin(h); h.queue(endpoint(desktop), a.promise); first.dispatchEvent(new h.window.Event('click')); await h.settle();
  const second = begin(h, other); h.queue(endpoint(other), b.promise); second.dispatchEvent(new h.window.Event('click')); await h.settle();
+ // It took the place of the first question: a press right away is the second one of a double click, and ends no connection.
+ assert.equal(h.requests.filter(value => value.path === endpoint(other)).length, 0); await new Promise(resolve => setTimeout(resolve, 750)); second.dispatchEvent(new h.window.Event('click')); await h.settle();
  a.resolve(accepted()); await h.settle(); assert.equal(h.dialog.open, true); assert.equal(second.disabled, true);
  assert.equal(h.qa.state.data.hostUpdates.desktops[desktop.id].operation.status, 'requested', 'same-session accepted work still reaches its own Host status');
  b.resolve(accepted()); await h.settle(); assert.equal(h.dialog.open, false);

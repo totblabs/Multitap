@@ -50,7 +50,7 @@ async function fixture(t, count, { certificate = pinned, later = 0 } = {}) {
   // One round, ms after the last one: how often each thing was asked and over how many new connections.
   const round = async (ms = 5000) => {
     now += ms; const before = proxmoxServer.connections; proxmoxServer.requests.length = 0;
-    await power.refresh(); assert.equal(power.snapshotError, null);
+    await power.refresh(); assert.equal(power.roundError(1), null);
     const asked = what => proxmoxServer.requests.filter(request => request.what === what).map(request => request.vmid).sort();
     return { config: asked('config'), state: asked('status/current'), connections: proxmoxServer.connections - before };
   };

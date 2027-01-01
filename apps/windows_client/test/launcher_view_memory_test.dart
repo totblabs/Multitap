@@ -94,6 +94,67 @@ void main() {
     });
   });
 
+  // A machine that changed its kind is listed under a new id
+  // (lib/models/desktop_id.dart).
+  group('a desktop with a new id', () {
+    const windowed = SessionDisplayMode.windowed;
+    const fullscreen = SessionDisplayMode.fullscreen;
+    const pc = 'pc-00000000-0000-4000-8000-000000000001';
+
+    test('opens in full screen as it was left under the old one, once', () {
+      final before = const LauncherPreferences(lastDesktop: pc, smallCards: true)
+          .left(pc, fullscreen);
+      final after = before.takingOver({'pve-101': pc});
+      expect(after.modes, {pc: fullscreen, 'pve-101': fullscreen});
+      expect(after.carried, {'pve-101'});
+      expect((after.lastDesktop, after.smallCards), (pc, true));
+      expect(identical(after.takingOver({'pve-101': pc}), after), isTrue);
+      // Left in a window after that: a window, whatever the old one says.
+      final own = after.left('pve-101', windowed);
+      expect(identical(own.takingOver({'pve-101': pc}), own), isTrue);
+      expect(own.modeFor('pve-101'), windowed);
+      expect(own.modeFor(pc), fullscreen);
+      // Its kind changes back, to a third id: what it was left as last.
+      final third = own.takingOver({'pve-10000000101': 'pve-101'});
+      expect(identical(third, own), isTrue);
+      expect(
+        own
+            .left('pve-101', fullscreen)
+            .takingOver({'pve-10000000101': 'pve-101'})
+            .modeFor('pve-10000000101'),
+        fullscreen,
+      );
+    });
+
+    test('keeps its own, and nothing is made up for the others', () {
+      final own = const LauncherPreferences().left('pve-101', fullscreen);
+      expect(identical(own.takingOver({'pve-101': pc}), own), isTrue);
+      expect(identical(own.takingOver(const {}), own), isTrue);
+      const fresh = LauncherPreferences();
+      expect(identical(fresh.takingOver({'pve-101': pc}), fresh), isTrue);
+    });
+
+    test('is kept with the other choices, and never beyond the limit', () {
+      var prefs = const LauncherPreferences().left(pc, fullscreen);
+      prefs = prefs
+          .takingOver({'pve-101': pc})
+          .opened('pve-101', windowed)
+          .withView(LauncherView.cards, showPreviews: false)
+          .withOrganize('tester', const OrganizePreference(sort: 'name'));
+      expect(prefs.carried, {'pve-101'});
+      for (var i = 0; i < LauncherPreferences.mostModes + 20; i++) {
+        prefs = prefs
+            .left(pc, windowed)
+            .left(pc, fullscreen)
+            .takingOver({'pve-${1000 + i}': pc});
+      }
+      expect(prefs.modes, hasLength(LauncherPreferences.mostModes));
+      expect(prefs.carried, hasLength(LauncherPreferences.mostModes));
+      expect(prefs.carried, contains('pve-1275'));
+      expect(prefs.carried, isNot(contains('pve-101')));
+    });
+  });
+
   test(
     'Legacy view inputs become cards without changing other conveniences',
     () {
@@ -249,6 +310,54 @@ void main() {
             .containsKey('fullscreen'),
         isFalse,
       );
+    });
+
+    test('What a desktop took over from its old id is written once, and read '
+        'back', () async {
+      const server = 'https://one.example';
+      const pc = 'pc-00000000-0000-4000-8000-000000000001';
+      Future<Map> raw() async =>
+          (jsonDecode(await file.readAsString()) as Map)[server] as Map;
+      await FileLauncherMemory(file).save(
+        server,
+        const LauncherPreferences().left(pc, SessionDisplayMode.fullscreen),
+      );
+      // Nobody's id changed: the file is the one that earlier apps write.
+      expect((await raw()).containsKey('carried'), isFalse);
+      final before = await FileLauncherMemory(file).load(server);
+      await FileLauncherMemory(file).save(
+        server,
+        before
+            .takingOver({'pve-101': pc})
+            .left('pve-101', SessionDisplayMode.windowed),
+      );
+      expect((await raw())['carried'], ['pve-101']);
+      expect((await raw())['fullscreen'], [pc]);
+      final next = await FileLauncherMemory(file).load(server);
+      expect(next.carried, {'pve-101'});
+      expect(
+        next.takingOver({'pve-101': pc}).modeFor('pve-101'),
+        SessionDisplayMode.windowed,
+      );
+      for (final bad in <Object?>['pve-101', {'pve-101': true}, 7, null]) {
+        await file.writeAsString(
+          jsonEncode({
+            server: {'carried': bad},
+          }),
+        );
+        expect((await FileLauncherMemory(file).load(server)).carried, isEmpty);
+      }
+      await file.writeAsString(
+        jsonEncode({
+          server: {
+            'carried': ['pve-101', 7, null, 'two words', '', 'a' * 129, 'pve-102'],
+          },
+        }),
+      );
+      expect((await FileLauncherMemory(file).load(server)).carried, {
+        'pve-101',
+        'pve-102',
+      });
     });
 
     test('Only desktop ids are read from the saved list', () async {

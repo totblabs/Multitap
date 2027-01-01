@@ -17,6 +17,8 @@ import { HttpError } from '../src/errors.mjs';
 
 const uuidNew = 'aaaaaaaa-1111-4111-8111-000000000174', uuidKnown = '12345678-1234-1234-1234-123456789abc', uuidOther = 'bbbbbbbb-2222-4222-8222-000000000300';
 const metadata = (machineUuid = uuidNew, requestKey = newToken()) => ({ requestKey, machineUuid, hostname: 'NEW-WINDOWS', version: '1.0.44' });
+// 1.3.0: every place names its Proxmox, and every state says what was not read (nothing, with one that answers).
+const one = { connection: 1, connectionName: null }, unread = errorCode => errorCode ? [{ connection: 1, name: null, errorCode }] : [];
 const error = code => value => value instanceof HttpError && value.code === code;
 // machines: uuid -> [{ node, vmid, name }], as Proxmox.machineIndex returns it.
 function fixture(t, { machines = new Map([[uuidNew, [{ node: 'pve-node-a', vmid: 174, name: 'CRAFT-VM' }]]]), unread = 0, options = {} } = {}) {
@@ -41,7 +43,7 @@ function fixture(t, { machines = new Map([[uuidNew, [{ node: 'pve-node-a', vmid:
 
 test('a request from a VM without an earlier Host is placed by its UUID, with the existing fields unchanged', async t => {
   const f = fixture(t), request = f.create(), listed = await f.listed(request.id);
-  assert.deepEqual(listed.vmLookup, { state: 'matched', vm: { node: 'pve-node-a', vmid: 174, name: 'CRAFT-VM', desktopId: 'pve-174', hasExistingHost: false } });
+  assert.deepEqual(listed.vmLookup, { state: 'matched', unread: unread(), vm: { ...one, node: 'pve-node-a', vmid: 174, name: 'CRAFT-VM', desktopId: 'pve-174', hasExistingHost: false } });
   // Backward compatible: the table-based fields say what they always said.
   assert.equal(listed.matchState, 'unknown'); assert.equal(listed.suggestedDesktopId, null); assert.deepEqual(listed.candidates, []);
   assert.equal(listed.localPcRegistration.allowed, false); assert.equal(listed.localPcRegistration.reason, 'host_request_matches_vm');
@@ -70,7 +72,7 @@ test('the found VM is approved with one confirmation and the code tick, with the
 
 test('a VM without any desktop row gets one with Proxmox\'s name', async t => {
   const f = fixture(t, { machines: new Map([[uuidNew, [{ node: 'pve-node-a', vmid: 175, name: 'BRAND-NEW' }]]]) }), request = f.create();
-  assert.deepEqual((await f.listed(request.id)).vmLookup.vm, { node: 'pve-node-a', vmid: 175, name: 'BRAND-NEW', desktopId: null, hasExistingHost: false });
+  assert.deepEqual((await f.listed(request.id)).vmLookup.vm, { ...one, node: 'pve-node-a', vmid: 175, name: 'BRAND-NEW', desktopId: null, hasExistingHost: false });
   assert.equal((await f.requests.approve(request.id, { node: 'pve-node-a', vmid: 175, serverMatch: true, acknowledgeCode: true }, f.authorize)).desktopId, 'pve-175');
   assert.deepEqual({ ...f.store.db.prepare("SELECT name,pve_node,pve_vmid,pve_machine_uuid FROM desktops WHERE id='pve-175'").get() }, { name: 'BRAND-NEW', pve_node: 'pve-node-a', pve_vmid: 175, pve_machine_uuid: uuidNew });
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM assignments WHERE desktop_id='pve-175'").get().n, 0);
@@ -111,7 +113,7 @@ test('serverMatch cannot be used to choose a VM: only the server\'s own single m
 test('the same UUID on two VMs is ambiguous: nothing is suggested and typing still needs the code', async t => {
   const f = fixture(t, { machines: new Map([[uuidNew, [{ node: 'pve-node-a', vmid: 174, name: 'ORIGINAL' }, { node: 'pve-node-a', vmid: 9001, name: 'RESTORED-COPY' }]]]) }), request = f.create();
   const listed = await f.listed(request.id);
-  assert.deepEqual(listed.vmLookup, { state: 'ambiguous', count: 2 }); assert.equal(listed.localPcRegistration.allowed, false);
+  assert.deepEqual(listed.vmLookup, { state: 'ambiguous', count: 2, unread: unread(), places: [[174, 'ORIGINAL'], [9001, 'RESTORED-COPY']].map(([vmid, vmName]) => ({ ...one, node: 'pve-node-a', vmid, vmName, status: 'unknown', copy: false })) }); assert.equal(listed.localPcRegistration.allowed, false);
   for (const vmid of [174, 9001]) await assert.rejects(f.requests.approve(request.id, { node: 'pve-node-a', vmid, serverMatch: true, acknowledgeCode: true }, f.authorize), error('host_request_match_changed'));
   await assert.rejects(f.requests.approve(request.id, { node: 'pve-node-a', vmid: 174 }, f.authorize), error('host_request_code_required'));
   assert.equal(f.identityReads.length, 0);
@@ -120,7 +122,7 @@ test('the same UUID on two VMs is ambiguous: nothing is suggested and typing sti
 test('a UUID no VM carries is not found, and the typed fallback keeps today\'s rules', async t => {
   const f = fixture(t, { machines: new Map([[uuidOther, [{ node: 'pve-node-a', vmid: 300, name: 'SOMETHING-ELSE' }]]]) }), request = f.create();
   const listed = await f.listed(request.id);
-  assert.deepEqual(listed.vmLookup, { state: 'not_found' }); assert.equal(listed.localPcRegistration.allowed, true, 'not a VM: still registrable as a local PC');
+  assert.deepEqual(listed.vmLookup, { state: 'not_found', unread: unread() }); assert.equal(listed.localPcRegistration.allowed, true, 'not a VM: still registrable as a local PC');
   await assert.rejects(f.requests.approve(request.id, { node: 'pve-node-a', vmid: 174, serverMatch: true, acknowledgeCode: true }, f.authorize), error('host_request_match_changed'));
   await assert.rejects(f.requests.approve(request.id, { node: 'pve-node-a', vmid: 174 }, f.authorize), error('host_request_code_required'));
   assert.equal((await f.requests.approve(request.id, { node: 'pve-node-a', vmid: 174, acknowledgeCode: true }, f.authorize)).status, 'approved');
@@ -128,12 +130,12 @@ test('a UUID no VM carries is not found, and the typed fallback keeps today\'s r
 
 test('an incomplete read never claims "not found"', async t => {
   const f = fixture(t, { machines: new Map(), unread: 2 }), request = f.create();
-  assert.deepEqual((await f.listed(request.id)).vmLookup, { state: 'unavailable', errorCode: 'proxmox_lookup_incomplete' });
+  assert.deepEqual((await f.listed(request.id)).vmLookup, { state: 'unavailable', errorCode: 'proxmox_lookup_incomplete', unread: unread('proxmox_lookup_incomplete') });
 });
 
 test('a Proxmox failure is reported as unavailable, cached, and retried no sooner than the minimum interval', async t => {
   const f = fixture(t), request = f.create(); f.fail(new HttpError(502, 'proxmox_unreachable'));
-  assert.deepEqual((await f.listed(request.id)).vmLookup, { state: 'unavailable', errorCode: 'proxmox_unreachable' });
+  assert.deepEqual((await f.listed(request.id)).vmLookup, { state: 'unavailable', errorCode: 'proxmox_unreachable', unread: unread('proxmox_unreachable') });
   for (let i = 0; i < 5; i++) { f.advance(2999); assert.equal((await f.listed(request.id)).vmLookup.state, 'unavailable'); }
   assert.equal(f.scans, 1, 'five console polls within 15 s do not ask Proxmox again');
   await assert.rejects(f.requests.approve(request.id, { node: 'pve-node-a', vmid: 174, serverMatch: true, acknowledgeCode: true }, f.authorize), error('host_request_match_changed'));
@@ -141,9 +143,9 @@ test('a Proxmox failure is reported as unavailable, cached, and retried no soone
   assert.equal((await f.listed(request.id)).vmLookup.state, 'matched'); assert.equal(f.scans, 2);
   // An unexpected error and a Proxmox double without the lookup read as unavailable too.
   const g = fixture(t), other = g.create(); g.fail(new Error('synthetic'));
-  assert.deepEqual((await g.listed(other.id)).vmLookup, { state: 'unavailable', errorCode: 'proxmox_unreachable' });
+  assert.deepEqual((await g.listed(other.id)).vmLookup, { state: 'unavailable', errorCode: 'proxmox_unreachable', unread: unread('proxmox_unreachable') });
   const h = fixture(t); delete h.proxmox.machineIndex; const old = h.create();
-  assert.deepEqual((await h.listed(old.id)).vmLookup, { state: 'unavailable', errorCode: 'proxmox_lookup_unavailable' });
+  assert.deepEqual((await h.listed(old.id)).vmLookup, { state: 'unavailable', errorCode: 'proxmox_lookup_unavailable', unread: unread('proxmox_lookup_unavailable') });
 });
 
 test('many unverified requests cost one cluster read; polls are served from it', async t => {
@@ -178,7 +180,7 @@ test('nothing is read from Proxmox without a request that needs placing, or from
   const code = tokenHash(newToken()); f.store.issueEnrollment('pve-710', uuidKnown, code, f.admin);
   f.store.consumeEnrollment(code, uuidKnown, { hostname: 'KNOWN', version: '1.0.40', tokenHash: tokenHash(newToken()) });
   const known = f.create(metadata(uuidKnown)); const listed = await f.listed(known.id);
-  assert.equal(listed.matchState, 'matched'); assert.deepEqual(listed.vmLookup, { state: 'known' }); assert.equal(f.scans, 0, 'the table places it');
+  assert.equal(listed.matchState, 'matched'); assert.deepEqual(listed.vmLookup, { state: 'known', unread: unread() }); assert.equal(f.scans, 0, 'the table places it');
   const fresh = f.create();
   for (let i = 0; i < 10; i++) { f.requests.status({ requestId: fresh.id, requestKey: fresh.input.requestKey }, 'address', true); f.requests.pending(); }
   assert.equal(f.scans, 0, 'creating and polling a request (unauthenticated) and the plain listing never read Proxmox');
@@ -188,7 +190,7 @@ test('nothing is read from Proxmox without a request that needs placing, or from
 test('a slow read does not hold the console: the request shows as searching and the next poll has the answer', async t => {
   const f = fixture(t, { options: { lookupWaitMs: 20 } }), request = f.create(); let release; f.hold(new Promise(resolve => { release = resolve; }));
   const started = Date.now(), listed = await f.listed(request.id);
-  assert.deepEqual(listed.vmLookup, { state: 'searching' }); assert.ok(Date.now() - started < 2000);
+  assert.deepEqual(listed.vmLookup, { state: 'searching', unread: unread() }); assert.ok(Date.now() - started < 2000);
   assert.equal((await f.listed(request.id)).vmLookup.state, 'searching'); assert.equal(f.scans, 1, 'no second read while one runs');
   release(); await delay(20);
   assert.equal((await f.listed(request.id)).vmLookup.state, 'matched'); assert.equal(f.scans, 1);
@@ -215,7 +217,7 @@ test('duplicate claims are guarded on the found-VM path exactly as before', asyn
   // Once bound by an approval, the table places the VM itself and guards a second Host as before.
   const h = fixture(t), one = h.create(metadata(), true); await h.listed(one.id); await h.requests.approve(one.id, input, h.authorize);
   const next = h.create(metadata(), true), relisted = await h.listed(next.id);
-  assert.equal(relisted.matchState, 'matched'); assert.deepEqual(relisted.vmLookup, { state: 'known' }); assert.equal(relisted.candidates[0].hasExistingHost, true);
+  assert.equal(relisted.matchState, 'matched'); assert.deepEqual(relisted.vmLookup, { state: 'known', unread: unread() }); assert.equal(relisted.candidates[0].hasExistingHost, true);
   await assert.rejects(h.requests.approve(next.id, { desktopId: 'pve-174', acknowledgeCode: true }, h.authorize), error('host_already_registered'));
 });
 
@@ -227,7 +229,7 @@ test('another machine found under a VM number that had a Host needs the explicit
   f.store.assign('earlier-user', 'pve-174', f.admin); f.store.assign('earlier-user', 'pve-710', f.admin);
   const request = f.create(), listed = await f.listed(request.id), input = { node: 'pve-node-a', vmid: 174, serverMatch: true, acknowledgeCode: true };
   assert.deepEqual(listed.candidates, []);
-  assert.deepEqual(listed.vmLookup, { state: 'matched', vm: { node: 'pve-node-a', vmid: 174, name: 'CRAFT-VM', desktopId: 'pve-174', hasExistingHost: true, hostname: 'OLD-MACHINE', online: false, replacesName: f.store.desktopName('pve-174') } });
+  assert.deepEqual(listed.vmLookup, { state: 'matched', unread: unread(), vm: { ...one, node: 'pve-node-a', vmid: 174, name: 'CRAFT-VM', desktopId: 'pve-174', hasExistingHost: true, hostname: 'OLD-MACHINE', online: false, replacesName: f.store.desktopName('pve-174') } });
   await assert.rejects(f.requests.approve(request.id, input, f.authorize), error('host_already_registered'));
   assert.equal(f.store.userAssignments(user).length, 2);
   // Another machine is another desktop: the old id, its connection history and what the apps remember are not given on.
@@ -248,7 +250,7 @@ test('a new VM under the number a moved desktop had gets its own desktop; the mo
   f.machines.clear(); f.machines.set(uuidNew, [{ node: 'pve-node-a', vmid: 200, name: 'FIRST' }]); f.machines.set(uuidOther, [{ node: 'pve-node-a', vmid: 175, name: 'SECOND' }]);
   f.advance(3600000);
   const second = f.create(metadata(uuidOther));
-  assert.deepEqual((await f.listed(second.id)).vmLookup.vm, { node: 'pve-node-a', vmid: 175, name: 'SECOND', desktopId: null, hasExistingHost: false });
+  assert.deepEqual((await f.listed(second.id)).vmLookup.vm, { ...one, node: 'pve-node-a', vmid: 175, name: 'SECOND', desktopId: null, hasExistingHost: false });
   const approved = await f.requests.approve(second.id, input, f.authorize);
   assert.match(approved.desktopId, /^pve-[0-9]{1,12}$/, 'the only form released apps accept for a VM');
   const row = id => ({ ...f.store.db.prepare('SELECT name,pve_vmid,pve_machine_uuid FROM desktops WHERE id=?').get(id) });
@@ -348,7 +350,7 @@ test('the administrator request list carries the lookup over HTTP and the found 
   assert.equal(scans, 0, 'the unauthenticated request alone reads nothing from Proxmox');
   await delay(5);
   const listing = await call('admin/hosts/requests'); assert.equal(listing.status, 200);
-  assert.deepEqual(listing.body.requests[0].vmLookup, { state: 'matched', vm: { node: 'pve-node-a', vmid: 174, name: 'CRAFT-VM', desktopId: null, hasExistingHost: false } });
+  assert.deepEqual(listing.body.requests[0].vmLookup, { state: 'matched', unread: unread(), vm: { ...one, node: 'pve-node-a', vmid: 174, name: 'CRAFT-VM', desktopId: null, hasExistingHost: false } });
   for (let i = 0; i < 5; i++) await call('admin/hosts/requests'); assert.equal(scans, 1);
   const refused = await call('admin/hosts/requests/' + created.body.requestId + '/approve', { method: 'POST', data: { node: 'pve-node-a', vmid: 174, serverMatch: true, replaceExisting: false } });
   assert.equal(refused.status, 409); assert.equal(refused.body.error.code, 'host_request_code_required', 'the found VM still needs the code tick');

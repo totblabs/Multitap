@@ -80,10 +80,12 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   // still reads "연결할까요?", because an engine and the app's own start take
   // longer than the rest of opening it. Until "open" gives it the payload it is
   // hidden, knows no sign-in and asks the server nothing.
-  std::unique_ptr<FlutterWindow> MakeSessionWindow(const std::string& key, const std::wstring& title,
-                                                   flutter::EncodableValue payload);
+  // |former|: the key the window of this desktop had before it became a VM or
+  // a local PC; empty for every other.
+  std::unique_ptr<FlutterWindow> MakeSessionWindow(const std::string& key, const std::string& former,
+                                                   const std::wstring& title, flutter::EncodableValue payload);
   void CentreSessionWindow(FlutterWindow& child);
-  bool PrepareSpare(const std::string& key, const std::wstring& title);
+  bool PrepareSpare(const std::string& key, const std::string& former, const std::wstring& title);
   bool SpareUsable() const;
   // Destroys the spare from the launcher's own message, never from a callback.
   void DropSpareSoon(UINT after = 10);

@@ -5,6 +5,7 @@
 // Proxmox node. Node capacity is not known (the token reads VMs only), so it
 // is never shown. An unknown desktop number is "—", never 0.
 import { el, svg, panel, loadingState, emptyState, board, fixed, integer } from './dom.js';
+import { proxmoxes, several, nodeText } from './proxmoxes.js';
 import { t } from './i18n.js';
 
 export const resourceRows = 10;
@@ -139,7 +140,7 @@ export function resourcePanel(ctx) {
   const proxmox = value.proxmox ?? {}, nameOf = row => ctx.desktopById(row.id)?.name ?? row.id;
   const rows = sortRows((value.desktops ?? []).filter(row => ctx.desktopById(row.id)), nameOf);
   const parts = [serverPart(value.server)];
-  if (!rows.length) parts.push(el('p', { class: 'res-empty' }, proxmox.configured ? t('resources.13') : t('resources.14')));
+  if (!rows.length) parts.push(el('p', { class: 'res-empty' }, proxmox.configured ? t('resources.13') : proxmoxes(ctx.state?.data).some(row => row.off) ? t('proxmoxes.allOff') : t('resources.14')));
   else {
     parts.push(board([{ label: t('common.5'), cls: 'col-name is-name' }, { label: 'CPU', cls: 'col-cpu' }, { label: t('resources.4'), cls: 'col-memory is-state' }, { label: t('resources.10'), cls: 'col-up' }],
       rows.slice(0, resourceRows).map(row => {
@@ -151,7 +152,7 @@ export function resourcePanel(ctx) {
   }
   // Per node only when it says something the rows above do not: two or more
   // running desktops (with one desktop it would repeat that row).
-  const nodes = (value.nodes ?? []).filter(node => node.running > 0);
+  const nodes = (value.nodes ?? []).filter(node => node.running > 0), many = several(ctx.state?.data);
   const running = nodes.reduce((sum, node) => sum + node.running, 0);
   // CPU as the share of the vCPUs set on its running desktops, like a desktop's own CPU
   // ("0.0 / 4 vCPU" beside a desktop at 1% would read as a contradiction).
@@ -159,6 +160,7 @@ export function resourcePanel(ctx) {
     ? el('span', {}, cpuCell(node.vcpusUsed / node.vcpusAssigned * 100), el('small', { class: 'res-sub' }, ` (${integer(node.vcpusAssigned)} vCPU)`)) : '—';
   if (nodes.length && running >= 2) parts.push(el('div', { class: 'panel-head' }, el('div', { class: 'panel-title' }, el('h3', {}, t('resources.16')))),
     board([{ label: t('common.63'), cls: 'col-node is-name' }, { label: t('resources.17'), cls: 'col-count' }, { label: 'CPU', cls: 'col-vcpu' }, { label: t('resources.4'), cls: 'col-memory is-state' }],
-      nodes.map(node => ({ cells: [node.node, t('resources.18', { running: node.running }), nodeCpu(node), meter(node.memoryUsedBytes, node.memoryTotalBytes, { warn: false })] })), { className: 'res-nodes' }));
+      // Two Proxmox servers may both have a node called "pve".
+      nodes.map(node => ({ cells: [many ? nodeText(ctx.state.data, { pve_conn: node.connection, pve_node: node.node }) : node.node, t('resources.18', { running: node.running }), nodeCpu(node), meter(node.memoryUsedBytes, node.memoryTotalBytes, { warn: false })] })), { className: 'res-nodes' }));
   return panel({ title: t('resources.11'), className: 'resource-panel', actions: rows.length ? all : [] }, parts);
 }

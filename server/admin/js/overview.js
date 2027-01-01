@@ -4,13 +4,15 @@
 // user can connect, the steps to get there come first.
 import { el, icon, panel, loadingState, emptyState, relative, sinceText, button, board } from './dom.js';
 import { messages } from './labels.js';
-import { hostUpdateEligible, hostUpdateView, registeredHostIds, requestApproveButton, requestVm, rejectHostRequest, desktopStatus, enrollmentGuide, localPc } from './hosts.js';
+import { hostUpdateEligible, hostUpdateView, registeredHostIds, requestApproveButton, requestVm, requestPlace, rejectHostRequest, desktopStatus, runsElsewhere, enrollmentGuide, localPc } from './hosts.js';
 import { collect } from './timeline.js';
 import { powerForm } from './desktops.js';
 import { openLog } from './monitor.js';
 import { userForm } from './users.js';
 import { resourcePanel, amount } from './resources.js';
 import { serverAutoText } from './system.js';
+import { proxmoxes, several, nameOf, placeText, proxmoxFailure, failureText, tokenPast, shortNames } from './proxmoxes.js';
+import { offered, findButton } from './vm-link.js';
 import { t } from './i18n.js';
 
 const daysLeft = iso => { const time = Date.parse(iso); return Number.isFinite(time) ? Math.ceil((time - Date.now()) / 86400000) : null; };
@@ -26,6 +28,16 @@ export function proxmoxCertificateNotice(proxmox) {
   const days = daysLeft(proxmox.pinnedCertificate?.expiresAt);
   if (days === null || days > 30) return null;
   return { tone: days <= 7 ? 'bad' : 'warn', failure: false, days, title: days <= 0 ? t('pveHealth.expired') : t('pveHealth.pinExpiring', { pinDays: days }), text: days <= 0 ? t('pveHealth.expiredFix') : t('pveHealth.pinFix') };
+}
+// Certificates and tokens that need somebody, for the banner on every page (app.js): with several Proxmox servers by name, and
+// those of more than one in one line. One that is not used has nothing to say.
+export function proxmoxExpiry(data) {
+  const many = several(data), rows = proxmoxes(data).filter(row => row.configured && !row.off), one = row => many ? ['proxmox-server', String(row.connection)] : ['proxmox'];
+  const join = (found, title) => found.length < 2 ? found.map(({ row, ...item }) => ({ ...item, title: many ? t('proxmoxes.titleOf', { name: nameOf(row), title: item.title }) : item.title, to: one(row) }))
+    : [{ tone: found.some(item => item.tone === 'bad') ? 'bad' : 'warn', title: t(title, { names: shortNames(found.map(item => nameOf(item.row))) }), text: t('proxmoxes.oneByOne'), to: ['proxmox'] }];
+  const certificates = rows.map(row => ({ row, notice: proxmoxCertificateNotice(row) })).filter(({ notice }) => notice).map(({ row, notice }) => ({ row, tone: notice.tone, title: notice.title, text: notice.text }));
+  const tokens = rows.map(row => ({ row, days: daysLeft(row.expiresAt) })).filter(({ days }) => days !== null && days <= 30).map(({ row, days }) => ({ row, tone: days <= 7 ? 'bad' : 'warn', title: days <= 0 ? t('common.18') : t('common.19', { tokenDays: days }) }));
+  return { certificates: join(certificates, 'proxmoxes.certificatesMany'), tokens: join(tokens, 'proxmoxes.tokensMany') };
 }
 // Registered desktops with their status, or null while the Host list is unknown.
 function fleet(ctx) {
@@ -66,23 +78,48 @@ function requestRows(ctx, requests) {
   return requests.map(request => {
     // The VM the table knows, or the one the server found in Proxmox for a new VM.
     const vm = requestVm(request), one = !!vm;
-    return [request.hostname, [request.verificationCode ? el('span', { class: 'todo-code' }, t('overview.2'), el('strong', { class: 'mono-value' }, request.verificationCode)) : t('overview.3'), one ? ` · ${vm.name} (VM ${vm.vmid})` : t('overview.4')],
+    return [request.hostname, [request.verificationCode ? el('span', { class: 'todo-code' }, t('overview.2'), el('strong', { class: 'mono-value' }, request.verificationCode)) : t('overview.3'), one ? ` · ${requestPlace(ctx.state.data, vm)}` : t('overview.4')],
       [one ? requestApproveButton(ctx, request, { label: t('common.111') }) : go(ctx, t('overview.5'), 'desktops', null, 'tonal'), button(t('common.114'), () => rejectHostRequest(ctx, request), 'quiet')]];
   });
 }
+// The Proxmox servers in 지금 할 일. `failing`: the ones that cannot be asked now, so that their desktops are not listed one by one as well.
+function proxmoxParts(ctx) {
+  const { data } = ctx.state, many = several(data), now = [], later = [], rows = proxmoxes(data).filter(row => row.configured && !row.off);
+  const open = (row, label, cls = 'secondary') => go(ctx, label, many ? 'proxmox-server' : 'proxmox', null, cls, many ? String(row.connection) : null);
+  const named = (row, title) => many ? t('proxmoxes.titleOf', { name: nameOf(row), title }) : title;
+  const failing = rows.filter(row => proxmoxCertificateNotice(row)?.failure || (many ? proxmoxFailure(ctx.state, row) : row.state === 'error' || ctx.state.pveError));
+  if (failing.length > 1) now.push(todoItem('bad', 'cube', t('proxmoxes.failedMany', { names: shortNames(failing.map(nameOf)) }), t('overview.proxmoxMany'), [go(ctx, t('overview.9'), 'proxmox', null, 'tonal')]));
+  else for (const row of failing) {
+    // A refused certificate is named with its fix instead of the general connection error.
+    const certificate = proxmoxCertificateNotice(row);
+    now.push(certificate?.failure ? todoItem('bad', 'shield', named(row, certificate.title), certificate.text, [open(row, t('overview.9'), 'tonal')])
+      : todoItem('bad', 'cube', named(row, t('overview.7')), (many || !messages[row.errorCode] ? proxmoxFailure(ctx.state, row)?.text : failureText(row, row.errorCode)) ?? t('overview.8'), [open(row, t('overview.9'), 'tonal')]));
+  }
+  const dues = { now: [], later: [] };
+  // Refused after its date: the line above says it and what to do.
+  const expired = failing.length === 1 && tokenPast(failing[0]) && proxmoxFailure(ctx.state, failing[0])?.code === 'proxmox_permission_denied' ? failing[0] : null;
+  for (const row of rows) {
+    const tokenDays = daysLeft(row.expiresAt), certificate = proxmoxCertificateNotice(row);
+    if (tokenDays !== null && tokenDays <= 30 && row !== expired) dues[tokenDays <= 7 ? 'now' : 'later'].push(todoItem(tokenDays <= 7 ? 'bad' : 'info', 'key', named(row, tokenDays <= 0 ? t('common.18') : t('common.19', { tokenDays })), tokenDays <= 0 ? t('overview.tokenPast') : t('overview.27'), [open(row, t('overview.28'))]));
+    // The pinned certificate's expiry, like the token's.
+    if (certificate && !certificate.failure) dues[certificate.days <= 7 ? 'now' : 'later'].push(todoItem(certificate.days <= 7 ? 'bad' : 'info', 'shield', named(row, certificate.title), certificate.text, [open(row, t('overview.9'))]));
+  }
+  for (const row of rows) {
+    if (row.powerPrivilege === 'missing') later.push(todoItem('warn', 'power', named(row, t('overview.powerMissing')), t('overview.powerMissingText'), [open(row, t('overview.31'))]));
+    if (row.consolePrivilege === 'missing') later.push(todoItem('warn', 'shield', named(row, t('overview.29')), t('overview.30'), [open(row, t('overview.31'))]));
+  }
+  return { now, later, dues, failing: new Set(failing.map(row => row.connection)), all: !many && failing.length > 0 };
+}
 function todoParts(ctx) {
-  const { proxmox, assignments, hostUpdates } = ctx.state.data, update = ctx.state.serverInfo?.update;
+  const { assignments, hostUpdates } = ctx.state.data, update = ctx.state.serverInfo?.update;
   const known = fleet(ctx), states = known ?? [], requests = waitingRequests(ctx), eligible = hostUpdateEligible(ctx);
-  const tokenDays = proxmox.configured ? daysLeft(proxmox.expiresAt) : null;
   const dayFailures = collect(ctx).filter(e => e.failure && !e.routine && !e.stats && Date.now() - e.time < 86400000);
   const now = [], later = [];
   // An unread Host list is named, never taken for an empty one.
   const hostsEntry = ctx.resource('hosts');
   if (!known && (hostsEntry?.error || hostsEntry?.value)) now.push(todoItem('bad', 'alert', t('overview.6'), hostsEntry.error || t('common.81'), [button(t('common.41'), () => ctx.load('hosts', { force: true }), 'tonal', 'refresh')]));
-  // A refused certificate is named with its fix instead of the general connection error.
-  const certificate = proxmoxCertificateNotice(proxmox);
-  if (certificate?.failure) now.push(todoItem('bad', 'shield', certificate.title, certificate.text, [go(ctx, t('overview.9'), 'proxmox', null, 'tonal')]));
-  else if (proxmox.configured && (proxmox.state === 'error' || ctx.state.pveError)) now.push(todoItem('bad', 'cube', t('overview.7'), messages[proxmox.errorCode] ?? ctx.state.pveError ?? t('overview.8'), [go(ctx, t('overview.9'), 'proxmox', null, 'tonal')]));
+  const servers = proxmoxParts(ctx);
+  now.push(...servers.now);
   // Desktops nobody can connect to (hosts.js desktopStatus): a Host that does
   // not answer, one that reports its virtual display needs a restart or recovery, or a VM that is gone.
   const users = id => assignments.filter(a => a.desktop_id === id).map(a => a.username).join(', ');
@@ -94,10 +131,17 @@ function todoParts(ctx) {
     return [d.name, [status.why, users(d.id)].filter(Boolean).join(' · '), [restart, ctx.link(t('common.136'), 'desktop', d.id, { class: 'button ' + (display && running ? 'secondary' : 'tonal') })]];
   });
   if (unreachable.length) now.push(todoGroup('unreachable', 'bad', 'alert', t('overview.10', { unreachableCount: unreachable.length }), null, unreachable, { unit: t('common.93'), pair: true, link: go(ctx, t('overview.12'), 'desktops', desktopsView(ctx, 'bad'), 'quiet') }));
-  // A VM without a Host whose power Proxmox did not tell. Not while Proxmox itself fails, which is said above for all of them.
-  const unread = certificate?.failure || proxmox.state === 'error' || ctx.state.pveError ? [] : states.filter(({ status }) => status.key === 'check').map(({ d, status }) => [d.name, [status.why, users(d.id)].filter(Boolean).join(' · '), [ctx.link(t('common.136'), 'desktop', d.id, { class: 'button tonal' })]]);
+  // A VM that is off while its Host is connected: moved to another Proxmox, or a copy of it runs (hosts.js runsElsewhere).
+  const many = several(ctx.state.data), twins = states.filter(({ d }) => runsElsewhere(ctx, d)).map(({ d }) => [d.name, [placeText(ctx.state.data, { connection: d.pve_conn, node: d.pve_node, vmid: d.pve_vmid }), users(d.id)].filter(Boolean).join(' · '),
+    [many ? findButton(ctx, d, 'tonal') : null, ctx.link(t('common.136'), 'desktop', d.id, { class: 'button ' + (many ? 'secondary' : 'tonal') })]]);
+  if (twins.length) now.push(todoGroup('elsewhere', 'warn', 'alert', t('overview.elsewhere', { count: twins.length }), t(many ? 'vmLink.elsewhereMoved' : 'vmLink.elsewhereCopy'), twins, { unit: t('common.93'), pair: many, link: go(ctx, t('overview.12'), 'desktops', null, 'quiet') }));
+  // A VM without a Host whose power Proxmox did not tell. Not while its Proxmox itself fails, which is said above for all of them.
+  const unread = servers.all ? [] : states.filter(({ d, status }) => status.key === 'check' && !servers.failing.has(d.pve_conn)).map(({ d, status }) => [d.name, [status.why, users(d.id)].filter(Boolean).join(' · '), [ctx.link(t('common.136'), 'desktop', d.id, { class: 'button tonal' })]]);
   if (unread.length) now.push(todoGroup('check', 'warn', 'alert', t('overview.check', { checkCount: unread.length }), null, unread, { unit: t('common.93'), link: go(ctx, t('overview.12'), 'desktops', desktopsView(ctx, 'check'), 'quiet') }));
   if (requests.length) now.push(todoGroup('requests', 'warn', 'link', t('overview.13', { requestsCount: requests.length }), t('overview.14'), requestRows(ctx, requests), { unit: t('overview.15'), link: go(ctx, t('overview.16'), 'desktops', null, 'quiet') }));
+  // Local PCs that turned out to be VMs of a connected Proxmox (vm-link.js).
+  const pcs = offered(ctx);
+  if (pcs) now.push(todoItem('info', 'link', pcs.title, pcs.text, [button(t('vmLink.link'), pcs.open, 'tonal', null, { 'data-focus': 'link-vms' })]));
   // update-space-v1 (server/src/update-space.mjs): the server's disk has less room than its next update needs.
   const space = ctx.state.serverInfo?.updateSpace;
   if (space) now.push(todoItem('warn', 'server', t('overview.space'), t('overview.spaceText', { needed: amount(space.neededBytes), free: amount(space.freeBytes), installers: amount(space.installerBytes) })));
@@ -119,12 +163,7 @@ function todoParts(ctx) {
   const udpBuffer = ctx.state.serverInfo?.udpSmallBuffer;
   if (udpBuffer) now.push(todoItem('warn', 'server', t('overview.udpBuffer'), t('overview.udpBufferText', { size: (udpBuffer / 1048576).toFixed(1) }), [udpPanel()]));
   if (dayFailures.length) now.push(todoItem('warn', 'activity', t('overview.24', { dayFailuresCount: dayFailures.length }), null, [button(t('overview.26'), () => openLog(ctx, { days: 1 }), 'secondary')]));
-  const token = tokenDays !== null && tokenDays <= 30 ? todoItem(tokenDays <= 7 ? 'bad' : 'info', 'key', tokenDays <= 0 ? t('common.18') : t('common.19', { tokenDays }), t('overview.27'), [go(ctx, t('overview.28'), 'proxmox')]) : null;
-  if (token) (tokenDays <= 7 ? now : later).push(token);
-  // The pinned certificate's expiry, like the token's.
-  if (certificate && !certificate.failure) (certificate.days <= 7 ? now : later).push(todoItem(certificate.days <= 7 ? 'bad' : 'info', 'shield', certificate.title, certificate.text, [go(ctx, t('overview.9'), 'proxmox')]));
-  if (proxmox.configured && proxmox.powerPrivilege === 'missing') later.push(todoItem('warn', 'power', t('overview.powerMissing'), t('overview.powerMissingText'), [go(ctx, t('overview.31'), 'proxmox')]));
-  if (proxmox.configured && proxmox.consolePrivilege === 'missing') later.push(todoItem('warn', 'shield', t('overview.29'), t('overview.30'), [go(ctx, t('overview.31'), 'proxmox')]));
+  now.push(...servers.dues.now); later.push(...servers.dues.later, ...servers.later);
   return { now, later, known: !!known };
 }
 // The number on the 홈 entry of the sidebar.
@@ -136,20 +175,21 @@ function todoPanel(now, later, known = true) {
 }
 // One quiet line: the server answered, its version, and the Proxmox connection.
 export function healthLine(ctx) {
-  const info = ctx.state.serverInfo, proxmox = ctx.state.data.proxmox;
+  const info = ctx.state.serverInfo, proxmox = ctx.state.data.proxmox, rows = proxmoxes(ctx.state.data), used = rows.filter(row => !row.off), many = several(ctx.state.data);
+  const broken = many ? used.filter(row => proxmoxFailure(ctx.state, row) || proxmoxCertificateNotice(row)?.failure) : [];
   // A refused certificate (pve-health-v1) is an error even when the last check passed.
-  const pve = !proxmox.configured ? ['', t('overview.37')] : proxmox.state === 'error' || ctx.state.pveError || proxmoxCertificateNotice(proxmox)?.failure ? ['bad', t('overview.7')] : proxmox.state === 'ok' ? ['good', t('overview.38')] : ['', t('overview.39')];
+  const pve = rows.length && !used.length ? ['', t('proxmoxes.allOff')] : many ? broken.length ? ['bad', t('proxmoxes.failedMany', { names: shortNames(broken.map(nameOf)) })] : used.every(row => row.state === 'ok') ? ['good', t('proxmoxes.connected', { count: used.length })] : ['', t('overview.39')] : !proxmox.configured ? ['', t('overview.37')] : proxmox.state === 'error' || ctx.state.pveError || proxmoxCertificateNotice(proxmox)?.failure ? ['bad', t('overview.7')] : proxmox.state === 'ok' ? ['good', t('overview.38')] : ['', t('overview.39')];
   return el('p', { class: 'health-line', role: 'status' },
     el('span', { class: info ? 'is-good' : '' }, el('i', { 'aria-hidden': 'true' }), info ? t('overview.40', { version: info.version }) : ctx.state.serverInfoLoading ? t('overview.41') : t('overview.42')),
     el('span', { class: pve[0] ? 'is-' + pve[0] : '' }, el('i', { 'aria-hidden': 'true' }), pve[1]),
-    proxmox.configured && proxmox.checkedAt ? el('span', {}, t('overview.43', { relative: relative(proxmox.checkedAt) })) : null);
+    !many && proxmox.configured && proxmox.checkedAt ? el('span', {}, t('overview.43', { relative: relative(proxmox.checkedAt) })) : null);
 }
 
 // 시작하기: the five steps to the first connection. The strip stays until the
 // last one is done; on an install with no desktop and no assignment yet it is
 // the whole page, with the current step's action in place.
 function firstRun(ctx, states, requests) {
-  const { users, assignments, proxmox } = ctx.state.data, hostsLoaded = !!states, enrolled = states?.length ?? 0;
+  const { users, assignments } = ctx.state.data, hostsLoaded = !!states, enrolled = states?.length ?? 0;
   // Apps and Hosts need an address before anything can connect, so it is the first step.
   // Not claimed missing while unknown (not read yet, or the read failed); a Host already here had an address.
   const accessValue = ctx.value?.('serverAccess'), accessEntry = ctx.resource?.('serverAccess');
@@ -158,7 +198,7 @@ function firstRun(ctx, states, requests) {
   const accessPending = !accessValue && accessEntry?.loading === true && !accessEntry.error && enrolled === 0 && requests.length === 0;
   const steps = [
     [t('common.12'), accessReady],
-    [t('common.10'), proxmox.configured || enrolled > 0 || requests.length > 0],
+    [t('common.10'), proxmoxes(ctx.state.data).length > 0 || enrolled > 0 || requests.length > 0],
     [t('overview.44'), enrolled > 0 || requests.length > 0],
     [t('overview.45'), enrolled > 0],
     [t('common.139'), users.length > 1 || assignments.length > 0],

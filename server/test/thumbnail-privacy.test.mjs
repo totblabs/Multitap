@@ -19,7 +19,8 @@ function report(value, capabilities) { observeThumbnailPrivacy(value, capabiliti
 function memoryRelay(value) {
   const context = {
     hosts: new Map([['pve-710', value]]), displayBusy: new Map(), heartbeatMs: 10000,
-    store: { authenticateHost: token => token === 'synthetic-token-hash' ? { id: 'synthetic-host' } : null, clipboardPolicy: () => null, devicePolicy: () => ({}) },
+    // No Proxmox connection is stored: decorate asks whether one is switched off.
+    store: { authenticateHost: token => token === 'synthetic-token-hash' ? { id: 'synthetic-host' } : null, clipboardPolicy: () => null, devicePolicy: () => ({}), setting: () => undefined, db: { prepare: () => ({ all: () => [] }) } },
     sessionStop: { blocked: () => false, view: () => null }, consolePreparation: { view: () => ({ supported: false }) },
     activeSession: () => null, displayView: () => ({ supported: false }),
   };

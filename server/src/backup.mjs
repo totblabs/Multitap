@@ -23,6 +23,7 @@ import { snapshotDatabase, backupExcludedTables, backupExcludedSettings, restore
 import { normalizeServerAccess, serverAccessHash } from '../update/server-access-policy.mjs';
 import { compareVersion } from '../update/protocol.mjs';
 import { accessOf, readRights } from './proxmox-access.mjs';
+import { connectionList, openConnection, usedConnections } from './proxmox-connections.mjs';
 
 export const backupProtocol = 'backup-v1';
 // The date of the latest file that was downloaded. A record of server 1.2.106 or before does not say it; its file counts.
@@ -243,6 +244,8 @@ export class BackupService {
       const differs = access !== null && (!this.accessConfig || serverAccessHash(access) !== serverAccessHash(this.accessConfig));
       const expires = this.now() + this.stagingTtlMs;
       const preview = { createdAt: header.createdAt, serverVersion: header.serverVersion, origin: manifest.origin, counts: result.counts, proxmox: result.proxmox, unreadableSecrets: result.unreadableSecrets,
+        // Every Proxmox in the file, and how many this server has now: a backup from before the second one brings back one.
+        proxmoxConnections: result.proxmoxConnections, proxmoxNow: connectionList(this.store).length,
         schemaVersion: result.schemaVersion, migrated: result.migrated === true, ignoredObjects: result.ignoredObjects, access: { available: access !== null, differs, primaryOrigin: access?.primaryOrigin ?? null }, expiresAt: new Date(expires).toISOString() };
       await this.discard(upload.path);
       // Cancelled or expired while it was being read: nothing refers to the
@@ -355,7 +358,7 @@ export class BackupService {
 
   // ---- the first start after a restore ------------------------------------
   // The restored database carries one marker. It becomes the record of the
-  // last restore and an audit row; then the Proxmox connection is checked and,
+  // last restore and an audit row; then the Proxmox connections are checked and,
   // only if it was asked for, the backup's access settings are applied through
   // the ordinary access pipeline (its own test, health check and rollback).
   startup() {
@@ -365,7 +368,7 @@ export class BackupService {
     let access = null;
     try { access = valid && pending.access ? normalizeServerAccess(pending.access) : null; } catch { access = null; }
     const record = valid ? { operationId: pending.operationId, restoredAt: pending.restoredAt, backup: { createdAt: pending.backup.createdAt, serverVersion: String(pending.backup.serverVersion ?? ''), origin: typeof pending.backup.origin === 'string' ? pending.backup.origin : null }, actor: typeof pending.actor === 'string' ? pending.actor.slice(0, 64) : null,
-      proxmox: { state: this.store.setting('proxmox') ? 'checking' : 'none' }, access: { state: access ? 'pending' : 'kept' } } : null;
+      ...this.restoredProxmox(usedConnections(this.store).map(({ n, name }) => ({ connection: n, name, state: 'checking' }))), access: { state: access ? 'pending' : 'kept' } } : null;
     this.store.transaction(() => {
       this.store.db.prepare('DELETE FROM settings WHERE key=?').run(restorePendingSetting);
       if (record) { this.saveSetting(restoreLastSetting, record); this.store.audit('backup_restored', 'server', `${record.operationId}:${record.backup.createdAt}`); }
@@ -376,20 +379,26 @@ export class BackupService {
     return record;
   }
   updateLast(change) { const current = this.setting(restoreLastSetting); if (current) this.saveSetting(restoreLastSetting, { ...current, ...change }); }
+  // How every Proxmox in use answers after the restore. `proxmox`: the one that is worst off, which is all a page from before
+  // there could be several shows.
+  restoredProxmox(connections) {
+    const { connection: _n, name: _name, ...worst } = connections.find(({ state }) => state === 'error') ?? connections[0] ?? { state: 'none' };
+    return { proxmox: worst, proxmoxConnections: connections };
+  }
+  async checkProxmox(n) {
+    try {
+      const { value } = openConnection(this, n);
+      if (typeof this.proxmox?.call !== 'function') throw new HttpError(503, 'proxmox_validation_unavailable');
+      if (accessOf(await readRights(this.proxmox, value)).audit === 'none') throw new HttpError(502, 'proxmox_audit_missing');
+      return { state: 'ok' };
+    } catch (error) { return { state: 'error', errorCode: error instanceof HttpError && /^[a-z_]{1,60}$/.test(error.code) ? error.code : 'proxmox_request_failed' }; }
+  }
   async afterRestore() {
     const follow = this.followUp; if (!follow) return;
     this.followUp = null;
-    const sealed = this.store.setting('proxmox');
-    if (sealed) {
-      let outcome;
-      try {
-        let config; try { config = this.vault.open(sealed); } catch { throw new HttpError(503, 'proxmox_settings_unreadable'); }
-        if (typeof this.proxmox?.call !== 'function') throw new HttpError(503, 'proxmox_validation_unavailable');
-        if (accessOf(await readRights(this.proxmox, config)).audit === 'none') throw new HttpError(502, 'proxmox_audit_missing');
-        outcome = { state: 'ok' };
-      } catch (error) { outcome = { state: 'error', errorCode: error instanceof HttpError && /^[a-z_]{1,60}$/.test(error.code) ? error.code : 'proxmox_request_failed' }; }
-      this.updateLast({ proxmox: { ...outcome, checkedAt: new Date(this.now()).toISOString() } });
-    }
+    // Side by side: one that does not answer does not keep the results of the others back.
+    const used = usedConnections(this.store);
+    if (used.length) this.updateLast(this.restoredProxmox(await Promise.all(used.map(async ({ n, name }) => ({ connection: n, name, ...await this.checkProxmox(n), checkedAt: new Date(this.now()).toISOString() })))));
     if (!follow.access) return;
     let outcome;
     try {

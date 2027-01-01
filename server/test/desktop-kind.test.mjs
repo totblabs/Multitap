@@ -306,7 +306,7 @@ function hostlessVm(f, vmid = 300) {
 test('a local PC with a Host beside its VM row without one: the request says that a Host is replaced', async t => {
   const f = fixture(t), pc = await localPc(f); f.proxmox.vms.set(300, { node: 'pve-a', uuid, name: 'ACC', status: 'running' }); hostlessVm(f);
   const again = f.ask(); f.tick(1000); const [row] = (await f.listed(again)).candidates;
-  assert.deepEqual(row, { desktopId: 'pve-300', vmid: 300, name: 'VM 300', node: 'pve-a', hasExistingHost: true, hostname: 'WORK-PC', online: false });
+  assert.deepEqual(row, { desktopId: 'pve-300', connection: 1, connectionName: null, vmid: 300, name: 'VM 300', node: 'pve-a', hasExistingHost: true, hostname: 'WORK-PC', online: false });
   const input = { desktopId: 'pve-300', sameDesktopId: pc.desktopId }; await assert.rejects(f.approve(again, { ...input, replaceExisting: false }), code('host_already_registered'));
   assert.equal((await f.approve(again, { ...input, replaceExisting: true })).desktopId, 'pve-300'); assert.deepEqual(f.rows().map(value => [value.id, value.name]), [['pve-300', '회계 PC']]); assert.equal(f.people('pve-300').length, 3);
 });
@@ -348,7 +348,7 @@ test('a VM that is off while the Host that asks is alive is a copy: not offered,
   // The cluster was read after the Host was last heard: the machine may have gone off in between.
   assert.equal((await f.listed(request)).vmLookup.state, 'searching'); f.tick(1000); f.hear(request);
   const listed = await f.listed(request);
-  assert.deepEqual([listed.vmLookup.state, listed.vmLookup.vm], ['copy', { node: 'pve-a', vmid: 300, name: 'OLD-COPY' }]);
+  assert.deepEqual([listed.vmLookup.state, listed.vmLookup.vm], ['copy', { connection: 1, connectionName: null, node: 'pve-a', vmid: 300, name: 'OLD-COPY' }]);
   assert.equal(listed.localPcRegistration.allowed, true); f.hear(request);
   await assert.rejects(f.approve(request, { node: 'pve-a', vmid: 300, serverMatch: true }), code('host_request_match_changed'));
   await assert.rejects(f.approve(request, { node: 'pve-a', vmid: 300 }), code('host_request_vm_stopped'));

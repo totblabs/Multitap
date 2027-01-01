@@ -15,7 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { writeBackup } from '../src/backup-format.mjs';
 import { snapshotDatabase, sanitizeSnapshot } from '../src/backup-database.mjs';
 import { VERSION } from '../src/restore-cli.mjs';
-import { seedServer } from './backup-fixture.mjs';
+import { addFurtherProxmox, seedServer } from './backup-fixture.mjs';
+import { Vault } from '../src/vault.mjs';
 import { bash, posix, commandMachine } from './docker-command-fixture.mjs';
 
 const fast = { name: 'scrypt', N: 32768, r: 8, p: 1 }, passphrase = 'restore from the terminal 42!';
@@ -249,4 +250,13 @@ test('a copy made before an update carries no installer files and still goes bac
   const third = m.run(['restore', posix(byHand), '--yes']);
   assert.equal(third.status, 0, third.out);
   assert.equal(readFileSync(records, 'utf8'), 'records packed by hand'); assert.equal(existsSync(records + '-wal'), false, 'no log of other records beside them');
+});
+
+test('a copy with several Proxmox connections names how many there are and where, and says when one of them cannot be opened', { skip: !bash && 'no bash' }, async t => {
+  const m = await machine(t), b = join(m.root, 'several'); mkdirSync(b);
+  const seeded = seedServer(b, { seed: 'a' }); addFurtherProxmox(seeded, { sealedWith: new Vault(Buffer.alloc(32, 7)) }); seeded.store.close();
+  const result = m.run(['restore', posix(m.copyOf(b, 'multitap-data-1.3.0-20261110-073000.tar.gz')), '--yes']);
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.out, /3 Proxmox connections: https:\/\/pve\.fixture\.example:8006 https:\/\/pve3\.fixture\.example:8006/); assert.match(result.out, /1 of them cannot be opened\. Connect them again after the restore\./);
+  assert.doesNotMatch(result.out, /Proxmox connection:/);
 });

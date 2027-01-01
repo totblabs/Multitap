@@ -132,6 +132,17 @@ inline bool Save(std::string_view key, const Place& place, const wchar_t* store 
   return saved;
 }
 
+// The place of a desktop whose id is a new one: a local PC that became a VM, or the way back. Until it has a
+// place of its own it opens where the window under its former key was left. Copied, never moved: a server
+// restored from a backup lists the old id again.
+inline std::optional<Place> Carried(std::string_view key, std::string_view former, const wchar_t* store = kKey) {
+  auto place = Load(key, store);
+  if (place || former.empty()) return place;
+  place = Load(former, store);
+  if (place) Save(key, *place, store);
+  return place;
+}
+
 // One window's place while it is open: what is worth keeping when it goes.
 // Only what the user did counts. When monitors come and go (one that sleeps is
 // gone for Windows) Windows moves windows by itself; from then on nothing is

@@ -8,20 +8,10 @@ import { usageRoute } from './usage.mjs';
 import { auditPage } from './audit-log.mjs';
 import { approvedPcSql } from './local-pc.mjs';
 import { createHash } from 'node:crypto';
-import { readRegisteredInventory } from './vm-relocate.mjs';
-import { connectionCode, pinnedCertificate } from './proxmox-health.mjs';
-import { accessOf, connectionFailure, readRights } from './proxmox-access.mjs';
-import { findRegistered, missingConfirmation, wrongMachine } from './proxmox-address.mjs';
-import { tokenMoves, validateProxmox } from './proxmox.mjs';
+import { machineRoutes } from './admin-machines.mjs';
+import { proxmoxAdmin } from './admin-proxmox.mjs';
+import { allowedServerOrigins } from '../update/server-access-policy.mjs';
 
-const syncSequences = new WeakMap();
-// Proxmox /access/permissions values describe propagation, not the grant: presence is authoritative.
-function vmsPrivilege(permissions, privilege) {
-  const own = permissions?.['/vms'];
-  return !!own && !Array.isArray(own) && Object.hasOwn(own, privilege) && [0, 1, false, true].includes(own[privilege]);
-}
-// The stored connection as a page saw it: it is sent back with a save, and a save over another one is refused.
-const connectionRevision = sealed => sealed ? createHash('sha256').update(sealed).digest('hex').slice(0, 32) : null;
 // Clipboard and device permissions belong to each assignment
 // (user x VM); account responses list them per assigned VM instead.
 const publicUser = u => ({ id: u.id, username: u.username, displayName: u.username, notes: u.notes, isPrimaryAdmin: !!u.is_primary_admin, role: u.role, mustChangeCredentials: !!u.must_change_credentials, passwordChangeRequired: !!u.password_change_required });
@@ -43,7 +33,7 @@ function expectedAccountId(input) {
 
 // proxmoxReadMs: the longest a page waits for Proxmox. A connection is closed
 // after 20 s without traffic (http.mjs), and the page then blames this server.
-export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, relay, hostRoute = null, power, hostRequests, notices = null, resources = null, login, mfaRoutes = null, passwordJob, body, backup = null, stream = () => { throw new HttpError(503, 'backup_unavailable'); }, publicOrigin, setupScriptSha256 = () => null, cookieScope = null, legacyCookieOrigin = null, accessRuntime = null, accessAdmitted = null, hostRemovalActivity = null, serverInfo, serverUpdate, serverAutoUpdate = null, restartServer = null, initialSetup, certificates = null, agentAccess = { denied: () => false, reset: () => {} }, audioInventory = null, consoleAccess = { state: () => null, record: () => {} }, relocation = null }) {
+export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, relay, hostRoute = null, power, hostRequests, machines = null, notices = null, resources = null, login, mfaRoutes = null, passwordJob, body, backup = null, stream = () => { throw new HttpError(503, 'backup_unavailable'); }, publicOrigin, setupScriptSha256 = () => null, cookieScope = null, legacyCookieOrigin = null, accessRuntime = null, accessAdmitted = null, hostRemovalActivity = null, serverInfo, serverUpdate, serverAutoUpdate = null, restartServer = null, initialSetup, certificates = null, agentAccess = { denied: () => false, reset: () => {} }, audioInventory = null, consoleAccess = { state: () => null, record: () => {} }, relocation = null, localPcs = null }) {
   // The public installation scheme owns cookie policy, never the backend hop.
   const secureCookie = publicOrigin === undefined || new URL(publicOrigin).protocol === 'https:';
   const legacyCookieName = secureCookie ? '__Secure-multitap-admin' : 'multitap-admin-http';
@@ -58,60 +48,8 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
   function managedHostDesktop(id) {
     return store.db.prepare(`SELECT d.* FROM desktops d WHERE d.id=? AND (${approvedPcSql})`).get(id) ?? managedVm(id);
   }
-  function config() {
-    const value = store.setting('proxmox');
-    return value ? vault.open(value) : null;
-  }
-  function requireConfig() { const value = config(); if (!value) throw new HttpError(409, 'proxmox_not_configured'); return value; }
-  function readStatus(key) { try { return JSON.parse(store.setting(key) ?? '{}'); } catch { return {}; } }
-  // How the connection is: what the last check said, unless the registered VMs were read since then and say otherwise. They
-  // are read all the time (power.mjs): a Proxmox that went away, or came back, is told without anybody opening its page.
-  function connection(value) {
-    const sync = readStatus('proxmox_sync'), at = ms => new Date(ms).toISOString();
-    const result = { revision: connectionRevision(store.setting('proxmox')), state: sync.state ?? 'unchecked', errorCode: sync.errorCode ?? null,
-      // checkedAt: when Proxmox last answered. attemptedAt: the check that got no answer, later than that.
-      checkedAt: sync.checkedAt ?? null, attemptedAt: sync.attemptedAt ?? null, unavailableCount: Number.isSafeInteger(sync.unavailable) && sync.unavailable >= 0 ? sync.unavailable : null,
-      // pve-health-v1 (proxmox-health.mjs): the last Proxmox call refused on the certificate with these settings.
-      certificateFailure: proxmox?.health?.status?.(value) ?? null };
-    // A check that lies ahead was made before this server's clock was set back: everything read counts as later.
-    const written = Date.parse(sync.state === 'error' ? sync.attemptedAt : sync.state === 'ok' ? sync.checkedAt : ''), since = written > Date.now() ? 0 : written;
-    const later = Number.isFinite(since) ? store.registeredVmReadings().filter(row => row.at > since) : [];
-    if (!later.length) return result;
-    const read = later.filter(row => row.powerError === undefined), last = rows => at(Math.max(...rows.map(row => row.at)));
-    if (sync.state === 'error') return read.length ? { ...result, state: 'ok', errorCode: null, checkedAt: last(read), attemptedAt: null, unavailableCount: later.length - read.length } : result;
-    // One round without any answer can be a moment's pause; the next one says whether it is. (Nobody asked about the rights
-    // here, so an HTTP error is taken for Proxmox's answer about that VM.)
-    const failure = store.silentVmRounds >= 2 && later.length === store.registeredVmTargets().length ? connectionFailure(later, { answered: true, access: { audit: 'all' } }) : null;
-    return failure ? { ...result, state: 'error', errorCode: connectionCode(failure, proxmox, value), attemptedAt: last(later), unavailableCount: later.length } : result;
-  }
-  function metadata() {
-    const value = config();
-    // The SHA-256 of /setup/proxmox.py as served to this address: the setup
-    // command checks the download against it before running it as root.
-    const script = { setupScriptSha256: setupScriptSha256() };
-    if (!value) return { configured: false, state: 'unconfigured', revision: null, ...script };
-    const sync = readStatus('proxmox_sync'), expiry = readStatus('proxmox_token_status');
-    const expiresAt = expiry.expirySource === 'proxmox' ? expiry.expiresAt : value.expiresAt ?? null;
-    const [userId, tokenName] = value.tokenId.split('!');
-    return { configured: true, ...connection(value), endpoint: value.endpoint, tokenId: value.tokenId, userId, tokenName, hasSecret: true, ca: value.ca, fingerprint: value.fingerprint || '',
-      // Whether a new address can be saved without the token's secret (proxmox.mjs tokenMoves).
-      tokenMoves: tokenMoves(value),
-      vmCount: sync.count ?? null,
-      // What the token may do on the VMs, as Proxmox said in the last check (proxmox-access.mjs).
-      vmAccess: sync.access?.audit ?? 'unknown', powerPrivilege: { true: 'granted', false: 'missing' }[sync.access?.power] ?? 'unknown',
-      expiresAt, expirySource: expiry.expirySource === 'proxmox' ? 'proxmox' : expiresAt ? 'configured' : 'unknown',
-      expiresInDays: expiresAt ? Math.max(0, Math.ceil((Date.parse(expiresAt) - Date.now()) / 86400000)) : null,
-      tokenExpiresAt: expiry.tokenExpiresAt ?? null, accountExpiresAt: expiry.accountExpiresAt ?? null,
-      accountExpiryKnown: !!expiry.accountExpiryKnown, expiryCheckedAt: expiry.expiryCheckedAt ?? null, expiryError: expiry.expiryError ?? null,
-      // True while the broker's last QEMU guest-agent call was refused for lack of privilege.
-      agentPrivilegeMissing: agentAccess.denied() === true,
-      // pve-health-v1: the pinned certificate's expiry.
-      pinnedCertificate: pinnedCertificate(value),
-      // Proxmox's latest answer about the integration's VM.Console at /vms
-      // (http.mjs keeps it): every sync and the administrator's own check
-      // update it. It is shown, and grants nothing.
-      consolePrivilege: { true: 'granted', false: 'missing' }[consoleAccess.state()] ?? 'unknown', ...script };
-  }
+  const proxmoxes = proxmoxAdmin({ store, vault, proxmox, proxmoxReadMs, relay, power, setupScriptSha256, agentAccess, audioInventory, consoleAccess, relocation, localPcs, forgetDesktops: ids => hostRequests?.changed(ids),
+    ownOrigins: () => [...(publicOrigin ? [publicOrigin] : []), ...(accessRuntime?.config ? allowedServerOrigins(accessRuntime.config) : [])] });
   return async (req, res, path, send) => {
     if (!path.startsWith('/api/v1/admin/')) return false;
     if (!vault) throw new HttpError(503, 'admin_unavailable');
@@ -382,11 +320,13 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         if (relay?.pcPower) inventory.desktops = inventory.desktops.map(d => d.kind === 'pc' && d.wake ? { ...d, wake: { ...d.wake, route: relay.pcPower.wakeRoute(d.id) } } : d);
         // host-awake-v1: 절전하지 않기 of a PC that is on (true or false; null while it is off or its Host cannot).
         if (relay?.pcPower) inventory.desktops = inventory.desktops.map(d => d.kind === 'pc' ? { ...d, awake: relay.pcPower.awakeOf(d.id) } : d);
+        // Its Host runs in another place than this VM, which is off (vm-twins.mjs): moved, or a copy. A start is refused.
+        if (relay?.vmTwins) inventory.desktops = inventory.desktops.map(d => d.kind === 'vm' && relay.vmTwins.elsewhere(d.id) ? { ...d, runsElsewhere: true } : d);
         const ids = new Set(inventory.desktops.map(d => d.id)); inventory.assignments = inventory.assignments.filter(a => ids.has(a.desktop_id));
         const hostUpdates = relay?.hostUpdate ? hostUpdateSummary(await relay.hostUpdate.views([...ids]), relay.hostAutoUpdate?.view()) : undefined;
-        send(200, { ...inventory, ...(hostUpdates ? { hostUpdates } : {}), ...(relay?.previews ? { desktopPreviews: { enabled: relay.previews.enabled() } } : {}), proxmox: metadata(), onboarding: store.onboarding(user), preservedUnavailableAssignments: inventory.users.reduce((sum, account) => sum + account.unavailableAssignmentCount, 0), audit: store.auditLog() }); return true;
+        send(200, { ...inventory, ...(hostUpdates ? { hostUpdates } : {}), ...(relay?.previews ? { desktopPreviews: { enabled: relay.previews.enabled() } } : {}), proxmox: proxmoxes.metadata(), proxmoxConnections: proxmoxes.connections(), onboarding: store.onboarding(user), preservedUnavailableAssignments: inventory.users.reduce((sum, account) => sum + account.unavailableAssignmentCount, 0), audit: store.auditLog() }); return true;
       }
-      if (store.onboarding(user).proxmoxRequired && !['/api/v1/admin/proxmox', '/api/v1/admin/proxmox/status', '/api/v1/admin/proxmox/sync', '/api/v1/admin/proxmox/vms'].includes(path)) throw new HttpError(428, 'proxmox_setup_required');
+      if (store.onboarding(user).proxmoxRequired && !['/api/v1/admin/proxmox', '/api/v1/admin/proxmox/status', '/api/v1/admin/proxmox/sync', '/api/v1/admin/proxmox/vms'].includes(path) && !path.startsWith('/api/v1/admin/proxmox/connections')) throw new HttpError(428, 'proxmox_setup_required');
       // Read-only monitoring views of the console (admin-monitoring.mjs). The
       // console polls them, so they do not wake client desktop subscribers.
       if (path === '/api/v1/admin/sessions' || path === '/api/v1/admin/hosts' || path === '/api/v1/admin/stream-stats') {
@@ -400,9 +340,8 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
         if (!resources) throw new HttpError(503, 'resources_unavailable');
         const result = await resources.read(); currentAdmin();
-        // Just read: whether the connection is still what the page shows (홈 stays open for hours).
-        const value = config();
-        send(200, { ...result, ...(value ? { proxmoxConnection: connection(value) } : {}) }, false); return true;
+        // Just read: whether each connection is still what the page shows (홈 stays open for hours).
+        send(200, { ...result, ...proxmoxes.conditions() }, false); return true;
       }
       // 모니터링 (usage.mjs), read-only: who is signed in and connected now, the
       // sign-ins and connections of a range of days, and each account's and
@@ -490,6 +429,7 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         // the same transaction (result.removedAssignments).
         send(200, { ok: true, ...result }); return true;
       }
+      if (await machineRoutes(machines, { req, path, body, send, currentAdmin })) return true;
       const hostRequestMatch = /^\/api\/v1\/admin\/hosts\/requests\/([0-9a-f-]{36})\/(approve|approve-pc|reject)$/.exec(path);
       if (hostRequestMatch && req.method === 'POST') {
         const input = await body(req, 1024);
@@ -706,142 +646,7 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         if (req.method === 'POST') store.assign(input.username, input.desktopId, actor, expected); else store.revoke(input.username, input.desktopId, actor, expected);
         send(200, { ok: true }); return true;
       }
-      if (path === '/api/v1/admin/proxmox/console-permission' && req.method === 'POST') {
-        fields(await body(req, 256), []); currentAdmin();
-        const revision = store.setting('proxmox');
-        if (!revision) throw new HttpError(409, 'proxmox_not_configured');
-        const permissions = await proxmox.call(requireConfig(), '/access/permissions?path=%2Fvms');
-        currentAdmin();
-        if (store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed');
-        const granted = vmsPrivilege(permissions, 'VM.Console');
-        consoleAccess.record(granted);
-        send(200, { granted, scope: '/vms', checkedAt: new Date().toISOString(), proxmox: metadata() }, false); return true;
-      }
-      if (path === '/api/v1/admin/proxmox' && req.method === 'PUT') {
-        const input = await body(req, 24576); fields(input, ['endpoint', 'tokenId', 'secret', 'ca', 'fingerprint', 'expiresAt', 'revision', 'confirmMissing']);
-        for (const key of ['revision', 'confirmMissing']) if (input[key] !== undefined && !(key === 'revision' && input[key] === null) && !(typeof input[key] === 'string' && /^[0-9a-f]{32}$/.test(input[key]))) throw new HttpError(400, 'invalid_proxmox_' + (key === 'revision' ? 'revision' : 'confirmation'));
-        currentAdmin();
-        // A page from before 1.2.136 sends no revision: it saves as it did, and gets only the codes it has words for.
-        const sealed = store.setting('proxmox') ?? null, previous = config(), known = input.revision !== undefined;
-        const overtaken = () => new HttpError(409, known ? 'proxmox_connection_changed' : 'proxmox_settings_changed');
-        if (known && input.revision !== connectionRevision(sealed)) throw overtaken();
-        const value = validateProxmox(input, previous); input.secret = '';
-        // Another address while desktops are registered: they are looked for there first, by the unique ID of each VM.
-        const targets = store.registeredVmTargets();
-        let found = null;
-        if (previous && value.endpoint !== previous.endpoint && targets.length) {
-          try { found = await findRegistered({ proxmox, config: value, targets, connected: id => relay?.hostConnected?.(id) === true, signal: AbortSignal.timeout(proxmoxReadMs) }); }
-          catch (error) { if (error instanceof HttpError) throw new HttpError(error.status, connectionCode(error.code, proxmox, value)); throw error; }
-          if (found.missing.length) {
-            const names = new Map(store.db.prepare('SELECT id,name FROM desktops').all().map(row => [row.id, row.name]));
-            const details = { found: found.places.length, total: targets.length, missing: found.missing.map(({ desktopId, reason }) => ({ id: desktopId, name: names.get(desktopId) ?? desktopId, reason })) };
-            if (!found.places.length) throw new HttpError(409, known ? 'proxmox_address_no_desktops' : 'proxmox_has_linked_desktops', undefined, details);
-            // Without one of these the desktop would stand on another machine there: nothing to agree to, something to do first.
-            if (found.missing.some(({ reason }) => wrongMachine.has(reason))) throw new HttpError(409, known ? 'proxmox_address_some_missing' : 'proxmox_has_linked_desktops', undefined, details);
-            const confirm = missingConfirmation(value.endpoint, found.missing);
-            if (input.confirmMissing !== confirm) throw new HttpError(409, known ? 'proxmox_address_some_missing' : 'proxmox_has_linked_desktops', undefined, { ...details, confirm });
-          }
-        }
-        // The same content sealed again would read as another connection: open Consoles and running power tasks would be cut.
-        const same = previous && JSON.stringify(value) === JSON.stringify(previous);
-        if (!same) store.transaction(() => {
-          currentAdmin();
-          if ((store.setting('proxmox') ?? null) !== sealed) throw overtaken();
-          if (found) store.placeRegisteredVms(targets, found.places.filter(place => place.moved), actor);
-          store.saveSetting('proxmox', vault.seal(value), actor);
-          store.saveSetting('proxmox_sync', JSON.stringify(found ? { state: 'ok', checkedAt: new Date().toISOString(), count: targets.length, unavailable: found.missing.length, access: found.access } : { state: 'unchecked' }), actor);
-          store.saveSetting('proxmox_token_status', '{}', actor);
-          store.silentVmRounds = 0;
-        });
-        agentAccess.reset(); if (!same) consoleAccess.record(null); if (found) relocation?.forget();
-        send(200, { proxmox: metadata(), onboarding: store.onboarding(user), ...(found ? { found: found.places.length, total: targets.length } : {}) }); return true;
-      }
-      if (path === '/api/v1/admin/proxmox/status' && req.method === 'GET') {
-        const revision = store.setting('proxmox'), current = requireConfig();
-        let status;
-        try {
-          if (typeof proxmox.tokenStatus !== 'function') throw new HttpError(502, 'proxmox_expiry_unavailable');
-          status = { ...await proxmox.tokenStatus(current), expirySource: 'proxmox', expiryCheckedAt: new Date().toISOString() };
-        } catch (error) {
-          status = { expiryCheckedAt: new Date().toISOString(), expiryError: error instanceof HttpError ? error.code : 'proxmox_expiry_unavailable' };
-        }
-        if (store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed');
-        store.keepFinding('proxmox_token_status', status, actor);
-        send(200, { proxmox: metadata(), onboarding: store.onboarding(user) }); return true;
-      }
-      if (path === '/api/v1/admin/proxmox/vms' && req.method === 'GET') {
-        currentAdmin(); const revision = store.setting('proxmox'), current = requireConfig();
-        // A registered VM that moved (migration, HA, restore to a new VM ID) is looked up by its UUID first (vm-relocate.mjs).
-        const { targets, vms } = await readRegisteredInventory({ proxmox, relocation, store, config: current, revision, targets: store.registeredVmTargets(), waitMs: 8000, signal: AbortSignal.timeout(proxmoxReadMs) });
-        currentAdmin();
-        if (store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed');
-        if (JSON.stringify(store.registeredVmTargets()) !== JSON.stringify(targets)) throw new HttpError(409, 'host_registration_changed');
-        const allowed = new Set(targets.map(target => target.node + ':' + target.vmid));
-        if (!Array.isArray(vms) || vms.length !== targets.length || new Set(vms.map(vm => vm?.node + ':' + vm?.vmid)).size !== targets.length || vms.some(vm => !allowed.has(vm?.node + ':' + vm?.vmid))) throw new HttpError(502, 'proxmox_invalid_response');
-        send(200, { vms, checkedAt: new Date().toISOString() }); return true;
-      }
-      if (path === '/api/v1/admin/proxmox/import' && req.method === 'POST') {
-        throw new HttpError(405, 'proxmox_sync_required');
-      }
-      if (path === '/api/v1/admin/proxmox/sync' && req.method === 'POST') {
-        const input = await body(req); fields(input, []);
-        currentAdmin();
-        const revision = store.setting('proxmox');
-        const current = requireConfig();
-        const sequence = (syncSequences.get(store) ?? 0) + 1; syncSequences.set(store, sequence);
-        let access = null;
-        try {
-          let targets = store.registeredVmTargets(), relocations = [];
-          let rights, vms;
-          if (!targets.length) {
-            if (typeof proxmox.call !== 'function') throw new HttpError(503, 'proxmox_validation_unavailable');
-            rights = await readRights(proxmox, current);
-            access = accessOf(rights);
-            // Nothing is registered that could show it, so a token that sees no VM at all has to be told here.
-            if (access.audit === null) throw rights.error;
-            if (access.audit === 'none') throw new HttpError(502, 'proxmox_audit_missing');
-            vms = [];
-          } else {
-            const signal = AbortSignal.timeout(proxmoxReadMs);
-            [{ targets, vms, relocations }, rights] = await Promise.all([
-              readRegisteredInventory({ proxmox, relocation, store, config: current, revision, targets, force: true, waitMs: 8000, signal }),
-              // Existing scoped observations remain useful without optional privilege metadata.
-              Promise.resolve().then(() => readRights(proxmox, current, { signal })).catch(() => undefined),
-            ]);
-            access = accessOf(rights, targets.map(target => target.vmid), { seen: Array.isArray(vms) && vms.some(vm => vm?.machineUuid !== undefined) });
-          }
-          currentAdmin();
-          if (store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed');
-          if (syncSequences.get(store) !== sequence) throw new HttpError(409, 'proxmox_sync_superseded');
-          if (JSON.stringify(store.registeredVmTargets()) !== JSON.stringify(targets)) throw new HttpError(409, 'host_registration_changed');
-          // This callback receives only observed registered rows, never a
-          // cluster discovery result. Complete all awaits before final commit.
-          try { await audioInventory?.(current, vms); } catch { /* Optional audio metadata does not change registration. */ }
-          let result;
-          try { result = store.refreshRegisteredVms(targets, vms, actor, () => {
-            currentAdmin();
-            if (store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed');
-            if (syncSequences.get(store) !== sequence) throw new HttpError(409, 'proxmox_sync_superseded');
-          }, Date.now(), { answered: !!rights, access, code: code => connectionCode(code, proxmox, current) }); }
-          catch (error) { if (error.message === 'host_registration_changed') throw new HttpError(409, error.message); if (/^invalid_/.test(error.message)) throw new HttpError(502, 'proxmox_invalid_response'); throw error; }
-          if (rights) consoleAccess.record(vmsPrivilege(rights.permissions, 'VM.Console'));
-          // Registered VMs looked up by UUID in this refresh and what came of it.
-          const relocated = relocations.map(({ desktopId, state, from, to }) => ({ desktopId, state, from, ...(to ? { to } : {}) }));
-          send(200, { ...result, ...(relocated.length ? { relocations: relocated } : {}), proxmox: metadata(), onboarding: store.onboarding(user) }); return true;
-        } catch (caught) {
-          const code = connectionCode(caught?.code, proxmox, current), error = code === caught?.code ? caught : new HttpError(caught.status, code);
-          currentAdmin();
-          if (store.setting('proxmox') === revision && syncSequences.get(store) === sequence && !(error instanceof HttpError && error.status === 409)) {
-            store.keepVmCheck({ ...readStatus('proxmox_sync'), ...(access ? { access } : {}), state: 'error', attemptedAt: new Date().toISOString(), errorCode: error instanceof HttpError ? error.code : 'proxmox_invalid_response' }, actor);
-          }
-          throw error;
-        }
-      }
-      if (path === '/api/v1/admin/proxmox/task' && req.method === 'POST') {
-        const input = await body(req); fields(input, ['node', 'task']);
-        currentAdmin();
-        const result = await proxmox.task(requireConfig(), input.node, input.task); send(200, result); return true;
-      }
+      if (await proxmoxes.route(req, path, { user, actor, body, currentAdmin, send })) return true;
       throw new HttpError(404, 'not_found');
     } catch (error) {
       if (error instanceof HttpError) throw error;

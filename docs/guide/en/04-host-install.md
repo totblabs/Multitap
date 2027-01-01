@@ -112,11 +112,12 @@ Requests waiting for approval appear in **To do now** on **Home**, and in **Wait
 > If there are several requests for the same VM, pick the one whose code matches the real Host screen.
 
 The request shows the VM the server found in Proxmox, so you do not enter a node or VM ID.
-If it says the VM was not found, press **Enter manually**, enter the Proxmox node and VM ID, and tick **The codes match**.
+If it says the VM was not found, press **Enter manually**, enter the Proxmox node and VM ID, and tick **The codes match**. With several Proxmox servers, choose which one it is on as well.
 If it says the server is not connected to Proxmox yet, approve a VM after [connecting Proxmox](03-connect-proxmox.md). Do not register it as a local PC.
 
 Select **Replace existing Host** only when you are replacing an existing Host.
 Replacing disconnects the existing Host.
+If the VM was restored or moved and its UUID changed, choose the desktop it was under **Earlier desktop**. Its name, assignments and permissions stay.
 
 ### Local PC
 

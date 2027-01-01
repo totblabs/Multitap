@@ -20,6 +20,7 @@ import { createServerUpdateBadge } from './js/server-update-badge.js';
 import { normalizeMfaCode, normalizeMfaRecoveryCode, createMfaDeadline, requestMfaAuthentication, retireMfaCookie, MfaClientError } from './js/mfa-auth.js';
 import { createAccountSecurityController } from './js/account-security-controller.js';
 import { createAccountSecurityView } from './js/account-security-view.js';
+import { proxmoxes, several, proxmoxOf, pvePath, nameOf, nodeText, shortNames, proxmoxFailure } from './js/proxmoxes.js';
 import { t, lang, translatePage, wireLanguageSwitch } from './js/i18n.js';
 
 const ownDocument = globalThis.document;
@@ -30,6 +31,9 @@ translatePage(document); wireLanguageSwitch(document);
 for (const node of document.querySelectorAll('[data-icon]')) node.replaceChildren(icon(node.getAttribute('data-icon')));
 
 const state = { user: null, csrf: '', route: { page: 'overview', id: null }, data: null, loading: false, pveBusy: false, pveError: '', pveLoaded: false, onboarding: null,
+  // With several Proxmox servers (js/proxmoxes.js), by connection number: who is asked now, whose lists wait for it, why an
+  // ask failed on the way, and the local PCs each one turned out to have as VMs.
+  pveChecking: new Set(), pveWaiting: new Set(), pveErrors: new Map(), localPcs: new Map(),
   serverInfo: null, serverInfoLoading: false, serverInfoError: '', serverUpdatePending: false, serverUpdateSubmitting: false, serverRestart: null,
   resources: new Map(), ui: {}, expanded: new Map(), assignmentSaving: false };
 let modalRevision = 0, serverInfoRevision = 0, serverInfoAt = 0, serverApplyAt = 0, serverUpdateTimer = null, hostUpdateTimer = null, pollTimer = null, serverLost = false, serverLostAt = 0;
@@ -70,7 +74,7 @@ function pageAction(key) {
 // (창, dom.js detailWindow) open over it and keeps the list's entry selected;
 // `group` names the sidebar heading a page stands under (the first crumb).
 const pageDefs = {
-  overview: { title: t('common.1'), render: overview.render, needs: () => ['sessions', 'hosts', 'clientDiagnostics', 'hostRequests', 'resources', ...(state.data && !state.data.assignments?.length ? ['serverAccess'] : [])] },
+  overview: { title: t('common.1'), render: overview.render, needs: () => ['sessions', 'hosts', 'clientDiagnostics', 'hostRequests', 'resources', ...(state.data && !state.data.assignments?.length ? ['serverAccess'] : []), ...(several(state.data) && state.data.desktops.some(hosts.localPc) ? ['vmCandidates'] : [])] },
   log: { title: t('common.2'), render: monitor.log, needs: route => monitor.logNeeds(ctx, route) },
   monitoring: { title: t('common.3'), render: usage.render, needs: route => usage.usageNeeds(ctx, route) },
   // 공지 (js/notices.js). The pages whose operations end every connection also read `notices`: 먼저 알리기
@@ -83,7 +87,9 @@ const pageDefs = {
   updates: { title: t('app.updatesPage'), render: system.updates, needs: () => ['hosts', 'sessions', 'notices'] },
   downloads: { title: t('html.64'), render: downloadsPage.render, needs: () => ['downloads'] },
   // During the first setup its step list says whether the server already has an address (js/system.js).
-  proxmox: { title: t('common.10'), group: t('common.11'), render: system.proxmox, needs: () => setupRequired() ? ['serverAccess'] : [], sync: true },
+  proxmox: { title: t('common.10'), group: t('common.11'), render: system.proxmox, needs: () => setupRequired() ? ['serverAccess'] : several(state.data) ? ['hosts'] : [], sync: true },
+  // One of several Proxmox servers, #/proxmox/<number>.
+  'proxmox-server': { title: route => { const row = several(state.data) ? proxmoxOf(state.data, Number(route.id)) : null; return row ? nameOf(row) : t('common.10'); }, parent: 'proxmox', group: t('common.11'), render: system.proxmox, needs: () => ['hosts', 'sessions', 'notices'], sync: true },
   'server-access': { title: t('common.12'), group: t('common.11'), render: serverAccess.render, needs: () => setupRequired() ? ['serverAccess'] : ['serverAccess', 'notices'] },
   backup: { title: t('common.13'), group: t('common.11'), render: backupPage.render, needs: () => setupRequired() ? ['backup'] : ['backup', 'notices'] },
   'server-info': { title: t('common.14'), group: t('common.11'), render: system.serverInformation, needs: () => [] },
@@ -116,6 +122,8 @@ const resourceDefs = {
   // 홈 자원 (js/resources.js): the server process and the running desktops.
   resources: { path: () => '/resources', valid: v => v?.protocol === 'admin-resources-v1' && !!v.server && Array.isArray(v.desktops) && Array.isArray(v.nodes) },
   hostRequests: { path: () => '/hosts/requests', valid: v => Array.isArray(v?.requests), maxAge: 4000 },
+  // Local PCs that are VMs of a Proxmox server: every VM of every one is read for it, so it is asked seldom.
+  vmCandidates: { path: () => '/desktops/vm-candidates', valid: v => Array.isArray(v?.candidates), maxAge: 300000 },
   diagnostics: { path: id => '/desktops/' + encodeURIComponent(id) + '/diagnostics', valid: v => typeof v?.supported === 'boolean' },
   downloads: { public: true, valid: v => Array.isArray(v?.releases), maxAge: 60000 },
 };
@@ -243,6 +251,11 @@ async function load(name, { force = false, maxAge } = {}) {
     entry.value = result; entry.error = ''; entry.code = null;
     // The same answer says how the Proxmox connection is by now; not over a check that is under way.
     if (name === 'resources' && result.proxmoxConnection && !state.pveBusy && result.proxmoxConnection.revision === state.data?.proxmox?.revision) Object.assign(state.data.proxmox, result.proxmoxConnection);
+    for (const now of name === 'resources' && several(state.data) && Array.isArray(result.proxmoxConditions) ? result.proxmoxConditions : []) {
+      const row = proxmoxOf(state.data, now?.connection);
+      if (row && !row.off && !now.off && !state.pveChecking.has(row.connection) && now.revision === row.revision) Object.assign(row, now);
+    }
+    if (name === 'vmCandidates') for (const row of proxmoxes(state.data)) takeLocalPcs(row.connection, result.candidates.filter(c => c?.places?.some(place => place.connection === row.connection)));
   } catch (error) { if (!sessionCurrent(owner)) return; entry.error = error.message || t('app.8'); entry.code = typeof error.code === 'string' ? error.code : null; }
   finally { if (sessionCurrent(owner) && state.resources.get(name) === entry) { entry.loading = false; entry.at = Date.now(); } }
   // Redrawn when what the answer says changed; with nothing changed, once a minute, so "3분 전" keeps moving.
@@ -271,6 +284,11 @@ function inventoryDrift() {
     else if (row.connected && typeof row.version === 'string' && typeof d.host?.version === 'string' && row.version !== d.host.version) parts.push(row.desktopId + ':' + row.version);
     // A Windows that shuts down loses its Host first; that its VM is off is known some seconds later.
     if (typeof row.powerState === 'string' && row.powerState !== d.pve_power_status) parts.push(row.desktopId + ':' + row.powerState);
+  }
+  // One of several Proxmox servers that stopped answering, or answers again (GET /resources, read on 홈).
+  if (several(state.data) && !value('resources')?.proxmoxConditions) for (const now of value('resources')?.proxmox?.connections ?? []) {
+    const row = proxmoxOf(state.data, now?.connection);
+    if (row && !row.off && typeof now.reachable === 'boolean' && now.reachable === (row.state === 'error')) parts.push('p' + row.connection + (now.reachable ? ':on' : ':off'));
   }
   return parts.join(',');
 }
@@ -394,6 +412,7 @@ function showLogin({ completedMfa, entering = false } = {}) {
   activeModalSubmission = null;
   state.user = null; state.csrf = ''; state.data = null; state.resources.clear(); state.ui = {}; state.expanded.clear();
   state.pveBusy = false; state.pveError = ''; state.pveErrorCode = null; state.pveLoaded = false;
+  for (const kept of [state.pveChecking, state.pveWaiting, state.pveErrors, state.localPcs]) kept.clear();
   state.onboarding = null; state.assignmentSaving = false; inventoryDriftSeen = ''; serverApplyAt = 0; serverCheckAsked = false;
   serverInfoRevision++; state.serverInfo = null; state.serverInfoLoading = false; state.serverInfoError = ''; $('#broker-version').textContent = '—'; $('#server-version-header').textContent = t('common.17');
   shutDetail();
@@ -598,7 +617,7 @@ async function readInventory() {
 }
 async function readProxmoxStatus() {
   const owner = sessionOwner();
-  const result = await api('/proxmox/status');
+  const result = await api(pvePath(setupRequired() ? null : proxmoxes(state.data)[0], '/status'));
   if (!sessionCurrent(owner)) throw sessionChanged();
   const count = result.proxmox?.unavailableCount;
   const status = { ...result.proxmox, unavailableCount: Number.isSafeInteger(count) && count >= 0 ? count : null };
@@ -612,23 +631,65 @@ let inventoryShown = 0;
 function showInventory(inventory, ticket) {
   if (ticket < inventoryShown) return false;
   inventoryShown = ticket; state.data = inventory; state.onboarding = inventory.onboarding || state.onboarding;
+  // A local PC that became a VM (or the other way round) has a new id: an open window goes on with it.
+  const moved = state.route.page === 'desktop' && !desktopById(state.route.id) ? inventory.desktops?.find(d => d.former_id === state.route.id) : null;
+  if (moved) { state.route = { page: 'desktop', id: moved.id }; pushHash(true); loadPage(); }
   return true;
 }
-async function syncProxmox() {
+function takeLocalPcs(connection, candidates) {
+  if (Number.isSafeInteger(connection)) state.localPcs.set(connection, (Array.isArray(candidates) ? candidates : []).filter(c => typeof c?.desktopId === 'string' && Array.isArray(c.places)));
+}
+// Several Proxmox servers are asked side by side, and what one says is shown as soon as it is there. pveBusy (the lists
+// that wait for a check) lasts while one that was well the last time is asked: one that is known not to answer keeps
+// nobody waiting. What failed is said in one line, and by itself only when it is news.
+async function syncConnections(only, asked) {
+  if (!state.user) return;
+  const owner = sessionOwner(), rows = proxmoxes(state.data).filter(row => !row.off && (only === null || row.connection === only) && !state.pveChecking.has(row.connection));
+  if (!rows.length) return;
+  const failed = new Set(rows.filter(row => proxmoxFailure(state, row)).map(row => row.connection));
+  for (const { connection } of rows) { state.pveChecking.add(connection); if (!failed.has(connection)) state.pveWaiting.add(connection); }
+  state.pveBusy = state.pveWaiting.size > 0; render();
+  await Promise.all(rows.map(async row => {
+    const n = row.connection;
+    try {
+      const result = await api(pvePath(row, '/sync'), 'POST', {});
+      if (!sessionCurrent(owner)) return;
+      state.pveErrors.delete(n); takeLocalPcs(n, result.localPcs);
+      const fresh = result.proxmoxConnections?.find(other => other.connection === n);
+      if (fresh && several(state.data)) state.data.proxmoxConnections = state.data.proxmoxConnections.map(other => other.connection === n ? fresh : other);
+    } catch (error) { if (!sessionCurrent(owner)) return; state.pveErrors.set(n, { text: error.message, code: error.code ?? null }); }
+    const ticket = ++inventoryRevision;
+    try { const inventory = await api('/inventory'); if (!sessionCurrent(owner)) return; showInventory(inventory, ticket); }
+    catch { if (!sessionCurrent(owner)) return; /* the next read of the page shows it */ }
+    state.pveChecking.delete(n); state.pveWaiting.delete(n); state.pveBusy = state.pveWaiting.size > 0;
+    if (!state.pveBusy) state.pveLoaded = true;
+    render();
+  }));
+  if (!sessionCurrent(owner) || !state.data) return;
+  loadPage();
+  const checked = proxmoxes(state.data).filter(row => rows.some(other => other.connection === row.connection)), bad = checked.filter(row => proxmoxFailure(state, row)), said = bad.filter(row => asked || !failed.has(row.connection));
+  const missed = state.data.desktops.filter(d => d.pve_power_error && checked.some(row => row.connection === d.pve_conn && !bad.includes(row))).map(d => d.name);
+  const lines = [said.length === 1 ? t('proxmoxes.failedOne', { name: nameOf(said[0]), text: proxmoxFailure(state, said[0]).text }) : said.length ? t('proxmoxes.failedMany', { names: shortNames(said.map(nameOf)) }) : null,
+    missed.length ? t('app.19', { unavailableCount: missed.length, names: ': ' + shortNames(missed) }) : null].filter(Boolean);
+  if (lines.length) notice(lines.join('\n'), true);
+}
+// Asks Proxmox. `only`: the number of one of several (a press of a button sends its event here, which asks every one).
+async function syncProxmox(only) {
+  if (several(state.data)) return syncConnections(Number.isSafeInteger(only) ? only : null, only !== undefined);
   if (state.pveBusy || !state.user || !state.data?.proxmox.configured) return;
   const owner = sessionOwner();
   const firstSetup = setupRequired();
   let inventoryTicket = null;
   state.pveBusy = true; state.pveError = ''; state.pveErrorCode = null; render();
   try {
-    const result = await api('/proxmox/sync', 'POST', {});
+    const row = firstSetup ? null : proxmoxes(state.data)[0], result = await api(pvePath(row, '/sync'), 'POST', {});
     if (!sessionCurrent(owner)) return;
     inventoryTicket = ++inventoryRevision;
     const inventory = await api('/inventory');
     if (!sessionCurrent(owner)) return;
     // A newer read that was shown already began after the check's answer, so it has what the check found.
     showInventory(inventory, inventoryTicket);
-    state.data.proxmox = result.proxmox; state.pveLoaded = true;
+    state.data.proxmox = result.proxmox; state.pveLoaded = true; takeLocalPcs(row?.connection, result.localPcs);
     state.onboarding = result.onboarding || state.onboarding;
     const status = await readProxmoxStatus();
     if (!sessionCurrent(owner)) return;
@@ -686,16 +747,18 @@ function parseHash(hash = '') {
   if (rest.length) { try { id = decodeURIComponent(rest.join('/')); } catch { id = null; } }
   if (head === 'desktops' && id) return { page: 'desktop', id };
   if (head === 'users' && id) return { page: 'user', id };
+  if (head === 'proxmox' && /^[1-9]\d{0,8}$/.test(id ?? '')) return { page: 'proxmox-server', id };
   if (head === 'log') return id === 'live' ? { page: 'monitoring', id: null } : { page: 'log', id: monitor.logTabs.includes(id) && id !== monitor.logTabs[0] ? id : null };
   if (head === 'monitoring') return { page: 'monitoring', id: usage.usageTabs.includes(id) && id !== usage.usageTabs[0] ? id : null };
   if (head === 'settings' && id && Object.hasOwn(movedSettings, id)) return { page: movedSettings[id], id: null };
   if (Object.hasOwn(movedPages, head)) return { page: movedPages[head][0], id: movedPages[head][1] };
   // Only a page of this console: #/constructor or #/__proto__ is no page.
-  return Object.hasOwn(pageDefs, head) && !['desktop', 'user'].includes(head) ? { page: head, id: null } : { page: 'overview', id: null };
+  return Object.hasOwn(pageDefs, head) && !['desktop', 'user', 'proxmox-server'].includes(head) ? { page: head, id: null } : { page: 'overview', id: null };
 }
 function hashFor(page, id = null) {
   if (page === 'desktop') return '#/desktops/' + encodeURIComponent(id);
   if (page === 'user') return '#/users/' + encodeURIComponent(id);
+  if (page === 'proxmox-server') return '#/proxmox/' + encodeURIComponent(id);
   if (page === 'log' || page === 'monitoring') return id ? `#/${page}/` + encodeURIComponent(id) : '#/' + page;
   return page === 'overview' ? '#/' : '#/' + page;
 }
@@ -713,7 +776,7 @@ function navigate(page, id = null, { push = true } = {}) {
   if (!Object.hasOwn(pageDefs, page)) [page, id] = Object.hasOwn(movedPages, page) ? movedPages[page] : ['overview', null];
   if (setupRequired() && !firstSetupPages.includes(page)) { page = 'proxmox'; id = null; }
   const from = state.route;
-  const withinWorkspace = ['desktop', 'desktops'].includes(page) && ['desktop', 'desktops'].includes(from.page);
+  const withinWorkspace = [['desktop', 'desktops'], ['proxmox-server', 'proxmox']].some(pages => pages.includes(page) && pages.includes(from.page));
   const changed = from.page !== page || from.id !== id;
   const closing = changed && pageDefs[from.page].parent === page, opening = changed && pageDefs[page].parent === from.page;
   // Focus goes back to the row the window was opened from.
@@ -780,24 +843,23 @@ drawerMedia?.addEventListener?.('change', event => {
 const daysUntil = iso => { const time = Date.parse(iso); return Number.isFinite(time) ? Math.ceil((time - Date.now()) / 86400000) : null; };
 let expiryBannerKey = '';
 function renderExpiryBanner() {
-  const items = [], proxmox = state.data?.proxmox, tls = state.serverInfo?.tlsCertificate;
-  const tokenDays = proxmox?.configured ? daysUntil(proxmox.expiresAt) : null, tlsDays = tls?.expiresAt ? daysUntil(tls.expiresAt) : null;
-  const certificate = overview.proxmoxCertificateNotice(proxmox);
+  const items = [], tls = state.serverInfo?.tlsCertificate, tlsDays = tls?.expiresAt ? daysUntil(tls.expiresAt) : null;
+  const { certificates, tokens } = overview.proxmoxExpiry(state.data);
   // The server started without its saved access settings (src/config.mjs): apps and Hosts are shut out until an
   // address is saved again. Said on every page, first; 서버 접속 설정 is where it is mended.
   const access = value('serverAccess');
   if (typeof access?.policyUnreadable === 'string' && access.policyUnreadable) items.push(['bad', 'alert', t('app.accessUnreadable'), t('app.accessUnreadableFix'), 'server-access']);
   if (state.data && serverDown() && Date.now() - serverLostAt >= serverLostNoticeMs) items.unshift(['bad', 'alert', t('app.serverLost'), t('app.serverLostFix'), null]);
   renderServerChip();
-  if (certificate) items.push([certificate.tone, 'shield', certificate.title, certificate.text, 'proxmox']);
-  if (tokenDays !== null && tokenDays <= 30) items.push([tokenDays <= 7 ? 'bad' : 'warn', 'key', tokenDays <= 0 ? t('common.18') : t('common.19', { tokenDays }), t('app.20'), 'proxmox']);
+  for (const row of certificates) items.push([row.tone, 'shield', row.title, row.text, ...row.to]);
+  for (const row of tokens) items.push([row.tone, 'key', row.title, t('app.20'), ...row.to]);
   if (tlsDays !== null && tlsDays <= 14) items.push([tlsDays <= 3 ? 'bad' : 'warn', 'shield', tlsDays <= 0 ? t('app.21') : t('app.22', { tlsDays }), t('app.23'), null]);
   const key = JSON.stringify(items), node = $('#expiry-banner');
   if (!node || key === expiryBannerKey) return;
   expiryBannerKey = key; node.hidden = !items.length;
-  node.replaceChildren(...items.map(([tone, iconName, title, text, page]) => {
+  node.replaceChildren(...items.map(([tone, iconName, title, text, page, id = null]) => {
     const body = [el('span', { class: 'expiry-icon' }, icon(iconName)), el('span', { class: 'expiry-text' }, el('strong', {}, title), el('small', {}, text))];
-    return page ? link([...body, icon('chevron', 'icon expiry-go')], page, null, { class: 'expiry-item tone-' + tone }) : el('div', { class: 'expiry-item tone-' + tone }, body);
+    return page ? link([...body, icon('chevron', 'icon expiry-go')], page, id, { class: 'expiry-item tone-' + tone }) : el('div', { class: 'expiry-item tone-' + tone }, body);
   }));
 }
 // 업데이트 carries how many things can be updated now: a verified newer server
@@ -851,6 +913,8 @@ function sectionNavigation() {
 // Re-rendering keeps open disclosures and the focused control.
 function render({ focus = false, refocus = null } = {}) {
   if (globalThis.document !== ownDocument) return;
+  // With one Proxmox its page is Proxmox 연결 itself: a window of it (the other was just removed, an old address) is that page.
+  if (state.data && state.route.page === 'proxmox-server' && !several(state.data)) { state.route = { page: 'proxmox', id: null }; pushHash(true); }
   updateShell();
   const content = $('#content');
   content.dataset.page = state.route.page;
@@ -1043,6 +1107,7 @@ function pageHeader({ title, description = '', actions = [], meta = null, back =
 
 // Dialogs: focused forms and confirmations only. `info` dialogs present
 // information and their single action closes them.
+const unreadMs = 700;
 function modal(title, descriptors, action, { save = t('common.20'), description = '', danger = false, reload = true, size = '', info = false, safeFocus = false, submitControls = [], confirmText = null } = {}) {
   const revision = ++modalRevision, owner = sessionOwner();
   const current = () => sessionCurrent(owner) && revision === modalRevision;
@@ -1133,17 +1198,22 @@ function modal(title, descriptors, action, { save = t('common.20'), description 
     catch (error) { if (current()) { if (dialog.open) showError(error.message); else notice(error.message, true); } }
     finally { modalBusy = false; if (current()) { submitting = false; ownedControls.forEach(node => node.disabled = false); gate(); } }
   };
-  activeModalSubmission = { revision, run };
-  form.onsubmit = event => { event.preventDefault(); return run(action); };
-  // One question may take the place of another (js/system.js ask): the dialog is open then.
-  if (!dialog.open) dialog.showModal();
-  // Focus starts in the first field; a confirmation starts on its safe choice.
+  // One question may take the place of another (js/system.js ask): the dialog is open then, and the second press of a double
+  // click or of Enter lands on a question nobody has read. It answers nothing for a moment.
+  const replaced = dialog.open, shownAt = performance.now(), unread = () => replaced && performance.now() - shownAt < unreadMs;
+  activeModalSubmission = { revision, run, unread };
+  form.onsubmit = event => { event.preventDefault(); return unread() ? Promise.resolve(false) : run(action); };
+  if (!replaced) dialog.showModal();
+  // Focus starts in the first field; a confirmation starts on its safe choice. One that took the place of another starts on its
+  // heading, where Enter does nothing, or in the field that has to be typed before its button works.
+  const heading = $('#modal-title'); heading.setAttribute('tabindex', '-1');
   const first = $('#modal-fields').querySelector?.('input:not([type=hidden]):not(:disabled),select:not(:disabled),textarea:not(:disabled)');
-  (safeFocus && !info ? $('#modal-cancel') : first ?? (danger && !info ? $('#modal-cancel') : $('#modal-save')))?.focus?.();
+  (replaced ? confirmField ?? heading : safeFocus && !info ? $('#modal-cancel') : first ?? (danger && !info ? $('#modal-cancel') : $('#modal-save')))?.focus?.();
   return revision;
 }
+// `extraControls`: the button in the dialog that was pressed for this, which waits like the one at the bottom.
 function submitModal(revision, action, extraControls = []) {
-  return activeModalSubmission?.revision === revision ? activeModalSubmission.run(action, extraControls) : Promise.resolve(false);
+  return activeModalSubmission?.revision === revision && !(extraControls.length && activeModalSubmission.unread()) ? activeModalSubmission.run(action, extraControls) : Promise.resolve(false);
 }
 function confirmAction(title, description, action, save = t('common.21'), danger = false, { confirmText = null } = {}) { return modal(title, [], action, { description, save, danger, confirmText }); }
 async function change(path, method, data, text = t('app.32')) { const owner = sessionOwner(), revision = modalRevision; const result = await api(path, method, data); if (!sessionCurrent(owner)) throw sessionChanged(); if (revision === modalRevision) notice(text); return result; }
@@ -1177,9 +1247,9 @@ function searchMatches(query) {
   const q = query.trim().toLowerCase();
   if (!q || !state.data) return [];
   const registered = hosts.registeredHostIds(ctx);
-  const vms = state.data.desktops.filter(d => registered?.has(d.id) && (d.kind !== 'pc' || d.localPcApproved === true) && `${d.kind === 'pc' ? t('common.22') : d.pve_vmid} ${d.name} ${d.pve_node ?? ''}`.toLowerCase().includes(q)).sort((a, b) => Number(a.pve_vmid) - Number(b.pve_vmid)).slice(0, 6)
+  const vms = state.data.desktops.filter(d => registered?.has(d.id) && (d.kind !== 'pc' || d.localPcApproved === true) && `${d.kind === 'pc' ? t('common.22') : d.pve_vmid} ${d.name} ${nodeText(state.data, d)}`.toLowerCase().includes(q)).sort((a, b) => Number(a.pve_vmid) - Number(b.pve_vmid)).slice(0, 6)
     .map(d => { const status = hosts.desktopStatus(ctx, d);
-      return { page: 'desktop', id: d.id, iconName: 'monitor', title: d.kind === 'pc' ? t('common.6', { name: d.name }) : `VM ${d.pve_vmid} · ${d.name}`, detail: [d.pve_node, status.cause === 'silent' ? t('common.23') : status.why].filter(Boolean).join(' · '), badge: [status.label, status.tone] }; });
+      return { page: 'desktop', id: d.id, iconName: 'monitor', title: d.kind === 'pc' ? t('common.6', { name: d.name }) : `VM ${d.pve_vmid} · ${d.name}`, detail: [nodeText(state.data, d), status.cause === 'silent' ? t('common.23') : status.why].filter(Boolean).join(' · '), badge: [status.label, status.tone] }; });
   const accounts = state.data.users.filter(u => `${u.username} ${u.notes ?? ''}`.toLowerCase().includes(q)).slice(0, 6)
     .map(u => ({ page: 'user', id: u.username, iconName: 'user', title: u.username, detail: [u.role === 'admin' ? t('common.24') : t('common.7'), u.disabled ? t('common.25') : null, u.notes ? u.notes.split('\n')[0] : null].filter(Boolean).join(' · ') }));
   return [...vms, ...accounts];

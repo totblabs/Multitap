@@ -92,7 +92,7 @@ body:has(#console:not([hidden])){height:100svh;overflow:hidden}
 .page-header{display:flex;align-items:flex-end;flex-wrap:wrap;gap:8px 12px;min-height:32px}
 .page-heading-text{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 12px;flex:1;min-width:0}
 .page-title-row{flex:none;min-width:0}
-.page-title-row h1:focus,.page-title-row h1:focus-visible{outline:none}
+.page-title-row h1:focus,.page-title-row h1:focus-visible,#modal-title:focus-visible{outline:none}
 .page-description{flex:0 1 auto;min-width:0;color:var(--muted);font-size:12.5px}
 .page-meta{display:flex;align-items:center;gap:6px;flex:none}
 .page-actions{display:flex;align-items:center;gap:8px;flex:none}
@@ -132,7 +132,7 @@ body:has(#console:not([hidden])){height:100svh;overflow:hidden}
   #console #content{padding:14px 12px 28px}
   .expiry-item{padding:6px 12px}
   .page-heading-text{flex:1 1 170px}
-  .page-actions{flex-wrap:wrap;margin-left:auto}
+  .page-actions{flex:0 1 auto;flex-wrap:wrap;margin-left:auto}
 }
 /* Narrow phones: the language switch shows only the language to change to, so the search keeps some room and
    로그아웃 stays whole when the update mark is shown too. */

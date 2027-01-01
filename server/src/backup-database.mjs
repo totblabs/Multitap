@@ -11,8 +11,9 @@
 // tables named below (an authorizer refuses everything else, functions too).
 import { DatabaseSync, backup, constants as sqlite } from 'node:sqlite';
 import { openSync, readSync, closeSync, fstatSync, copyFileSync, statSync } from 'node:fs';
-import { Store } from './store.mjs';
+import { Store, newestDatabaseVersion } from './store.mjs';
 import { Vault } from './vault.mjs';
+import { connectionList, connectionName, sealedConnection } from './proxmox-connections.mjs';
 import { BackupError, backupMaxDatabaseBytes } from './backup-format.mjs';
 
 const fail = code => { throw new BackupError(code); };
@@ -21,7 +22,7 @@ const fail = code => { throw new BackupError(code); };
 // account's own desktop groups, who is assigned what with which permissions
 // (and in which of those groups), Host registrations (token hashes), Host
 // requests, approved PCs and their wake addresses, settings (the sealed
-// Proxmox connection among them), the administration record, usage history
+// Proxmox connections among them), the administration record, usage history
 // and two-step sign-in factors.
 export const backupIncludedTables = Object.freeze(['users', 'desktops', 'desktop_groups', 'assignments', 'hosts', 'host_requests', 'local_pc_approvals', 'pc_wake', 'settings', 'audit_events', 'usage_logins', 'usage_connections', 'account_mfa', 'mfa_recovery_codes']);
 // Rows that stay: live sign-ins and their tokens, one-time enrolment codes,
@@ -199,17 +200,25 @@ function copyRows(source, found, out, reference) {
   }
 }
 
+const settingsOf = db => ({ db, setting: key => single(db, 'SELECT value FROM settings WHERE key=?', key) });
+// The Proxmox connections of a database that is not the live one, by number, and whether each opens with `vault`. Of its
+// settings only the address is told, which the console shows anyway. `proxmox`: the first one, as a page from before there
+// could be several reads it.
+export function sealedConnections(store, vault) {
+  const proxmoxConnections = connectionList(store).map(({ n, name }) => {
+    let value = null; try { value = vault.open(String(sealedConnection(store, n))); } catch { /* Sealed with another key. */ }
+    let shown = null; try { shown = name === null ? null : connectionName(name); } catch { /* Not a name this server gives. */ }
+    return { connection: n, name: shown, endpoint: typeof value?.endpoint === 'string' && value.endpoint.length <= 300 && /^https:\/\/[^\s\x00-\x20\x7f\\@?#%]+$/.test(value.endpoint) ? value.endpoint : null, readable: value !== null };
+  });
+  const first = proxmoxConnections[0];
+  return { proxmox: { configured: !!first, readable: first?.readable ?? false, endpoint: first?.endpoint ?? null }, proxmoxConnections };
+}
 // Whether what the vault sealed opens with the key that came in the same file.
-// Only whether it opened is reported, and the Proxmox address the console
-// shows anyway; no secret leaves this function.
+// Only whether it opened is reported; no secret leaves this function.
 function sealedSummary(db, vaultKey) {
-  const vault = new Vault(Buffer.from(vaultKey)), result = { proxmox: { configured: false, readable: false, endpoint: null }, unreadable: 0 };
+  const vault = new Vault(Buffer.from(vaultKey)), connections = sealedConnections(settingsOf(db), vault);
+  const result = { ...connections, unreadable: connections.proxmoxConnections.filter(({ readable }) => !readable).length };
   const opens = value => { try { return vault.open(String(value)); } catch { result.unreadable++; return null; } };
-  const proxmox = single(db, "SELECT value FROM settings WHERE key='proxmox'");
-  if (proxmox !== undefined) {
-    const value = opens(proxmox);
-    result.proxmox = { configured: true, readable: value !== null, endpoint: typeof value?.endpoint === 'string' && value.endpoint.length <= 300 && /^https:\/\/[^\s\x00-\x20\x7f\\@?#%]+$/.test(value.endpoint) ? value.endpoint : null };
-  }
   for (const row of db.prepare('SELECT credentials_sealed AS value FROM host_requests WHERE credentials_sealed IS NOT NULL LIMIT 5000').all()) opens(row.value);
   for (const row of db.prepare('SELECT factor_ciphertext AS value FROM account_mfa WHERE factor_ciphertext IS NOT NULL LIMIT 100000').all()) opens(row.value);
   return result;
@@ -236,7 +245,7 @@ export function rebuildFromBackup({ source, work, output, vaultKey, marker = nul
       version = Number(single(from, 'PRAGMA user_version'));
     } catch (error) { if (error instanceof BackupError) throw error; fail('backup_database_invalid'); }
     if (!Number.isSafeInteger(version) || version < 1) fail('backup_database_invalid');
-    if (version > current) fail('backup_schema_newer');
+    if (version > newestDatabaseVersion) fail('backup_schema_newer');
     if (version < current || lacksSomething(found, reference)) {
       // An older database is brought up to date by the normal migration code,
       // on a scratch copy inside this helper. Trigger text that is not this
@@ -253,12 +262,12 @@ export function rebuildFromBackup({ source, work, output, vaultKey, marker = nul
       const settled = new DatabaseSync(work); try { settled.exec('PRAGMA journal_mode=DELETE;'); } finally { settled.close(); }
       try {
         from = openUntrusted(work); found = inspectSchema(from, reference); assertHealthy(from, 'backup_database_invalid');
-        if (Number(single(from, 'PRAGMA user_version')) !== current || lacksSomething(found, reference)) fail('backup_database_invalid');
+        if (Number(single(from, 'PRAGMA user_version')) !== Math.max(version, current) || lacksSomething(found, reference)) fail('backup_database_invalid');
       } catch (error) { if (error instanceof BackupError) throw error; fail('backup_database_invalid'); }
       migrated = true;
     }
     out.exec('PRAGMA foreign_keys=OFF;');
-    const triggers = [...reference.triggers.entries()];
+    const triggers = [...reference.triggers.entries()]; let wanted = current;
     out.exec('BEGIN IMMEDIATE');
     try {
       // Rows are copied as they are: this server's triggers must not react to
@@ -269,6 +278,9 @@ export function rebuildFromBackup({ source, work, output, vaultKey, marker = nul
       try { copyRows(from, found, out, reference); }
       catch (error) { if (error instanceof BackupError) throw error; fail('backup_database_invalid'); }
       closeOpenUsage(out, now);
+      // With a second Proxmox in it the restored database says so as well: a server that knows one only must not open it.
+      wanted = Math.max(version, current, connectionList(settingsOf(out)).some(({ n }) => n > 1) ? newestDatabaseVersion : 0);
+      if (wanted !== current) out.exec('PRAGMA user_version=' + wanted);
       if (marker !== null) {
         if (typeof marker !== 'string' || marker.length > 16384) fail('backup_unavailable');
         JSON.parse(marker);
@@ -279,10 +291,11 @@ export function rebuildFromBackup({ source, work, output, vaultKey, marker = nul
     } catch (error) { out.exec('ROLLBACK'); throw error; }
     if (out.prepare('PRAGMA foreign_key_check').all().length) fail('backup_database_invalid');
     assertHealthy(out, 'backup_database_invalid');
-    if (Number(single(out, 'PRAGMA user_version')) !== current) fail('backup_database_invalid');
+    if (Number(single(out, 'PRAGMA user_version')) !== wanted) fail('backup_database_invalid');
     if (!single(out, "SELECT 1 FROM users WHERE role='admin' AND disabled=0 LIMIT 1")) fail('backup_no_administrator');
     const sealed = sealedSummary(out, vaultKey), counts = backupCounts(out);
     out.exec('PRAGMA journal_mode=DELETE;');
-    return { schemaVersion: version, currentSchemaVersion: current, migrated, ignoredObjects: ignored, counts, proxmox: sealed.proxmox, unreadableSecrets: sealed.unreadable };
+    // currentSchemaVersion: of the database a restore would put in place.
+    return { schemaVersion: version, currentSchemaVersion: wanted, migrated, ignoredObjects: ignored, counts, proxmox: sealed.proxmox, proxmoxConnections: sealed.proxmoxConnections, unreadableSecrets: sealed.unreadable };
   } finally { from?.close(); out.close(); }
 }

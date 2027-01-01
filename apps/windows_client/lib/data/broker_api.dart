@@ -80,6 +80,7 @@ import '../models/vm_resources.dart';
 import '../models/host_update.dart';
 import '../models/vm_audio.dart';
 import '../models/desktop_use.dart';
+import '../models/desktop_id.dart';
 import '../models/desktop_organize.dart';
 import '../models/pc_power.dart';
 import '../l10n/l10n.dart';
@@ -316,6 +317,7 @@ class BrokerException implements Exception {
     'power_in_progress' ||
     'power_busy' => l10n.powerActionProgressTryAgain,
     'invalid_power_state' => l10n.cantDoneCurrentPowerState,
+    'desktop_runs_elsewhere' => l10n.desktopRunsElsewhere,
     'power_status_unavailable' =>
       l10n.couldntCheckVmsPowerState,
     'power_task_failed' => l10n.couldntFinishPowerActionRefresh,
@@ -326,6 +328,7 @@ class BrokerException implements Exception {
       l10n.powerActionsResultIsntConfirmed,
     'proxmox_settings_changed' =>
       l10n.proxmoxConnectionSettingsChangedRefresh,
+    'proxmox_not_configured' => withoutProxmoxMessage,
     'desktop_not_found' => l10n.youDontHavePermissionDesktop,
     'power_task_not_found' => l10n.cantCheckPowerActionsResult,
     'invalid_power_action' => l10n.powerActionIsntSupported,
@@ -387,6 +390,16 @@ String get lockedLocalPcMessage => l10n.windowsSignedOutLockedReconnect;
 
 /// That of a VM, whose Console is there for a Windows that is signed out.
 String get lockedVmMessage => l10n.windowsSignedOutLockedEither;
+
+/// 'no_interactive_session' for a VM that has no Console now
+/// ([DesktopMachine.withoutProxmox]).
+String get signedOutWithoutConsoleMessage =>
+    l10n.signedOutConsoleAskAdministrator;
+
+/// Why a VM has neither power nor Console ([DesktopMachine.withoutProxmox]),
+/// and whom to ask.
+String get withoutProxmoxMessage =>
+    '${l10n.desktopWithoutProxmox}\n${l10n.powerConsoleAskAdministrator}';
 
 /// The one line shown while a broker update restarts the server.
 String get serverRestartingMessage => l10n.serverIsntRespondingMomentRetrying;
@@ -701,6 +714,7 @@ class BrokerDesktop {
     this.consoleAccount,
     this.qemuAgentOff = false,
     this.hostMachineTag,
+    this.formerId,
     bool? canStream,
     this.consoleBrowserProtocol,
     this.consoleWebViewProtocol,
@@ -795,6 +809,10 @@ class BrokerDesktop {
   /// This desktop's Host runs on the PC this app runs on ([SamePc]): the app
   /// never connects to it.
   bool get samePc => SamePc.matches(id, hostMachineTag);
+
+  /// The id this desktop had before it became a VM or a local PC
+  /// (desktop_id.dart); null for most, and from a broker before 1.2.136.
+  final String? formerId;
 
   /// An approved PC's power (pc-power-v1); [PcPowerState.absent] for a VM
   /// and from a broker before it.
@@ -995,6 +1013,7 @@ class BrokerDesktop {
     consoleAccount: desktopUseAccountFromJson(data['activeConsole']),
     qemuAgentOff: data['qemuAgentOff'] == true,
     hostMachineTag: SamePc.parseTag(data['hostMachineTag']),
+    formerId: formerDesktopId(data['formerId'], data['id']),
     consoleBrowserProtocol:
         data['consoleBrowserProtocol'] == 'console-browser-v1'
         ? 'console-browser-v1'

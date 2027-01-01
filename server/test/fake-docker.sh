@@ -96,6 +96,8 @@ case "$1" in
     [ ! -e "$F/volume/poison" ] || broken=yes
     [ "$release" != "${FAKE_BROKEN_RELEASE:-none}" ] || broken=yes
     if [ -n "${FAKE_BROKEN_POLICY:-}" ] && grep -qF "$FAKE_BROKEN_POLICY" "$F/volume/access/policy.json" 2>/dev/null; then broken=yes; fi
+    # FAKE_OPENS_TO=<release>:<number>: that release opens a database up to this version only (user_version, at byte 60 of the file).
+    if [ -n "${FAKE_OPENS_TO:-}" ] && [ "$release" = "${FAKE_OPENS_TO%%:*}" ] && [ "$(od -An -tu1 -j63 -N1 "$F/volume/broker.sqlite" | tr -d ' ')" -gt "${FAKE_OPENS_TO##*:}" ]; then broken=yes; fi
     # FAKE_ENDS_AGAIN names a release that answers whenever it is asked and has started once more each time.
     again=0
     if [ "$release" = "${FAKE_ENDS_AGAIN:-none}" ]; then again=$(cat "$F/again" 2>/dev/null || echo 0); echo "$((again + 1))" > "$F/again"; fi

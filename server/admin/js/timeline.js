@@ -4,20 +4,22 @@
 // that source (client/Host PCs use their own clocks).
 import { el, button, stateDot, facts, board, detailWindow, clock, day, date, emptyState, fixed, integer, ms } from './dom.js';
 import { own, messages, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, endReasons, eventLabel, windowsStopDetail, auditFailures, hostUpdateCodeText, serverUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostLiveReportKinds, hostLiveReportCodes, hostLiveReportText, hostLiveReportUsuallyText, hostCrashPrograms, hostCrashModules, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostDisplayCallText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostSpeakerText, hostSpeakerBarText, hostSpeakerCauseText, hostSpeakerFaultText, hostThumbnailText, hostBootStages, failureAdvice, loginFailureAdvice, consoleProofCodeText } from './labels.js';
+import { connectionName } from './proxmoxes.js';
 import { t } from './i18n.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const powerActions = { start: t('common.150'), shutdown: t('timeline.1'), reboot: t('common.46'), 'power-cycle': t('common.46'), stop: t('timeline.2') };
 // Automatic bookkeeping of every Proxmox synchronisation; hidden by default. A check of the registered VMs is that when
 // its record holds a number alone: servers up to 1.2.115 wrote one each time a page was opened, whatever was found.
-export const routineAudit = e => e.event === 'proxmox_synchronized' || (e.event === 'registered_hosts_refreshed' && !String(e.subject ?? '').includes(':')) || (e.event === 'integration_updated' && ['proxmox_sync', 'proxmox_token_status'].includes(e.subject));
+export const routineAudit = e => e.event === 'proxmox_synchronized' || (e.event === 'registered_hosts_refreshed' && !String(e.subject ?? '').includes(':')) || (e.event === 'integration_updated' && /^proxmox_(sync|token_status)(:[1-9]\d*)?$/.test(e.subject ?? ''));
 const settingNames = { proxmox: t('timeline.3'), proxmox_sync: t('timeline.4'), proxmox_token_status: t('timeline.5'), proxmox_initialized: t('timeline.6') };
 
 // Why the server itself closed an open Console (server/src/console-relay.mjs); the other ends of a Console have no words here.
 const consoleEnds = { console_idle: t('timeline.consoleIdle'), console_proxmox_silent: t('timeline.consoleProxmoxSilent') };
 const recordsEvents = { records_file_replaced: t('timeline.recordsFileReplaced'), records_file_unavailable: t('timeline.recordsFileUnavailable'), records_disk_low: t('timeline.recordsDiskLow'),
   records_file_damaged: t('timeline.recordsFileDamaged'), records_move_failed: t('timeline.recordsMoveFailed') };
-export function auditEntry(e, usersById, desktopsById) {
+// serverName(n): what Proxmox number n is called now.
+export function auditEntry(e, usersById, desktopsById, serverName = n => connectionName(null, n)) {
   const entry = { key: 'audit:' + e.id, time: e.created_at, source: 'audit', event: e.event, title: eventLabel(e.event), detail: [], failure: auditFailures.has(e.event), desktopId: null, userId: null, account: null, routine: routineAudit(e) };
   const actor = usersById.get(e.actor);
   entry.actor = actor ? actor.username : ['host_enrolled', 'host_channel_closed', 'host_machine_changed', 'windows_stopped'].includes(e.event) ? 'Host' : ['server-admin', 'server'].includes(e.actor) ? t('common.146') : ['unverified-host', 'request-owner'].includes(e.actor) ? t('timeline.7') : uuid.test(e.actor) ? t('common.71') : e.actor;
@@ -52,6 +54,10 @@ export function auditEntry(e, usersById, desktopsById) {
   else if (e.event === 'desktop_assignments_removed' && /^\d+$/.test(rest[0] ?? '')) entry.detail.push(t('timeline.14', { Number: Number(rest[0]) }));
   // desktopId:oldNode:oldVmid:newNode:newVmid (server/src/store.mjs relocateRegisteredVm).
   else if (e.event === 'desktop_vm_relocated' && rest.length === 4 && /^\d+$/.test(rest[1]) && /^\d+$/.test(rest[3])) entry.detail.push(t('timeline.vmRelocated', { fromNode: rest[0], fromVmid: rest[1], toNode: rest[2], toVmid: rest[3] }));
+  // ... and with :oldConnection:newConnection when it went to another Proxmox.
+  else if (e.event === 'desktop_vm_relocated' && rest.length === 6 && [1, 3, 4, 5].every(index => /^\d+$/.test(rest[index]))) entry.detail.push(t('timeline.vmMoved', { from: serverName(Number(rest[4])), fromNode: rest[0], fromVmid: rest[1], to: serverName(Number(rest[5])), toNode: rest[2], toVmid: rest[3] }));
+  // connection:name or "-":address (server/src/admin-proxmox.mjs), as they were then.
+  else if (e.event.startsWith('proxmox_connection_') && /^\d+$/.test(tokens[0] ?? '')) entry.detail.push(...[tokens.slice(1, -1).join(':'), tokens.length > 1 ? tokens.at(-1) : ''].filter(text => text && text !== '-'));
   else if (e.event === 'hostless_assignments_removed' && /^\d+$/.test(tokens[0] ?? '')) entry.detail.push(t('timeline.14', { Number: Number(tokens[0]) }));
   // operationId:people:connections (server/src/http.mjs, a save of the server access settings).
   else if (e.event === 'server_access_connections_ended' && /^\d+$/.test(rest[0] ?? '') && /^\d+$/.test(rest[1] ?? '')) entry.detail.push(t('timeline.15', { Number: Number(rest[0]), Number2: Number(rest[1]) }));
@@ -71,12 +77,16 @@ export function auditEntry(e, usersById, desktopsById) {
   // desktopId:host:relayDesktopId (wake-relay-v1): the desktop whose Host sent the packet (a server that can send has a row of its own).
   else if (e.event === 'pc_wake_sent' && rest[0] === 'host' && desktopsById.has(rest[1])) entry.detail.push(t('timeline.wakeVia', { name: desktopsById.get(rest[1]).name }));
   // VMs:not readable:code (server/src/store.mjs keepVmCheck): a check that found something else than the one before it.
-  else if (e.event === 'registered_hosts_refreshed' && /^\d+$/.test(rest[0] ?? '')) {
+  // From the second Proxmox on it begins with n and its number.
+  else if (e.event === 'registered_hosts_refreshed' && /^\d+$/.test((/^n\d+$/.test(tokens[0]) ? rest[1] : rest[0]) ?? '')) {
+    if (/^n\d+$/.test(tokens[0])) { entry.detail.push(serverName(Number(tokens.shift().slice(1)))); rest.shift(); }
     const count = Number(tokens[0]), missed = Number(rest[0]);
     if (rest[1]) { entry.code = rest[1]; entry.codeLabel = own(messages, rest[1]) ?? null; }
     else entry.detail.push(missed ? t('timeline.vmsMissed', { count, missed }) : t('timeline.vmsChecked', { count }));
     entry.failure = !!rest[1] || missed > 0;
   }
+  // The kept settings and findings of the second Proxmox and later end in its number.
+  else if (e.event === 'integration_updated' && own(settingNames, tokens[0]) && /^\d+$/.test(rest[0] ?? '')) entry.detail.push(own(settingNames, tokens[0]), serverName(Number(rest[0])));
   else if (e.event === 'integration_updated') entry.detail.push(own(settingNames, e.subject) ?? e.subject);
   else if (e.event === 'proxmox_synchronized') entry.detail.push(t('timeline.16', { subject: e.subject }));
   // threshold:expiry date:fingerprint prefix (certificate-expiry.mjs).
@@ -624,7 +634,7 @@ export function desktopHostList(ctx, desktopId) {
 export function collect(ctx, { clientRows = ctx.value('clientDiagnostics')?.events ?? [], hostList = ctx.value('hosts')?.hosts ?? [], audit = ctx.state.data.audit } = {}) {
   const { users, desktops } = ctx.state.data;
   const usersById = new Map(users.map(u => [u.id, u])), desktopsById = new Map(desktops.map(d => [d.id, d]));
-  return [...(audit ?? []).map(e => auditEntry(e, usersById, desktopsById)), ...clientRows.map(clientEntry), ...hostEntries(hostList)]
+  return [...(audit ?? []).map(e => auditEntry(e, usersById, desktopsById, n => connectionName(ctx.state.data, n))), ...clientRows.map(clientEntry), ...hostEntries(hostList)]
     .filter(entry => Number.isFinite(entry.time)).sort((a, b) => b.time - a.time);
 }
 

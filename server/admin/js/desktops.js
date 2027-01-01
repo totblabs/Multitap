@@ -5,15 +5,17 @@
 // 자세히, and power in the bar at the bottom.
 import { el, icon, button, stateDot, panel, facts, emptyState, loadingState, errorState, date, relative, timeTag, sinceText, disable, tally, listHead, queryBox, queryField, queryText, board, select, detailWindow, changedFields } from './dom.js';
 import { osNames, powerNames, vmTags, vmPool, tagsHint, vmSearchText, messages, hostUpdateLabels } from './labels.js';
-import { hostCell, hostUpdateButton, hostUpdateView, hostUpdateFailed, hostUpdateDetail, hostUpdateEligible, hostUpdateAll, hostUpdateAllLabel, hostBatchPanel, enrollmentGuide, requestCards, displayPanel, devicePanel, enrolledHost, hostConnected, hostVersion, consoleState, localPc, registeredHostIds, validHostId, desktopStatus, statusOrder, renamePc } from './hosts.js';
+import { hostCell, hostUpdateButton, hostUpdateView, hostUpdateFailed, hostUpdateDetail, hostUpdateEligible, hostUpdateAll, hostUpdateAllLabel, hostBatchPanel, enrollmentGuide, requestCards, displayPanel, devicePanel, enrolledHost, hostConnected, hostVersion, consoleState, localPc, registeredHostIds, validHostId, desktopStatus, statusOrder, runsElsewhere, renamePc } from './hosts.js';
 import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, sharingName, sharingControl, saveDesktopSharing, saveAssignments, removeAssignment, presetChoices, presetValue } from './permissions.js';
 import { collect, logBoard, desktopHostList } from './timeline.js';
 import { sessionHeadline, metricRow, sessionDetail } from './perf.js';
 import { openLog } from './monitor.js';
 import { announceFirst, announcements, openNotices } from './notices.js';
+import { proxmoxes, several, proxmoxOf, serverOf, nodeText, nameOf, proxmoxFailure, goneForGood, vmGone } from './proxmoxes.js';
+import { findButton, keepAsPc, foundAsVm, linkOne } from './vm-link.js';
 import { t } from './i18n.js';
 
-export const vmOrder = (a, b) => Number(a.pve_vmid) - Number(b.pve_vmid);
+export const vmOrder = (a, b) => Number(a.pve_vmid) - Number(b.pve_vmid) || Number(a.pve_conn ?? 0) - Number(b.pve_conn ?? 0);
 export const osFamily = desktop => Object.hasOwn(osNames, desktop.pve_os_family) ? desktop.pve_os_family : 'unknown';
 const powerKey = status => status === 'running' || status === 'stopped' ? status : 'unknown';
 // "VM 101" or "로컬 PC": what a desktop is, before its name.
@@ -36,9 +38,11 @@ function osText(desktop) {
 // check never presents the previous list as current.
 export function vmLoadingState(ctx) {
   const s = ctx.state;
+  // None of them is used: the desktops stand without a check, and say so themselves.
+  if (proxmoxes(s.data).length && proxmoxes(s.data).every(row => row.off)) return null;
   if (!s.data.proxmox.configured) return emptyState(t('desktops.5'), t('desktops.6'), { panel: true, iconName: 'cube', action: button(t('common.10'), () => ctx.navigate('proxmox'), 'primary') });
   if (s.pveBusy) return emptyState(t('desktops.7'), t('desktops.8'), { panel: true, iconName: 'loading', role: 'status' });
-  if (s.pveError) return emptyState(t('desktops.9'), s.pveError, { panel: true, iconName: 'alert', tone: 'is-error', role: 'alert', action: button(t('common.41'), ctx.syncProxmox, 'secondary', 'refresh') });
+  if (s.pveError) return emptyState(t('desktops.9'), proxmoxFailure(s, proxmoxes(s.data)[0])?.text ?? s.pveError, { panel: true, iconName: 'alert', tone: 'is-error', role: 'alert', action: button(t('common.41'), ctx.syncProxmox, 'secondary', 'refresh') });
   if (!s.pveLoaded) return emptyState(t('desktops.10'), '', { panel: true, iconName: 'refresh', action: button(t('common.42'), ctx.syncProxmox, 'secondary') });
   return null;
 }
@@ -104,7 +108,12 @@ async function startNow(ctx, desktop, run, kind = 'start') {
   const action = ctx.pageAction('power-start:' + desktop.id);
   pending.set(desktop.id, kind); ctx.render();
   try { await run(); action.check(); await ctx.refresh(); action.check(); }
-  catch (error) { if (action.current() && error.code !== 'admin_session_changed') ctx.notice(error.message, true); }
+  catch (error) {
+    if (!action.current() || error.code === 'admin_session_changed') return;
+    ctx.notice(error.message, true);
+    // The server knows since a moment that this Windows runs elsewhere: the page says it too, with what helps.
+    if (error.code === 'desktop_runs_elsewhere') void ctx.refresh({ sync: false });
+  }
   finally { if (action.current()) { pending.delete(desktop.id); if (ctx.state.user) ctx.render(); } }
 }
 export const startPending = (ctx, desktop) => starting(ctx).has(desktop.id);
@@ -244,26 +253,52 @@ function consoleLink(ctx, desktop, cls = 'primary') {
 // (with why), Proxmox did not tell the power of a desktop without a Host (and its reason), or the last Host update
 // did not install (with 다시 시도). Nothing when all is well: the form table says the state. The action that fixes a
 // desktop nobody can reach is the main button of the window's bar.
+// What Proxmox has to do with the trouble: a VM that is not where it was registered (also while its Host answers, so that
+// power and Console alone are gone), one that is off while its Host answers, one whose Proxmox is not used or has not
+// answered for a day, and a local PC that a check found to be a VM. Each line has what helps: with several Proxmox servers
+// the VM may simply be on another one (findButton), which is offered without any trouble too (infoTab).
+function proxmoxLines(ctx, desktop, status, line) {
+  const data = ctx.state.data;
+  if (!Array.isArray(data.proxmoxConnections)) return [];
+  const calm = key => ({ class: 'dt-alert is-check', role: 'status', 'data-problem': key }), found = foundAsVm(ctx, desktop);
+  if (localPc(desktop)) return found ? [line(several(data) ? t('vmLink.foundAt', { name: [...new Set(found.places.map(place => nameOf(proxmoxOf(data, place.connection) ?? place)))].join(', ') }) : t('vmLink.found'), t('vmLink.foundText'), button(t('vmLink.link'), () => linkOne(ctx, found), 'secondary small'), calm('is-vm'))] : [];
+  const many = several(data), row = proxmoxOf(data, desktop.pve_conn), keep = button(t('vmLink.keep'), () => keepAsPc(ctx, desktop), 'secondary small');
+  if (row?.off) return [line(many ? t('vmLink.offAt', { name: nameOf(row) }) : t('proxmoxes.offTitle'), t('proxmoxes.offText'), [many ? findButton(ctx, desktop) : null, keep], calm('proxmox-off'))];
+  if (goneForGood(ctx.state, row)) return [line(many ? t('vmLink.goneAt', { name: nameOf(row) }) : t('vmLink.gone'), t('vmLink.goneText'), [many ? findButton(ctx, desktop) : null, keep], calm('proxmox-gone'))];
+  if (runsElsewhere(ctx, desktop)) return [line(t('vmLink.elsewhere'), t(many ? 'vmLink.elsewhereMoved' : 'vmLink.elsewhereCopy'), many ? findButton(ctx, desktop) : null, calm('runs-elsewhere'))];
+  const gone = vmGone(desktop);
+  if (!gone || proxmoxFailure(ctx.state, row)) return [];
+  const find = findButton(ctx, desktop);
+  // Nobody can connect: the line above already says what is wrong.
+  return status.cause === gone ? [find] : [line(gone === 'missing' ? t('hosts.vmMissing') : t('hosts.vmReplaced'), t('vmLink.streamOnly'), find, calm('vm-gone'))];
+}
 const silentViewer = (ctx, desktop, status) => status.cause === 'silent' ? consoleLink(ctx, desktop) : null;
 function problemLines(ctx, desktop, status) {
   const line = (title, text, action = null, extra = {}) => el('div', { class: 'dt-alert', role: 'alert', ...extra }, el('strong', {}, title), text ? el('span', {}, text) : null, action);
-  const lines = [];
+  const lines = [], others = proxmoxLines(ctx, desktop, status, line), lone = others.filter(node => node.tagName === 'BUTTON')[0] ?? null;
   if (status.key === 'bad') {
     const host = status.state.host;
     lines.push(status.cause === 'reboot' ? line(t('common.54'), t('desktops.51'))
       : status.cause === 'recovery' ? line(t('common.55'), t('desktops.53'))
-      : status.cause === 'missing' ? line(t('desktops.55'), t('desktops.vmMissing'))
-      : status.cause === 'replaced' ? line(t('desktops.55'), t('desktops.vmReplaced', { vmid: desktop.pve_vmid }))
+      : status.cause === 'missing' ? line(t('desktops.55'), t('desktops.vmMissing'), lone)
+      : status.cause === 'replaced' ? line(t('desktops.55'), t('desktops.vmReplaced', { vmid: desktop.pve_vmid }), lone)
         : line(t('desktops.55'), t('desktops.57', { value: host?.lastSeenAt ? t('desktops.56', { relative: relative(host.lastSeenAt) }) : '' })));
   }
   if (status.cause === 'still-on') lines.push(line(status.why, t('desktops.stillOn'), null, { class: 'dt-alert is-check', 'data-problem': 'still-on' }));
-  if (status.key === 'check') lines.push(line(t('desktops.55'), [t('desktops.80'), messages[desktop.pve_power_error]].filter(Boolean).join(' '), null, { class: 'dt-alert is-check' }));
+  if (status.key === 'check' && !others.length) lines.push(line(t('desktops.55'), [t('desktops.80'), messages[desktop.pve_power_error]].filter(Boolean).join(' '), null, { class: 'dt-alert is-check' }));
+  lines.push(...others.filter(node => node !== lone));
   const view = hostUpdateView(ctx, desktop);
   if (hostUpdateFailed(view)) {
     const operation = view.operation, detail = hostUpdateDetail(operation);
     lines.push(line(t('desktops.updateFailed', { label: hostUpdateLabels[operation.status] ?? operation.status, version: operation.targetVersion ?? '' }), detail.split('\n')[0], hostUpdateButton(ctx, desktop, 'secondary small'), { title: detail || null, 'data-problem': 'host-update' }));
   }
   return lines.length ? el('div', { class: 'dt-alerts' }, lines) : null;
+}
+// A VM that is not there has no power to turn on or off and no Console, also while its Host answers from somewhere else; one
+// whose Windows runs elsewhere would be its double.
+function noVm(ctx, desktop, status) {
+  const row = proxmoxOf(ctx.state.data, desktop.pve_conn);
+  return ['missing', 'replaced', 'proxmox-off'].includes(status.cause) || row?.off === true || runsElsewhere(ctx, desktop) || !!vmGone(desktop) && !proxmoxFailure(ctx.state, row);
 }
 // The bar at the bottom of the window, plain buttons: 삭제 first, 표시 정보 수정 (이름 변경 for a local PC), a Host
 // update that waits, power for a VM (what its state asks for is the main button) and a notice to whoever is
@@ -275,11 +310,12 @@ function detailActions(ctx, desktop, status) {
   const edit = localPc(desktop) ? button(t('desktops.82'), () => renamePc(ctx, desktop), 'secondary') : button(t('desktops.24'), () => desktopForm(ctx, desktop), 'secondary');
   // A failed update offers 다시 시도 in its line above; any other update is here.
   const update = hostUpdateFailed(hostUpdateView(ctx, desktop)) ? null : hostUpdateButton(ctx, desktop, 'secondary');
-  if (localPc(desktop)) return [remove, edit, update, announce];
+  // Looked for in every Proxmox on demand. With one, every check of it looks for the local PCs by itself.
+  const find = several(ctx.state.data) && localPc(desktop) && !foundAsVm(ctx, desktop) ? findButton(ctx, desktop, 'secondary') : null;
+  if (localPc(desktop)) return [remove, edit, update, find, announce];
   const power = desktop.pve_power_status, viewer = silentViewer(ctx, desktop, status);
   const asked = status.key === 'off' ? 'start' : status.key === 'bad' && !viewer ? 'reboot' : null;
-  // A VM that is not there has no power to turn on or off.
-  const actions = ['missing', 'replaced'].includes(status.cause) ? [] : power === 'stopped' ? ['start'] : power === 'running' ? ['reboot', 'shutdown'] : ['start', 'reboot', 'shutdown'];
+  const actions = noVm(ctx, desktop, status) ? [] : power === 'stopped' ? ['start'] : power === 'running' ? ['reboot', 'shutdown'] : ['start', 'reboot', 'shutdown'];
   return [remove, edit, update, viewer, ...actions.map(action => powerButton(ctx, desktop, action, action === asked ? 'primary' : 'secondary')), announce];
 }
 // 삭제: one desktop from its window's bar, or the checked ones of the list (선택 삭제).
@@ -287,7 +323,7 @@ function detailActions(ctx, desktop, status) {
 // re-checks its registration right before its own call. A desktop someone is connected to is left out
 // (the server refuses it with host_registration_busy too). Typing confirms: the name for one desktop,
 // the word 삭제 (delete) for several.
-export function deleteDesktops(ctx, chosen) {
+export function deleteDesktops(ctx, chosen, { then = null } = {}) {
   const ids = registeredHostIds(ctx);
   const entries = chosen.map(desktop => ({ desktop, hostId: enrolledHost(ctx, desktop)?.hostId }));
   if (!entries.length || entries.some(({ desktop, hostId }) => !ids?.has(desktop.id) || !validHostId(hostId))) { ctx.notice(messages.host_identity_required, true); return; }
@@ -302,6 +338,8 @@ export function deleteDesktops(ctx, chosen) {
     targets.length ? (assigned ? t('desktops.deleteAssigned', { assigned }) : t('desktops.deleteNoneAssigned')) : null,
     targets.length ? (pcs === targets.length ? t('desktops.deleteKeepsPc') : pcs ? t('desktops.deleteKeepsBoth') : t('desktops.deleteKeepsVm')) : null,
     targets.length ? t('desktops.deleteHostStays') : null,
+    // A VM that stands in another Proxmox by now needs no new registration.
+    Array.isArray(ctx.state.data.proxmoxConnections) && targets.some(({ desktop }) => vmGone(desktop)) ? t('desktops.deleteMoved') : null,
     busy.length ? t('desktops.deleteBusy', { names: shortList(busy) }) : null].filter(Boolean);
   const single = targets.length === 1;
   const confirmText = targets.length ? { expected: single ? targets[0].desktop.name : t('desktops.deleteWord'), label: single ? t('desktops.deleteTypeName', { name: targets[0].desktop.name }) : t('desktops.deleteTypeWord') } : { blocked: true };
@@ -340,6 +378,7 @@ export function deleteDesktops(ctx, chosen) {
       failure ? t('desktops.deleteFailed', { name: failure.desktop.name, message: failure.message }) : null,
       rest.length ? t('desktops.deleteNotTried', { names: rest.map(d => d.name).join(', ') }) : null].filter(Boolean);
     ctx.notice(report.join('\n'), !!(failure || skipped.length));
+    then?.();
   }, t('common.deleteAction'), true, { confirmText });
 }
 
@@ -352,7 +391,7 @@ function deleteButton(ctx, desktop) {
 // would cut off is said where it is asked (powerForm). A local PC is turned on and off from the client.
 function powerFact(ctx, desktop) {
   if (localPc(desktop)) return [t('desktops.75'), el('span', { title: t('desktops.76') }, t('desktops.powerByClient'))];
-  const checked = ctx.state.data.proxmox.checkedAt, power = desktop.pve_power_status;
+  const checked = (serverOf(ctx.state.data, desktop) ?? ctx.state.data.proxmox).checkedAt, power = desktop.pve_power_status;
   return [t('desktops.75'), el('span', { class: 'power-fact', 'data-power': powerKey(power), title: [checked ? t('desktops.81', { relative: relative(checked) }) : null, power === 'running' || power === 'stopped' ? null : t('desktops.80')].filter(Boolean).join('\n') || null }, powerNames[powerKey(power)])];
 }
 // 상태 in the form table: one dot and its word; a desktop nobody can reach says why after it in a few red words, as
@@ -372,11 +411,14 @@ function liveFact(ctx, desktop, status) {
 // 기본 정보: a problem to act on (only then), and the desktop's record as a form table of plain values.
 function infoTab(ctx, desktop, status) {
   const vm = !localPc(desktop), host = enrolledHost(ctx, desktop), connected = hostConnected(ctx, desktop), modes = desktop.connectionModes ?? {};
-  return [problemLines(ctx, desktop, status),
+  // Looked for in the other Proxmox servers at any time: whoever moved the VM knows it before any check does.
+  const problems = problemLines(ctx, desktop, status), server = vm ? serverOf(ctx.state.data, desktop) : null, find = server && !problems?.querySelector('[data-find]') ? findButton(ctx, desktop, 'quiet small') : null;
+  return [problems,
     el('div', { class: 'desktop-host-summary' }, facts([
       [t('common.60'), desktop.name],
       stateFact(status),
       [t('common.62'), desktopKind(desktop)],
+      server ? ['Proxmox', el('span', { class: 'proxmox-fact' }, ctx.link(nameOf(server), 'proxmox-server', String(desktop.pve_conn)), find), server.off ? t('proxmoxes.off') : null] : null,
       ...(vm ? [[t('common.63'), desktop.pve_node || '—'], [t('desktops.26'), osText(desktop)]] : []),
       powerFact(ctx, desktop),
       ['Host', hostCell(ctx, desktop)],
@@ -385,7 +427,7 @@ function infoTab(ctx, desktop, status) {
       host?.enrolledAt ? [t('desktops.84'), date(host.enrolledAt)] : null,
       // What a desktop that answers can do now; one that does not answer says so above.
       connected ? [t('common.67'), modes.stream ? t('desktops.85') : t('desktops.86')] : null,
-      ...(vm ? [connected ? [t('common.68'), consoleState(desktop)] : null] : []),
+      ...(vm ? [connected && !noVm(ctx, desktop, status) ? [t('common.68'), consoleState(desktop)] : null] : []),
       liveFact(ctx, desktop, status),
       vm && tagChips(desktop) ? [t('desktops.87'), tagChips(desktop)] : null,
     ], 'form-table is-pairs'))];
@@ -429,8 +471,8 @@ function desktopWindow(ctx, desktop, status) {
   // What the desktop's state asks for (켜기, 다시 시작) is the dark button on the right, before 닫기; the rest stand on the left.
   const acts = detailActions(ctx, desktop, status).filter(Boolean), main = acts.find(node => node.classList?.contains('primary')) ?? null;
   return detailWindow(ctx, { key: 'desktop:' + desktop.id, kind: t('desktops.104'), title: desktop.name, className: 'dt-main', headClass: 'dt-head', focusKey: 'vm-pick-' + desktop.id, close: () => ctx.navigate('desktops'),
-    sub: [desktopKind(desktop), vm ? desktop.pve_node || t('common.77') : null, vm && family !== 'unknown' ? osNames[family] : null].filter(Boolean).join(' · '),
-    badges: [stateDot(status.label, status.tone), ctx.state.pveBusy && vm ? el('small', { class: 'win-busy', role: 'status' }, t('desktops.105')) : null],
+    sub: [desktopKind(desktop), vm ? nodeText(ctx.state.data, desktop) || t('common.77') : null, vm && family !== 'unknown' ? osNames[family] : null].filter(Boolean).join(' · '),
+    badges: [stateDot(status.label, status.tone), vm && (several(ctx.state.data) ? ctx.state.pveChecking.has(desktop.pve_conn) : ctx.state.pveBusy) ? el('small', { class: 'win-busy', role: 'status' }, t('desktops.105')) : null],
     tabs: [{ key: 'info', label: t('common.78'), nodes: infoTab(ctx, desktop, status) }, { key: 'users', label: t('common.7'), count: assignedNames(ctx, desktop.id).length, nodes: usersTab(ctx, desktop) },
       { key: 'records', label: t('common.79'), nodes: recordsTab(ctx, desktop) }, { key: 'more', label: t('common.80'), nodes: moreTab(ctx, desktop) }],
     actions: acts.filter(node => node !== main), main });
@@ -441,13 +483,15 @@ const filters = ['all', 'bad', 'check', 'live', 'ok', 'off', 'update'];
 const listUi = ctx => {
   const ui = ctx.state.ui.desktops ??= { query: '', filter: 'all', byNode: false };
   if (!filters.includes(ui.filter)) ui.filter = 'all';
+  // Of which Proxmox: a number, or '' for every one. Only while there are several.
+  if (!ui.conn || !several(ctx.state.data) || !proxmoxOf(ctx.state.data, Number(ui.conn))) ui.conn = '';
   return ui;
 };
 // The conditions as they stand in the 조회 조건 box: what was changed there and not applied with 조회 yet, as
 // long as the list still shows what they were changed from (a link from another page may have set a filter).
 function listDraft(ctx) {
-  const ui = listUi(ctx), of = ui.filter + '\n' + ui.query;
-  return ui.draft?.of === of ? ui.draft : { filter: ui.filter, query: ui.query, of };
+  const ui = listUi(ctx), of = ui.filter + '\n' + ui.query + '\n' + ui.conn;
+  return ui.draft?.of === of ? ui.draft : { filter: ui.filter, query: ui.query, conn: ui.conn, of };
 }
 function registrationLoadingState(ctx) {
   const entry = ctx.resource('hosts');
@@ -464,8 +508,8 @@ const needsUpdate = (ctx, d) => !!hostUpdateView(ctx, d)?.available;
 function listRows(ctx) {
   const ui = listUi(ctx), query = ui.query.trim().toLowerCase();
   return listBase(ctx).map(d => ({ d, status: desktopStatus(ctx, d) }))
-    .filter(({ d, status }) => (ui.filter === 'all' || (ui.filter === 'update' ? needsUpdate(ctx, d) : status.key === ui.filter))
-      && (!query || `${localPc(d) ? t('desktops.106') : 'vm '}${vmSearchText(d)} ${d.host?.hostname ?? status.state.host?.hostname ?? ''} ${assignedNames(ctx, d.id).join(' ')}`.toLowerCase().includes(query)))
+    .filter(({ d, status }) => (!ui.conn || d.kind !== 'pc' && String(d.pve_conn) === ui.conn) && (ui.filter === 'all' || (ui.filter === 'update' ? needsUpdate(ctx, d) : status.key === ui.filter))
+      && (!query || `${localPc(d) ? t('desktops.106') : 'vm '}${vmSearchText(d)} ${serverOf(ctx.state.data, d) ? nameOf(serverOf(ctx.state.data, d)) : ''} ${d.host?.hostname ?? status.state.host?.hostname ?? ''} ${assignedNames(ctx, d.id).join(' ')}`.toLowerCase().includes(query)))
     .sort((a, b) => statusOrder[a.status.key] - statusOrder[b.status.key] || Number(localPc(a.d)) - Number(localPc(b.d)) || (localPc(a.d) ? a.d.name.localeCompare(b.d.name, 'ko') : vmOrder(a.d, b.d)));
 }
 // The desktop whose window is open (#/desktops/<id>): a registered one only.
@@ -512,8 +556,9 @@ function page(ctx, route) {
   if (Object.values(ctx.state.data.hostUpdates?.desktops ?? {}).some(view => ['waiting', 'dispatched', 'accepted', 'downloading', 'verifying', 'installing'].includes(view.operation?.status))) ctx.scheduleHostUpdatePoll();
   // 조회 조건: the state and the search text. They change the list when 조회 is pressed.
   const change = values => { ui.draft = { ...listDraft(ctx), ...values }; };
-  const apply = (refocus = { key: 'query-apply' }) => { const next = listDraft(ctx); ui.filter = next.filter; ui.query = next.query; ui.draft = null; ctx.render({ refocus }); };
-  const clear = () => { ui.query = ''; ui.filter = 'all'; ui.draft = null; ctx.render(); };
+  const apply = (refocus = { key: 'query-apply' }) => { const next = listDraft(ctx); ui.filter = next.filter; ui.query = next.query; ui.conn = next.conn; ui.draft = null; ctx.render({ refocus }); };
+  const clear = () => { ui.query = ''; ui.filter = 'all'; ui.conn = ''; ui.draft = null; ctx.render(); };
+  const many = several(ctx.state.data);
   // 확인 필요 is a condition and a number only while there is such a desktop.
   const unknown = count('check');
   const states = [['all', t('desktops.113', { enrolledCount: enrolled.length })], ['bad', t('desktops.114', { count: count('bad') })],
@@ -521,10 +566,11 @@ function page(ctx, route) {
     ...(eligible.length || [ui.filter, draft.filter].includes('update') ? [['update', t('desktops.118', { eligibleCount: eligible.length })]] : [])];
   const query = queryBox(t('desktops.120'), [
     queryField(t('common.61'), select(t('common.61'), states, draft.filter, value => change({ filter: value }), { attrs: { 'data-focus': 'desktops-state' } })),
+    many ? queryField('Proxmox', select('Proxmox', [['', t('proxmoxes.any')], ...proxmoxes(ctx.state.data).map(row => [String(row.connection), nameOf(row)])], draft.conn, value => change({ conn: value }), { attrs: { 'data-focus': 'desktops-proxmox' } })) : null,
     queryField(t('common.89'), queryText({ key: 'desktops-search', value: draft.query, placeholder: t('desktops.121'), onInput: value => change({ query: value }), onApply: apply }), 'is-search')], apply, clear);
   // One row of the board. The name is the link that opens the window; the whole row and 상세 open it too.
   const item = ({ d, status }, index) => {
-    const users = assignedNames(ctx, d.id), where = localPc(d) ? t('common.22') : `VM ${d.pve_vmid} (${d.pve_node || t('common.77')})`;
+    const users = assignedNames(ctx, d.id), where = localPc(d) ? t('common.22') : `VM ${d.pve_vmid} (${nodeText(ctx.state.data, d) || t('common.77')})`;
     const people = status.key === 'live' && liveAccounts(ctx, d.id).length ? liveAccounts(ctx, d.id) : users;
     // The small line under the name (a phone shows it) always says what the desktop is and whose it is; why it
     // cannot be reached stands once, beside it (.vm-list-why). Read aloud, the row still says the reason.
@@ -538,21 +584,23 @@ function page(ctx, route) {
       // Read as one sentence: the headings above are for the eye only.
       [ctx.link(el('span', { class: 'vm-list-name' }, el('strong', {}, d.name), el('small', {}, sub)), 'desktop', d.id, { class: 'vm-list-item', 'aria-label': `${d.name} · ${status.label} · ${said}${needsUpdate(ctx, d) ? t('desktops.123') : ''}`, 'aria-current': desktop?.id === d.id ? 'true' : null, 'data-focus': 'vm-pick-' + d.id, 'data-status': status.key }),
         why ? el('span', { class: 'vm-list-why' }, why) : null],
-      desktopKind(d), localPc(d) ? '—' : d.pve_node || '—',
+      desktopKind(d), ...(many ? [serverOf(ctx.state.data, d) ? nameOf(serverOf(ctx.state.data, d)) : '—'] : []), localPc(d) ? '—' : d.pve_node || '—',
       people.length ? people.join(', ') : '—',
       [hostVersion(ctx, d) ?? '—', needsUpdate(ctx, d) ? el('span', { class: 'vm-list-update', title: t('common.90') }, t('common.8')) : null],
       hostConnected(ctx, d) ? t('common.65') : seen ? timeTag(seen) : '—',
       button(t('common.91'), open, 'secondary small', null, { 'aria-label': t('desktops.124', { name: d.name }) })] };
   };
+  const shownColumns = many ? [...columns.slice(0, 4), { label: 'Proxmox', cls: 'col-proxmox' }, ...columns.slice(4)] : columns;
   const numbered = rows.map((entry, index) => ({ entry, index }));
   // Each table's heading checkbox chooses (or clears) the rows of that table, as they are shown.
   const table = (list, key = 'all') => {
     const ids = list.map(({ entry }) => entry.d.id), all = ids.length > 0 && ids.every(id => chosen.has(id));
     const head = el('input', { type: 'checkbox', class: 'row-check', 'aria-label': t('desktops.selectAll'), checked: all, 'data-focus': 'pick-all:' + key, onchange: event => choose(ids, event.target.checked === true, 'pick-all:' + key) });
     if (!all && ids.some(id => chosen.has(id))) head.indeterminate = true;
-    return board([{ label: t('desktops.selectColumn'), head, cls: 'col-check' }, ...columns], list.map(({ entry, index }) => item(entry, index)), { className: 'vm-table' });
+    return board([{ label: t('desktops.selectColumn'), head, cls: 'col-check' }, ...shownColumns], list.map(({ entry, index }) => item(entry, index)), { className: 'vm-table' });
   };
-  const nodeOf = d => localPc(d) ? null : (typeof d.pve_node === 'string' && d.pve_node.trim()) || '';
+  // Two Proxmox servers may both call a node pve: the group is of the one and the other.
+  const nodeOf = d => localPc(d) ? null : many ? nodeText(ctx.state.data, d) : (typeof d.pve_node === 'string' && d.pve_node.trim()) || '';
   // Grouped, the numbers follow the order on the page.
   let shown = 0;
   const groups = () => [...new Set(rows.map(({ d }) => nodeOf(d)))].sort((a, b) => (a === null) - (b === null) || String(a).localeCompare(String(b), 'ko', { numeric: true })).map(node => {
@@ -571,7 +619,7 @@ function page(ctx, route) {
     el('div', { class: 'vm-list-items' },
       rows.length ? (ui.byNode ? groups() : table(numbered))
       : !enrolled.length ? emptyState(t('desktops.130'), t('desktops.131'), { panel: true, iconName: 'monitor', action: button(t('common.98'), add, 'quiet') })
-      : board([{ label: t('desktops.selectColumn'), cls: 'col-check' }, ...columns], [], { className: 'vm-table', empty: emptyState(t('desktops.132'), t('desktops.133'), { compact: true, iconName: 'search', action: button(t('common.99'), clear, 'quiet') }) })));
+      : board([{ label: t('desktops.selectColumn'), cls: 'col-check' }, ...shownColumns], [], { className: 'vm-table', empty: emptyState(t('desktops.132'), t('desktops.133'), { compact: true, iconName: 'search', action: button(t('common.99'), clear, 'quiet') }) })));
   const updateBar = ui.filter === 'update' && eligible.length && latest ? el('div', { class: 'update-bar alert-strip' }, el('span', {}, t('desktops.134', { version: latest.version })), button(hostUpdateAllLabel(eligible.length), () => hostUpdateAll(ctx), 'primary small', 'download')) : null;
   const batch = ctx.state.ui.hostBatch ? hostBatchPanel(ctx, ctx.state.ui.hostBatch, () => { ctx.state.ui.hostBatch = null; ctx.render(); }) : null;
   return [header, enrolled.some(d => d.kind !== 'pc') ? pending : null, query, requestsPanel, updateBar, batch, listing,

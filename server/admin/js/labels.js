@@ -47,6 +47,14 @@ export const messages = {
   proxmox_vms_unread: t('labels.messages.proxmox_vms_unread'), proxmox_clock_wrong: t('labels.messages.proxmox_clock_wrong'), proxmox_connection_changed: t('labels.messages.proxmox_connection_changed'),
   proxmox_address_no_desktops: t('labels.messages.proxmox_address_no_desktops'), proxmox_address_some_missing: t('labels.messages.proxmox_address_some_missing'),
   proxmox_settings_changed: t('labels.messages.proxmox_settings_changed'),
+  // Several Proxmox servers (server/src/admin-proxmox.mjs), and a desktop that is linked with its VM or taken from it (js/vm-link.js).
+  proxmox_name_required: t('labels.messages.proxmox_name_required'), invalid_proxmox_name: t('labels.messages.invalid_proxmox_name'), proxmox_name_taken: t('labels.messages.proxmox_name_taken'),
+  proxmox_already_connected: t('labels.messages.proxmox_already_connected'), proxmox_same_machines: t('labels.messages.proxmox_same_machines'), proxmox_connections_full: t('labels.messages.proxmox_connections_full'),
+  proxmox_connection_busy: t('labels.messages.proxmox_connection_busy'), proxmox_connection_in_use: t('labels.messages.proxmox_connection_in_use'), proxmox_last_connection: t('labels.messages.proxmox_last_connection'),
+  proxmox_connection_required: t('labels.messages.proxmox_connection_required'), proxmox_connection_not_found: t('labels.messages.proxmox_connection_not_found'),
+  desktop_in_use: t('labels.messages.desktop_in_use'), vm_is_copy: t('labels.messages.vm_is_copy'), desktop_runs_elsewhere: t('labels.messages.desktop_runs_elsewhere'), vm_off_confirmation_required: t('labels.messages.vm_off_confirmation_required'),
+  vm_already_registered: t('labels.messages.vm_already_registered'), vm_not_found: t('labels.messages.vm_not_found'), vm_uuid_mismatch: t('labels.messages.vm_uuid_mismatch'),
+  unlock_first: t('labels.messages.unlock_first'), host_vm_choice_required: t('labels.messages.host_vm_choice_required'), host_request_previous_online: t('labels.messages.host_request_previous_online'),
   proxmox_machine_uuid_missing: t('labels.messages.proxmox_machine_uuid_missing'),
   host_machine_mismatch: t('labels.messages.host_machine_mismatch'),
   host_request_not_found: t('labels.messages.host_request_not_found'),
@@ -388,8 +396,15 @@ export const eventNames = { user_created: t('labels.eventNames.user_created'), u
   desktop_assignments_removed: t('labels.eventNames.desktop_assignments_removed'), hostless_assignments_removed: t('labels.eventNames.hostless_assignments_removed'),
   // server/src/store.mjs relocateRegisteredVm: the desktop followed its VM to another node or VM ID (migration, HA, restore).
   desktop_vm_relocated: t('labels.eventNames.desktop_vm_relocated'),
+  // server/src/admin-proxmox.mjs: one of the Proxmox servers.
+  proxmox_connection_added: t('labels.eventNames.proxmox_connection_added'), proxmox_connection_changed: t('labels.eventNames.proxmox_connection_changed'), proxmox_connection_renamed: t('labels.eventNames.proxmox_connection_renamed'),
+  proxmox_connection_removed: t('labels.eventNames.proxmox_connection_removed'), proxmox_connection_off: t('labels.eventNames.proxmox_connection_off'), proxmox_connection_on: t('labels.eventNames.proxmox_connection_on'),
   // server/src/desktop-kind.mjs: a local PC goes on as a VM or the other way round; two desktops of one machine became one.
   desktop_kind_changed: t('labels.eventNames.desktop_kind_changed'), desktops_joined: t('labels.eventNames.desktops_joined'),
+  // server/src/desktop-kind.mjs nowThisMachine; server/src/vm-twins.mjs: an original and its copy run at the same time.
+  desktop_machine_changed: t('labels.eventNames.desktop_machine_changed'), desktop_second_host: t('labels.eventNames.desktop_second_host'), desktop_host_on_vm_off: t('labels.eventNames.desktop_host_on_vm_off'),
+  // server/src/vm-link.mjs: an administrator ended the connections of a desktop to change which VM it is.
+  desktop_sessions_ended: t('labels.eventNames.desktop_sessions_ended'),
   display_requested: t('labels.eventNames.display_requested'), display_completed: t('labels.eventNames.display_completed'), display_result_detail: t('labels.eventNames.display_result_detail'), console_resume_requested: t('labels.eventNames.console_resume_requested'), console_resume_completed: t('labels.eventNames.console_resume_completed'),
   server_update_checked: t('labels.eventNames.server_update_checked'), server_update_requested: t('labels.eventNames.server_update_requested'), server_auto_update_on: t('labels.eventNames.server_auto_update_on'), server_auto_update_off: t('labels.eventNames.server_auto_update_off'), server_auto_update_requested: t('labels.eventNames.server_auto_update_requested'), server_auto_updated: t('labels.eventNames.server_auto_updated'), server_auto_update_stopped: t('labels.eventNames.server_auto_update_stopped'), server_restart_requested: t('labels.eventNames.server_restart_requested'), initial_setup_requested: t('labels.eventNames.initial_setup_requested'), initial_setup_completed: t('labels.eventNames.initial_setup_completed'), proxmox_synchronized: t('labels.eventNames.proxmox_synchronized'),
   // server/src/relay.mjs dropHost: a Host connection that ended sessions or ended for a known cause.

@@ -1,0 +1,66 @@
+# Real Proxmox VE servers, installed from Proxmox's own ISO into virtual machines on GitHub's Linux, two of them with the same node name and the same VM
+# numbers. The product's setup script and its own client talk to them (tools/pve-qa). Everything is thrown away after: no image and no cache is kept.
+# A push starts what tools/pve-qa/on-push.json names: "facts" or a job (tools/pve-qa/job-<name>.mjs), each on machines of its own.
+name: Proxmox
+on:
+  workflow_dispatch:
+    inputs:
+      jobs: { description: 'What to run, as a JSON list', type: string, default: '["facts"]' }
+      versions: { description: 'Proxmox VE versions (9 or 8), as a JSON list', type: string, default: '["9"]' }
+  push:
+    branches: ['pve-*']
+permissions:
+  contents: read
+jobs:
+  what:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.what.outputs.jobs }}
+      versions: ${{ steps.what.outputs.versions }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: what
+        env:
+          JOBS: ${{ inputs.jobs }}
+          VERSIONS: ${{ inputs.versions }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then JOBS=$(jq -c .jobs tools/pve-qa/on-push.json); VERSIONS=$(jq -c .versions tools/pve-qa/on-push.json); fi
+          jq -ce 'all(.[]; test("^[a-z0-9-]{1,30}$"))' <<< "$JOBS"; jq -ce 'all(.[]; test("^[89]$"))' <<< "$VERSIONS"; echo "jobs=$(jq -c . <<< "$JOBS")" >> "$GITHUB_OUTPUT"; echo "versions=$(jq -c . <<< "$VERSIONS")" >> "$GITHUB_OUTPUT"
+  proxmox:
+    name: ${{ matrix.job }} (Proxmox VE ${{ matrix.version }})
+    needs: what
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.what.outputs.jobs) }}
+        version: ${{ fromJSON(needs.what.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Tools, Proxmox's ISO and the server's packages
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          sudo chmod 666 /dev/kvm; nproc; free -g | sed -n 2p; df -h / /mnt | cat; cat /sys/module/kvm_*/parameters/nested || true
+          (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils xorriso mtools dosfstools > /dev/null) & a=$!
+          curl -fsSL --retry 3 https://nodejs.org/dist/v24.11.1/SHASUMS256.txt -o node.sums; curl -fsSL --retry 3 https://nodejs.org/dist/v24.11.1/node-v24.11.1-linux-x64.tar.xz -o node-v24.11.1-linux-x64.tar.xz; grep ' node-v24.11.1-linux-x64.tar.xz$' node.sums | sha256sum -c; sudo tar -xJf node-v24.11.1-linux-x64.tar.xz -C /usr/local --strip-components=1; node --version
+          # The newest ISO of that version, with the checksum Proxmox publishes for it.
+          curl -fsSL --retry 3 https://enterprise.proxmox.com/iso/SHA256SUMS -o iso.sums; iso=$(grep -oE "proxmox-ve_$VERSION\.[0-9]+-[0-9]+\.iso$" iso.sums | sort -V | tail -1); echo "$iso"
+          curl -fL --retry 3 -sS -o "$iso" -w '%{size_download} bytes in %{time_total} s\n' "https://enterprise.proxmox.com/iso/$iso"; grep " $iso\$" iso.sums | sha256sum -c; mv "$iso" pve.iso
+          wait $a; qemu-system-x86_64 --version | head -1; (cd server && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+      - name: Install them
+        run: node tools/pve-qa/install.mjs pve.iso a b c
+      - name: ${{ matrix.job }}
+        env:
+          JOB: ${{ matrix.job }}
+        run: if [ "$JOB" = facts ]; then node tools/pve-qa/facts.mjs; else node "tools/pve-qa/job-$JOB.mjs"; fi
+      - name: How full the machine was
+        if: always()
+        run: free -m; df -h / | cat; ls -l work | cut -c1-120; for f in results/*-serial*.log results/*-install.log results/*-qemu.log; do echo "== $f"; tail -c 1500 "$f" | tr -d '\r' | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | tail -12; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: 'pve-${{ matrix.job }}-${{ matrix.version }}', path: results, retention-days: 7, if-no-files-found: ignore }

@@ -368,7 +368,7 @@ test('VM pages synchronize automatically, report failed refresh honestly, and re
 
   navigate('proxmox'); await settle();
   assert.match(content.querySelector('.pve-connection-card').textContent, /일 남음/);
-  assert.match(content.querySelector('.pve-connection-card').textContent, /토큰 만료일은 연결할 때 Proxmox Shell에서 받은 값이에요\./);
+  assert.match(content.querySelector('.pve-connection-card').textContent, /토큰 만료일은 연결하거나 갱신할 때 Proxmox Shell에서 받은 값이에요\./);
   assert.equal(content.querySelector('.pve-change').hasAttribute('open'), false);
   inventory.proxmox.expiresAt = null; inventory.proxmox.expirySource = 'unknown';
   navigate('proxmox'); await settle();
@@ -400,14 +400,14 @@ test('VM pages synchronize automatically, report failed refresh honestly, and re
   assert.deepEqual(saved.data, { endpoint: inventory.proxmox.endpoint, tokenId, ca: '', expiresAt: '2099-01-01T00:00:00.000Z' });
   assert.equal('secret' in saved.data, false);
   assert.equal(dialog.open, false);
-  // 갱신 확인 with nothing pasted and the same expiry as before confirms nothing: the dialog stays and says so.
+  // Nothing pasted: Proxmox tells our tokens no date, so the dialog says so before anything is sent.
   navigate('proxmox'); await settle();
   click(content, '토큰 갱신');
   const unchanged = writes.length;
   await document.querySelector('#modal-form').onsubmit({ preventDefault() {} });
   assert.equal(dialog.open, true);
-  assert.equal(document.querySelector('#modal-error').textContent, '만료일이 그대로예요.\nProxmox Shell에서 위 명령을 실행한 뒤 다시 확인하세요.');
-  assert.equal(writes.slice(unchanged).some(write => write.path === '/api/v1/admin/proxmox'), false);
+  assert.equal(document.querySelector('#modal-error').textContent, '새 만료일은 Proxmox가 이 서버에 알려 주지 않아요.\nShell에 나온 갱신 결과 블록을 붙여넣으세요.');
+  assert.equal(writes.length, unchanged, 'not even a check');
   document.querySelector('#modal-cancel').onclick();
 
   inventory.desktops = inventory.desktops.slice(0, 1);

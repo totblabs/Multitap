@@ -25,7 +25,7 @@ const SECOND = '11111111-2222-4333-8444-555555555555';
 // asked node is an HTTP error (500 "does not exist", or 595 from the proxy of
 // a node that is down), both proxmox_request_failed in proxmox.mjs.
 function cluster() {
-  const vms = new Map(), calls = [], down = new Set(), tasks = new Map();
+  const vms = new Map(), calls = [], down = new Set(), tasks = new Map(), rights = { all: true };
   let listing = null, held = null;
   const call = async (_config, path, method = 'GET') => {
     calls.push(path);
@@ -34,7 +34,7 @@ function cluster() {
       if (listing) throw new HttpError(502, listing);
       return [...vms].map(([vmid, vm]) => ({ type: 'qemu', vmid, node: vm.node, name: vm.name, template: vm.template ? 1 : 0 }));
     }
-    if (path.startsWith('/access/permissions')) { const scope = decodeURIComponent(path.split('path=')[1]); return { [scope]: { 'VM.Console': 1 } }; }
+    if (path.startsWith('/access/permissions')) { const scope = decodeURIComponent(path.split('path=')[1]); return { [scope]: { 'VM.Console': 1, ...(rights.all ? { 'VM.Audit': 1 } : {}) } }; }
     // Power actions and their tasks live on the node that ran them.
     const action = /^\/nodes\/([^/]+)\/qemu\/(\d+)\/status\/(start|shutdown|reboot|stop)$/.exec(path);
     if (action && method === 'POST') {
@@ -52,10 +52,10 @@ function cluster() {
     if (!match || method !== 'GET') assert.fail('unexpected Proxmox call ' + method + ' ' + path);
     const [, node, id, what] = match, vm = vms.get(Number(id));
     if (down.has(node) || !vm || vm.node !== node) throw new HttpError(502, 'proxmox_request_failed');
-    if (what === 'status/current') return { status: 'running', uptime: 5, cpus: 2, maxmem: 1024, mem: 512, cpu: 0.1 };
+    if (what === 'status/current') return { status: vm.status ?? 'running', uptime: 5, cpus: 2, maxmem: 1024, mem: 512, cpu: 0.1 };
     return { name: vm.name, smbios1: 'uuid=' + vm.uuid, ostype: 'win11', vga: 'std', ...(vm.template ? { template: 1 } : {}) };
   };
-  return { vms, calls, down, tasks, call, failListing: code => { listing = code; }, holdListing: value => { held = value; },
+  return { vms, calls, down, tasks, rights, call, failListing: code => { listing = code; }, holdListing: value => { held = value; },
     reads: (vmid, node) => calls.filter(path => path === `/nodes/${node}/qemu/${vmid}/config?current=1`).length,
     listings: () => calls.filter(path => path.startsWith('/cluster/resources')).length };
 }
@@ -84,8 +84,8 @@ function fixture(t, { relocationOptions = {} } = {}) {
   const relocations = () => store.db.prepare("SELECT actor,subject FROM audit_events WHERE event='desktop_vm_relocated' ORDER BY id").all().map(value => ({ ...value }));
   // The administrator's Proxmox refresh (admin-http.mjs /proxmox/sync).
   const adminSync = async () => {
-    const read = await readRegisteredInventory({ proxmox: api, relocation, store, config, revision: store.setting('proxmox'), targets: store.registeredVmTargets(), force: true });
-    store.refreshRegisteredVms(read.targets, read.vms, actor, () => {}, now);
+    const read = await readRegisteredInventory({ proxmox: api, relocation, store, conn: 1, config, revision: store.setting('proxmox'), targets: store.registeredVmTargets(), force: true });
+    store.refreshRegisteredVms(1, read.targets, read.vms, actor, () => {}, now);
     return read;
   };
   return { store, vault, config, actor, user, host, hostToken, pve, api, relocation, power, row, snapshot, relocations, adminSync,
@@ -178,17 +178,71 @@ test('duplicate UUID or a template carrying it is ambiguous: nothing changes', a
   }
 });
 
-test('VM ID reused by another VM: quarantine as before, no lookup', async t => {
-  const f = fixture(t);
+// 1.3.0 (V3 of docs/design-multi-proxmox.md): until now the desktop stayed where the other machine is, for good.
+test('VM ID reused by another VM: quarantine as before, and the desktop follows its own VM once that is found running', async t => {
+  const f = fixture(t), before = f.snapshot();
   f.pve.vms.get(710).uuid = OTHER;
   await f.refresh();
   assert.equal(f.row().pve_available, 0); assert.equal(f.row().pve_power_error, 'proxmox_machine_uuid_mismatch');
   assert.equal(f.store.authenticateHost(f.hostToken), undefined);
-  assert.equal(f.pve.listings(), 0); assert.deepEqual(f.relocations(), []);
-  // The original also restored elsewhere does not lift it: a mismatch is no missing VM.
-  f.pve.vms.set(725, { node: 'node-a', uuid: UUID, name: 'restored' }); f.advance(120000);
-  await f.refresh();
-  assert.equal(f.row().pve_vmid, 710); assert.equal(f.row().pve_available, 0); assert.equal(f.pve.listings(), 0);
+  assert.equal(f.pve.listings(), 1); assert.deepEqual(f.relocations(), []);
+  // Every VM is read for this, so not in every round and not every minute.
+  f.pve.vms.set(725, { node: 'node-a', uuid: UUID, name: 'moved' });
+  for (let n = 0; n < 8; n++) { f.advance(65000); await f.refresh(); }
+  assert.equal(f.pve.listings(), 1); assert.equal(f.row().pve_vmid, 710);
+  f.advance(120000); await f.refresh();
+  assert.equal(f.pve.listings(), 2); assert.equal(f.row().pve_vmid, 725); assert.equal(f.row().pve_available, 1); assert.equal(f.row().pve_power_error, null);
+  assertKept(f, before); assert.equal(f.relocations()[0].subject, 'pve-710:node-a:710:node-a:725');
+});
+
+test('VM ID reused by another VM: a VM that is off, two of them, a template, or VMs nobody could read move nothing', async t => {
+  for (const [name, change, state] of [
+    ['off: it may be a restored copy', f => { f.pve.vms.set(725, { node: 'node-a', uuid: UUID, name: 'copy', status: 'stopped' }); }, 'off'],
+    ['two carry the UUID', f => { f.pve.vms.set(725, { node: 'node-a', uuid: UUID, name: 'one' }); f.pve.vms.set(726, { node: 'node-a', uuid: UUID, name: 'two', status: 'stopped' }); }, 'ambiguous'],
+    ['a template', f => { f.pve.vms.set(725, { node: 'node-a', uuid: UUID, name: 'base', template: true }); }, 'ambiguous'],
+    ['a node that does not answer', f => { f.pve.vms.set(725, { node: 'node-a', uuid: UUID, name: 'moved' }); f.pve.vms.set(726, { node: 'node-b', uuid: 'bbbbbbbb-2222-4333-8444-555555555555', name: 'unread' }); f.pve.down.add('node-b'); }, 'unavailable'],
+    ['a token that does not see every VM', f => { f.pve.vms.set(725, { node: 'node-a', uuid: UUID, name: 'moved' }); f.pve.rights.all = false; }, 'unavailable'],
+  ]) {
+    const f = fixture(t); f.pve.vms.get(710).uuid = OTHER; change(f);
+    const read = await f.adminSync(); assert.equal(read.relocations[0].state, state, name);
+    assert.equal(f.row().pve_vmid, 710, name); assert.equal(f.row().pve_available, 0, name); assert.deepEqual(f.relocations(), [], name);
+    const listings = f.pve.listings(); f.advance(65000); await f.refresh(); assert.equal(f.pve.listings(), listings, name + ': not again within the minutes');
+  }
+});
+
+test('a VM restored under a new number that is off is not followed by itself; once it runs it is', async t => {
+  const f = fixture(t); f.pve.vms.delete(710); f.pve.vms.set(725, { node: 'node-a', uuid: UUID, name: 'restored', status: 'stopped' });
+  assert.equal((await f.adminSync()).relocations[0].state, 'off'); assert.equal(f.row().pve_vmid, 710); assert.deepEqual(f.relocations(), []);
+  f.pve.vms.get(725).status = 'running'; f.advance(61000);
+  assert.equal((await f.adminSync()).relocations[0].state, 'moved'); assert.equal(f.row().pve_vmid, 725);
+  // The same number on another node is the same VM, whether it is on or not.
+  const g = fixture(t); Object.assign(g.pve.vms.get(710), { node: 'node-b', status: 'stopped' });
+  assert.equal((await g.adminSync()).relocations[0].state, 'moved'); assert.equal(g.row().pve_node, 'node-b');
+});
+
+// A second registered desktop, 711.
+function second(f) {
+  const code = tokenHash(newToken()), token = tokenHash(newToken()); f.store.issueEnrollment('pve-711', SECOND, code, f.actor); f.store.assign('assigned', 'pve-711');
+  f.store.consumeEnrollment(code, SECOND, { hostname: 'second', version: '1.0.60', tokenHash: token }); return token;
+}
+test('two desktops that changed their VM IDs go together, in one transaction', async t => {
+  const f = fixture(t), token = second(f), before = f.snapshot();
+  f.pve.vms.set(710, { node: 'node-a', uuid: SECOND, name: 'other' }); f.pve.vms.set(711, { node: 'node-a', uuid: UUID, name: 'desk' });
+  const read = await f.adminSync(); assert.deepEqual(read.relocations.map(row => row.state), ['moved', 'moved']);
+  assert.equal(f.row().pve_vmid, 711); assert.equal(f.row('pve-711').pve_vmid, 710); assertKept(f, before); assert.ok(f.store.authenticateHost(token));
+  assert.equal(f.row().pve_available, 1); assert.equal(f.row('pve-711').pve_available, 1);
+  // Nothing of it is there when the second one fails.
+  const g = fixture(t); second(g); g.pve.vms.set(710, { node: 'node-a', uuid: SECOND, name: 'other' }); g.pve.vms.set(711, { node: 'node-a', uuid: UUID, name: 'desk' });
+  const place = g.store.placeVm.bind(g.store); let calls = 0; g.store.placeVm = (...args) => { if (++calls === 2) throw Error('disk full'); place(...args); };
+  assert.deepEqual((await g.adminSync()).relocations.map(row => row.state), ['unavailable', 'unavailable']); assert.deepEqual([g.row().pve_vmid, g.row('pve-711').pve_vmid], [710, 711]); assert.deepEqual(g.relocations(), []);
+});
+
+test('one of two that changed their VM IDs cannot be settled: neither moves', async t => {
+  const f = fixture(t); second(f);
+  f.pve.vms.set(710, { node: 'node-a', uuid: SECOND, name: 'other', status: 'stopped' }); f.pve.vms.set(711, { node: 'node-a', uuid: UUID, name: 'desk' });
+  assert.deepEqual((await f.adminSync()).relocations.map(row => row.state), ['conflict', 'off']); assert.deepEqual([f.row().pve_vmid, f.row('pve-711').pve_vmid], [710, 711]);
+  // Each waits its time; when the first is looked for again, so is the other.
+  f.pve.vms.get(710).status = 'running'; f.advance(61000); assert.deepEqual((await f.adminSync()).relocations.map(row => row.state), ['moved', 'moved']);
 });
 
 test('VM ID now on another node as another VM: replaced, nothing changes', async t => {
@@ -200,13 +254,17 @@ test('VM ID now on another node as another VM: replaced, nothing changes', async
   assert.equal(f.snapshot(), before); assert.deepEqual(f.relocations(), []);
 });
 
-test('the new VM ID already belongs to another desktop row: refused as a conflict', async t => {
-  const f = fixture(t);
-  f.store.syncProxmox([{ vmid: 725, node: 'node-b', name: 'VM 725', status: 'running' }], f.actor);
-  f.pve.vms.delete(710); f.pve.vms.set(725, { node: 'node-b', uuid: UUID, name: 'restored' });
-  const read = await f.adminSync();
-  assert.equal(read.relocations[0].state, 'conflict');
+test('the new VM ID already belongs to another registered desktop: refused as a conflict. A row without a Host lets go', async t => {
+  const f = fixture(t); second(f);
+  // The other one stands there and is not read as another machine yet (its node is down).
+  f.pve.vms.delete(710); f.pve.vms.set(711, { node: 'node-b', uuid: UUID, name: 'restored' }); f.pve.down.add('node-a');
+  assert.equal((await f.adminSync()).relocations.find(row => row.desktopId === 'pve-710').state, 'conflict');
   assert.equal(f.row().pve_vmid, 710); assert.deepEqual(f.relocations(), []);
+  // 1.3.0 (V3-1): refused for good until now, because of a row that nobody sees.
+  const g = fixture(t); g.store.syncProxmox([{ vmid: 725, node: 'node-b', name: 'VM 725', status: 'running' }], g.actor); g.store.db.prepare('UPDATE desktops SET pve_available=1').run();
+  g.pve.vms.delete(710); g.pve.vms.set(725, { node: 'node-b', uuid: UUID, name: 'restored' });
+  assert.equal((await g.adminSync()).relocations[0].state, 'moved'); assert.equal(g.row().pve_vmid, 725);
+  assert.equal(g.store.db.prepare("SELECT count(*) AS n FROM desktops WHERE id='pve-725'").get().n, 0); assert.equal(g.store.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='desktop_deleted' AND subject='pve-725'").get().n, 1);
 });
 
 test('rate limit: once per desktop a minute, and a lookup that found nothing waits longer', async t => {
@@ -254,7 +312,7 @@ test('each lookup that ends decides what is told: one that finds the VM again, o
   // A lookup that takes longer than the refresh waits is told by the next one.
   f.power.relocationWaitMs = 20; let release; f.pve.holdListing(new Promise(resolve => { release = resolve; }));
   f.pve.down.delete('node-a'); f.pve.vms.delete(710); f.advance(65000); await f.refresh(); assert.equal(reason(), 'proxmox_request_failed');
-  const running = f.relocation.running.promise; release(); await running;
+  const running = f.relocation.running.get(1); release(); await running;
   await f.refresh(); assert.equal(reason(), 'proxmox_vm_not_found'); assert.equal(f.pve.listings(), 3);
 });
 
@@ -273,7 +331,7 @@ test('a slow lookup does not hold the refresh past its wait and is picked up by 
   f.pve.vms.delete(710); f.pve.vms.set(725, { node: 'node-a', uuid: UUID, name: 'restored' });
   await f.refresh();
   assert.equal(f.row().pve_power_error, 'proxmox_request_failed'); assert.equal(f.row().pve_vmid, 710);
-  const running = f.relocation.running.promise; release(); await running;
+  const running = f.relocation.running.get(1); release(); await running;
   assert.equal(f.row().pve_vmid, 725);
   await f.refresh();
   assert.equal(f.row().pve_power_status, 'running'); assert.equal(f.row().pve_power_error, null);

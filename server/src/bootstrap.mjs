@@ -3,6 +3,7 @@ import { writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { configuration } from './config.mjs';
 import { Store } from './store.mjs';
 import { initialPasswordHash, verifyPassword } from './security.mjs';
+import { anyConnection } from './proxmox-connections.mjs';
 
 process.umask(0o077);
 const config = configuration();
@@ -17,7 +18,7 @@ try {
     if (count === 1 && user?.username === 'admin' && user.must_change_credentials) {
       console.log('Initial setup is already pending.');
     } else {
-      if (count !== 1 || !user || user.role !== 'admin' || user.disabled || store.inventory().desktops.length || store.setting('proxmox') || !await verifyPassword(previous.password, user.password_hash)) throw new Error('existing_configuration_must_not_be_reset');
+      if (count !== 1 || !user || user.role !== 'admin' || user.disabled || store.inventory().desktops.length || anyConnection(store) || !await verifyPassword(previous.password, user.password_hash)) throw new Error('existing_configuration_must_not_be_reset');
       const hash = await initialPasswordHash();
       store.transaction(() => {
         store.db.prepare('UPDATE users SET username=?,password_hash=?,must_change_credentials=1 WHERE id=?').run('admin', hash, user.id);

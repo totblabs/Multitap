@@ -1,5 +1,6 @@
 import { HttpError } from './errors.mjs';
 import { desktopActivitySnapshot } from './activity.mjs';
+import { connectionList } from './proxmox-connections.mjs';
 
 // One machine is one desktop (docs/design-multi-proxmox.md, 4, 6.3 and 6.4).
 // A local PC turns out to be a VM of the Proxmox connected later; a VM goes on
@@ -56,49 +57,73 @@ function clearWaiting(store, id) {
 // --- which desktops are this machine -------------------------------------------
 // had_host: also one that was revoked; replacing it is asked for like replacing any other.
 const hostColumns = 'h.id AS host_id,h.hostname AS host_name,h.last_seen_at AS host_seen_at,EXISTS(SELECT 1 FROM hosts r WHERE r.desktop_id=d.id) AS had_host';
-// The VM desktops of this machine, and whichever one has the VM number.
-export function vmDesktops(store, uuid, vmid = null) {
+// The VM desktops of this machine, whichever one has the place `at` ({ conn, vmid }: a number means a VM of one Proxmox
+// only), and the one an administrator says it was before (`previous`, its id): that one counts as this machine.
+export function vmDesktops(store, uuid, at = null, previous = null) {
   return store.db.prepare(`SELECT d.*,${hostColumns},lower(COALESCE(d.pve_machine_uuid,h.machine_uuid)) AS machine FROM desktops d LEFT JOIN hosts h ON h.desktop_id=d.id AND h.revoked=0
-    WHERE d.kind='vm' AND d.pve_vmid IS NOT NULL AND (lower(COALESCE(d.pve_machine_uuid,h.machine_uuid))=? OR d.pve_vmid=?) ORDER BY h.id IS NULL,d.pve_vmid,d.id`).all(uuid, vmid)
-    .map(row => ({ ...row, machine: machineUuid(row.machine) }));
+    WHERE d.kind='vm' AND d.pve_vmid IS NOT NULL AND (lower(COALESCE(d.pve_machine_uuid,h.machine_uuid))=? OR (d.pve_conn=? AND d.pve_vmid=?) OR d.id=?) ORDER BY h.id IS NULL,d.pve_conn,d.pve_vmid,d.id`).all(uuid, at?.conn ?? null, at?.vmid ?? null, previous)
+    .map(row => ({ ...row, machine: previous !== null && row.id === previous ? uuid : machineUuid(row.machine) }));
 }
-export function pcDesktop(store, uuid) {
+export function pcDesktop(store, uuid, previous = null) {
+  if (previous !== null) { const before = store.db.prepare(`SELECT d.*,${hostColumns} FROM desktops d LEFT JOIN hosts h ON h.desktop_id=d.id AND h.revoked=0 WHERE d.id=? AND d.kind='pc'`).get(previous); if (before) return before; }
   return store.db.prepare(`SELECT d.*,${hostColumns} FROM local_pc_approvals p JOIN desktops d ON d.id=p.desktop_id LEFT JOIN hosts h ON h.desktop_id=d.id AND h.revoked=0 WHERE p.machine_uuid=? AND d.kind='pc'`).get(uuid) ?? null;
+}
+// The desktop an administrator says a machine was before, with its registered Host.
+export function previousDesktop(store, id) {
+  const row = store.db.prepare(`SELECT d.*,${hostColumns} FROM desktops d LEFT JOIN hosts h ON h.desktop_id=d.id AND h.revoked=0 WHERE d.id=? AND (d.kind='pc' OR d.pve_vmid IS NOT NULL)`).get(id);
+  if (!row) throw new HttpError(404, 'desktop_not_found');
+  return { ...row };
 }
 // What Proxmox last said of this row holds: nothing has to be looked up.
 export const trustedVm = row => !!row.host_id && row.pve_available === 1 && !row.pve_power_error && row.pve_power_status !== 'stopped';
 // The machine is no longer where this row says. `places`: the VMs that carry
-// its UUID in a complete read of the cluster (host-vm-lookup.mjs), or null.
+// its UUID in a complete read of its Proxmox (host-vm-lookup.mjs), or null.
 // A VM that is still there is left alone: a restored copy has the same UUID.
 export const leftPlace = (row, places) => row.pve_available === 0 || ['proxmox_vm_not_found', 'proxmox_machine_uuid_mismatch'].includes(row.pve_power_error) ||
   (places !== null && !places.some(vm => vm.vmid === row.pve_vmid));
 
-// What approving this machine as the VM under `vmid` does to the desktops
-// there are. Nothing is changed here; approval works it out twice, before it
+// What approving this machine as the VM at `to` ({ conn, vmid }) does to the desktops
+// there are. `left(row)`: this desktop's machine is no longer where its row says. Nothing is changed here; approval works it out twice, before it
 // asks Proxmox and inside its transaction, and both must agree (`key`).
 // - keep: the row that is this machine's desktop from now on, null for a new one
 // - moves: `keep` was under another number
 // - taken: other desktops of the same machine, which join it
 // - drop: the row of another machine under that number, which goes
-// - swap: another machine's registered desktop there takes the old number
-export function vmPlan(store, uuid, vmid, places) {
-  const rows = vmDesktops(store, uuid, vmid), at = rows.filter(row => row.pve_vmid === vmid);
+// - swap: another machine's registered desktop there takes the old number; only within one Proxmox, because
+//   nothing says that this other machine changed its Proxmox as well
+// `previous`: see vmDesktops. The administrator named it, so it is asked neither whether it left nor about its UUID.
+export function vmPlan(store, uuid, to, left, previous = null) {
+  const rows = vmDesktops(store, uuid, to, previous), at = rows.filter(row => row.pve_conn === to.conn && row.pve_vmid === to.vmid);
   if (at.length > 1) throw new HttpError(409, 'desktop_changed');
   const here = at[0] ?? null, same = here?.machine === uuid, free = !!here && (same || !here.machine);
-  const left = rows.filter(row => row !== here && row.machine === uuid && leftPlace(row, places)), pc = pcDesktop(store, uuid);
-  const keep = free && (here.host_id || !left.length) ? here : left[0] ?? null, moves = !!keep && keep !== here;
-  const taken = [pc, ...left, same ? here : null].filter(row => row && row !== keep);
-  const swap = here && here !== keep && !free && here.host_id && moves ? here : null, drop = here && here !== keep && !same && !swap ? here : null;
-  const key = JSON.stringify([keep, drop, swap, ...taken].map(row => row && [row.id, row.pve_vmid, row.pve_node, row.pve_machine_uuid, row.pve_available, row.host_id]));
+  const gone = rows.filter(row => row !== here && row.machine === uuid && (row.id === previous || left(row))), pc = pcDesktop(store, uuid, previous);
+  const keep = free && (here.host_id || !gone.length) ? here : gone[0] ?? null, moves = !!keep && keep !== here;
+  const taken = [pc, ...gone, same ? here : null].filter(row => row && row !== keep);
+  const swap = here && here !== keep && !free && here.host_id && moves && keep.pve_conn === to.conn ? here : null, drop = here && here !== keep && !same && !swap ? here : null;
+  const key = JSON.stringify([keep, drop, swap, ...taken].map(row => row && [row.id, row.pve_conn, row.pve_vmid, row.pve_node, row.pve_machine_uuid, row.pve_available, row.host_id]));
   // joins: every desktop that changes its place or id here; the administrator has to have recognised the first one.
   return { here, keep, moves, taken, drop, swap, key, joins: [pc, ...(moves ? [keep] : []), ...taken.filter(row => row !== pc)].filter(Boolean) };
 }
 
 // --- changes, all inside the caller's transaction --------------------------------
-export function addVmDesktop(store, { name, vmid, node, now }) {
+// From now on this desktop is the machine with this UUID, because an administrator said so. Who may use it stays: every
+// other way to another UUID takes the assignments away (store.mjs bindMachineIdentity, replacingHost).
+export function nowThisMachine(store, id, uuid, actor, now) {
+  inTransaction(store);
+  store.db.prepare('UPDATE hosts SET machine_uuid=? WHERE desktop_id=?').run(uuid, id);
+  store.db.prepare('UPDATE local_pc_approvals SET machine_uuid=? WHERE desktop_id=?').run(uuid, id);
+  store.db.prepare("UPDATE desktops SET pve_machine_uuid=?,pve_machine_checked_at=? WHERE id=? AND kind='vm'").run(uuid, now, id);
+  store.audit('desktop_machine_changed', actor, id, now);
+}
+// The connection that is meant when nobody named one: only ever the one and only.
+export function onlyConnection(store) {
+  const list = connectionList(store); if (list.length !== 1) throw new HttpError(400, 'proxmox_connection_required');
+  return list[0].n;
+}
+export function addVmDesktop(store, { name, conn = onlyConnection(store), vmid, node, now }) {
   inTransaction(store);
   const id = freeVmDesktopId(store, vmid);
-  store.db.prepare("INSERT INTO desktops(id,name,kind,description,os,enabled,created_at,pve_vmid,pve_available,pve_node,pve_power_status,pve_seen_at) VALUES(?,?,'vm',?,'Windows',1,?,?,1,?,'unknown',?)").run(id, name, vmDescription(vmid), now, vmid, node, now);
+  store.db.prepare("INSERT INTO desktops(id,name,kind,description,os,enabled,created_at,pve_conn,pve_vmid,pve_available,pve_node,pve_power_status,pve_seen_at) VALUES(?,?,'vm',?,'Windows',1,?,?,?,1,?,'unknown',?)").run(id, name, vmDescription(vmid), now, conn, vmid, node, now);
   return id;
 }
 export function addPcDesktop(store, id, name, now) {
@@ -106,15 +131,17 @@ export function addPcDesktop(store, id, name, now) {
   store.db.prepare("INSERT INTO desktops(id,name,kind,description,os,enabled,created_at) VALUES(?,?,'pc',?,'Windows',1,?)").run(id, name, localPcDescription, now);
   return id;
 }
-// The VM row goes to another number; `swap` gets the place it leaves.
+// The VM row goes to another place ({ conn, node, vmid }; the same Proxmox without `conn`); `swap` gets the one it leaves.
 export function moveVmDesktop(store, row, to, swap, actor, now) {
   inTransaction(store);
-  const put = (desktop, place) => {
+  const put = (desktop, { conn = desktop.pve_conn, ...place }) => {
     // Only the texts this server wrote itself carry the VM ID.
     const name = desktop.name === `VM ${desktop.pve_vmid}` ? `VM ${place.vmid}` : desktop.name, description = desktop.description === vmDescription(desktop.pve_vmid) ? vmDescription(place.vmid) : desktop.description;
     store.db.prepare("UPDATE desktops SET pve_node=?,pve_vmid=?,name=?,description=? WHERE id=? AND kind='vm'").run(place.node, place.vmid, name, description, desktop.id);
+    // What the other Proxmox said last (on or off, tags, pool, why it could not be read) says nothing about the VM here.
+    if (conn !== desktop.pve_conn) store.db.prepare("UPDATE desktops SET pve_conn=?,pve_power_status='unknown',pve_power_checked_at=NULL,pve_power_error=NULL,pve_tags='[]',pve_pool=NULL WHERE id=?").run(conn, desktop.id);
     store.qemuAgentOption.delete(desktop.id); clearWaiting(store, desktop.id);
-    store.audit('desktop_vm_relocated', actor, `${desktop.id}:${desktop.pve_node}:${desktop.pve_vmid}:${place.node}:${place.vmid}`, now);
+    store.audit('desktop_vm_relocated', actor, `${desktop.id}:${desktop.pve_node}:${desktop.pve_vmid}:${place.node}:${place.vmid}${conn === desktop.pve_conn ? '' : `:${desktop.pve_conn}:${conn}`}`, now);
   };
   put(row, to); if (swap) put(swap, { node: row.pve_node, vmid: row.pve_vmid });
 }
@@ -125,12 +152,24 @@ export function dropDesktop(store, id, actor, now) {
   store.dropDesktopAssignments(id, actor, now); clearWaiting(store, id); deleteRow(store, id);
   store.audit('desktop_deleted', actor, id, now);
 }
+// A Proxmox connection is removed (admin-proxmox.mjs): its rows without a Host go along. No list showed them, so the record
+// of the connection is the only one; what an assignment to one of them said is recorded as always. Returns their ids.
+export function dropHostlessVms(store, conn, actor, now) {
+  inTransaction(store);
+  const ids = store.db.prepare("SELECT id FROM desktops d WHERE d.kind='vm' AND d.pve_conn=? AND NOT EXISTS(SELECT 1 FROM hosts h WHERE h.desktop_id=d.id AND h.revoked=0) ORDER BY d.id").all(conn).map(row => row.id);
+  for (const id of ids) {
+    store.db.prepare("UPDATE host_requests SET status='rejected',credentials_sealed=NULL WHERE desktop_id=? AND status='approved'").run(id);
+    store.dropDesktopAssignments(id, actor, now); clearWaiting(store, id); deleteRow(store, id);
+  }
+  return ids;
+}
 // Desktop `fromId` goes on as `toId`; the row of `fromId` is deleted last, because its
 // assignments, its Host and its requests hang on it. `take`: `toId` was made for this (or
 // has no Host of its own), so it also gets the name and everything else an administrator
 // set. Otherwise both were desktops, and `toId` keeps what it has: who is on both keeps the
-// permissions of `toId`, with the favorite, group and last use of either.
-export function joinDesktop({ store, vault }, fromId, toId, { take = false, actor, now }) {
+// permissions of `toId`, with the favorite, group and last use of either. `host`: whose registered Host goes on when
+// both have one; the machine has only one of the two tokens.
+export function joinDesktop({ store, vault }, fromId, toId, { take = false, host = 'to', actor, now }) {
   inTransaction(store);
   const { db } = store, row = id => db.prepare('SELECT * FROM desktops WHERE id=?').get(id), from = row(fromId), to = row(toId);
   if (!from || !to || fromId === toId) throw Error('desktop_not_found');
@@ -146,6 +185,10 @@ export function joinDesktop({ store, vault }, fromId, toId, { take = false, acto
   }
   db.prepare('UPDATE usage_connections SET desktop_id=? WHERE desktop_id=?').run(toId, fromId);
   // The registered Host comes along with its token, unless the other desktop has one.
+  if (host === 'from' && db.prepare('SELECT 1 FROM hosts WHERE desktop_id=? AND revoked=0').get(fromId)) {
+    db.prepare("UPDATE host_requests SET status='rejected',credentials_sealed=NULL WHERE desktop_id=? AND status='approved'").run(toId);
+    db.prepare('DELETE FROM hosts WHERE desktop_id=?').run(toId);
+  }
   db.prepare('DELETE FROM hosts WHERE desktop_id=? AND revoked=1').run(toId);
   const moved = !db.prepare('SELECT 1 FROM hosts WHERE desktop_id=?').get(toId) && db.prepare('UPDATE hosts SET desktop_id=? WHERE desktop_id=?').run(toId, fromId).changes === 1;
   if (moved && to.kind === 'pc') db.prepare("INSERT INTO local_pc_approvals(desktop_id,host_id,machine_uuid,approved_at,actor) SELECT desktop_id,id,lower(machine_uuid),?,? FROM hosts WHERE desktop_id=? AND revoked=0").run(now, actor, toId);

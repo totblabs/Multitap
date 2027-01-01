@@ -35,7 +35,7 @@
 .dt-alert>strong{color:var(--red);font-weight:700}
 .dt-alert.is-check>strong{color:var(--warn)}
 .dt-alert>span{color:var(--ink-2)}
-.dt-alert>:is(button,.button){margin-left:auto}
+.dt-alert>:is(button,.button){margin-left:auto}.dt-alert>:is(button,.button)~:is(button,.button){margin-left:0}
 .dt-alert :is(button,.button) .icon{display:none}
 /* 상태: a dot in the state's colour and its word; grey when there is no tone. */
 .state-dot{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
@@ -45,7 +45,7 @@
 .state-dot.is-red{color:var(--red)}.state-dot.is-muted{color:var(--muted)}
 .state-fact{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px 10px}
 /* 절전하지 않기: the word and the one button that changes it, on one line. */
-.awake-row{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px 10px}
+:is(.awake-row,.proxmox-fact){display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px 10px}
 .state-why{color:var(--red)}
 .win-head .state-dot{flex:none;color:var(--gnb-ink);font-size:12.5px;font-weight:600}
 .win-head .state-dot>i{background:#9AA3AB}
@@ -322,3 +322,51 @@ html:not([lang^="ko"]) .vm-table th.col-manage{width:96px}
 .vm-table .row-check{width:16px;height:16px;margin:0;cursor:pointer;accent-color:var(--amber)}
 .vm-table tr.is-chosen>td{background:var(--amber-soft)}
 .win-actions .dt-delete{margin-right:14px}
+
+/* ---- Several Proxmox servers (js/proxmox-list.js) and a desktop with its VM (js/vm-link.js) ---- */
+.vm-table th.col-proxmox{width:128px}
+.vm-table .col-proxmox{overflow:hidden;text-overflow:ellipsis}
+.pve-table th.col-name{width:24%}
+.pve-table th.col-count{width:84px}
+.pve-table th.col-token{width:112px}
+.pve-table td.col-address{font-family:var(--mono);font-size:12.5px;overflow:hidden;text-overflow:ellipsis}
+/* One that is not used stands back; its name and buttons stay to open it. */
+.pve-table tr.is-off>td{color:var(--muted)}
+.pve-table tr.is-off td.is-name strong{color:var(--ink-2);font-weight:500}
+.pve-due{color:var(--warn);font-weight:600}
+.pve-due.is-bad{color:var(--red)}
+/* An offer, not a fault: no colour but the button's. */
+:where(.app,.app:not([hidden])~dialog) .inline-alert.pve-offer{border-color:var(--line-2);background:var(--surface)}
+.pve-disclosure.is-tab{border-top:0}
+.pve-add-raw .disclosure-body{display:grid;gap:10px;padding:12px var(--pad)}
+.pve-add-raw textarea{min-height:72px;font:12.5px/1.6 var(--mono)}
+/* The desktops in the dialog: the name over its VM, what can be done on the right, why under both. */
+.link-rows{display:grid;gap:16px}
+.link-group>h3{margin:0 0 6px;color:var(--ink-2);font-size:13px;font-weight:600}
+.link-group>.row-list,.row-list.pve-left{border:1px solid var(--line);border-top:2px solid var(--rule);background:var(--surface)}
+.link-group>.actions{justify-content:flex-end;margin-top:10px}
+.link-row{border-bottom:1px solid var(--line-soft)}
+.link-row:last-child,.row-list.pve-left>li:last-child{border-bottom:0}
+.link-row>.row-line{border-bottom:0}
+.link-row .row-text small,.pve-left .row-text small{display:block;color:var(--muted);font-size:12.5px;overflow-wrap:anywhere}
+.link-why{margin:-2px var(--pad) 9px;color:var(--ink-2);font-size:13px;line-height:1.55;white-space:pre-line}
+.link-why.is-error{color:var(--red)}
+.link-more{margin:0 var(--pad) 10px}
+.link-more select{max-width:100%}
+@media(min-width:1251px){
+  /* With a column more the name keeps its room. */
+  .vm-table:has(th.col-proxmox) th.col-proxmox{width:112px}.vm-table:has(th.col-proxmox) th.col-node{width:84px}
+  .vm-table:has(th.col-proxmox) th.col-users{width:11%}.vm-table:has(th.col-proxmox) th.col-seen{width:104px}
+}
+@media(max-width:1250px){.vm-table :is(th,td).col-token{display:none}}
+@media(max-width:1000px){.pve-table :is(th,td).col-address{display:none}}
+@media(max-width:720px){
+  /* Why first, then the button. */
+  .link-row{display:flex;flex-direction:column}
+  .link-row>.row-line{display:contents}
+  .link-row .row-text{flex:none;padding:9px var(--pad)}
+  .link-row .row-actions{flex:none;order:1;padding:0 var(--pad) 10px}
+  .link-row .row-actions>button{flex:1 1 auto}
+  .pve-left .row-actions{flex-wrap:wrap}
+  .pve-left .row-actions>button{flex:1 1 auto}
+}

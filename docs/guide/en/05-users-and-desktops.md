@@ -232,6 +232,11 @@ The server finds the VM by the VM's unique ID it recorded when the Host was appr
 If several VMs have the same unique ID, it does not follow any of them.
 Each move is recorded as **Desktop VM moved** in **Logs → Admin actions**, with the node and VM number before and after.
 
+A VM moved to another Proxmox server is not followed by itself. Link it with **Find in Proxmox** in the desktop's detail window. Assignments and the Host registration stay.
+If the old VM still exists, do not switch it on, and turn off **Options → Start at boot** of that VM in Proxmox. Otherwise the same Windows runs twice.
+
+**The Host is connected, but this VM is off** means that the same Windows is running somewhere else. If you moved the VM, find and link it as above. If it is a restored copy, keep only one of them on. Until then, Multitap does not start this VM.
+
 When Proxmox no longer has the VM, the desktop says **VM not found in Proxmox**. If the VM was deleted or turned into a template, delete the desktop too.
 
 ## Deleting a desktop

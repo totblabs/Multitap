@@ -15,8 +15,9 @@ import { Vault } from '../src/vault.mjs';
 import { writeBackup } from '../src/backup-format.mjs';
 import { snapshotDatabase, sanitizeSnapshot, backupExcludedSettings } from '../src/backup-database.mjs';
 import { BackupService, dockerRestoreCommand } from '../src/backup.mjs';
-import { inspectBackup, applyStaged, checkConsoleStaged, applyConsoleStaged, inspectVolume, main, VERSION, restoreCliActor } from '../src/restore-cli.mjs';
-import { seedServer, temporaryDirectory, travellingRows, tableCount, fixtureProxmox } from './backup-fixture.mjs';
+import { connectionList } from '../src/proxmox-connections.mjs';
+import { inspectBackup, applyStaged, checkConsoleStaged, applyConsoleStaged, inspectVolume, formatResult, main, VERSION, restoreCliActor } from '../src/restore-cli.mjs';
+import { addFurtherProxmox, seedServer, temporaryDirectory, travellingRows, tableCount, fixtureProxmox } from './backup-fixture.mjs';
 
 const origin = 'https://vdi-a.fixture.example', fast = { name: 'scrypt', N: 32768, r: 8, p: 1 };
 const passphrase = '백업 암호는 열두 글자 이상 7!';
@@ -26,12 +27,12 @@ const code = expected => error => { assert.equal(error.code, expected); return t
 
 // Server A as a backup file, made the way the console makes one (snapshot,
 // clean, encrypt), and server B, populated differently, as the data volume.
-async function fixture(t, { serverVersion = VERSION, change = null } = {}) {
+async function fixture(t, { serverVersion = VERSION, change = null, several = false } = {}) {
   // Hooks run in the order they were registered: what a test opens is closed before the directory goes.
   const closers = []; t.after(() => { for (const close of closers.reverse()) close(); });
   const root = temporaryDirectory(t, 'multitap-restore-cli-'), a = join(root, 'a'), data = join(root, 'data'), work = join(root, 'work');
   for (const path of [a, data, work]) mkdirSync(path);
-  const seeded = seedServer(a, { seed: 'a' }), snapshot = join(root, 'snapshot.sqlite');
+  const seeded = seedServer(a, { seed: 'a' }); if (several) addFurtherProxmox(seeded); const snapshot = join(root, 'snapshot.sqlite');
   await snapshotDatabase(seeded.store.db, snapshot); sanitizeSnapshot(snapshot);
   const key = Buffer.from(seeded.vault.key); seeded.store.close();
   if (change) { const db = new DatabaseSync(snapshot); try { db.exec(change); } finally { db.close(); } }
@@ -112,7 +113,7 @@ test('a wrong passphrase, a changed file and something that is not a backup are 
 test('a backup from a newer server or with a newer database schema is refused', async t => {
   const newer = await fixture(t, { serverVersion: '99.0.0' });
   await assert.rejects(inspectBackup({ input: newer.input, work: newer.work, passphrase }), code('backup_from_newer_server'));
-  const schema = await fixture(t, { change: 'PRAGMA user_version=20' });
+  const schema = await fixture(t, { change: 'PRAGMA user_version=21' });
   await assert.rejects(inspectBackup({ input: schema.input, work: schema.work, passphrase }), code('backup_schema_newer'));
   assert.deepEqual(readdirSync(schema.work), ['backup.mtbk']);
 });
@@ -187,7 +188,7 @@ test('a multitap backup volume copy: checked on a scratch copy, refused when its
   assert.deepEqual({ kind: preview.kind, accounts: preview.counts.accounts, desktops: preview.counts.desktops, proxmox: preview.proxmox.readable, migrated: preview.migrated }, { kind: 'volume', accounts: 4, desktops: 4, proxmox: true, migrated: false });
   assert.equal(fileHash(join(volume, 'broker.sqlite')), untouched, 'the copy itself is not opened for writing');
   assert.deepEqual(readdirSync(f.work).sort(), ['backup.mtbk', 'volume']);
-  const db = new DatabaseSync(join(volume, 'broker.sqlite')); try { db.exec('PRAGMA user_version=20'); } finally { db.close(); }
+  const db = new DatabaseSync(join(volume, 'broker.sqlite')); try { db.exec('PRAGMA user_version=21'); } finally { db.close(); }
   await assert.rejects(inspectVolume({ work: f.work }), code('backup_schema_newer'));
   writeFileSync(join(volume, 'vault.key'), 'short');
   await assert.rejects(inspectVolume({ work: f.work }), code('backup_file_invalid'));
@@ -232,4 +233,23 @@ test('the backup status tells a Docker install without an updater to use the mul
   const engine = { status: async () => ({ protocol: 'server-restore-v1', supported: true, state: 'idle', busy: false }) };
   const managed = await status({ deploymentKind: 'docker', restoreClient: engine, accessRuntime: { hold() {}, release() {} } });
   assert.deepEqual({ supported: managed.supported, state: managed.state, command: managed.command }, { supported: true, state: 'idle', command: undefined });
+});
+
+test('a backup with several Proxmox connections: each is named, and both ways of putting it in place take the newer database', async t => {
+  const f = await fixture(t, { several: true }), lines = result => Object.fromEntries(formatResult(result).trim().split('\n').filter(line => /^(?:proxmox|schema|currentSchema|migrated)/.test(line)).map(line => line.split('=')));
+  const preview = await inspectBackup({ input: f.input, work: f.work, passphrase });
+  assert.deepEqual(preview.proxmoxConnections.map(({ connection, name, readable }) => [connection, name, readable]), [[1, '본사', true], [2, '지점', true], [3, '연구소', true]]);
+  assert.deepEqual(lines(preview), { schemaVersion: '20', currentSchemaVersion: '20', migrated: '0', proxmox: 'readable', proxmoxEndpoint: fixtureProxmox.endpoint, proxmoxCount: '3', proxmoxUnreadable: '0', proxmoxEndpoint2: 'https://pve2.fixture.example:8006', proxmoxEndpoint3: 'https://pve3.fixture.example:8006' });
+  // As the console leaves it on the data volume.
+  const operationId = randomUUID(), staging = join(f.data, 'backup-work', 'restore', operationId); mkdirSync(staging, { recursive: true });
+  for (const name of ['broker.sqlite', 'vault.key']) copyFileSync(join(f.work, 'staged', name), join(staging, name));
+  const database = readFileSync(join(staging, 'broker.sqlite')), order = { data: f.data, operationId, database: { sha256: sha(database), size: database.length }, vault: { sha256: sha(readFileSync(join(staging, 'vault.key'))) }, schemaVersion: 20 };
+  await checkConsoleStaged(order); await assert.rejects(checkConsoleStaged({ ...order, schemaVersion: 19 }), error => (error.code ?? error.message) === 'restore_staged_database_invalid');
+  await applyStaged({ work: f.work, data: f.data });
+  const store = new Store(join(f.data, 'broker.sqlite')); f.closers.push(() => store.close());
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20); assert.equal(connectionList(store).length, 3);
+  // A copy of the whole volume of such a server.
+  const volume = join(f.work, 'volume'); mkdirSync(volume); for (const name of ['broker.sqlite', 'vault.key']) copyFileSync(join(f.a, name), join(volume, name));
+  const seen = await inspectVolume({ work: f.work }); assert.deepEqual([seen.schemaVersion, seen.currentSchemaVersion, seen.migrated, seen.proxmoxConnections.length], [20, 20, false, 3]);
+  writeFileSync(join(volume, 'vault.key'), Buffer.alloc(32, 9)); assert.deepEqual([lines(await inspectVolume({ work: f.work })).proxmox, lines(await inspectVolume({ work: f.work })).proxmoxUnreadable], ['unreadable', '3']);
 });

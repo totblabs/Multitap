@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 // app.js text comes from the catalog (docs/i18n.md); the callers below receive the same lookup.
 import {t} from '../admin/js/i18n.js';
+// ... and the same helpers for one Proxmox or several.
+import * as proxmoxHelpers from '../admin/js/proxmoxes.js';
 
 // Exact shipped callers, memory-only API/session collaborators; no server/VM.
 const app=await readFile(new URL('../admin/app.js',import.meta.url),'utf8');
@@ -30,11 +32,12 @@ function fixture({count=0,direct=count,vmCount=3,changeSession=false,unread=[]}=
     throw Error('unexpected fixture path '+path);
   };
   const notice=(text,error=false)=>notices.push({text,error});
-  const methods=Function('state','api','notice','t',`let inventoryRevision=0;
+  const methods=Function('state','api','notice','t','helpers',`let inventoryRevision=0;
     const sessionOwner=()=>state.user,sessionCurrent=owner=>owner===state.user;
     const sessionChanged=()=>Object.assign(Error('changed'),{code:'admin_session_changed'});
     const setupRequired=()=>false,render=()=>{},loadPage=()=>{},pushHash=()=>{};
-    ${callers}\nreturn {readProxmoxStatus,syncProxmox};`)(state,api,notice,t);
+    const {proxmoxes,several,proxmoxOf,pvePath,nameOf,shortNames,proxmoxFailure}=helpers;
+    ${callers}\nreturn {readProxmoxStatus,syncProxmox};`)(state,api,notice,t,proxmoxHelpers);
   const ctx={state,api,notice,syncProxmox:methods.syncProxmox,pageAction:()=>{
     const owner=state.user,csrf=state.csrf;
     return{check(){if(state.user!==owner||state.csrf!==csrf)throw Error('changed');}};

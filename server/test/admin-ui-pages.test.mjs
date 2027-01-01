@@ -1221,7 +1221,7 @@ test('Expiry banner: the Proxmox token warns on every page from 30 days, red fro
   assert.equal(banner.hidden, true); assert.deepEqual(items(), []);
   inventory.proxmox.expiresAt = iso(-60000);
   document.querySelector('#refresh').dispatchEvent(new f.window.Event('click')); await f.settle();
-  assert.deepEqual(items(), [['bad', 'Proxmox 토큰이 만료됐어요']]);
+  assert.deepEqual(items(), [['bad', 'Proxmox 토큰 만료일이 지났어요']]);
 });
 
 test('power and bulk update confirmations name who is connected, a failed Host update offers a retry, and ‘접속 안 한 N대만’ ends no connection', async t => {

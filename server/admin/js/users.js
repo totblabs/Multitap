@@ -8,6 +8,7 @@ import { vmSearchText, messages } from './labels.js';
 import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, presetButtons, sharingSwitches, savedMark, saveUserSharing, saveAssignments, removeAssignment, presetChoices, presetValue, assignable } from './permissions.js';
 import { collect, logBoard } from './timeline.js';
 import { localPc, registeredHostIds } from './hosts.js';
+import { nodeText } from './proxmoxes.js';
 import { openLog } from './monitor.js';
 import { openNotices } from './notices.js';
 import { t } from './i18n.js';
@@ -145,7 +146,7 @@ function assignDesktops(ctx, user) {
   if (!choices.length) { ctx.notice(t('users.48'), true); return; }
   const boxes = new Map(), items = choices.map(d => {
     const box = el('input', { type: 'checkbox', 'data-vm-id': d.id, 'aria-label': t('users.49', { desktopLabel: desktopLabel(d) }) }); boxes.set(d.id, box);
-    return el('label', { class: 'pick-item', 'data-search': `${localPc(d) ? t('users.50') : 'vm '}${vmSearchText(d)}` }, box, el('span', {}, el('strong', {}, d.name), el('small', {}, localPc(d) ? t('common.22') : `VM ${d.pve_vmid} · ${d.pve_node || t('common.77')}`)));
+    return el('label', { class: 'pick-item', 'data-search': `${localPc(d) ? t('users.50') : 'vm '}${vmSearchText(d)}` }, box, el('span', {}, el('strong', {}, d.name), el('small', {}, localPc(d) ? t('common.22') : `VM ${d.pve_vmid} · ${nodeText(ctx.state.data, d) || t('common.77')}`)));
   });
   const filter = el('input', { type: 'search', placeholder: t('users.51'), 'aria-label': t('users.52'), oninput: event => { const q = event.target.value.trim().toLowerCase(); for (const node of items) node.hidden = !!q && !node.getAttribute('data-search').includes(q) && !node.querySelector('input').checked; } });
   ctx.modal(t('common.140'), [{ label: t('common.7'), value: owner.username, readonly: true }, { node: el('div', { class: 'pick-list-wrap' }, choices.length > 6 ? filter : null, el('div', { class: 'pick-list', role: 'group', 'aria-label': t('users.53') }, items)) }], async () => {

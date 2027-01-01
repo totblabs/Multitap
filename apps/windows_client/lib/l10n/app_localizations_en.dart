@@ -2362,6 +2362,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'This can\'t be done in the current power state. Refresh the list to check the state.';
 
   @override
+  String get desktopRunsElsewhere =>
+      'This desktop is running somewhere else right now.\nTell your administrator.';
+
+  @override
   String get couldntCheckVmsPowerState =>
       'Couldn\'t check the VM\'s power state in Proxmox. Refresh in a moment.';
 
@@ -13455,4 +13459,16 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get connectThenUnlock => 'Connect, then unlock it.';
+
+  @override
+  String get desktopWithoutProxmox =>
+      'This desktop isn\'t connected to Proxmox right now.';
+
+  @override
+  String get powerConsoleAskAdministrator =>
+      'For power and Console, ask your administrator.';
+
+  @override
+  String get signedOutConsoleAskAdministrator =>
+      'Windows is signed out or locked.\nFor Console, ask your administrator.';
 }

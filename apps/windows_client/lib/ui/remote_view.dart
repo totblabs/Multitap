@@ -5907,9 +5907,13 @@ class _RemoteViewState extends State<RemoteView>
                 'no_interactive_session'
         ? rawFailure
         : _requestErrorCode == null && session?.nextUnlocks == true
-        ? (localPc ? lockedLocalPcMessage : lockedVmMessage)
+        ? (localPc || _machine.withoutProxmox
+              ? lockedLocalPcMessage
+              : lockedVmMessage)
         : localPc
         ? signedOutLocalPcMessage
+        : _machine.withoutProxmox
+        ? signedOutWithoutConsoleMessage
         : rawFailure;
     // A dialog or menu route above this one takes the mouse back.
     _routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
@@ -6063,6 +6067,7 @@ class _RemoteViewState extends State<RemoteView>
                         // locked, or the Host away while the VM runs.
                         onAlternative:
                             widget.onOpenConsole == null ||
+                                _machine.withoutProxmox ||
                                 !const {
                                   'no_interactive_session',
                                   'host_offline',

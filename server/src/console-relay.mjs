@@ -77,7 +77,7 @@ export class ConsoleRelay {
     if (!desktop || desktop.kind !== 'vm') throw new HttpError(404, 'desktop_not_found');
     // The desktop is still the account's: the sign-in the Console was opened from is over (signed out, idle, used elsewhere).
     if (!user || user.id !== value.userId || user.must_change_credentials) throw new HttpError(401, 'session_expired');
-    if (desktop.pve_node !== value.node || desktop.pve_vmid !== value.vmid || desktop.pve_machine_uuid?.toLowerCase() !== value.machineUuid) throw new HttpError(409, 'console_identity_changed');
+    if (desktop.pve_conn !== value.conn || desktop.pve_node !== value.node || desktop.pve_vmid !== value.vmid || desktop.pve_machine_uuid?.toLowerCase() !== value.machineUuid) throw new HttpError(409, 'console_identity_changed');
     if (value.profile === 'novnc') {
       const current = this.r.store.clipboardPolicy(value.userId, value.desktopId);
       if (['textToRemote', 'textToLocal'].some(key => value.clipboardPolicy[key] && current[key] !== true)) throw new HttpError(403, 'console_clipboard_denied');
@@ -120,7 +120,7 @@ export class ConsoleRelay {
   current(value) {
     if (this.closed || value.closed || this.grants.get(value.id) !== value) throw new HttpError(409, 'console_cancelled');
     this.authorize(value); this.idle(value);
-    if (stamp(this.r.config()) !== value.configStamp) throw new HttpError(409, 'console_identity_changed');
+    if (stamp(this.r.config(value.conn)) !== value.configStamp) throw new HttpError(409, 'console_identity_changed');
   }
   async snapshot(value) {
     this.current(value);
@@ -132,7 +132,7 @@ export class ConsoleRelay {
       // the desktop row to the new place and reads it there (vm-relocate.mjs).
       if (value.snapshot || !this.r.vmRelocation || !relocatableErrors.has(error?.code)) throw error;
       this.current(value);
-      const moved = await this.r.vmRelocation.relocateDesktop(value.config, value.desktopId, { node: value.node, vmid: value.vmid }, error.code, { signal: value.abort.signal, waitMs: 10000 });
+      const moved = await this.r.vmRelocation.relocateDesktop(value.conn, value.config, value.desktopId, { node: value.node, vmid: value.vmid }, error.code, { signal: value.abort.signal, waitMs: 10000 });
       if (!moved) throw error;
       value.node = moved.node; value.vmid = moved.vmid;
       this.current(value);
@@ -192,6 +192,11 @@ export class ConsoleRelay {
     // A locked Windows that could be streamed (lock-stream-v1) reads like one in use, and is parked for the Console all the same.
     return caps.interactiveSession === false || caps.windowsLocked === true || caps.secureDesktop === true;
   }
+  // The settings of a desktop's connection, for somebody who opens a Console: an app knows only the first of the two codes.
+  settings(conn) {
+    try { return this.r.config(conn); }
+    catch (error) { throw error?.code === 'proxmox_settings_unreadable' ? new HttpError(409, 'proxmox_not_configured') : error; }
+  }
   async create(user, hash, desktopId, { signal, origin = this.r.publicOrigin, profile = 'native' } = {}) {
     this.r.assertAccessAdmission?.();
     if (!['native', 'novnc'].includes(profile)) throw new HttpError(400, 'invalid_console_profile');
@@ -199,15 +204,19 @@ export class ConsoleRelay {
     const desktop = this.r.store.assignedDesktop(user.id, desktopId);
     if (!desktop || desktop.kind !== 'vm') throw new HttpError(404, 'desktop_not_found');
     if (!Number.isSafeInteger(desktop.pve_vmid) || desktop.pve_vmid < 100 || !machineUuid(desktop.pve_machine_uuid)) throw new HttpError(409, 'console_identity_unavailable');
+    // A Proxmox that is known not to answer (power.mjs): said at once, as after the eight seconds it would take to find out again.
+    const down = this.r.connectionDown?.(desktop.pve_conn), refused = down && code({ code: down });
+    if (down) throw new HttpError(refused === 'console_permission_denied' ? 403 : 409, refused);
     const now = this.now();
     for (const [id, entry] of this.attempts) if (now - entry.started >= 60000) this.attempts.delete(id);
     const bucket = this.attempts.get(user.id);
     if ((!bucket && this.attempts.size >= 256) || (bucket && bucket.count >= 6)) throw new HttpError(429, 'console_limit_reached');
-    if (this.grants.size >= 8 || [...this.grants.values()].filter(value => value.userId === user.id).length >= 2) throw new HttpError(429, 'console_limit_reached');
-    const ticket = newToken(), config = this.r.config();
+    // Eight for each Proxmox: those that wait for one that does not answer leave the others theirs.
+    if ([...this.grants.values()].filter(value => value.conn === desktop.pve_conn).length >= 8 || [...this.grants.values()].filter(value => value.userId === user.id).length >= 2) throw new HttpError(429, 'console_limit_reached');
+    const ticket = newToken(), config = this.settings(desktop.pve_conn);
     const policy = profile === 'novnc' ? this.r.store.clipboardPolicy(user.id, desktopId) : null;
     const clipboardPolicy = profile === 'novnc' ? { textToRemote: policy?.textToRemote === true, textToLocal: policy?.textToLocal === true } : null;
-    const value = { id: randomUUID(), userId: user.id, createdAt: now, inputAt: this.inputClock(), tokenHash: hash, desktopId, origin, profile, clipboardPolicy, node: desktop.pve_node, vmid: desktop.pve_vmid,
+    const value = { id: randomUUID(), userId: user.id, createdAt: now, inputAt: this.inputClock(), tokenHash: hash, desktopId, origin, profile, clipboardPolicy, conn: desktop.pve_conn, node: desktop.pve_node, vmid: desktop.pve_vmid,
       machineUuid: desktop.pve_machine_uuid.toLowerCase(), config, configStamp: stamp(config), abort: new AbortController(),
       ticketHash: tokenHash(ticket), state: 'preparing', expiresAt: now + this.grantMs, pending: 1, closed: false };
     this.authorize(value); this.idle(value);

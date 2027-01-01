@@ -40,9 +40,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BackupError, readBackupHeader, readBackup, backupPassphrase, backupMaxDatabaseBytes } from './backup-format.mjs';
-import { backupCounts } from './backup-database.mjs';
+import { backupCounts, sealedConnections } from './backup-database.mjs';
 import { spawnBackupHelper, writeRestoreMarker, defaultBackupHelperPath } from './backup.mjs';
-import { Store } from './store.mjs';
+import { Store, newestDatabaseVersion } from './store.mjs';
 import { Vault } from './vault.mjs';
 import { compareVersion } from '../update/protocol.mjs';
 import { ServerRestoreDeployment, restoreStagedFiles, restoreStagingPath } from '../update/restore-deployment.mjs';
@@ -53,6 +53,8 @@ const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/, h
 const originPattern = /^https?:\/\/[^\s\x00-\x20\x7f\\@?#%]{1,500}$/;
 const fail = code => { throw new BackupError(code); };
 const exact = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+// A database this image makes, and the newest one it opens: with a second Proxmox connection the number is higher (store.mjs).
+const ownSchema = version => version >= currentSchemaVersion() && version <= newestDatabaseVersion;
 const currentSchemaVersion = () => { const store = new Store(':memory:'); try { return Number(store.db.prepare('PRAGMA user_version').get().user_version); } finally { store.close(); } };
 const deployment = (work, data = work) => new ServerRestoreDeployment({ access: { data }, directory: work });
 
@@ -75,7 +77,7 @@ export async function inspectBackup({ input, work, passphrase, version = VERSION
     const plan = { schema: 1, operationId: randomUUID(), schemaVersion: result.currentSchemaVersion, database, vault: { sha256: key.sha256 },
       backup: { createdAt: header.createdAt, serverVersion: header.serverVersion, origin: manifest.origin } };
     await writeFile(planPath, JSON.stringify(plan), { flag: 'wx', mode: 0o600 });
-    return { kind: 'console', createdAt: header.createdAt, serverVersion: header.serverVersion, origin: manifest.origin, deploymentKind: manifest.deploymentKind, counts: result.counts, proxmox: result.proxmox,
+    return { kind: 'console', createdAt: header.createdAt, serverVersion: header.serverVersion, origin: manifest.origin, deploymentKind: manifest.deploymentKind, counts: result.counts, proxmox: result.proxmox, proxmoxConnections: result.proxmoxConnections,
       unreadableSecrets: result.unreadableSecrets, schemaVersion: result.schemaVersion, currentSchemaVersion: result.currentSchemaVersion, migrated: result.migrated === true, ignoredObjects: result.ignoredObjects, operationId: plan.operationId };
   } catch (error) { await clear(); throw error; }
   finally { await rm(scratch, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
@@ -103,7 +105,7 @@ export async function applyStaged({ work, data, origin = null, now = Date.now, v
     if (actual.sha256 !== expected.sha256 || actual.size !== expected.size) fail('restore_staging_changed');
   }
   await files.checkDatabase(join(staged, 'broker.sqlite'), plan.schemaVersion);
-  if (plan.schemaVersion !== currentSchemaVersion()) fail('restore_staging_invalid');
+  if (!ownSchema(plan.schemaVersion)) fail('restore_staging_invalid');
   await files.plainDirectory(data);
   // The same marker the console's restore adds (backup.mjs apply). The access
   // settings stay this server's: `access: null`.
@@ -131,7 +133,7 @@ async function consoleStaged({ data, operationId, database, vault, schemaVersion
     if (actual.sha256 !== expected.sha256 || actual.size !== expected.size) fail('restore_staging_changed');
   }
   await files.checkDatabase(join(staging, 'broker.sqlite'), schemaVersion);
-  if (schemaVersion !== currentSchemaVersion()) fail('restore_staging_invalid');
+  if (!ownSchema(schemaVersion)) fail('restore_staging_invalid');
   return files;
 }
 export async function checkConsoleStaged(input) { await consoleStaged(input); return { operationId: input.operationId }; }
@@ -172,21 +174,15 @@ export async function inspectVolume({ work }) {
     finally { db.close(); }
     const current = currentSchemaVersion();
     if (!Number.isSafeInteger(version) || version < 1) fail('backup_database_invalid');
-    if (version > current) fail('backup_schema_newer');
-    let counts, proxmox = { configured: false, readable: false, endpoint: null };
-    let store;
+    if (version > newestDatabaseVersion) fail('backup_schema_newer');
+    let counts, connections, store;
     try {
       store = new Store(check);
       counts = backupCounts(store.db);
-      const sealed = store.setting('proxmox');
-      if (sealed) {
-        let value = null;
-        try { value = new Vault(Buffer.from(await readFile(join(volume, 'vault.key')))).open(sealed); } catch { value = null; }
-        proxmox = { configured: true, readable: value !== null, endpoint: typeof value?.endpoint === 'string' && /^https:\/\/[^\s\x00-\x20\x7f\\@?#%]{1,300}$/.test(value.endpoint) ? value.endpoint : null };
-      }
+      connections = sealedConnections(store, new Vault(Buffer.from(await readFile(join(volume, 'vault.key')))));
     } catch { fail('backup_database_invalid'); }
     finally { store?.close(); }
-    return { kind: 'volume', schemaVersion: version, currentSchemaVersion: current, migrated: version < current, counts, proxmox };
+    return { kind: 'volume', schemaVersion: version, currentSchemaVersion: Math.max(version, current), migrated: version < current, counts, ...connections };
   } finally { await rm(scratch, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
 }
 
@@ -199,6 +195,9 @@ export function formatResult(result) {
   put('schemaVersion', result.schemaVersion); put('currentSchemaVersion', result.currentSchemaVersion); if (result.migrated !== undefined) put('migrated', result.migrated ? 1 : 0); put('ignoredObjects', result.ignoredObjects);
   if (result.counts) for (const key of ['accounts', 'admins', 'desktops', 'assignments', 'hosts']) put(key, Number(result.counts[key]));
   if (result.proxmox) { put('proxmox', !result.proxmox.configured ? 'none' : result.proxmox.readable ? 'readable' : 'unreadable'); put('proxmoxEndpoint', result.proxmox.endpoint); }
+  // Only from the second one on. Names can be in any script, which these lines cannot carry: the addresses say which they are.
+  const several = result.proxmoxConnections ?? [];
+  if (several.length > 1) { put('proxmoxCount', several.length); put('proxmoxUnreadable', several.filter(({ readable }) => !readable).length); several.slice(1).forEach(({ endpoint }, index) => put('proxmoxEndpoint' + (index + 2), endpoint)); }
   put('unreadableSecrets', result.unreadableSecrets); put('operationId', result.operationId);
   return lines.join('\n') + '\n';
 }

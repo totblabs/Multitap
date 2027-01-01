@@ -444,9 +444,9 @@ test('guest agent: refused identity is not asked again, a VM without the agent i
   await a.states.watches.get(ID).done;
   assert.equal(denied.agentCalls, 1, 'one refused ping, then silence');
   assert.equal(a.view().vmState, 'windows_starting');
-  assert.equal(a.states.agentRefused(), true, 'the refusal is visible to the admin console');
-  a.states.resetAgentDenial();
-  assert.equal(a.states.agentRefused(), false, 'saving the Proxmox connection clears it');
+  assert.equal(a.states.agentRefused(1), true, 'the refusal is visible to the admin console');
+  a.states.resetAgentDenial(1);
+  assert.equal(a.states.agentRefused(1), false, 'saving the Proxmox connection clears it');
   const off = world({ status: 'running', uptime: 3, agentEnabled: false });
   const b = machine(off, { script: [() => {}, () => {}] });
   await b.power.refresh();

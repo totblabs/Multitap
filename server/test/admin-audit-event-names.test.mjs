@@ -24,6 +24,10 @@ test('every audit event recorded in server/src has a name', async () => {
   const selfAccess = await readFile(new URL('self-access.mjs', source), 'utf8');
   for (const call of selfAccess.matchAll(/\bthis\.record\('([a-z][a-z0-9_]*)'/g)) names.add(call[1]);
   for (const name of ['server_access_outside_started', 'server_access_outside_confirmed', 'server_access_outside_expired', 'server_access_rolled_back']) assert.ok(names.has(name), name);
+  // The life of a Proxmox connection is recorded through one function, which writes the subject (admin-proxmox.mjs record()).
+  const connections = await readFile(new URL('admin-proxmox.mjs', source), 'utf8');
+  for (const call of connections.matchAll(/\brecord\(([^,()]*),/g)) for (const literal of call[1].matchAll(/'([a-z][a-z0-9_]*)'/g)) names.add(literal[1]);
+  for (const name of ['added', 'changed', 'renamed', 'removed', 'off', 'on']) assert.ok(names.has('proxmox_connection_' + name), name);
   assert.ok(names.size > 40, 'the scan found the audit calls');
   const unnamed = [...names].filter(name => !Object.hasOwn(eventNames, name)).sort();
   assert.deepEqual(unnamed, []);

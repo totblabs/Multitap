@@ -35,6 +35,7 @@ class DesktopMachine {
     this.consoleAccount,
     this.qemuAgentOff = false,
     this.samePc = false,
+    this.formerId,
     this.consoleBrowserProtocol,
     this.vmAudio = false,
     this.audioState,
@@ -118,6 +119,12 @@ class DesktopMachine {
   /// end in a power cut. A broker before 1.2.71 never reports it.
   final bool powerCanCycle;
   final String? powerError, powerAction, powerTaskStatus, powerExitStatus;
+
+  /// A VM whose Proxmox the server does not use (now): an administrator
+  /// switched that Proxmox off, or none is set up. It streams like any other,
+  /// but nobody can start it, shut it down or open its Console from here.
+  bool get withoutProxmox =>
+      kind == MachineKind.vm && powerError == 'proxmox_not_configured';
 
   /// When the broker last read that task: for one that ended, its end.
   final DateTime? powerTaskAt;
@@ -350,6 +357,7 @@ class DesktopMachine {
     consoleUse: consoleUse,
     consoleAccount: consoleAccount,
     samePc: samePc,
+    formerId: formerId,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
     vmAudio: vmAudio,
@@ -411,6 +419,7 @@ class DesktopMachine {
     consoleUse: consoleUse,
     consoleAccount: consoleAccount,
     samePc: samePc,
+    formerId: formerId,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
     vmAudio: vmAudio,
@@ -472,6 +481,7 @@ class DesktopMachine {
     consoleUse: consoleUse,
     consoleAccount: consoleAccount,
     samePc: samePc,
+    formerId: formerId,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
     vmAudio: vmAudio,
@@ -533,6 +543,7 @@ class DesktopMachine {
     consoleUse: consoleUse,
     consoleAccount: consoleAccount,
     samePc: samePc,
+    formerId: formerId,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
     vmAudio: vmAudio,
@@ -595,6 +606,7 @@ class DesktopMachine {
     consoleUse: consoleUse,
     consoleAccount: consoleAccount,
     samePc: samePc,
+    formerId: formerId,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
     vmAudio: vmAudio,
@@ -656,6 +668,7 @@ class DesktopMachine {
     consoleUse: consoleUse,
     consoleAccount: consoleAccount,
     samePc: samePc,
+    formerId: formerId,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
     vmAudio: vmAudio,
@@ -728,6 +741,11 @@ class DesktopMachine {
   /// A connection would move every window, the app included, onto the Host's
   /// virtual display, so the desktop is never ready to connect from here.
   final bool samePc;
+
+  /// The id this desktop had before it became a VM or a local PC
+  /// (desktop_id.dart).
+  final String? formerId;
+
   /// A stream can start now. Not while a Console connection holds the VM:
   /// the broker refuses the stream (console_busy) whether or not that
   /// Console reserved the display, so the tile offers 'Console 끊고 연결'.

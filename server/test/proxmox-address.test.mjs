@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createServer, rootCertificates } from 'node:tls';
 import { nodeCertificate } from './fixtures/node-certificate.mjs';
 import { adminServer, machine, proxmoxNode, secret, tokenId, uuidOf } from './fixtures/proxmox-node.mjs';
-import { missingConfirmation } from '../src/proxmox-address.mjs';
+import { missingConfirmation, sameConfirmation, sameProxmox } from '../src/proxmox-address.mjs';
 import { Proxmox, tokenMoves, validateProxmox } from '../src/proxmox.mjs';
 
 const pinned = nodeCertificate('pve-a.fixture'), stranger = nodeCertificate('pve-a.fixture'), named = nodeCertificate('pve-ca.fixture', { address: '127.0.0.1' });
@@ -254,4 +254,15 @@ test('a page from before 1.2.136 (no revision) gets the words it knows', async t
   assert.deepEqual(refused(await untouched(world, () => call('/proxmox', 'PUT', body))), [409, 'proxmox_has_linked_desktops']);
   fresh.vms = [machine(101), machine(102)];
   assert.equal((await call('/proxmox', 'PUT', body)).status, 200, 'the reconnect block of the same Proxmox at its new address');
+});
+test('whether an added Proxmox is one that is there already: node, VM ID and UUID of a VM all equal, the authority only told beside it', () => {
+  const at = (node, vmid, name = '') => ({ node, vmid, name }), index = machines => ({ machines: new Map(Object.entries(machines)) }), target = (node, vmid, expectedUuid) => ({ node, vmid, expectedUuid });
+  const added = index({ u1: [at('pve', 101)], u2: [at('pve', 102)], u3: [at('b', 103), at('b', 203)] }), other = (n, targets, more) => ({ n, name: 'n' + n, ca: '', targets, index: null, ...more });
+  // The same number with another UUID, the same UUID on another node (a VM that was moved or copied there): another Proxmox.
+  assert.deepEqual(sameProxmox(added, 'ca', [other(1, [target('pve', 101, 'x1'), target('a', 102, 'u2')], { ca: 'ca' })]), [], 'a node that left the cluster keeps its authority');
+  assert.deepEqual(sameProxmox(added, 'ca', [other(1, [target('pve', 101, 'u1'), target('pve', 999, 'u9')], { ca: 'ca' }), other(2, [], { index: index({ u2: [at('pve', 102)], u3: [at('b', 103), at('b', 203)] }) })]),
+    [{ connection: 2, name: 'n2', same: 3, of: 3, sameCa: false }, { connection: 1, name: 'n1', same: 1, of: 2, sameCa: true }]);
+  // Nothing to compare with: nothing is claimed.
+  assert.deepEqual(sameProxmox(null, '', [other(1, [target('pve', 101, 'u1')])]), []); assert.deepEqual(sameProxmox(added, '', [other(1, [])]), []);
+  const found = [{ connection: 2 }, { connection: 1 }]; assert.equal(sameConfirmation('https://a:8006', found), sameConfirmation('https://a:8006', [...found].reverse())); assert.notEqual(sameConfirmation('https://a:8006', found), sameConfirmation('https://b:8006', found)); assert.notEqual(sameConfirmation('https://a:8006', found), sameConfirmation('https://a:8006', found.slice(1)));
 });

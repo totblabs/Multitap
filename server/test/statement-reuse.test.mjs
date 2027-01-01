@@ -338,7 +338,7 @@ test('After close no file is held: the database and the records can be renamed a
 
 test('A store that fails while it starts closes its connection and leaves the file free', async t => {
   const f = await folder(t);
-  const newer = new DatabaseSync(f.path); newer.exec('PRAGMA user_version=20'); newer.close();
+  const newer = new DatabaseSync(f.path); newer.exec('PRAGMA user_version=21'); newer.close();
   assert.throws(() => new Store(f.path), /database_version_too_new/);
   renameSync(f.path, f.path + '.moved'); unlinkSync(f.path + '.moved');
 });

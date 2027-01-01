@@ -24,8 +24,9 @@ export function latestAudit(store, now = Date.now()) {
 // time the list shows), newest first, one page at a time.
 export const auditPageSize = 200, auditMaxPage = 500;
 // Bookkeeping, as the console's 자동 동기화 기록 (timeline.js routineAudit). Servers up to 1.2.115 wrote two such rows each
-// time a page was opened: left to the console, they would fill page after page with nothing to show.
-const routineRow = `(event='proxmox_synchronized' OR (event='registered_hosts_refreshed' AND subject NOT LIKE '%:%') OR (event='integration_updated' AND subject IN ('proxmox_sync','proxmox_token_status')))`;
+// time a page was opened: left to the console, they would fill page after page with nothing to show. From the second Proxmox on
+// the kept findings end in its number (proxmox-connections.mjs).
+const routineRow = `(event='proxmox_synchronized' OR (event='registered_hosts_refreshed' AND subject NOT LIKE '%:%') OR (event='integration_updated' AND (subject IN ('proxmox_sync','proxmox_token_status') OR ((subject GLOB 'proxmox_sync:[1-9]*' OR subject GLOB 'proxmox_token_status:[1-9]*') AND substr(subject,instr(subject,':')+1) NOT GLOB '*[^0-9]*'))))`;
 export function auditPage(store, { from, to, routine = false, page = 1 }) {
   if (!(from < to) || page > auditMaxPage) return null;
   const rows = store.db.prepare(`SELECT * FROM audit_events WHERE created_at>=? AND created_at<?${routine ? '' : ` AND NOT ${routineRow}`} ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?`)

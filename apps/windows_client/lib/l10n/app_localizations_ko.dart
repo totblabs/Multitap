@@ -2239,6 +2239,9 @@ class AppLocalizationsKo extends AppLocalizations {
       '지금 전원 상태에서는 할 수 없는 작업이에요. 목록을 새로고침해 상태를 확인하세요.';
 
   @override
+  String get desktopRunsElsewhere => '이 데스크톱은 지금 다른 곳에서 켜져 있어요.\n관리자에게 알려 주세요.';
+
+  @override
   String get couldntCheckVmsPowerState =>
       'Proxmox에서 VM 전원 상태를 확인하지 못했어요. 잠시 후 새로고침해 주세요.';
 
@@ -12531,4 +12534,14 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get connectThenUnlock => '연결한 뒤 잠금을 해제하세요.';
+
+  @override
+  String get desktopWithoutProxmox => '지금은 Proxmox에 연결하지 않는 데스크톱이에요.';
+
+  @override
+  String get powerConsoleAskAdministrator => '켜고 끄기와 Console은 관리자에게 문의하세요.';
+
+  @override
+  String get signedOutConsoleAskAdministrator =>
+      'Windows가 로그아웃됐거나 잠겨 있어요.\nConsole은 관리자에게 문의하세요.';
 }

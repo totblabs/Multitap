@@ -86,10 +86,10 @@ test('a VM whose config cannot be read is asked again after a minute, not at eve
 
 test('the admin inventory sync seeds the states from the configs it already read', async () => {
   const f = unitFixture();
-  await f.control.observeInventory({}, [{ vmid: 149, node: 'fixture', audioConfig: { digest: 'a'.repeat(40) } }, { vmid: 150, node: 'fixture', audioConfig: f.proxmox.configs[150].effective }, { vmid: 151, node: 'fixture', audioConfig: {} }]);
+  await f.control.observeInventory({}, [{ vmid: 149, node: 'fixture', audioConfig: { digest: 'a'.repeat(40) } }, { vmid: 150, node: 'fixture', audioConfig: f.proxmox.configs[150].effective }, { vmid: 151, node: 'fixture', audioConfig: {} }], 1);
   assert.deepEqual(f.proxmox.reads, [[150, 'current']], 'one extra read, only for the VM whose config has audio0');
   assert.equal(f.control.listView('pve-149', f.viewer).state, 'absent'); assert.equal(f.control.listView('pve-150', f.viewer).state, 'present');
-  await f.control.observeInventory({}, [{ vmid: 150, node: 'fixture', audioConfig: f.proxmox.configs[150].effective }]);
+  await f.control.observeInventory({}, [{ vmid: 150, node: 'fixture', audioConfig: f.proxmox.configs[150].effective }], 1);
   assert.deepEqual(f.proxmox.reads, [[150, 'current']], 'the same digest is not read again');
 });
 

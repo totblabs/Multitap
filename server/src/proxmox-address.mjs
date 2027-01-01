@@ -91,3 +91,21 @@ export async function findRegistered({ proxmox, config, targets, connected = () 
 export const wrongMachine = new Set(['other', 'off']);
 // What the administrator agrees to: this address, without exactly these desktops for exactly these reasons.
 export const missingConfirmation = (endpoint, missing) => createHash('sha256').update(JSON.stringify([endpoint, missing.map(({ desktopId, reason }) => [desktopId, reason])])).digest('hex').slice(0, 32);
+
+// A Proxmox that is added: is it one that is there already, under another name, port or node (P5, P6)? The same VMs say so:
+// node, VM ID and UUID are all equal in both. A VM restored to another Proxmox can have all three as well, so the
+// administrator is asked and nothing is refused. That both certificates come from one authority is only told beside it: a node
+// that was taken out of a cluster keeps it.
+// index: what the new one shows (proxmox.machineIndex). others: [{ n, name, ca, targets, index }], targets being the
+// registered VMs of that connection and index what it shows itself, null where it did not answer in time.
+// Returns the connections with such VMs, the most of them first: of counts the VMs known there.
+const placesIn = index => index ? [...index.machines].flatMap(([uuid, list]) => list.map(vm => `${vm.node}:${vm.vmid}:${uuid}`)) : [];
+export function sameProxmox(index, ca, others) {
+  const shown = new Set(placesIn(index));
+  return others.map(other => {
+    const known = new Set([...other.targets.map(target => `${target.node}:${target.vmid}:${target.expectedUuid}`), ...placesIn(other.index)]);
+    return { connection: other.n, name: other.name, same: [...known].filter(place => shown.has(place)).length, of: known.size, sameCa: !!ca && ca === other.ca };
+  }).filter(({ same }) => same).sort((a, b) => b.same - a.same || a.connection - b.connection);
+}
+// What the administrator agrees to: this address, although it looks like exactly these connections.
+export const sameConfirmation = (endpoint, found) => createHash('sha256').update(JSON.stringify([endpoint, found.map(({ connection }) => connection).sort((a, b) => a - b)])).digest('hex').slice(0, 32);

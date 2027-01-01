@@ -39,7 +39,7 @@ function fixture(t) {
     if (kind === 'power') { await power.refresh({ maxAgeMs: 0 }); return; }
     const targets = store.registeredVmTargets();
     const observations = await api.inventory({}, { targets: targets.map(({ node, vmid, expectedUuid }) => ({ node, vmid, expectedUuid })) });
-    store.refreshRegisteredVms(targets, observations, actor, () => {}, now);
+    store.refreshRegisteredVms(1, targets, observations, actor, () => {}, now);
   };
   return { store, actor, user, host, enroll, api, power, calls, row, refresh,
     observe: value => { observed = value; now += 5000; }, fail: value => { error = value; now += 5000; }, hold: value => { held = value; } };
@@ -78,7 +78,7 @@ for (const kind of ['store', 'power']) {
     const f = fixture(t); let release;
     f.hold(new Promise(resolve => { release = resolve; })); f.observe(OTHER);
     const pending = f.refresh(kind); const next = f.enroll(); release();
-    if (kind === 'store') await assert.rejects(pending, /host_registration_changed/); else { await pending; assert.equal(f.power.snapshotError, 'proxmox_targets_changed'); }
+    if (kind === 'store') await assert.rejects(pending, /host_registration_changed/); else { await pending; assert.equal(f.power.roundError(1), 'proxmox_targets_changed'); }
     assert.equal(f.row().pve_available, 1); assert.equal(f.store.authenticateHost(next.hash).id, next.hostId);
     assert.equal(f.row().pve_power_error, null);
   });
@@ -88,7 +88,7 @@ test('exact mismatch/restore target CAS rejects stale node, VMID, expected UUID 
   const f = fixture(t), targets = f.store.registeredVmTargets();
   for (const [column, value] of [['pve_node', 'node-b'], ['pve_vmid', 712], ['pve_machine_uuid', OTHER]]) {
     const before = f.row()[column]; f.store.db.prepare('UPDATE desktops SET ' + column + '=? WHERE id=?').run(value, 'pve-710');
-    assert.throws(() => f.store.refreshRegisteredVms(targets, [{ node: 'node-a', vmid: 710, expectedUuid: UUID, status: 'unknown', powerError: 'proxmox_machine_uuid_mismatch' }], f.actor), /host_registration_changed/);
+    assert.throws(() => f.store.refreshRegisteredVms(1, targets, [{ node: 'node-a', vmid: 710, expectedUuid: UUID, status: 'unknown', powerError: 'proxmox_machine_uuid_mismatch' }], f.actor), /host_registration_changed/);
     assert.equal(f.row().pve_available, 1); f.store.db.prepare('UPDATE desktops SET ' + column + '=? WHERE id=?').run(before, 'pve-710');
   }
 });

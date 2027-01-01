@@ -26,6 +26,7 @@ import { readFile, statfs, opendir, lstat } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { mergeResources, pcResources } from './host-resources.mjs';
 import { updateSpace } from './update-space.mjs';
+import { connectionList, usedConnections } from './proxmox-connections.mjs';
 
 export const adminResourcesProtocol = 'admin-resources-v1';
 const maxUptimeSeconds = 100 * 366 * 86400;
@@ -328,20 +329,21 @@ export class ServerResources {
 
 // One running desktop's numbers: Proxmox's sample, with the Host's own CPU and
 // memory when it reports them (as the clients show it); a PC has only its Host.
-function desktopRow(row, { power, relay, now, maxAgeMs }) {
+// off: the numbers of the connections that are not used. What was last read there is no state any more; a Host that is connected still tells.
+function desktopRow(row, { power, relay, off, now, maxAgeMs }) {
   const report = relay?.hostResources?.(row.id) ?? null;
   if (row.kind === 'pc') {
     const value = pcResources(report);
     return value ? { id: row.id, kind: 'pc', node: null, ...numbers(value), measuredBy: 'host' } : null;
   }
-  if (row.pve_power_status !== 'running') return null;
-  const sample = row.pve_power_error ? null : power?.latestSample?.(row.pve_vmid, maxAgeMs) ?? null;
+  if (off.has(row.pve_conn) ? !report : row.pve_power_status !== 'running') return null;
+  const sample = row.pve_power_error ? null : power?.latestSample?.(row.id, maxAgeMs) ?? null;
   const merged = sample ? mergeResources(sample, report) : report ? { measuredBy: 'host', cpuUsagePercent: report.cpuPercent, vcpus: report.cpuCount, memoryUsedBytes: report.memoryUsedBytes, memoryTotalBytes: report.memoryTotalBytes, uptimeSeconds: null } : null;
   const values = numbers(merged ?? {});
   // Proxmox's uptime moves on with the time since its sample was read.
   const at = sample ? Date.parse(sample.checkedAt) : NaN;
   if (values.uptimeSeconds !== null && Number.isFinite(at)) values.uptimeSeconds = count(values.uptimeSeconds + Math.max(0, Math.floor((now - at) / 1000)), maxUptimeSeconds);
-  return { id: row.id, kind: 'vm', node: row.pve_node ?? null, ...values, measuredBy: merged ? merged.measuredBy ?? 'proxmox' : null };
+  return { id: row.id, kind: 'vm', connection: row.pve_conn, node: row.pve_node ?? null, ...values, measuredBy: merged ? merged.measuredBy ?? 'proxmox' : null };
 }
 function numbers(value) {
   const memoryTotalBytes = count(value.memoryTotalBytes) || null, used = count(value.memoryUsedBytes);
@@ -349,17 +351,18 @@ function numbers(value) {
 }
 // Per Proxmox node, the running desktops' sums. A sum covers the desktops
 // whose two numbers are both known (used beside assigned), else null.
+// Nodes of two Proxmox servers may have the same name.
 function nodeSums(desktops) {
   const nodes = new Map();
   for (const desktop of desktops) {
     if (desktop.kind !== 'vm' || !desktop.node) continue;
-    const sum = nodes.get(desktop.node) ?? { node: desktop.node, running: 0, cpu: 0, cpuUsed: 0, vcpus: 0, memory: 0, memoryUsed: 0, memoryTotal: 0 };
+    const key = desktop.connection + ':' + desktop.node, sum = nodes.get(key) ?? { connection: desktop.connection, node: desktop.node, running: 0, cpu: 0, cpuUsed: 0, vcpus: 0, memory: 0, memoryUsed: 0, memoryTotal: 0 };
     sum.running++;
     if (desktop.cpuPercent !== null && desktop.vcpus !== null) { sum.cpu++; sum.cpuUsed += desktop.cpuPercent / 100 * desktop.vcpus; sum.vcpus += desktop.vcpus; }
     if (desktop.memoryUsedBytes !== null && desktop.memoryTotalBytes !== null) { sum.memory++; sum.memoryUsed += desktop.memoryUsedBytes; sum.memoryTotal += desktop.memoryTotalBytes; }
-    nodes.set(desktop.node, sum);
+    nodes.set(key, sum);
   }
-  return [...nodes.values()].sort((a, b) => a.node.localeCompare(b.node, 'en', { numeric: true })).map(sum => ({ node: sum.node, running: sum.running,
+  return [...nodes.values()].sort((a, b) => a.connection - b.connection || a.node.localeCompare(b.node, 'en', { numeric: true })).map(sum => ({ connection: sum.connection, node: sum.node, running: sum.running,
     vcpusUsed: sum.cpu ? Math.round(sum.cpuUsed * 10) / 10 : null, vcpusAssigned: sum.cpu ? sum.vcpus : null,
     memoryUsedBytes: sum.memory ? sum.memoryUsed : null, memoryTotalBytes: sum.memory ? sum.memoryTotal : null }));
 }
@@ -370,9 +373,12 @@ export class AdminResources {
   }
   // Let the shared Proxmox read run when its last run is old enough; answer
   // with what is known after at most waitMs (a slow Proxmox keeps reading
-  // in the background and the next read sees its result).
+  // in the background and the next read sees its result). Of several, each is
+  // waited for from the start of its own read, and a silent one not at all.
   async refresh() {
-    if (!this.store.setting('proxmox') || typeof this.power?.refresh !== 'function') return;
+    const used = usedConnections(this.store).length;
+    if (!used || typeof this.power?.refresh !== 'function') return;
+    if (used > 1) return this.power.refreshSoon({ waitMs: this.waitMs, maxAgeMs: this.refreshMs }).catch(() => {});
     let timer;
     const wait = new Promise(resolve => { timer = setTimeout(resolve, this.waitMs); timer.unref?.(); });
     try { await Promise.race([this.power.refresh({ maxAgeMs: this.refreshMs }).catch(() => {}), wait]); } finally { clearTimeout(timer); }
@@ -381,11 +387,13 @@ export class AdminResources {
     await this.refresh();
     const server = await this.server.sample();
     const now = this.now(), registered = this.store.registeredHostIds();
-    const rows = this.store.db.prepare("SELECT id,kind,pve_node,pve_vmid,pve_power_status,pve_power_error FROM desktops WHERE kind IN ('vm','pc') ORDER BY id").all().filter(row => registered.has(row.id) && (row.kind === 'pc' ? row.pve_vmid === null : Number.isSafeInteger(row.pve_vmid)));
-    const desktops = rows.map(row => desktopRow(row, { power: this.power, relay: this.relay, now, maxAgeMs: this.maxAgeMs })).filter(Boolean);
-    const configured = !!this.store.setting('proxmox'), error = configured ? this.power?.snapshotError ?? null : null;
+    const rows = this.store.db.prepare("SELECT id,kind,pve_conn,pve_node,pve_vmid,pve_power_status,pve_power_error FROM desktops WHERE kind IN ('vm','pc') ORDER BY id").all().filter(row => registered.has(row.id) && (row.kind === 'pc' ? row.pve_vmid === null : Number.isSafeInteger(row.pve_vmid)));
+    const list = connectionList(this.store), off = new Set(list.filter(connection => connection.off).map(({ n }) => n));
+    const desktops = rows.map(row => desktopRow(row, { power: this.power, relay: this.relay, off, now, maxAgeMs: this.maxAgeMs })).filter(Boolean);
+    // proxmox.configured and .reachable are what a console from before the connections reads: the first one that is used.
+    const connections = list.map(({ n, name, off }) => ({ connection: n, name, reachable: off ? null : !this.power?.connectionError?.(n), off }));
     return { protocol: adminResourcesProtocol, checkedAt: new Date(now).toISOString(),
-      server, proxmox: { configured, reachable: configured ? !error : null },
+      server, proxmox: { configured: list.length > 0, reachable: connections.find(connection => !connection.off)?.reachable ?? null, connections },
       desktops, nodes: nodeSums(desktops) };
   }
 }

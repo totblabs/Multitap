@@ -67,6 +67,7 @@ void main() {
     _Fit('youCanCheckHostSettings', 12.5, 264),
     _Fit('youCanDisconnectConsoleConnect', 12.5, 264),
     _Fit('unlockConsole', 12.5, 264),
+    _Fit('powerConsoleAskAdministrator', 12.5, 264),
     // The first line of a desktop card (status).
     _Fit('checkingStreamingReadiness', 13, 152, bold: true),
     _Fit('cleaningUpLastConnection', 13, 152, bold: true),
@@ -179,6 +180,11 @@ void main() {
     _Fit('signedOutPc', 13, 296),
     _Fit('couldntSignOutPc', 13, 296),
     _Fit('disconnectConsoleConnect', 17, 240, bold: true, sample: 'Documents'),
+    // A desktop whose Proxmox is not used now: a notice of two lines, and the
+    // end of a stream whose Windows is signed out (two lines there as well).
+    _Fit('desktopWithoutProxmox', 13, 296),
+    _Fit('powerConsoleAskAdministrator', 13, 296),
+    _Fit('signedOutConsoleAskAdministrator', 13, 296),
     // Whose connection a power action or 'Console 끊고 연결' ends: the one
     // line of a dialog above the two of what it does.
     _Fit('endsConnectionOf', 13.5, 286, sample: 'hong.gildong'),

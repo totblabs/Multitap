@@ -24,6 +24,9 @@ import { assertDesktopIdle, forgetDesktop } from './desktop-kind.mjs';
 import { activitySnapshot, localActivityRequest, localDesktopActivityTarget, desktopActivitySnapshot, connectionCounts, endConnections } from './activity.mjs';
 import { PowerControl } from './power.mjs';
 import { VmRelocation } from './vm-relocate.mjs';
+import { VmTwins } from './vm-twins.mjs';
+import { vmCandidates } from './vm-link.mjs';
+import { vmCandidatesPath } from './admin-machines.mjs';
 import { PcPower, dockerWakeBlock } from './pc-power.mjs';
 import { VmAudioControl, vmAudioProtocol } from './vm-audio.mjs';
 import { virtualSpeakerCapability } from './virtual-speaker.mjs';
@@ -74,7 +77,7 @@ const staticAssets = [
   ['/admin/lang.js', 'lang.js', 'text/javascript'], ['/admin/i18n/ko.js', 'i18n/ko.js', 'text/javascript'], ['/admin/i18n/en.js', 'i18n/en.js', 'text/javascript'],
   ['/admin/mark.svg', 'mark.svg', 'image/svg+xml'], ['/admin/favicon.svg', 'favicon.svg', 'image/svg+xml'], ['/admin/scene-dusk.jpg', 'scene-dusk.jpg', 'image/jpeg'], ['/admin/scene-daylight.jpg', 'scene-daylight.jpg', 'image/jpeg'],
   // Console modules imported by app.js (same origin, so script-src 'self' covers them).
-  ...['dom', 'labels', 'charts', 'perf', 'timeline', 'permissions', 'hosts', 'desktops', 'users', 'monitor', 'usage', 'resources', 'overview', 'system', 'downloads', 'server-access', 'backup', 'notices', 'mfa-auth', 'account-security-controller', 'account-security-view', 'i18n'].map(name => [`/admin/js/${name}.js`, `js/${name}.js`, 'text/javascript']),
+  ...['dom', 'labels', 'charts', 'perf', 'timeline', 'permissions', 'hosts', 'desktops', 'users', 'monitor', 'usage', 'resources', 'overview', 'system', 'proxmoxes', 'proxmox-list', 'vm-link', 'downloads', 'server-access', 'backup', 'notices', 'mfa-auth', 'account-security-controller', 'account-security-view', 'i18n'].map(name => [`/admin/js/${name}.js`, `js/${name}.js`, 'text/javascript']),
 ];
 const transportSecurity = 'max-age=31536000';
 export class Limiter {
@@ -140,7 +143,7 @@ function accessFailure(error) {
   return new HttpError(503, 'session_access_unavailable');
 }
 
-export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, hostUpdateOptions = {}, hostAutoUpdateOptions = {}, serverAutoUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, proxmoxReadMs = undefined, certificateMonitor = null, logger = console }) {
+export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, machineOptions = {}, hostUpdateOptions = {}, hostAutoUpdateOptions = {}, serverAutoUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, proxmoxReadMs = undefined, certificateMonitor = null, logger = console }) {
   const strictAccess = accessConfig !== undefined || bootstrap;
   // A fresh installation has only its management listener, not a fabricated
   // public domain. Legacy direct API callers retain their negotiated profile.
@@ -201,7 +204,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // A registered VM that moved (migration, HA recovery, restore to a new VM
   // ID) is found again by its UUID (vm-relocate.mjs): inventory and power
   // refreshes, Console and the stream console proof share one lookup.
-  const vmRelocation = new VmRelocation({ store, proxmox, ...relocationOptions });
+  const vmTwins = relay.vmTwins = new VmTwins({ store, hostOnline: id => relay.hostConnected(id) });
+  const vmRelocation = new VmRelocation({ store, proxmox, twins: vmTwins, ...relocationOptions });
   relay.vmRelocation = vmRelocation;
   relay.assertAccessAdmission = () => accessRuntime.assertAdmission();
   relay.accessPending = () => accessRuntime.blocked;
@@ -223,6 +227,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // first, and then what this process remembered of it.
   const hostRequests = new HostRequests({ store, vault, proxmox, hostOnline: id => relay.hostConnected(id), assertIdle: id => assertDesktopIdle({ store, relay, vmAudio }, id),
     changed: ids => { relay.revalidate(); for (const id of ids ?? []) forgetDesktop({ relay, power, vmStates, pcPower }, id); }, ...hostRequestOptions });
+  // Which VM is which desktop (vm-link.mjs). localPcs: the local PCs that are VMs of a connection, for the answer of its check.
+  const machines = { requests: hostRequests, relay, relocation: vmRelocation, readMs: proxmoxReadMs, ...machineOptions }, localPcs = async (n, until) => (await vmCandidates(machines, { connection: n, until })).candidates;
   const power = new PowerControl({ store, vault, proxmox, relocation: vmRelocation, ...powerOptions, mutationGuard: id => relay.assertPowerAllowed(id) });
   let desktopEvents;
   // 공지 보내기 (notices.mjs): a send or a withdrawal reaches the clients that
@@ -265,11 +271,11 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // A sound-card state change reaches clients as an ordinary list change.
   const vmAudio = new VmAudioControl({ store, vault, proxmox, relay, onChange: () => desktopEvents?.notify() });
   relay.vmConfigOperations = vmAudio.operations;
-  // Proxmox's latest answer about the integration's VM.Console at /vms: true,
-  // false, or null while not asked since this start or since the Proxmox
+  // Proxmox's latest answer about the integration's VM.Console at /vms: true or
+  // false, by connection; nothing while not asked since this start or since its
   // settings changed. The administrator console shows it (admin-http.mjs); the
   // console relay asks Proxmox itself before every console.
-  let consolePrivilege = null;
+  const consolePrivileges = new Map();
   relay.vmConfigBusy = id => vmAudio.operations.has(id);
   // The VM state machine: every signal (power tasks, Proxmox status, guest
   // agent, Host events) ends in a push through the live channel.
@@ -279,13 +285,19 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // configMs). Changed values are pushed, not re-read by clients.
   const { syncMs: desktopSyncMs = 45000, resourceMs = 5000, ...vmStateConfig } = vmStateOptions;
   const vmStates = new VmStates({ store, power, relay, onChange: () => desktopEvents?.notify(), ...vmStateConfig });
+  // A Proxmox that does not answer (power.mjs): streams and Consoles do not wait for it, and its sounds are not read.
+  relay.connectionDown = n => power.down(n);
+  vmAudio.silent = n => power.dead(n);
+  power.consoleOpen = n => [...relay.console.grants.values()].some(value => value.conn === n);
   power.hostReport = id => relay.hostResources(id);
   power.hostBack = id => relay.hostConnected(id);
   power.agentUp = id => vmStates.agentUp(id);
+  power.hostAnswers = id => relay.hostAnswers(id);
   // A power action that was under way when this server went down is followed to
   // its end without waiting for an app to ask: a restart between its power cut
   // and the start (power-cycle-v1) would leave the VM off until then.
-  for (const { desktop_id } of store.db.prepare('SELECT desktop_id FROM power_tasks WHERE active=1 ORDER BY submitted_at DESC LIMIT 64').all()) void vmStates.watch(desktop_id);
+  // (watch takes as many as it can, those of each Proxmox for themselves.)
+  for (const { desktop_id } of store.db.prepare('SELECT desktop_id FROM power_tasks WHERE active=1 ORDER BY submitted_at DESC').all()) void vmStates.watch(desktop_id);
   // late-start-v1 (power.mjs): a VM that turned off after its restart had failed.
   const lateStarts = setInterval(() => void power.startLate(), power.lateEveryMs); lateStarts.unref();
   // 홈 자원 (admin-resources.mjs): the server, its process, container or service, its data directory and the running desktops, for administrators only.
@@ -362,7 +374,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     const views = await withHostUpdates(vmStates.decorate(decorated), current);
     return { desktops: signinProtocol === 'signin-stream-v1' ? relay.withSigninAvailability(views, hash, current.id) : views, groups };
   }
-  let powerTaskCursor = 0;
+  const powerTaskCursors = new Map(); // number of a connection -> where its next look at the tasks under way begins
   async function refreshDesktopObservations(userIds) {
     // Slow background sync for changes made outside Multitap; watched power
     // changes arrive per VM (vm-state.mjs) and Host events instantly.
@@ -372,10 +384,13 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     if (!userIds.length) return;
     // An administrator watches every desktop's power task (store.adminDesktop).
     const marks = userIds.map(() => '?').join(',');
-    const rows = store.db.prepare(`SELECT p.* FROM power_tasks p WHERE p.active=1 AND (EXISTS (SELECT 1 FROM assignments a WHERE a.desktop_id=p.desktop_id AND a.via_admin=0 AND a.user_id IN (${marks})) OR EXISTS (SELECT 1 FROM users u WHERE u.role='admin' AND u.disabled=0 AND u.id IN (${marks}))) ORDER BY p.id`).all(...userIds, ...userIds);
-    if (!rows.length) { powerTaskCursor = 0; return; }
-    const batch = Array.from({ length: Math.min(16, rows.length) }, (_, index) => rows[(powerTaskCursor + index) % rows.length]);
-    powerTaskCursor = (powerTaskCursor + batch.length) % rows.length;
+    const rows = store.db.prepare(`SELECT p.*,d.pve_conn FROM power_tasks p LEFT JOIN desktops d ON d.id=p.desktop_id WHERE p.active=1 AND (EXISTS (SELECT 1 FROM assignments a WHERE a.desktop_id=p.desktop_id AND a.via_admin=0 AND a.user_id IN (${marks})) OR EXISTS (SELECT 1 FROM users u WHERE u.role='admin' AND u.disabled=0 AND u.id IN (${marks}))) ORDER BY p.id`).all(...userIds, ...userIds);
+    if (!rows.length) { powerTaskCursors.clear(); return; }
+    // Sixteen at a time of each Proxmox server, one after the other.
+    const batch = [...Map.groupBy(rows, row => row.pve_conn)].flatMap(([n, own]) => {
+      const from = powerTaskCursors.get(n) ?? 0, part = Array.from({ length: Math.min(16, own.length) }, (_, index) => own[(from + index) % own.length]);
+      powerTaskCursors.set(n, (from + part.length) % own.length); return part;
+    });
     // Nobody's list waits for these answers, the next look a second later shows them: a Proxmox that was silent about one desktop
     // held everybody's list for answerMs each time.
     for (const row of batch) void power.poll(row).catch(() => {});
@@ -601,7 +616,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         send(200, { service: 'multitap-broker', version: VERSION, status: 'ok', authentication: 'id-password', media: 'relay-v1', transport: strictAccess ? currentTransport : transport, ...(strictAccess ? { access: { protocol: 'server-access-v1', revision: accessConfig ? serverAccessHash(accessConfig) : (accessRevision ?? 'bootstrap'), origin: requestOrigin, installationId: accessInstallationId, bootstrapOnly: context.bootstrapOnly === true, ...(context.healthProbeOnly ? { healthProbeOnly: true } : {}) } } : {}) }); return;
       }
       if (!path.startsWith('/api/v1/') && !browserConsole.isApiPath(path)) throw new HttpError(404, 'not_found');
-      if (url.search) throw new HttpError(400, 'query_not_supported');
+      // One route takes a query, and reads it strictly itself (admin-machines.mjs).
+      if (url.search && path !== vmCandidatesPath) throw new HttpError(400, 'query_not_supported');
       if (req.headers.origin && req.headers.origin !== requestOrigin) throw new HttpError(403, 'origin_not_allowed');
       const address = requestAddress(req, proxyTrust);
       const mfaContext = purpose => ({ origin: requestOrigin, purpose,
@@ -723,7 +739,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       // The standalone viewer shares password admission/session issuance. A
       // future MFA provider is passed here before any cookie can be issued.
       if (await browserConsole.handle(req, res, path, { origin: requestOrigin, body, send, login, confirmLogin, mfaRoutes })) return;
-      if (path.startsWith('/api/v1/admin/') && await adminRoutes({ store, vault, proxmox, proxmoxReadMs, relay, hostRoute, power, hostRequests, notices, resources: adminResources, login, mfaRoutes, passwordJob, body, backup, stream: (entry, sent) => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': entry.size, 'Content-Disposition': 'attachment; filename="' + entry.filename + '"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...securityHeaders, 'X-Request-Id': requestId }); sendFile(res, entry.path, sent); }, publicOrigin: requestOrigin, setupScriptSha256: () => proxmoxSetupSha256(requestOrigin), cookieScope: strictAccess ? requestOrigin : null, legacyCookieOrigin: legacyAdminOrigin, accessRuntime, accessAdmitted: config => { try { return resolveRequestAccess(req, config).origin; } catch { return null; } }, restartServer, hostRemovalActivity: id => desktopActivitySnapshot({ relay, vmAudio, store }, id), serverUpdate, serverAutoUpdate, initialSetup, certificates: certificateMonitor, agentAccess: { denied: () => vmStates.agentRefused(), reset: () => vmStates.resetAgentDenial() }, audioInventory: (config, vms) => vmAudio.observeInventory(config, vms), consoleAccess: { state: () => consolePrivilege, record: granted => { consolePrivilege = typeof granted === 'boolean' ? granted : null; } }, relocation: vmRelocation, serverInfo: { service: 'multitap-broker', version: VERSION, transport: strictAccess ? currentTransport : transport, listener: req.socket.localPort ? { address: req.socket.localAddress, port: req.socket.localPort } : null, deployment: { kind: deploymentKind, configured: deploymentKind !== 'unknown' }, udpPort: relayOptions.udp?.port ?? null, startedAt: new Date(brokerStartedAt).toISOString(), restart: { supported: typeof restartServer === 'function' }, update: { state: 'not_configured', feedConfigured: false, applySupported: false } } })(req, res, path, send)) return;
+      if (path.startsWith('/api/v1/admin/') && await adminRoutes({ store, vault, proxmox, proxmoxReadMs, relay, hostRoute, power, hostRequests, machines, localPcs, notices, resources: adminResources, login, mfaRoutes, passwordJob, body, backup, stream: (entry, sent) => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': entry.size, 'Content-Disposition': 'attachment; filename="' + entry.filename + '"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...securityHeaders, 'X-Request-Id': requestId }); sendFile(res, entry.path, sent); }, publicOrigin: requestOrigin, setupScriptSha256: () => proxmoxSetupSha256(requestOrigin), cookieScope: strictAccess ? requestOrigin : null, legacyCookieOrigin: legacyAdminOrigin, accessRuntime, accessAdmitted: config => { try { return resolveRequestAccess(req, config).origin; } catch { return null; } }, restartServer, hostRemovalActivity: id => desktopActivitySnapshot({ relay, vmAudio, store }, id), serverUpdate, serverAutoUpdate, initialSetup, certificates: certificateMonitor, agentAccess: { denied: n => vmStates.agentRefused(n), reset: n => vmStates.resetAgentDenial(n) }, audioInventory: (config, vms, n) => vmAudio.observeInventory(config, vms, n), consoleAccess: { state: n => consolePrivileges.get(n) ?? null, record: (n, granted) => { if (typeof granted === 'boolean') consolePrivileges.set(n, granted); else consolePrivileges.delete(n); } }, relocation: vmRelocation, serverInfo: { service: 'multitap-broker', version: VERSION, transport: strictAccess ? currentTransport : transport, listener: req.socket.localPort ? { address: req.socket.localAddress, port: req.socket.localPort } : null, deployment: { kind: deploymentKind, configured: deploymentKind !== 'unknown' }, udpPort: relayOptions.udp?.port ?? null, startedAt: new Date(brokerStartedAt).toISOString(), restart: { supported: typeof restartServer === 'function' }, update: { state: 'not_configured', feedConfigured: false, applySupported: false } } })(req, res, path, send)) return;
       if (path === '/api/v1/hosts/requests' || path === '/api/v1/hosts/requests/status' || path === '/api/v1/hosts/requests/cancel') {
         if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
         const input = await body(req, path === '/api/v1/hosts/requests' ? 2048 : 512);

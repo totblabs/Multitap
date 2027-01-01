@@ -297,6 +297,8 @@ export const announcements = {
   hostUpdate: { title: t('notices.100'), body: when => t('notices.101', { when }), then: t('notices.102') },
   reboot: name => ({ title: t('notices.103', { short: short(name) }), body: when => t('notices.104', { when }), then: t('notices.105') }),
   shutdown: name => ({ title: t('notices.106', { short: short(name) }), body: when => t('notices.107', { when }), then: t('notices.108') }),
+  // A desktop that gets another connection (js/vm-link.js): its Host comes back in a moment.
+  relink: name => ({ title: t('notices.switch', { short: short(name) }), body: when => t('notices.switchBody', { when }), then: t('notices.switchThen') }),
 };
 // The optional step of a confirmation that ends connections.
 //   audience: { target, people } (who is told; people may be null when only

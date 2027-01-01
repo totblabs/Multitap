@@ -23,6 +23,7 @@ DesktopMachine machineFromBroker(
     consoleUse: desktop.consoleUse,
     consoleAccount: desktop.consoleAccount,
     samePc: desktop.samePc,
+    formerId: desktop.formerId,
     qemuAgentOff: desktop.kind == 'vm' && desktop.qemuAgentOff,
     description: desktop.description,
     kind: desktop.kind == 'pc' ? MachineKind.pc : MachineKind.vm,

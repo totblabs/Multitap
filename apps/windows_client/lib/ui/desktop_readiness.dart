@@ -1,3 +1,4 @@
+import '../data/broker_api.dart' show withoutProxmoxMessage;
 import '../models/desktop_machine.dart';
 import '../models/host_update.dart';
 import '../models/stream_preparation.dart';
@@ -221,12 +222,15 @@ class DesktopReadiness {
     DateTime? now,
   }) {
     server ??= l10n.server;
-    final running = m.powerState == 'running' && !m.powerStale;
+    final hostUp = m.hostOnline == true;
+    // Of a VM without a Proxmox only its Host says that it is on.
+    final running =
+        m.powerState == 'running' && !m.powerStale ||
+        m.withoutProxmox && hostUp;
     final stopped =
         m.status == MachineStatus.poweredOff ||
         (m.powerState == 'stopped' && !m.powerStale);
     final paused = m.powerState == 'paused' && !m.powerStale;
-    final hostUp = m.hostOnline == true;
     // A PC has no Proxmox power: the broker already found nothing saying it is off.
     final missing = hostUp || (m.kind == MachineKind.vm && !running)
         ? null
@@ -241,7 +245,18 @@ class DesktopReadiness {
         (preview && m.status == MachineStatus.ready) || m.isReady || console;
     final failure = PowerFailure.of(m);
 
-    ReadinessCheck power() {
+    // [asked]: the verdict above the rows names the administrator already.
+    ReadinessCheck power({required bool asked}) {
+      if (m.withoutProxmox && !m.powerBusy) {
+        final why = asked ? l10n.desktopWithoutProxmox : withoutProxmoxMessage;
+        return hostUp
+            ? ReadinessCheck(
+                l10n.power,
+                CheckState.ok,
+                '${l10n.onLabel} · $why',
+              )
+            : ReadinessCheck(l10n.power, CheckState.unknown, why);
+      }
       if (m.powerBusy) {
         return ReadinessCheck(
           l10n.power,
@@ -300,7 +315,8 @@ class DesktopReadiness {
       // The verdict reads "Host 업데이트 중" or "Windows 시작 중" in these
       // states: the Host is away for a known reason, so its row waits too
       // (no warning, no 다시 시작).
-      if (running && m.hostUpdate.restartLine(now) != null) {
+      if ((running || m.withoutProxmox) &&
+          m.hostUpdate.restartLine(now) != null) {
         return ReadinessCheck(
           l10n.hostService,
           CheckState.pending,
@@ -472,7 +488,7 @@ class DesktopReadiness {
             l10n.notCheckedCheckedOnceEarlier,
           );
 
-    final checks = [power(), host(), display(), relay()];
+    final others = [host(), display(), relay()];
     DesktopReadiness make(
       TilePhase phase,
       String chip,
@@ -489,7 +505,10 @@ class DesktopReadiness {
       chip: chip,
       headline: headline,
       detail: detail,
-      checks: checks,
+      checks: [
+        power(asked: detail == l10n.powerConsoleAskAdministrator),
+        ...others,
+      ],
       cleanup: cleanup.pending,
       cleanupStalled: stalled,
       settling: settling,
@@ -625,7 +644,7 @@ class DesktopReadiness {
     // A Host update restarts the Host service on purpose: progress, not a
     // warning, while it is under way; past its bound the texts below apply.
     final updating = m.hostUpdate.restartLine(now);
-    if (running && !hostUp && updating != null) {
+    if ((running || m.withoutProxmox) && !hostUp && updating != null) {
       return make(
         TilePhase.waiting,
         l10n.updating2,
@@ -704,9 +723,15 @@ class DesktopReadiness {
     if (m.hostOnline == false) {
       return make(
         TilePhase.attention,
-        running ? l10n.running : l10n.checking,
+        m.withoutProxmox
+            ? l10n.hostDisconnected
+            : running
+            ? l10n.running
+            : l10n.checking,
         l10n.hostNotResponding,
-        l10n.ifYouJustStartedWait,
+        m.withoutProxmox
+            ? l10n.powerConsoleAskAdministrator
+            : l10n.ifYouJustStartedWait,
         primary: ReadinessAction.refresh,
       );
     }
@@ -728,7 +753,10 @@ class DesktopReadiness {
           m.vmStateReason == 'windows_login' ||
           m.streamPreparation == StreamPreparation.login ||
           m.streamPreparation == StreamPreparation.locked;
-      if (signedOut && m.kind == MachineKind.vm && hostUp) {
+      if (signedOut &&
+          m.kind == MachineKind.vm &&
+          !m.withoutProxmox &&
+          hostUp) {
         final locked = m.streamPreparation == StreamPreparation.locked;
         return make(
           TilePhase.attention,
@@ -771,7 +799,15 @@ class DesktopReadiness {
           TilePhase.attention,
           l10n.running,
           text.headline,
-          text.detail,
+          // What these three ask for is done in Console or with a restart.
+          m.withoutProxmox &&
+                  const {
+                    StreamPreparation.login,
+                    StreamPreparation.locked,
+                    StreamPreparation.restart,
+                  }.contains(p)
+              ? l10n.powerConsoleAskAdministrator
+              : text.detail,
           primary: p == StreamPreparation.restart && m.canReboot
               ? ReadinessAction.reboot
               : fix,

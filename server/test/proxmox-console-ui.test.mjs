@@ -143,8 +143,8 @@ test('notices have one place: a toast at the bottom, never in the page flow unde
 test('a refused token: the failure says renewing will not fix it and 다시 연결 opens the connection change', t => {
   const f = fixture(t, { state: 'error', errorCode: 'proxmox_permission_denied' });
   const failure = document.querySelector('.pve-connection-card .inline-alert.is-error');
-  assert.equal(failure.querySelector('span').textContent, 'Proxmox 토큰 또는 접근 권한을 확인하세요.');
-  assert.equal(failure.querySelector('.pve-reconnect-hint').textContent, '토큰 갱신은 만료일만 늘려요. 토큰이 거절되면 ‘다시 연결’로 새 토큰을 받으세요.');
+  assert.equal(failure.querySelector('span').textContent, 'Proxmox가 이 토큰의 요청을 거절했어요. 만료됐거나 지워졌거나, 권한이 없을 수 있어요.\n‘다시 연결’로 새 토큰을 받으세요.');
+  assert.equal(failure.querySelector('.pve-reconnect-hint').textContent, '토큰 갱신은 만료일만 늘려서 도움이 되지 않아요.');
   assert.deepEqual([...failure.querySelectorAll('button')].map(node => node.textContent), ['다시 확인', '다시 연결']);
   assert.deepEqual(headerButtons(), ['새로고침', '토큰 갱신', '다시 연결']);
   const change = () => document.querySelector('details.pve-change');

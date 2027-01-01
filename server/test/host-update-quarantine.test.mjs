@@ -9,7 +9,7 @@ function fixture(t){
  const relay={store,hosts:new Map([['pve-710',host]]),sessions:new Map(),displayBusy:new Map([['pve-710',{}]]),powerBusy:()=>false,sessionStop:{blocked:()=>false},assertAccessAdmission(){},send(_ws,value){sent.push(value);return true;},dropHost(){assert.fail('No transport mutation expected');}};
  const updates=new HostUpdates(relay,{catalog:async()=>[release],tickMs:60000,retryMs:0});t.after(()=>{updates.close();store.close();});
  const wait=()=>updates.request({actor:'synthetic-admin',desktopId:'pve-710',version:release.version,authorize:()=>({})});
- const observation=powerError=>{const targets=store.registeredVmTargets(),target=targets[0];store.refreshRegisteredVms(targets,[{node:target.node,vmid:target.vmid,status:'unknown',expectedUuid:uuid,powerError}],'fixture',()=>{});};
+ const observation=powerError=>{const targets=store.registeredVmTargets(),target=targets[0];store.refreshRegisteredVms(1, targets,[{node:target.node,vmid:target.vmid,status:'unknown',expectedUuid:uuid,powerError}],'fixture',()=>{});};
  return{store,host,relay,sent,updates,wait,observation};
 }
 for(const mode of ['healthy','unknown-transport','uuid-mismatch','revoked','deleted','wrong-map','wrong-identity','auth-throws'])test('queued update fresh Host authority: '+mode,async t=>{

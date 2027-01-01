@@ -42,9 +42,9 @@ test('Registered target inventory uses at most four concurrent reads and keeps u
   try {
     store.syncProxmox(targets.map(target => ({ node: target.node, vmid: target.vmid, name: 'Existing VM ' + target.vmid, status: 'running', machineUuid: target.expectedUuid })), 'fixture');
     enrollFixtureHosts(store, targets.map(target => 'pve-' + target.vmid));
-    store.refreshRegisteredVms(store.registeredVmTargets(), vms, 'fixture');
+    store.refreshRegisteredVms(1, store.registeredVmTargets(), vms, 'fixture');
     store.updateDesktop('pve-170', { os: '관리자가 지정한 표시' }, 'fixture');
-    store.refreshRegisteredVms(store.registeredVmTargets(), vms, 'fixture');
+    store.refreshRegisteredVms(1, store.registeredVmTargets(), vms, 'fixture');
     const row = store.inventory().desktops.find(vm => vm.pve_vmid === 170);
     assert.equal(row.os, '관리자가 지정한 표시');
     assert.equal(row.pve_os_family, 'windows'); assert.equal(row.pve_os_source, 'proxmox-config');

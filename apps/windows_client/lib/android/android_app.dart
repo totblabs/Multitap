@@ -30,6 +30,7 @@ import '../data/product_updates.dart'
     show UpdateFailure, ProductRelease, ProductUpdates;
 import '../data/session_renewal.dart';
 import '../data/launcher_memory.dart' show OrganizePreference;
+import '../models/desktop_id.dart' show desktopNamed;
 import '../models/desktop_machine.dart';
 import '../models/desktop_organize.dart';
 import '../ui/desktop_organizer.dart';
@@ -2054,6 +2055,10 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         });
         _favoriteDone.removeWhere((_, done) => done.$2.isBefore(started));
         _awakeDone.removeWhere((_, done) => done.$2.isBefore(started));
+        // No card shows a wait for a desktop that is gone or has a new id.
+        _flows.removeWhere(
+          (id, flow) => !flow.connecting && !desktops.any((d) => d.id == id),
+        );
         _checkedAt = DateTime.now();
         _listError = null;
         _refreshFailed = false;
@@ -3083,7 +3088,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     listed: _revision,
     read: () => unawaited(_refresh(quiet: true)),
     choose: (id) {
-      final desktop = _find(id);
+      final desktop = _named(id);
       if (desktop != null) unawaited(_leaveFor(desktop, source: 6));
     },
   );
@@ -3181,9 +3186,14 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     }
     shortcuts!.take();
     final origin = _origin!;
-    final desktop = _desktops
-        .where((value) => HomeShortcut.of(origin, value.id, '').id == chosen)
-        .firstOrNull;
+    bool names(String id) => HomeShortcut.of(origin, id, '').id == chosen;
+    // One put on the home screen before the desktop became a VM or a local PC
+    // still carries the id from then.
+    final desktop = desktopNamed(
+      _desktops,
+      has: (value) => names(value.id),
+      had: (value) => value.formerId != null && names(value.formerId!),
+    );
     if (desktop == null) return _notice(l10n.shortcutNotListed);
     if (_streaming) {
       unawaited(_leaveFor(desktop));
@@ -3241,7 +3251,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     }
     if (_openingDesktop != null || _refreshing) return;
     _nextDesktop = null;
-    final desktop = _find(next.id);
+    final desktop = _named(next.id);
     if (desktop != null &&
         !_streamConnectPromptOpen &&
         ModalRoute.of(context)?.isCurrent != false &&
@@ -3276,6 +3286,13 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     final matches = _desktops.where((desktop) => desktop.id == id);
     return matches.length == 1 ? matches.single : null;
   }
+
+  /// The desktop that an id kept since an earlier list names (desktop_id.dart).
+  BrokerDesktop? _named(String id) => desktopNamed(
+    _desktops,
+    has: (desktop) => desktop.id == id,
+    had: (desktop) => desktop.formerId == id,
+  );
 
   // --- connections --------------------------------------------------------
 
@@ -3407,11 +3424,14 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       if (matches.length != 1 || matches.single.kind != 'vm') {
         throw const BrokerException('desktop_not_found', 404);
       }
+      final machine = _machine(matches.single);
+      if (machine.withoutProxmox) {
+        throw const BrokerException('proxmox_not_configured', 409);
+      }
       ConsoleBrowser.requireSupport(
         origin,
         supported: matches.single.consoleWebViewSupported,
       );
-      final machine = _machine(matches.single);
       if (machine.powerBusy || machine.display.busy || machine.use.active) {
         throw const BrokerException('console_busy', 409);
       }
@@ -3811,6 +3831,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           maxBitrate: desktop.maxBitrate,
           driveUnavailable: desktop.driveUnavailable,
           localPc: desktop.kind == 'pc',
+          noConsole: _machine(desktop).withoutProxmox,
           onConnectStep: (stage, ok, reason) =>
               step(stage, ok: ok, reason: reason),
           // 설정 in the session: remembered for the next connection too.
@@ -3964,6 +3985,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         // An approved PC (pc-power-v1): the Windows client's rule.
         : pc
         ? machine.pcPowerRefusal(action, pending: _powerPending.containsKey(id))
+        : machine.withoutProxmox
+        ? 'proxmox_not_configured'
         : machine.powerStale || machine.powerState == 'unknown'
         ? 'power_status_unavailable'
         : !replacing && (_powerPending.containsKey(id) || machine.powerBusy)
@@ -4327,7 +4350,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       builder: (_) => ValueListenableBuilder<int>(
         valueListenable: _revision,
         builder: (context, _, _) {
-          final desktop = _find(id);
+          final desktop = _named(id);
           if (desktop == null) {
             return AppDialog(
               icon: Icons.info_outline_rounded,
@@ -4352,7 +4375,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
             onCheck: () => unawaited(_refresh(quiet: true)),
             actionFor: (action) => switch (action) {
               ReadinessAction.start =>
-                machine.canStart && !_powerPending.containsKey(id)
+                machine.canStart && !_powerPending.containsKey(desktop.id)
                     ? () => unawaited(_power(desktop, 'start'))
                     : null,
               ReadinessAction.reboot =>
@@ -4636,6 +4659,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     final opening = _openingDesktop != null;
     final available = !m.powerBusy && !m.display.busy && !opening;
     final pc = m.kind == MachineKind.pc;
+    final hasConsole = m.kind == MachineKind.vm && !m.withoutProxmox;
     final powerReason = m.powerBusy
         ? l10n.powerTaskProgress
         : pc && !m.pcPower.supported
@@ -4668,7 +4692,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           : r.primary == ReadinessAction.reboot
           ? reboot
           : r.primary == ReadinessAction.console &&
-                m.kind == MachineKind.vm &&
+                hasConsole &&
                 _consoleUnavailable(m) == null
           ? () => unawaited(_openBrowserConsole(desktop))
           : r.primary == ReadinessAction.releaseConsole
@@ -4678,10 +4702,10 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           : () => unawaited(_refresh()),
       cancel: flow == null ? null : () => _cancelFlow(desktop.id),
       streamUnavailable: r.canStream ? null : r.headline,
-      showPower:
-          !pc ||
-          (m.pcPower.supported &&
-              (m.hostOnline != true || m.pcPower.actions.isNotEmpty)),
+      showPower: pc
+          ? m.pcPower.supported &&
+                (m.hostOnline != true || m.pcPower.actions.isNotEmpty)
+          : !m.withoutProxmox,
       showStart: pc ? m.hostOnline != true : m.powerState != 'running',
       pcPower: pc,
       powerReason: powerReason,
@@ -4710,12 +4734,10 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           : null,
       details: () => unawaited(_details(desktop.id)),
       console:
-          m.kind == MachineKind.vm &&
-              flow == null &&
-              _consoleUnavailable(m) == null
+          hasConsole && flow == null && _consoleUnavailable(m) == null
           ? () => unawaited(_openBrowserConsole(desktop))
           : null,
-      consoleReason: m.kind == MachineKind.vm ? _consoleUnavailable(m) : null,
+      consoleReason: hasConsole ? _consoleUnavailable(m) : null,
       hostUpdate: m.hostUpdate.offered && _api is HostUpdateBrokerApi
           ? () => unawaited(_hostUpdate(desktop))
           : null,

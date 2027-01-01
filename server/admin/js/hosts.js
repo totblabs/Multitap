@@ -4,6 +4,8 @@ import { el, icon, button, stateDot, table, panel, facts, emptyState, loadingSta
 import { own, messages, hostUpdateActive, hostUpdateLabels, hostUpdateCodeText, hostUpdateDescription, hostUpdateStage, displayReason, activationReason, recoveryLabels, nativePhases, consoleReasons } from './labels.js';
 import { hostEntries } from './timeline.js';
 import { announceFirst, announcements } from './notices.js';
+import { proxmoxes, several, proxmoxOf, connectionName, placeText, notSearched, vmGone } from './proxmoxes.js';
+import { unreadText } from './vm-link.js';
 import { t, localNotes } from './i18n.js';
 
 const vmOrder = (a, b) => Number(a.pve_vmid) - Number(b.pve_vmid);
@@ -18,6 +20,9 @@ export const enrolledHost = (ctx, desktop) => {
 // (GET /hosts) where it has the desktop, else the inventory as it was last read. The inventory alone keeps what
 // was true when the page opened: a Host that connected after its approval would stay 응답 없음.
 export const hostConnected = (ctx, desktop) => { const row = enrolledHost(ctx, desktop); return (typeof row?.connected === 'boolean' ? row.connected : desktop?.host?.connected) === true; };
+// Its Host is there while its VM is off (vm-twins.mjs): the same Windows runs somewhere else, moved or as a copy, and turning
+// this VM on would make two of it. The server refuses that too (desktop_runs_elsewhere).
+export const runsElsewhere = (ctx, desktop) => desktop?.runsElsewhere === true && hostConnected(ctx, desktop);
 export const hostVersion = (ctx, desktop) => { const row = enrolledHost(ctx, desktop); return (row?.connected === true ? row.version : null) ?? desktop?.host?.version ?? row?.version ?? null; };
 // Registration, not a runtime-connected flag, determines list membership.
 export function registeredHostIds(ctx) {
@@ -47,15 +52,18 @@ export function desktopStatus(ctx, desktop) {
   const base = { state, live, why: null, cause: null };
   if (display?.rebootRequired || display?.recoveryRequired) return { ...base, key: 'bad', label: t('common.94'), tone: 'red', cause: display.rebootRequired ? 'reboot' : 'recovery', why: display.rebootRequired ? t('common.54') : t('common.55') };
   if (connected) {
-    if (live.length) return { ...base, key: 'live', label: t('common.49'), tone: 'green' };
+    const elsewhere = runsElsewhere(ctx, desktop) ? { cause: 'elsewhere', why: t('hosts.elsewhere') } : {};
+    if (live.length) return { ...base, key: 'live', label: t('common.49'), tone: 'green', ...elsewhere };
     // Such a PC takes connections like any other: the word stays, and beside it stands what did not happen.
     const why = own(stillOnWhy, host?.stillOn);
-    return { ...base, key: 'ok', label: t('common.95'), tone: 'blue', ...(why ? { cause: 'still-on', why } : {}) };
+    return { ...base, key: 'ok', label: t('common.95'), tone: 'blue', ...(why ? { cause: 'still-on', why } : elsewhere) };
   }
   if (desktop.kind === 'pc') return { ...base, key: 'off', label: t('common.23'), tone: '', cause: 'pc-silent', why: t('hosts.8') };
+  // Its Proxmox is not used: as with a local PC, nothing tells whether it is on.
+  if (proxmoxOf(ctx.state.data, desktop.pve_conn)?.off) return { ...base, key: 'off', label: t('common.23'), tone: '', cause: 'proxmox-off', why: t('hosts.proxmoxOff') };
   if (desktop.pve_power_status === 'stopped') return { ...base, key: 'off', label: t('common.96'), tone: '' };
-  const gone = desktop.pve_power_error === 'proxmox_vm_not_found' ? { cause: 'missing', why: t('hosts.vmMissing') } : desktop.pve_power_error === 'proxmox_machine_uuid_mismatch' ? { cause: 'replaced', why: t('hosts.vmReplaced') } : null;
-  if (gone) return { ...base, key: 'bad', label: t('common.94'), tone: 'red', ...gone };
+  const gone = vmGone(desktop);
+  if (gone) return { ...base, key: 'bad', label: t('common.94'), tone: 'red', cause: gone, why: t(gone === 'missing' ? 'hosts.vmMissing' : 'hosts.vmReplaced') };
   if (desktop.pve_power_status === 'unknown') return { ...base, key: 'check', label: t('common.17'), tone: 'amber', cause: 'power', why: t('hosts.powerUnknown') };
   return { ...base, key: 'bad', label: t('common.94'), tone: 'red', cause: 'silent', why: t('common.23') + (host?.lastSeenAt ? t('hosts.9', { relative: relative(host.lastSeenAt) }) : '') };
 }
@@ -232,26 +240,42 @@ const foundVm = request => {
   const vm = request?.vmLookup?.state === 'matched' ? request.vmLookup.vm : null;
   return vm && typeof vm.node === 'string' && vm.node && Number.isSafeInteger(vm.vmid) ? vm : null;
 };
-const foundVmLabel = vm => `VM ${vm.vmid} · ${vm.name || `VM ${vm.vmid}`} (${vm.node})`;
+// With several Proxmox servers every place is named with its own: "VM 105 · win11 (본사 · pve1)".
+const foundVmLabel = (vm, data = null) => placeText(data, { ...vm, vmName: vm.name || `VM ${vm.vmid}` });
+const atProxmox = (data, row) => several(data) && Number.isSafeInteger(row?.connection) ? ` (${row.connectionName || connectionName(data, row.connection)})` : '';
+// The same machine found in more than one place (a copy, or the same VM through two Proxmox servers): the administrator picks.
+// One that is off while its Host asks is no candidate.
+const foundPlaces = request => {
+  const places = request?.vmLookup?.state === 'ambiguous' && Array.isArray(request.vmLookup.places) && !(request.candidates ?? []).length ? request.vmLookup.places : [];
+  return places.filter(place => !place.copy && typeof place.node === 'string' && place.node && Number.isSafeInteger(place.vmid));
+};
+// What the search could not look through, in one line; null when it saw everything or there is one Proxmox.
+const unreadLine = (data, request) => several(data) && request.vmLookup?.unread?.length ? unreadText(data, request.vmLookup.unread, [request.vmLookup.vm, ...(Array.isArray(request.vmLookup.places) ? request.vmLookup.places : [])].map(at => at?.connection)) : null;
 // The VM a request can be approved for without typing: { vmid, name } or null.
 export function requestVm(request) {
   const candidates = Array.isArray(request?.candidates) ? request.candidates : [];
   return candidates.length === 1 ? candidates[0] : candidates.length ? null : foundVm(request);
 }
+// That VM in a few words, beside the name of the Windows that asks: with several Proxmox servers it says of which one.
+export const requestPlace = (data, vm) => several(data) && Number.isSafeInteger(vm?.connection) ? foundVmLabel(vm, data) : `${vm.name} (VM ${vm.vmid})`;
 // Why node and VM ID have to be typed, in one line; null while the server is still looking.
 // A failed Proxmox read names its cause as the console does elsewhere (address and firewall,
 // token, certificate). A server with no Proxmox connection says so: until one exists, no VM
 // can be found or typed (noProxmox), and a VM's Host is not a local PC.
 const lookupFailures = ['proxmox_unreachable', 'proxmox_certificate_error', 'proxmox_permission_denied', 'proxmox_request_failed'];
-const noProxmox = request => request?.vmLookup?.state === 'unavailable' && request.vmLookup.errorCode === 'proxmox_setup_required';
-function manualReason(request, candidates) {
+// The first is a server that was never connected, the second one whose every connection is not used (host-vm-lookup.mjs).
+const noProxmox = request => request?.vmLookup?.state === 'unavailable' && ['proxmox_setup_required', 'proxmox_not_configured'].includes(request.vmLookup.errorCode);
+function manualReason(data, request, candidates) {
   const lookup = request.vmLookup;
   // A VM that is off while its Host asks (host-vm-lookup.mjs 'copy').
-  if (lookup?.state === 'copy' && lookup.vm) return t('hosts.copyVm', { vm: foundVmLabel(lookup.vm) });
+  if (lookup?.state === 'copy' && lookup.vm) return t('hosts.copyVm', { vm: foundVmLabel(lookup.vm, data) });
+  // Found in none of those that answered, which says nothing while one did not.
+  if (several(data) && lookup?.unread?.length && ['not_found', 'unavailable'].includes(lookup.state) && !noProxmox(request)) return t('hosts.notInRead');
   if (candidates.length > 1 || lookup?.state === 'ambiguous') return t('hosts.56');
   if (lookup?.state === 'searching') return null;
   if (lookup?.state !== 'unavailable' || lookup.errorCode === 'proxmox_lookup_incomplete') return t('hosts.58');
-  if (noProxmox(request)) return t('hosts.278');
+  // None is used, which is not the same as none connected.
+  if (noProxmox(request)) return notSearched(data) ?? t('hosts.278');
   return lookupFailures.includes(lookup.errorCode) ? messages[lookup.errorCode] : t('hosts.57');
 }
 // The machine that asks already is a desktop here: a local PC that is a VM now, or a VM that
@@ -263,6 +287,20 @@ const sameCard = same => same.kind === 'pc' ? t('hosts.sameCardPc', { name: same
 // What helps to tell two apart: the Windows name registered last and when it was last there.
 const sameFacts = same => [same?.hostname ? t('hosts.sameWindows', { hostname: same.hostname }) : null, same?.lastSeenAt ? t('hosts.sameSeen', { seen: date(same.lastSeenAt) }) : null].filter(Boolean).join('\n');
 const sameField = (same, hint) => ({ name: 'sameDesktopId', label: t('hosts.sameField'), value: '', options: [['', t('hosts.samePick')], [same.desktopId, t('hosts.sameYes')], ['other', t('hosts.sameOther')]], hint: [hint, sameFacts(same)].filter(Boolean).join('\n') });
+// A machine whose UUID changed (a restored VM, a PC that is a VM now) is nobody's desktop for the server. An administrator can
+// say which one it was, and that one goes on with its people: previousDesktopId. Nothing is chosen beforehand, and only
+// registered desktops whose Host is silent are offered: one that answers is another machine. `at`: the place it is approved
+// for, whose present desktop is the likeliest and stands first.
+function previousField(ctx, request, { at = null, onpick = null } = {}) {
+  const ids = registeredHostIds(ctx), data = ctx.state.data;
+  if (!ids || sameMachine(request) || (request.candidates ?? []).length) return null;
+  const there = d => at && d.kind !== 'pc' && d.pve_vmid === at.vmid && (!several(data) || d.pve_conn === at.connection) ? 0 : 1;
+  const rows = data.desktops.filter(d => ids.has(d.id) && !hostConnected(ctx, d)).sort((a, b) => there(a) - there(b) || a.name.localeCompare(b.name, 'ko', { numeric: true }));
+  if (!rows.length) return null;
+  const pick = el('select', { name: 'previousDesktopId', required: true, onchange: event => onpick?.(rows.find(d => d.id === event.target.value) ?? null, event.target.closest?.('form')) },
+    el('option', { value: 'none', selected: true }, t('hosts.previousNone')), rows.map(d => el('option', { value: d.id }, `${d.name} · ${localPc(d) ? t('common.22') : placeText(data, { connection: d.pve_conn, node: d.pve_node, vmid: d.pve_vmid })}`)));
+  return { node: el('label', {}, t('hosts.previousField'), pick, el('small', { class: 'field-hint' }, t('hosts.previousHint'))), body: input => rows.some(d => d.id === input.previousDesktopId) ? { previousDesktopId: input.previousDesktopId } : {} };
+}
 // The Hosts an approval ends, as far as they are connected right now: a clone asks with the same identity.
 const replaceHint = vms => {
   const other = vms.length === 1 && vms[0].replacesName ? t('hosts.replacesOther', { name: vms[0].replacesName }) : null, on = vms.filter(vm => vm.online === true && vm.hostname);
@@ -286,14 +324,15 @@ function approvalOwner(ctx, request) {
 }
 function approveRequest(ctx, request, matching, { manual = false } = {}) {
   const found = !manual && matching.length === 0 ? foundVm(request) : null;
-  const auto = found ? Object.freeze({ node: found.node, vmid: found.vmid, name: found.name, hasExistingHost: !!found.hasExistingHost, replacesName: found.replacesName ?? null, hostname: found.hostname ?? null, online: found.online === true }) : null;
-  const explicit = !auto && matching.length !== 1, known = !explicit && !auto ? Object.freeze({ ...matching[0] }) : null;
+  const many = several(ctx.state.data), choices = !manual && !found && matching.length === 0 ? foundPlaces(request).map(place => Object.freeze({ ...place })) : [];
+  const auto = found ? Object.freeze({ ...(many ? { connection: found.connection, connectionName: found.connectionName ?? null } : {}), node: found.node, vmid: found.vmid, name: found.name, hasExistingHost: !!found.hasExistingHost, replacesName: found.replacesName ?? null, hostname: found.hostname ?? null, online: found.online === true }) : null;
+  const explicit = !auto && !choices.length && matching.length !== 1, known = !explicit && !auto && !choices.length ? Object.freeze({ ...matching[0] }) : null;
   // Every approval compares the code with the Host screen (server: host_request_code_required).
   if (!codeShown(request) || !request.verificationCode?.trim()) return;
   const current = approvalOwner(ctx, request), requestId = request.requestId;
   const responseOwner = ctx.pageAction('host-approval-response:' + requestId);
   try { current(); } catch (error) { ctx.notice(error.message, true); return; }
-  const contested = rivalsOf(request).length > 0, same = sameMachine(request);
+  const contested = rivalsOf(request).length > 0, same = sameMachine(request), previous = known ? null : previousField(ctx, request, { at: auto });
   let submitting = false, committed = false;
   ctx.modal(t('hosts.59'), [
     { label: t('common.66'), value: request.hostname, readonly: true },
@@ -301,11 +340,15 @@ function approveRequest(ctx, request, matching, { manual = false } = {}) {
     { name: 'acknowledgeCode', label: t('hosts.codeMatch'), checkbox: true },
     { label: t('hosts.63'), value: el('code', { class: 'mono-value' }, request.machineUuid), readonly: true },
     ...(explicit ? [
+      // Which Proxmox the number is of: never one that nobody chose.
+      ...(many ? [{ name: 'connection', label: t('hosts.proxmoxField'), value: '', options: [['', t('hosts.samePick')], ...proxmoxes(ctx.state.data).filter(row => !row.off).map(row => [String(row.connection), connectionName(ctx.state.data, row.connection)])], hint: notSearched(ctx.state.data) }] : []),
       { name: 'node', label: t('hosts.64'), value: '', max: 128, hint: t('hosts.65') },
       { name: 'vmid', label: 'VM ID', value: '', max: 9, hint: t('hosts.66') },
-    ] : auto ? [{ label: t('hosts.70'), value: foundVmLabel(auto), readonly: true, hint: t('hosts.71') }]
-      : [{ name: 'desktopId', label: t('hosts.70'), value: known.desktopId, options: [[known.desktopId, `VM ${known.vmid} · ${known.name}`]] }]),
-    ...(explicit || known?.hasExistingHost || auto?.hasExistingHost ? [{ name: 'replaceExisting', label: t('hosts.72'), value: 'no', options: [['no', t('hosts.73')], ['yes', t('hosts.74')]], hint: replaceHint(auto ? [auto] : matching) }] : []),
+    ] : auto ? [{ label: t('hosts.70'), value: foundVmLabel(auto, ctx.state.data), readonly: true, hint: [t('hosts.71'), unreadLine(ctx.state.data, request)].filter(Boolean).join('\n') }]
+      : choices.length ? [{ name: 'place', label: t('hosts.70'), value: '', options: [['', t('hosts.samePick')], ...choices.map((place, index) => [String(index), placeText(ctx.state.data, place) + (place.status === 'stopped' ? t('vmLink.offMark') : '')])], hint: [t('hosts.pickHint'), unreadLine(ctx.state.data, request)].filter(Boolean).join('\n') }]
+      : [{ name: 'desktopId', label: t('hosts.70'), value: known.desktopId, options: [[known.desktopId, `VM ${known.vmid} · ${known.name}${atProxmox(ctx.state.data, known)}`]] }]),
+    ...(previous ? [previous] : []),
+    ...(explicit || choices.length || known?.hasExistingHost || auto?.hasExistingHost ? [{ name: 'replaceExisting', label: t('hosts.72'), value: 'no', options: [['no', t('hosts.73')], ['yes', t('hosts.74')]], hint: replaceHint(auto ? [auto] : matching) }] : []),
     ...(same ? [sameField(same, same.kind === 'pc' ? t('hosts.sameHintPc', { name: same.name }) : t('hosts.sameHintVm', { name: same.name, vmid: same.vmid }))] : []),
     ...(contested ? [{ name: 'acknowledgeDuplicates', label: t('hosts.76'), value: 'no', options: [['no', t('hosts.68')], ['yes', t('hosts.77')]], hint: t('hosts.78', { rivalsOf: rivalsOf(request).length }) }] : []),
   ], async input => {
@@ -318,18 +361,24 @@ function approveRequest(ctx, request, matching, { manual = false } = {}) {
     if (explicit) {
       const node = String(input.node ?? '').trim(), text = String(input.vmid ?? '').trim(), vmid = Number(text);
       if (!/^[A-Za-z0-9_.-]{1,128}$/.test(node) || node === '.' || node === '..' || !/^[0-9]{3,9}$/.test(text) || !Number.isSafeInteger(vmid) || vmid < 100 || vmid > 999999999) throw new Error(messages.host_vm_mapping_required);
-      target = { node, vmid };
+      if (many && !/^[1-9]\d*$/.test(input.connection ?? '')) throw new Error(messages.proxmox_connection_required);
+      target = { ...(many ? { connection: Number(input.connection) } : {}), node, vmid };
+    } else if (choices.length) {
+      const place = choices[input.place === '' || input.place === undefined ? -1 : Number(input.place)];
+      if (!place) throw new Error(messages.host_vm_choice_required);
+      if (!foundPlaces(fresh).some(now => now.connection === place.connection && now.node === place.node && now.vmid === place.vmid)) throw new Error(messages.host_request_match_changed);
+      target = { ...(many ? { connection: place.connection } : {}), node: place.node, vmid: place.vmid };
     } else if (auto) {
       // The server found this VM; it checks at approval that it still finds the same one.
       const now = (fresh.candidates ?? []).length ? null : foundVm(fresh);
-      if (!now || now.node !== auto.node || now.vmid !== auto.vmid || !!now.hasExistingHost !== auto.hasExistingHost || (now.replacesName ?? null) !== auto.replacesName) throw new Error(messages.host_request_match_changed);
-      target = { node: auto.node, vmid: auto.vmid, serverMatch: true };
+      if (!now || now.node !== auto.node || now.vmid !== auto.vmid || (many && now.connection !== auto.connection) || !!now.hasExistingHost !== auto.hasExistingHost || (now.replacesName ?? null) !== auto.replacesName) throw new Error(messages.host_request_match_changed);
+      target = { ...(many ? { connection: auto.connection } : {}), node: auto.node, vmid: auto.vmid, serverMatch: true };
     } else {
-      if (input.desktopId !== known.desktopId || !(fresh.candidates ?? []).some(row => row.desktopId === known.desktopId && row.vmid === known.vmid && row.node === known.node && !!row.hasExistingHost === !!known.hasExistingHost)) throw new Error(messages.desktop_changed);
+      if (input.desktopId !== known.desktopId || !(fresh.candidates ?? []).some(row => row.desktopId === known.desktopId && row.vmid === known.vmid && row.node === known.node && row.connection === known.connection && !!row.hasExistingHost === !!known.hasExistingHost)) throw new Error(messages.desktop_changed);
       target = { desktopId: known.desktopId };
     }
     if (contested && input.acknowledgeDuplicates !== 'yes') throw new Error(messages.host_request_duplicate);
-    const body = { ...target, acknowledgeCode: true, replaceExisting: input.replaceExisting === 'yes', ...(same ? { sameDesktopId: same.desktopId } : {}), ...(contested ? { acknowledgeDuplicates: true } : {}) };
+    const body = { ...target, acknowledgeCode: true, replaceExisting: input.replaceExisting === 'yes', ...(same ? { sameDesktopId: same.desktopId } : {}), ...previous?.body(input), ...(contested ? { acknowledgeDuplicates: true } : {}) };
     submitting = true;
     try {
       await ctx.api('/hosts/requests/' + encodeURIComponent(requestId) + '/approve', 'POST', body);
@@ -368,6 +417,9 @@ function approvePcRequest(ctx, request) {
   const existing = existingId ? Object.freeze({ id: existingId, name: request.localPcRegistration.existingName || ctx.state.data.desktops.find(d => localPc(d) && d.id === existingId)?.name || t('hosts.86') }) : null;
   const wasVm = keepsVm(request), facts = sameFacts(sameMachine(request)), joins = request.localPcRegistration.joins ?? [];
   const current = approvalOwner(ctx, request), responseOwner = ctx.pageAction('host-pc-approval-response:' + requestId);
+  // The PC keeps the name of the desktop it was, unless another one was typed already.
+  let filled = request.hostname;
+  const previous = existing ? null : previousField(ctx, request, { onpick: (desktop, form) => { const field = form?.querySelector('[name=name]'); if (field && field.value === filled) field.value = filled = desktop?.name ?? request.hostname; } });
   try { current(); } catch (error) { ctx.notice(error.message, true); return; }
   let submitting = false, committed = false;
   ctx.modal(wasVm ? t('hosts.toPc') : t('hosts.87'), [
@@ -381,6 +433,7 @@ function approvePcRequest(ctx, request) {
       { name: 'replaceExisting', label: t('hosts.72'), value: 'no', options: [['no', t('hosts.73')], ['yes', t('hosts.74')]], hint: t('hosts.95') },
       ...(joins.length ? [{ label: t('hosts.joinsField'), value: joins.join(', '), readonly: true, hint: t('hosts.joinsHint') }] : []),
     ] : []),
+    ...(previous ? [previous] : []),
   ], async input => {
     if (submitting || committed) return;
     if (ctx.state.user?.id !== userId || ctx.state.csrf !== csrf) throw new Error(messages.session_expired);
@@ -396,7 +449,7 @@ function approvePcRequest(ctx, request) {
     if (existing && (input.desktopId !== existing.id || input.replaceExisting !== 'yes')) throw new Error(messages.host_replacement_confirmation_required);
     submitting = true;
     try {
-      await ctx.api('/hosts/requests/' + encodeURIComponent(requestId) + '/approve-pc', 'POST', { name, acknowledgeCode: true, acknowledgeUnlinked: true, ...(existing ? { desktopId: existing.id, replaceExisting: true } : {}) });
+      await ctx.api('/hosts/requests/' + encodeURIComponent(requestId) + '/approve-pc', 'POST', { name, acknowledgeCode: true, acknowledgeUnlinked: true, ...(existing ? { desktopId: existing.id, replaceExisting: true } : previous?.body(input)) });
       committed = true; responseOwner.check();
       if (ctx.state.user?.id !== userId || ctx.state.csrf !== csrf) return;
       ctx.notice(t('hosts.96'));
@@ -423,7 +476,7 @@ export function requestApproveButton(ctx, request, { desktop = null, kind = null
   const expired = Date.parse(request.expiresAt) <= Date.now();
   const rivals = rivalsOf(request), collision = rivals.length > 0 && codeCollision(ctx, request);
   // manual: the small ‘직접 입력’ link that opens the node and VM ID fields.
-  const typed = matching.length !== 1 && (manual || desktop || !foundVm(request));
+  const typed = matching.length !== 1 && (manual || desktop || !foundVm(request) && !foundPlaces(request).length);
   return disable(button(label ?? (manual ? t('hosts.102') : t('common.111')), () => approveRequest(ctx, request, matching, { manual: typed }), manual ? 'quiet request-manual' : 'primary', manual ? null : 'check'),
     expired ? t('hosts.103') : !codeShown(request) || !request.verificationCode?.trim() ? messages.host_request_code_required
       : sameMachine(request)?.another ? messages.local_pc_uuid_shared : collision ? t('hosts.104') : null);
@@ -443,7 +496,8 @@ export function requestCards(ctx, { desktop = null, kind = null } = {}) {
     // Placed by the table, or by the server's Proxmox lookup: one approve
     // button. Otherwise the reason in one line and the ‘직접 입력’ link.
     const found = !desktop && kind !== 'pc' && matching.length === 0 ? foundVm(request) : null;
-    const typed = !desktop && kind !== 'pc' && matching.length !== 1 && !found, reason = typed ? manualReason(request, matching) : null;
+    const places = !desktop && kind !== 'pc' && matching.length === 0 && !found ? foundPlaces(request) : [];
+    const typed = !desktop && kind !== 'pc' && matching.length !== 1 && !found && !places.length, reason = typed ? manualReason(ctx.state.data, request, matching) : null, unread = kind === 'pc' ? null : [unreadLine(ctx.state.data, request), typed && ['not_found', 'unavailable', 'copy'].includes(request.vmLookup?.state) && !noProxmox(request) ? notSearched(ctx.state.data) : null].filter(Boolean).join('\n');
     const approve = typed ? null : requestApproveButton(ctx, request, { desktop, kind });
     // A request the server could not place on a VM may be a PC outside Proxmox.
     const same = sameMachine(request), beside = !desktop && kind !== 'pc' && pcBesideVm(request), keeps = beside && keepsVm(request);
@@ -452,13 +506,15 @@ export function requestCards(ctx, { desktop = null, kind = null } = {}) {
       el('small', { class: 'field-hint' + (codeShown(request) ? ' is-routine' : '') }, codeShown(request) ? (kind === 'pc' ? t('hosts.112') : t('hosts.113'))
         : t('hosts.114'))) : null;
     const duplicate = rivals.length ? el('p', { class: 'request-duplicate', role: 'note' }, icon('alert'), el('span', {}, t('hosts.116', { value: kind === 'pc' ? t('hosts.115') : 'VM(SMBIOS UUID)', value2: rivals.length + 1, value3: kind === 'pc' ? t('common.112') : 'VM' }))) : null;
-    return el('article', { class: 'request-card' + (matching.length || found ? '' : ' is-unmatched') + (rivals.length ? ' is-contested' : '') },
+    return el('article', { class: 'request-card' + (matching.length || found || places.length ? '' : ' is-unmatched') + (rivals.length ? ' is-contested' : '') },
       el('div', { class: 'request-main' }, el('span', { class: 'request-icon' }, icon('server')), el('div', {}, el('strong', {}, request.hostname), el('small', {}, `Host ${request.version} · `, el('time', { datetime: request.expiresAt, title: date(request.expiresAt) }, expired ? t('common.113') : t('hosts.117', { until: until(request.expiresAt) }))))),
       code, el('details', { class: 'request-more', 'data-keep-open': 'request-id:' + request.requestId }, el('summary', {}, t('hosts.118')), el('p', {}, 'SMBIOS UUID ', el('code', { class: 'request-identity', title: 'SMBIOS UUID' }, request.machineUuid))), duplicate,
-      el('p', { class: 'request-match' + (matching.length === 1 || found ? '' : ' no-match') }, matching.length === 1 ? [icon('check'), el('span', {}, t('hosts.119'), matching.map(item => `VM ${item.vmid} · ${item.name}${item.hasExistingHost ? t('hosts.120') : ''}`).join(' / '))]
-        : found ? [icon('check'), el('span', {}, t('hosts.121'), foundVmLabel(found) + (found.hasExistingHost ? t('hosts.120') : ''))]
+      el('p', { class: 'request-match' + (matching.length === 1 || found || places.length ? '' : ' no-match') }, matching.length === 1 ? [icon('check'), el('span', {}, t('hosts.119'), matching.map(item => `VM ${item.vmid} · ${item.name}${atProxmox(ctx.state.data, item)}${item.hasExistingHost ? t('hosts.120') : ''}`).join(' / '))]
+        : found ? [icon('check'), el('span', {}, t('hosts.121'), foundVmLabel(found, ctx.state.data) + (found.hasExistingHost ? t('hosts.120') : ''))]
+        : places.length ? [icon('alert'), el('span', {}, t('hosts.pickPlace', { places: places.map(place => placeText(ctx.state.data, place)).join(' / ') }))]
         : typed ? [icon('alert'), el('span', {}, reason ?? t('hosts.122')), reason && !noProxmox(request) ? requestApproveButton(ctx, request, { manual: true }) : null]
         : [icon('alert'), el('span', {}, kind === 'pc' ? (pcRequestBlocked(ctx, request) ?? t('hosts.123')) : t('hosts.124'))]),
+      unread ? el('p', { class: 'field-hint request-same-hint', 'data-unread': '' }, unread) : null,
       same && !(keeps && same.desktopId === request.localPcRegistration.existingDesktopId) ? el('p', { class: 'field-hint request-same-hint' }, same.another ? [sameCard(same), ' · ', messages.local_pc_uuid_shared] : sameCard(same)) : null,
       asPc ? el('p', { class: 'field-hint request-pc-hint' }, keeps ? t('hosts.toPcCard', { name: request.localPcRegistration.existingName }) : t('hosts.125')) : null,
       el('div', { class: 'actions' }, approve, asPc, button(t('common.114'), () => rejectRequest(ctx, request), 'danger')));

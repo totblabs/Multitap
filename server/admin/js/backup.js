@@ -9,6 +9,7 @@ import { addressReason } from './server-access.js';
 import { autoRow } from './system.js';
 import { t } from './i18n.js';
 import { commandBox } from '../proxmox-shell-setup.js';
+import { shortNames } from './proxmoxes.js';
 
 // A Docker server whose machine has no restore helper yet (console-restore-v1, server/src/docker-restore.mjs) restores
 // with a command there (restore.state 'docker-command', server/src/backup.mjs): the server names the command, the
@@ -204,17 +205,21 @@ function progressView(ui) {
       waiting.length && operation.state === 'waiting_idle' ? el('small', {}, t('backup.49') + [...new Set(waiting)].join(', ')) : null));
 }
 
+// A Proxmox in a backup: its name, else its address; one whose settings this server cannot open says so.
+const serverText = row => (row.name || (row.endpoint ?? '').replace(/^https:\/\//, '') || t('proxmoxes.unnamed', { connection: row.connection ?? '?' })) + (row.readable === false ? ` (${t('backup.61')})` : '');
 function previewView(flow, status) {
   const { ctx } = flow, ui = uiOf(ctx), preview = ui.preview, counts = preview.counts;
-  const elsewhere = preview.origin && preview.origin !== globalThis.location.origin;
+  const elsewhere = preview.origin && preview.origin !== globalThis.location.origin, servers = preview.proxmoxConnections ?? [], many = servers.length > 1;
   const rows = [
     [t('backup.50'), date(preview.createdAt)],
     [t('backup.51'), preview.origin ?? t('backup.52'), t('common.34') + preview.serverVersion],
     [t('backup.53'), t('backup.54', { accounts: counts.accounts }), counts.adminNames.length ? t('backup.55') + counts.adminNames.join(', ') + (counts.admins > counts.adminNames.length ? t('backup.56') : '') : null],
     [t('common.5'), t('backup.57', { desktops: counts.desktops })], [t('backup.58'), t('backup.59', { hosts: counts.hosts })], [t('backup.assignmentsRowF2'), t('backup.60', { assignments: counts.assignments })],
-    [t('common.10'), preview.proxmox.configured ? preview.proxmox.endpoint ?? t('backup.61') : t('common.36')],
+    many ? [t('common.10'), t('backup.servers', { count: servers.length }), shortNames(servers.map(serverText))] : [t('common.10'), preview.proxmox.configured ? preview.proxmox.endpoint ?? t('backup.61') : t('common.36')],
   ];
   const notes = [];
+  // A backup from before the second Proxmox brings back the ones it knows, and no other.
+  if (preview.proxmoxNow > Math.max(servers.length, 1)) notes.push(['is-warn', t('backup.fewerServers', { now: preview.proxmoxNow, count: servers.length }), t('backup.fewerServersText')]);
   if (!preview.proxmox.readable && preview.proxmox.configured || preview.unreadableSecrets > 0) notes.push(['is-warn', t('backup.62'), t('backup.63')]);
   notes.push(elsewhere ? ['is-warn', t('backup.64'), t('backup.65', { origin: preview.origin })]
     : ['', '', t('backup.66')]);
@@ -274,16 +279,17 @@ export function restoreSteps(flow, status) {
 // test on the 서버 접속 설정 page.
 const accessReason = code => /^server_access_address_/.test(code ?? '') ? addressReason({ code }) : messages[code] ?? null;
 function lastRestore(ctx, last) {
-  const proxmox = last.proxmox ?? {}, access = last.access ?? {};
+  const proxmox = last.proxmox ?? {}, access = last.access ?? {}, servers = last.proxmoxConnections ?? [], many = servers.length > 1, refused = servers.filter(row => row.state === 'error');
+  // With several the worst one decides the word, and the ones that do not answer are named.
   const proxmoxText = { ok: t('backup.83'), checking: t('backup.84'), none: t('backup.85'), error: t('backup.86') }[proxmox.state] ?? t('common.17');
   const accessText = { kept: t('backup.87'), pending: t('backup.88'), same: t('backup.89'), requested: t('backup.90'), failed: t('backup.91') }[access.state] ?? t('common.17');
   return panel({ title: t('backup.92'), className: 'backup-last' },
-    proxmox.state === 'error' ? el('div', { class: 'inline-alert is-error', role: 'alert' }, icon('alert'), el('div', {}, el('strong', {}, t('backup.93')),
-      el('span', { class: 'backup-lines' }, (messages[proxmox.errorCode] ?? t('common.37')) + t('backup.94'))), ctx.link(t('common.10'), 'proxmox', null, { class: 'button quiet' })) : null,
+    proxmox.state === 'error' ? el('div', { class: 'inline-alert is-error', role: 'alert' }, icon('alert'), el('div', {}, el('strong', {}, many ? t('backup.refused', { names: shortNames(refused.map(serverText)) }) : t('backup.93')),
+      el('span', { class: 'backup-lines' }, (many && refused.length > 1 ? t('proxmoxes.oneByOne') : messages[proxmox.errorCode] ?? t('common.37')) + t('backup.94'))), ctx.link(t('common.10'), 'proxmox', null, { class: 'button quiet' })) : null,
     facts([
       [t('backup.95'), date(last.restoredAt), last.actor === 'multitap restore' ? t('backup.dockerActor') : last.actor ? t('backup.96', { actor: last.actor }) : null],
       [t('backup.97'), date(last.backup?.createdAt), [last.backup?.origin, last.backup?.serverVersion ? t('common.34') + last.backup.serverVersion : null].filter(Boolean).join(' · ') || null],
-      [t('common.10'), proxmoxText],
+      [t('common.10'), many ? refused.length ? t('backup.serversSome', { count: servers.length, refused: refused.length }) : t('backup.servers', { count: servers.length }) + ' · ' + proxmoxText : proxmoxText],
       [t('common.12'), accessText, access.state === 'requested' ? ctx.link(t('backup.98'), 'server-access') : access.state === 'failed' ? accessReason(access.errorCode) : null],
     ]));
 }

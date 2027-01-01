@@ -137,6 +137,13 @@ const std::string* CredentialArgument(const flutter::EncodableMap& arguments,
   return std::get_if<std::string>(&value->second);
 }
 
+// The key a desktop's window had before the desktop became a VM or a local PC
+// (session_place::Carried); empty for every other.
+std::string FormerKey(const flutter::EncodableMap& arguments) {
+  const auto* former = CredentialArgument(arguments, "formerKey");
+  return former && former->size() <= 512 ? *former : std::string();
+}
+
 // The desktops the app offers in the tray menu: at most a menu's worth, each
 // with an id, its window's key and a name that can be shown.
 std::optional<std::vector<multitap::tray::DesktopRow>> TrayDesktopRows(const flutter::EncodableValue* arguments) {
@@ -331,8 +338,8 @@ void FlutterWindow::CollectClosedSessionWindows() {
       !spare_->session_teardown_in_progress_) spare_.reset();
 }
 
-std::unique_ptr<FlutterWindow> FlutterWindow::MakeSessionWindow(const std::string& key, const std::wstring& title,
-                                                                flutter::EncodableValue payload) {
+std::unique_ptr<FlutterWindow> FlutterWindow::MakeSessionWindow(const std::string& key, const std::string& former,
+                                                                const std::wstring& title, flutter::EncodableValue payload) {
   auto project = project_;
   project.set_dart_entrypoint_arguments({"--remote-session-window"});
   auto child = std::unique_ptr<FlutterWindow>(new FlutterWindow(project, this, key, std::move(payload)));
@@ -342,7 +349,7 @@ std::unique_ptr<FlutterWindow> FlutterWindow::MakeSessionWindow(const std::strin
   // Where its user left it, if that is still a place to see; otherwise over
   // the launcher, below.
   std::optional<RECT> left_at;
-  if (const auto place = multitap::session_place::Load(key)) {
+  if (const auto place = multitap::session_place::Carried(key, former)) {
     MONITORINFO monitor{sizeof(monitor)};
     const HMONITOR on = MonitorFromRect(&place->frame, MONITOR_DEFAULTTONULL);
     if (on && GetMonitorInfoW(on, &monitor))
@@ -372,7 +379,7 @@ bool FlutterWindow::SpareUsable() const {
   return spare_ && !spare_dropped_ && !spare_->session_destroyed_ && spare_->flutter_controller_ != nullptr;
 }
 
-bool FlutterWindow::PrepareSpare(const std::string& key, const std::wstring& title) {
+bool FlutterWindow::PrepareSpare(const std::string& key, const std::string& former, const std::wstring& title) {
   if (spare_ || sessions_closing_ || session_window_opening_ || session_ending_ || quiet_exit_pending_ ||
       authentication_retired_ || (update_worker_ && update_worker_->Busy()) || OpenSessionWindowCount() >= 8) return false;
   // An open window of this desktop only comes to the front.
@@ -383,7 +390,7 @@ bool FlutterWindow::PrepareSpare(const std::string& key, const std::wstring& tit
   struct Opening { bool& flag; explicit Opening(bool& value) : flag(value) { flag = true; } ~Opening() { flag = false; } };
   Opening opening(session_window_opening_);
   spare_dropped_ = false;
-  spare_ = MakeSessionWindow(key, title, flutter::EncodableValue());
+  spare_ = MakeSessionWindow(key, former, title, flutter::EncodableValue());
   if (!spare_) return false;
   if (sessions_closing_ || authentication_retired_) { DropSpareSoon(); return false; }
   SetTimer(GetHandle(), kSpareWindowTimer, kSpareWindowMs, nullptr);
@@ -772,7 +779,7 @@ void FlutterWindow::ConfigureSessionWindows() {
         result->Error("invalid_arguments", "A bounded key and title are required."); return;
       }
       bool prepared = false;
-      try { prepared = PrepareSpare(*key, wide_title); } catch (...) { DropSpareSoon(); }
+      try { prepared = PrepareSpare(*key, FormerKey(*args), wide_title); } catch (...) { DropSpareSoon(); }
       result->Success(V(prepared)); return;
     }
     if (call.method_name() == "discardPrepared") {
@@ -837,7 +844,7 @@ void FlutterWindow::ConfigureSessionWindows() {
         CentreSessionWindow(*child);
       } else {
         DropSpareSoon();
-        child = MakeSessionWindow(*key, wide_title, payload->second);
+        child = MakeSessionWindow(*key, FormerKey(*args), wide_title, payload->second);
       }
       if (!child) {
         result->Error("session_window_failed", "The remote session window could not be created."); return;

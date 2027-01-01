@@ -85,6 +85,7 @@ class LauncherPreferences {
   const LauncherPreferences({
     this.lastDesktop,
     this.modes = const {},
+    this.carried = const {},
     this.organize = const {},
     LauncherView view = LauncherView.cards,
     this.showPreviews = true,
@@ -102,6 +103,11 @@ class LauncherPreferences {
 
   /// More desktops than one person opens; beyond it the oldest is forgotten.
   static const mostModes = 256;
+
+  /// The desktops that took full screen over from the id they had before
+  /// ([takingOver]). Each does so once: put in a window after that it stays
+  /// one, which [modes] alone could not tell from a desktop never opened.
+  final Set<String> carried;
   // Keep old serialized names/API inputs readable, while every launcher uses
   // the one responsive card layout selected by the user.
   final LauncherView _legacyView;
@@ -119,6 +125,7 @@ class LauncherPreferences {
   }) => LauncherPreferences(
     lastDesktop: lastDesktop,
     modes: modes,
+    carried: carried,
     organize: organize,
     view: view,
     showPreviews: showPreviews ?? this.showPreviews,
@@ -135,6 +142,7 @@ class LauncherPreferences {
       LauncherPreferences(
         lastDesktop: lastDesktop,
         modes: modes,
+        carried: carried,
         organize: {...organize, account: value},
         view: view,
         showPreviews: showPreviews,
@@ -162,6 +170,35 @@ class LauncherPreferences {
       ? this
       : _with(lastDesktop: lastDesktop, modes: _left(desktopId, mode));
 
+  /// A desktop that became a VM or a local PC has a new id ([formerIds]: the
+  /// one before it by the id of today) and opens as it was left under the old
+  /// one. Copied, never moved: a server restored from a backup lists the old
+  /// id again. The same object when there is nothing to take over.
+  LauncherPreferences takingOver(Map<String, String> formerIds) {
+    final ids = [
+      for (final MapEntry(key: id, value: former) in formerIds.entries)
+        if (!carried.contains(id) &&
+            modeFor(former) == SessionDisplayMode.fullscreen)
+          id,
+    ];
+    if (ids.isEmpty) return this;
+    final next = {
+      ...modes,
+      for (final id in ids) id: SessionDisplayMode.fullscreen,
+    };
+    while (next.length > mostModes) {
+      next.remove(next.keys.first);
+    }
+    final known = {...carried, ...ids};
+    return _with(
+      lastDesktop: lastDesktop,
+      modes: Map.unmodifiable(next),
+      carried: Set.unmodifiable(
+        known.skip(known.length > mostModes ? known.length - mostModes : 0),
+      ),
+    );
+  }
+
   Map<String, SessionDisplayMode> _left(
     String desktopId,
     SessionDisplayMode mode,
@@ -184,9 +221,11 @@ class LauncherPreferences {
   LauncherPreferences _with({
     required String? lastDesktop,
     required Map<String, SessionDisplayMode> modes,
+    Set<String>? carried,
   }) => LauncherPreferences(
     lastDesktop: lastDesktop,
     modes: modes,
+    carried: carried ?? this.carried,
     organize: organize,
     view: view,
     showPreviews: showPreviews,
@@ -424,9 +463,16 @@ class FileLauncherMemory
         if (modes.length >= LauncherPreferences.mostModes) break;
       }
     }
+    final carried = <String>{};
+    if (entry['carried'] case final List<Object?> ids) {
+      for (final id in ids.take(LauncherPreferences.mostModes)) {
+        if (id is String && _id.hasMatch(id)) carried.add(id);
+      }
+    }
     return LauncherPreferences(
       lastDesktop: last is String && _id.hasMatch(last) ? last : null,
       modes: modes,
+      carried: carried,
       organize: organize,
       view: LauncherView.fromName(entry['view']),
       showPreviews: entry['showPreviews'] != false,
@@ -450,6 +496,7 @@ class FileLauncherMemory
                 _id.hasMatch(entry.key))
               entry.key,
         ],
+      if (preferences.carried.isNotEmpty) 'carried': [...preferences.carried],
       if (preferences.organize.isNotEmpty)
         'organize': {
           for (final entry in preferences.organize.entries)

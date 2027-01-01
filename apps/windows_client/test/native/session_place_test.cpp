@@ -129,6 +129,24 @@ void Registry() {
   Check(values == place::kMost && place::Save(a, At(1, 1, 901, 701), own.c_str()), "a full key stays at its limit and still follows the desktops it knows");
   RegDeleteTreeW(HKEY_CURRENT_USER, own.c_str());
 }
+// A local PC that became a VM has a new id: its window opens where the old one's was left.
+void Carrying() {
+  const std::wstring own = L"Software\\MultitapSessionPlaceTest" + std::to_wstring(GetCurrentProcessId()) + L"c";
+  const std::string pc = "https://one.example|pc-00000000-0000-4000-8000-000000000001", vm = "https://one.example|pve-10000000101";
+  Check(!place::Carried(vm, pc, own.c_str()) && !place::Load(vm, own.c_str()), "nothing was left under either: nothing is made up");
+  place::Save(pc, At(-9, 0, 2569, 1401), own.c_str());
+  Check(!place::Carried(vm, "", own.c_str()) && !place::Load(vm, own.c_str()), "a desktop that never had another id takes nothing over");
+  const auto first = place::Carried(vm, pc, own.c_str());
+  Check(first && first->frame.left == -9 && first->frame.bottom == 1401 && first->dpi == 120, "the first window of the new id: the place of the old one");
+  const auto copy = place::Load(vm, own.c_str()), old = place::Load(pc, own.c_str());
+  Check(copy && copy->frame.left == -9 && old && old->frame.left == -9, "copied: both have it, for a server that lists the old id again");
+  place::Save(vm, At(300, 100, 1500, 900), own.c_str());
+  place::Save(pc, At(0, 0, 900, 700), own.c_str());
+  Check(Is(place::Carried(vm, pc, own.c_str())->frame, 300, 100, 1500, 900), "a place of its own stays, whatever the old one says");
+  Check(place::Load(pc, own.c_str())->frame.right == 900, "and the old one stays as it is");
+  Check(place::Carried(pc, pc, own.c_str())->frame.right == 900, "the same key twice: its own place");
+  RegDeleteTreeW(HKEY_CURRENT_USER, own.c_str());
+}
 void Names() {
   const auto named = place::Named("https://one.example:8443|pve-205");
   Check(named && named->first == "https://one.example:8443" && named->second == "pve-205", "a key names its server and its desktop");
@@ -147,6 +165,7 @@ int main() {
   Frames();
   Keeping();
   Registry();
+  Carrying();
   Windows();
   std::printf("session_place: %d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;

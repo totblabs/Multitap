@@ -3936,6 +3936,12 @@ abstract class AppLocalizations {
   /// **'지금 전원 상태에서는 할 수 없는 작업이에요. 목록을 새로고침해 상태를 확인하세요.'**
   String get cantDoneCurrentPowerState;
 
+  /// No description provided for @desktopRunsElsewhere.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 데스크톱은 지금 다른 곳에서 켜져 있어요.\n관리자에게 알려 주세요.'**
+  String get desktopRunsElsewhere;
+
   /// No description provided for @couldntCheckVmsPowerState.
   ///
   /// In ko, this message translates to:
@@ -21656,6 +21662,24 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'연결한 뒤 잠금을 해제하세요.'**
   String get connectThenUnlock;
+
+  /// No description provided for @desktopWithoutProxmox.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금은 Proxmox에 연결하지 않는 데스크톱이에요.'**
+  String get desktopWithoutProxmox;
+
+  /// No description provided for @powerConsoleAskAdministrator.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜고 끄기와 Console은 관리자에게 문의하세요.'**
+  String get powerConsoleAskAdministrator;
+
+  /// No description provided for @signedOutConsoleAskAdministrator.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows가 로그아웃됐거나 잠겨 있어요.\nConsole은 관리자에게 문의하세요.'**
+  String get signedOutConsoleAskAdministrator;
 }
 
 class _AppLocalizationsDelegate

@@ -28,7 +28,7 @@ async function open(t, name, { proxmox = {}, hash = '#/proxmox', put = [], sync:
   const close = f.dialog.close; f.dialog.close = () => { if (!f.dialog.open) return; close(); setImmediate(() => f.dialog.dispatchEvent(new f.window.Event('close'))); };
   // And an open dialog cannot be opened once more: older browsers throw.
   const show = f.dialog.showModal; f.dialog.showModal = () => { if (f.dialog.open) throw new Error('InvalidStateError'); show(); };
-  const card = () => f.content.querySelector('.pve-connection-card'), submit = async () => { document.querySelector('#modal-form').dispatchEvent(new f.window.Event('submit')); await f.settle(); };
+  const card = () => f.content.querySelector('.pve-connection-card'), submit = async () => { f.later(); document.querySelector('#modal-form').dispatchEvent(new f.window.Event('submit')); await f.settle(); };
   const type = (name, value) => { const node = f.dialog.querySelector(`[name=${name}]`); assert.ok(node, name); node.value = value; };
   return { ...f, puts, found, card, submit, type, inventory, notice: () => document.querySelector('#notice').textContent, alert: () => card().querySelector('.inline-alert.is-error'),
     buttons: node => [...node.querySelectorAll('button')].map(value => value.textContent), error: () => document.querySelector('#modal-error').textContent };
@@ -54,7 +54,7 @@ test('홈 turns red by itself when the rounds in the background find Proxmox gon
   const live = { revision, state: 'error', errorCode: 'proxmox_permission_denied', checkedAt: iso(-60000), attemptedAt: iso(0), unavailableCount: 3, certificateFailure: null };
   const f = await open(t, 'live', { hash: '#/overview', live });
   assert.equal(f.requests.some(url => url.endsWith('/proxmox/sync')), false, 'nobody checked');
-  assert.match(f.content.querySelector('.todo-panel').textContent, /Proxmox 연결 오류.*토큰 또는 접근 권한/s); assert.match(f.content.querySelector('.health-line').textContent, /Proxmox 연결 오류/);
+  assert.match(f.content.querySelector('.todo-panel').textContent, /Proxmox 연결 오류.*이 토큰의 요청을 거절했어요/s); assert.match(f.content.querySelector('.health-line').textContent, /Proxmox 연결 오류/);
   // What was read for another connection says nothing about this one.
   const g = await open(t, 'live-other', { hash: '#/overview', live: { ...live, revision: other } });
   assert.match(g.content.querySelector('.health-line').textContent, /Proxmox 연결됨/);
@@ -169,7 +169,7 @@ test('a save whose check fails is not called done', async t => {
   f.content.querySelector('.pve-raw-form').dispatchEvent(new f.window.Event('submit')); await f.settle();
   Object.assign(f.found, { state: 'error', errorCode: 'proxmox_permission_denied', unavailableCount: 3 });
   await f.submit();
-  assert.equal(f.puts.length, 1); assert.equal(f.dialog.open, true); assert.match(f.error(), /저장했지만 확인에 실패했어요.*토큰 또는 접근 권한/s);
+  assert.equal(f.puts.length, 1); assert.equal(f.dialog.open, true); assert.match(f.error(), /저장했지만 확인에 실패했어요.*이 토큰의 요청을 거절했어요/s);
   // Said again from there: the connection this page saved itself is not another administrator's.
   Object.assign(f.found, { state: 'ok', errorCode: null, unavailableCount: 0 });
   await f.submit();

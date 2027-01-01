@@ -57,6 +57,7 @@ import { HostReadyWaits, hostReadyProtocol } from './host-ready-wait.mjs';
 import { DisplaySettleWaits, observeDisplayReady } from './display-settle.mjs';
 import { ImeState, imeStateProtocol, imeStateCapability } from './ime-state.mjs';
 import { lastConnection, noteStreamPicture, noteStreamStats } from './usage.mjs';
+import { connectionList, connectionStands, desktopConnection, openConnection, sealedConnection } from './proxmox-connections.mjs';
 
 const MAX_MESSAGE = 4 * 1024 * 1024;
 // console_busy for a stream or a display change: a Console connection holds the VM. The code alone also names
@@ -247,6 +248,18 @@ export class Relay {
   }
   hostResources(desktopId) { const host = this.hosts.get(desktopId); return this.hostAuthenticated(host) ? freshHostResources(host, Date.now()) : null; }
   hostConnected(desktopId) { return this.hostAuthenticated(this.hosts.get(desktopId)); }
+  // Asks the Host itself, now: a channel can be half dead for as long as three heartbeats after its Windows is gone. False when
+  // it says nothing within ms.
+  async hostAnswers(desktopId, ms = 2000) {
+    const host = this.hosts.get(desktopId);
+    if (!this.hostAuthenticated(host) || host.ws.readyState !== WebSocket.OPEN) return false;
+    return new Promise(resolve => {
+      const done = answer => { clearTimeout(timer); for (const event of ['pong', 'message', 'close']) host.ws.off(event, heard[event]); resolve(answer); };
+      const heard = { pong: () => done(true), message: () => done(true), close: () => done(false) }, timer = setTimeout(() => done(false), ms);
+      for (const event of ['pong', 'message', 'close']) host.ws.on(event, heard[event]);
+      try { host.ws.ping(); } catch { done(false); }
+    });
+  }
   hostReady(desktopId) {
     const host = this.hosts.get(desktopId);
     if (!this.hostAuthenticated(host) || this.displayBusy.has(desktopId)) return false;
@@ -290,18 +303,15 @@ export class Relay {
     try { this.onHostEvent(desktopId, kind, detail); } catch { /* A listener cannot break the control channel. */ }
     this.hostReadyWaits?.wake(desktopId); this.displaySettles?.wake(desktopId);
   }
-  config() {
-    const encrypted = this.store.setting('proxmox');
-    if (!encrypted || !this.vault) throw new HttpError(409, 'proxmox_not_configured');
-    return this.vault.open(encrypted);
-  }
+  // The settings of one Proxmox connection (proxmox-connections.mjs); whoever asks names the one of its desktop (pve_conn).
+  config(n) { return openConnection(this, n).value; }
   async createEnrollment(desktop, actor, authorize = () => {}) {
     if (!desktop.pve_available) throw new HttpError(409, 'desktop_unavailable');
-    const revision = this.store.setting('proxmox');
-    const identity = await this.proxmox.machineIdentity(this.config(), desktop.pve_vmid, { node: desktop.pve_node, expectedUuid: desktop.pve_machine_uuid });
-    if (this.store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed');
-    const current = this.store.db.prepare("SELECT pve_vmid,pve_node,pve_machine_uuid FROM desktops WHERE id=? AND kind='vm' AND pve_available=1").get(desktop.id);
-    if (!current || current.pve_vmid !== desktop.pve_vmid || current.pve_node !== desktop.pve_node || current.pve_machine_uuid !== desktop.pve_machine_uuid) throw new HttpError(409, 'desktop_changed');
+    const conn = desktop.pve_conn, revision = sealedConnection(this.store, conn);
+    const identity = await this.proxmox.machineIdentity(this.config(conn), desktop.pve_vmid, { node: desktop.pve_node, expectedUuid: desktop.pve_machine_uuid });
+    if (!connectionStands(this.store, conn, revision)) throw new HttpError(409, 'proxmox_settings_changed');
+    const current = this.store.db.prepare("SELECT pve_conn,pve_vmid,pve_node,pve_machine_uuid FROM desktops WHERE id=? AND kind='vm' AND pve_available=1").get(desktop.id);
+    if (!current || current.pve_conn !== conn || current.pve_vmid !== desktop.pve_vmid || current.pve_node !== desktop.pve_node || current.pve_machine_uuid !== desktop.pve_machine_uuid) throw new HttpError(409, 'desktop_changed');
     authorize();
     const code = newToken();
     const expiresAt = this.store.issueEnrollment(desktop.id, identity.machineUuid, tokenHash(code), actor);
@@ -315,11 +325,11 @@ export class Relay {
     if (!enrollment) throw new HttpError(403, 'invalid_enrollment');
     const machineUuid = input.machineUuid.toLowerCase();
     if (machineUuid !== enrollment.machine_uuid) throw new HttpError(403, 'host_machine_mismatch');
-    const revision = this.store.setting('proxmox');
-    const identity = await this.proxmox.machineIdentity(this.config(), enrollment.pve_vmid, { node: enrollment.pve_node, expectedUuid: enrollment.machine_uuid });
-    if (revision !== this.store.setting('proxmox') || identity.machineUuid !== machineUuid) throw new HttpError(409, 'host_machine_mismatch');
+    const conn = enrollment.pve_conn, revision = sealedConnection(this.store, conn);
+    const identity = await this.proxmox.machineIdentity(this.config(conn), enrollment.pve_vmid, { node: enrollment.pve_node, expectedUuid: enrollment.machine_uuid });
+    if (!connectionStands(this.store, conn, revision) || identity.machineUuid !== machineUuid) throw new HttpError(409, 'host_machine_mismatch');
     const currentEnrollment = this.store.pendingEnrollment(hash);
-    if (!currentEnrollment || currentEnrollment.desktop_id !== enrollment.desktop_id || currentEnrollment.pve_node !== enrollment.pve_node || currentEnrollment.pve_vmid !== enrollment.pve_vmid || currentEnrollment.machine_uuid !== enrollment.machine_uuid) throw new HttpError(409, 'host_machine_mismatch');
+    if (!currentEnrollment || currentEnrollment.desktop_id !== enrollment.desktop_id || currentEnrollment.pve_conn !== conn || currentEnrollment.pve_node !== enrollment.pve_node || currentEnrollment.pve_vmid !== enrollment.pve_vmid || currentEnrollment.machine_uuid !== enrollment.machine_uuid) throw new HttpError(409, 'host_machine_mismatch');
     const hostToken = newToken();
     let result;
     try { result = this.store.consumeEnrollment(hash, machineUuid, { hostname, version, tokenHash: tokenHash(hostToken) }); }
@@ -328,6 +338,9 @@ export class Relay {
     return { ...result, hostToken, serverOrigin: this.publicOrigin };
   }
   decorate(desktops, actor, origin = this.publicOrigin) {
+    // The VMs of a Proxmox that is switched off have no Console until it is used again.
+    const unused = new Set(connectionList(this.store).filter(connection => connection.off).map(({ n }) => n));
+    const consoleOffered = desktop => desktop.kind === 'vm' && !(unused.size && unused.has(desktopConnection(this.store, desktop.id)));
     return desktops.map(desktop => {
       // Each assigned VM carries its own administrator grant.
       const clipboardPolicy = actor ? this.store.clipboardPolicy(actor, desktop.id) : null;
@@ -341,7 +354,7 @@ export class Relay {
       const connectionModes = { stream: connected && !consoleHeld && !this.displayBusy.has(desktop.id) && this.modes(host).stream && !this.sessionStop.blocked(desktop.id) };
       const activeSession = actor ? this.activeSession(desktop.id, actor) : null;
       return { ...desktop, status: connected ? 'ready' : 'host_offline', canConnect: connectionModes.stream, connectionModes, display: this.displayView(desktop.id, actor), hostReadyProtocol,
-        ...(desktop.kind === 'vm' ? { consoleRelayProtocol, ...(typeof origin === 'string' && origin.startsWith('https:') ? { consoleBrowserProtocol: 'console-browser-v1', consoleWebViewProtocol } : {}) } : {}),
+        ...(consoleOffered(desktop) ? { consoleRelayProtocol, ...(typeof origin === 'string' && origin.startsWith('https:') ? { consoleBrowserProtocol: 'console-browser-v1', consoleWebViewProtocol } : {}) } : {}),
         ...(activeSession ? { activeSession } : {}),
         ...((desktop.kind === 'vm' || desktop.kind === 'pc') && this.previews?.offered(host, connected) ? { previewProtocol: desktopPreviewProtocol } : {}),
         ...(clipboardPolicy ? { clipboardPolicy } : {}),
@@ -1380,7 +1393,7 @@ export class Relay {
           // host-redial-v1 (hostRedial above): the Host dials again while the broker still holds its earlier channel.
           const held = this.hosts.get(identity.desktop_id);
           const replaces = held !== undefined && this.hostRedial(held, identity, tokenHash(token), machine);
-          if (held && !replaces) return reject(409, 'Conflict');
+          if (held && !replaces) { this.vmTwins?.refused(held); return reject(409, 'Conflict'); }
           if (!held && this.hosts.size >= 500) return reject(503, 'Unavailable');
           const protocol = req.headers['x-multitap-host-protocol'];
           if (protocol !== undefined && protocol !== 'capabilities-v1') return reject(400, 'Bad Request');

@@ -17,6 +17,8 @@ import { installNotices } from './notices.mjs';
 import { hostMachineTag } from './same-pc.mjs';
 import { latestAudit } from './audit-log.mjs';
 import { connectionFailure } from './proxmox-access.mjs';
+import { anyConnection, syncKey } from './proxmox-connections.mjs';
+import { dropDesktop } from './desktop-kind.mjs';
 import { readFileSync } from 'node:fs';
 
 // Registered is not the same as online. Keep approved offline VM records, but
@@ -108,6 +110,10 @@ const verifiedMachineUuid = value => typeof value === 'string' &&
 
 const sameMachineTag = (id, uuid) => { const tag = hostMachineTag(id, uuid); return tag ? { hostMachineTag: tag } : {}; };
 
+// The newest database this server opens. 20 is 19 with a second Proxmox connection (proxmox-connections.mjs addConnection):
+// nothing of it has to be migrated, and a server that never gets one stays at 19, which older servers read too.
+export const newestDatabaseVersion = 20;
+
 export class Store {
   // `records`: the file of the app reports and Host events (records.mjs). Only the broker itself names one;
   // every other store keeps them in memory.
@@ -120,7 +126,7 @@ export class Store {
     this.qemuAgentOption = new Map();
     this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
     const version = this.db.prepare('PRAGMA user_version').get().user_version;
-    if (version > 19) { this.db.close(); throw new Error('database_version_too_new'); }
+    if (version > newestDatabaseVersion) { this.db.close(); throw new Error('database_version_too_new'); }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -430,6 +436,9 @@ export class Store {
     // desktop-kind.mjs: the id this desktop had before a local PC became a VM or the other way round. Additive; an
     // older broker ignores it.
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('desktops') WHERE name='former_id'").get()) this.db.exec('ALTER TABLE desktops ADD COLUMN former_id TEXT');
+    // proxmox-connections.mjs: the Proxmox a VM desktop belongs to. There was one until now. Additive with a default: an
+    // older broker goes on with this database as long as there is one.
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('desktops') WHERE name='pve_conn'").get()) this.db.exec('ALTER TABLE desktops ADD COLUMN pve_conn INTEGER NOT NULL DEFAULT 1');
     // Old releases could already have cached UUID B beside a Host for UUID A.
     // Repair only known mismatches; do not manufacture a fresh Proxmox check.
     this.transaction(() => {
@@ -453,7 +462,7 @@ export class Store {
     });
     // Preserve successful commissioning across upgrades and later outages.
     // A stored token alone is not proof that the broker reached Proxmox.
-    if (this.setting('proxmox') && this.setting('proxmox_initialized') !== '1') {
+    if (anyConnection(this) && this.setting('proxmox_initialized') !== '1') {
       let sync = {};
       try { sync = JSON.parse(this.setting('proxmox_sync') ?? '{}'); } catch { /* Unverified configuration stays gated. */ }
       if ((sync.state === 'ok' || (Number.isInteger(sync.count) && Number.isFinite(Date.parse(sync.checkedAt)))) || this.db.prepare("SELECT 1 FROM audit_events WHERE event='proxmox_synchronized' LIMIT 1").get()) {
@@ -620,7 +629,7 @@ export class Store {
     return expiresAt;
   }
   pendingEnrollment(codeHash, now = Date.now()) {
-    return this.db.prepare('SELECT e.*,d.pve_vmid,d.pve_node FROM host_enrollments e JOIN desktops d ON d.id=e.desktop_id WHERE e.code_hash=? AND e.expires_at>? AND d.pve_available=1').get(codeHash, now);
+    return this.db.prepare('SELECT e.*,d.pve_vmid,d.pve_node,d.pve_conn FROM host_enrollments e JOIN desktops d ON d.id=e.desktop_id WHERE e.code_hash=? AND e.expires_at>? AND d.pve_available=1').get(codeHash, now);
   }
   consumeEnrollment(codeHash, machineUuid, { hostname, version, tokenHash }, now = Date.now()) {
     return this.transaction(() => {
@@ -647,26 +656,27 @@ export class Store {
   registeredHostIds() {
     return new Set(this.db.prepare(`SELECT d.id FROM desktops d WHERE ${registeredDesktopSql}`).all().map(row => row.id));
   }
-  registeredVmTargets() {
-    return this.db.prepare(`SELECT d.id AS desktopId,h.id AS hostId,d.pve_node AS node,d.pve_vmid AS vmid,lower(COALESCE(d.pve_machine_uuid,h.machine_uuid)) AS expectedUuid
+  // The registered VMs, of one Proxmox connection or of all: VM IDs and node names are unique within one only.
+  registeredVmTargets(conn = null) {
+    return this.db.prepare(`SELECT d.id AS desktopId,h.id AS hostId,d.pve_conn AS conn,d.pve_node AS node,d.pve_vmid AS vmid,lower(COALESCE(d.pve_machine_uuid,h.machine_uuid)) AS expectedUuid
       FROM desktops d JOIN hosts h ON h.desktop_id=d.id AND h.revoked=0
-      WHERE d.kind='vm' AND d.pve_vmid IS NOT NULL AND ${registeredDesktopSql} ORDER BY d.id`).all().map(row => ({ ...row }));
+      WHERE d.kind='vm' AND d.pve_vmid IS NOT NULL AND (?1 IS NULL OR d.pve_conn=?1) AND ${registeredDesktopSql} ORDER BY d.id`).all(conn).map(row => ({ ...row }));
   }
-  // Readings of all registered VMs in a row in which Proxmox answered about none of them (admin-http.mjs connection). In
-  // memory: after a restart two rounds say it again.
-  silentVmRounds = 0;
-  noteVmRound(observations) { this.silentVmRounds = connectionFailure(observations, { answered: true, access: { audit: 'all' } }) ? this.silentVmRounds + 1 : 0; }
-  // What the last reading of every registered VM said, and when. The rounds that go on in the background (power.mjs) write
-  // it too, so it can be newer than the last check of the connection.
-  registeredVmReadings() {
-    return this.db.prepare(`SELECT d.pve_power_error AS powerError,d.pve_power_checked_at AS at FROM desktops d WHERE d.kind='vm' AND ${registeredDesktopSql}`).all().map(row => ({ powerError: row.powerError ?? undefined, at: row.at }));
+  // Readings of all registered VMs of a connection in a row in which its Proxmox answered about none of them (admin-http.mjs
+  // connection). In memory: after a restart two rounds say it again.
+  silentVmRounds = new Map();
+  noteVmRound(conn, observations) { this.silentVmRounds.set(conn, connectionFailure(observations, { answered: true, access: { audit: 'all' } }) ? (this.silentVmRounds.get(conn) ?? 0) + 1 : 0); }
+  // What the last reading of every registered VM of a connection said, and when. The rounds that go on in the background
+  // (power.mjs) write it too, so it can be newer than the last check of the connection.
+  registeredVmReadings(conn) {
+    return this.db.prepare(`SELECT d.pve_power_error AS powerError,d.pve_power_checked_at AS at FROM desktops d WHERE d.kind='vm' AND d.pve_conn=? AND ${registeredDesktopSql}`).all(conn).map(row => ({ powerError: row.powerError ?? undefined, at: row.at }));
   }
   // Only a definitive result from the exact registered config can quarantine
   // or restore availability. Unknown/status-only samples never assert identity.
   // The SQL CAS also protects direct callers from a replaced registration.
   observeRegisteredVmAvailability(target, observation) {
     if (!target || !observation || typeof target.desktopId !== 'string' || typeof target.hostId !== 'string' ||
-        typeof target.node !== 'string' || !Number.isSafeInteger(target.vmid) || !verifiedMachineUuid(target.expectedUuid) ||
+        !Number.isSafeInteger(target.conn) || typeof target.node !== 'string' || !Number.isSafeInteger(target.vmid) || !verifiedMachineUuid(target.expectedUuid) ||
         observation.node !== target.node || observation.vmid !== target.vmid) throw new Error('invalid_proxmox_inventory');
     let available;
     if (observation.powerError === 'proxmox_machine_uuid_mismatch') {
@@ -677,31 +687,49 @@ export class Store {
       if (verifiedMachineUuid(observation.machineUuid) !== target.expectedUuid) throw new Error('invalid_proxmox_inventory');
       available = 1;
     }
-    return this.db.prepare(`UPDATE desktops SET pve_available=? WHERE id=? AND kind='vm' AND pve_node=? AND pve_vmid=?
+    return this.db.prepare(`UPDATE desktops SET pve_available=? WHERE id=? AND kind='vm' AND pve_conn=? AND pve_node=? AND pve_vmid=?
       AND EXISTS(SELECT 1 FROM hosts h WHERE h.id=? AND h.desktop_id=desktops.id AND h.revoked=0
         AND lower(h.machine_uuid)=? AND lower(COALESCE(desktops.pve_machine_uuid,h.machine_uuid))=?)`)
-      .run(available, target.desktopId, target.node, target.vmid, target.hostId, target.expectedUuid, target.expectedUuid).changes === 1;
+      .run(available, target.desktopId, target.conn, target.node, target.vmid, target.hostId, target.expectedUuid, target.expectedUuid).changes === 1;
   }
   // A registered VM that Proxmox now keeps on another node (migration, HA
   // recovery) or under another VM ID (a backup restored to a new number): the
   // desktop row follows it and keeps its id, assignments, permissions and Host
   // registration. Only vm-relocate.mjs calls this, after Proxmox showed the
   // recorded SMBIOS UUID on exactly that one VM. The row must still be the
-  // registration that failed (CAS on node, VM ID, UUID and Host); a VM ID that
-  // another desktop row already has is refused. Returns 'moved', 'changed' or
-  // 'conflict'. Audited as desktopId:oldNode:oldVmid:newNode:newVmid.
-  relocateRegisteredVm(target, to, actor = 'server', now = Date.now()) {
+  // registration that failed (CAS on connection, node, VM ID, UUID and Host). A VM never follows to another
+  // Proxmox by itself: a copy restored there has the same UUID. Returns 'moved', 'changed' or
+  // 'conflict' (a registered desktop has that VM ID and keeps it). Audited as desktopId:oldNode:oldVmid:newNode:newVmid.
+  // Those that were found together go in one transaction: two that changed their VM IDs have each other's. A row without a
+  // Host that has the VM ID is left from before it was given away, or is the same VM seen by an old inventory: it goes.
+  relocateRegisteredVm(target, to, actor = 'server', now = Date.now()) { return this.relocateRegisteredVms([{ target, to }], actor, now)[0]; }
+  relocateRegisteredVms(moves, actor = 'server', now = Date.now()) {
     const node = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(value) && value !== '.' && value !== '..';
     const vmid = value => Number.isSafeInteger(value) && value >= 100 && value <= 999999999;
-    if (!target || typeof target.desktopId !== 'string' || typeof target.hostId !== 'string' || !node(target.node) || !vmid(target.vmid) || !verifiedMachineUuid(target.expectedUuid) ||
+    for (const { target, to } of moves) if (!target || typeof target.desktopId !== 'string' || typeof target.hostId !== 'string' || !Number.isSafeInteger(target.conn) || !node(target.node) || !vmid(target.vmid) || !verifiedMachineUuid(target.expectedUuid) ||
         !to || !node(to.node) || !vmid(to.vmid) || (to.node === target.node && to.vmid === target.vmid)) throw new Error('invalid_proxmox_relocation');
     return this.transaction(() => {
-      const row = this.db.prepare("SELECT id,name,description,pve_node,pve_vmid,pve_machine_uuid FROM desktops WHERE id=? AND kind='vm'").get(target.desktopId);
-      if (!row || row.pve_node !== target.node || row.pve_vmid !== target.vmid || verifiedMachineUuid(row.pve_machine_uuid) !== target.expectedUuid ||
-          !this.db.prepare('SELECT 1 FROM hosts WHERE id=? AND desktop_id=? AND revoked=0 AND lower(machine_uuid)=?').get(target.hostId, row.id, target.expectedUuid)) return 'changed';
-      if (to.vmid !== target.vmid && this.db.prepare('SELECT 1 FROM desktops WHERE pve_vmid=? AND id<>?').get(to.vmid, row.id)) return 'conflict';
-      this.placeVm(row, to, actor, now);
-      return 'moved';
+      const rows = moves.map(({ target }) => this.db.prepare("SELECT id,name,description,pve_conn,pve_node,pve_vmid,pve_machine_uuid FROM desktops WHERE id=? AND kind='vm'").get(target.desktopId));
+      const states = moves.map(({ target }, index) => {
+        const row = rows[index];
+        return !row || row.pve_conn !== target.conn || row.pve_node !== target.node || row.pve_vmid !== target.vmid || verifiedMachineUuid(row.pve_machine_uuid) !== target.expectedUuid ||
+          !this.db.prepare('SELECT 1 FROM hosts WHERE id=? AND desktop_id=? AND revoked=0 AND lower(machine_uuid)=?').get(target.hostId, row.id, target.expectedUuid) ? 'changed' : 'moved';
+      });
+      const registered = this.registeredHostIds(), holders = index => this.db.prepare('SELECT id FROM desktops WHERE pve_conn=? AND pve_vmid=? AND id<>?').all(moves[index].target.conn, moves[index].to.vmid, rows[index].id).map(row => row.id);
+      const going = () => [...states.keys()].filter(index => states[index] === 'moved');
+      // One that stays keeps its VM ID from the next one, and so on: until nothing changes.
+      for (let before = -1; before !== going().length;) {
+        before = going().length; const leaving = new Set(going().map(index => rows[index].id));
+        for (const index of going()) {
+          const twice = going().some(other => other !== index && moves[other].target.conn === moves[index].target.conn && moves[other].to.vmid === moves[index].to.vmid);
+          if (twice || holders(index).some(id => registered.has(id) && !leaving.has(id))) states[index] = 'conflict';
+        }
+      }
+      const moving = going(), leaving = new Set(moving.map(index => rows[index].id));
+      for (const index of moving) for (const id of holders(index)) if (!leaving.has(id)) dropDesktop(this, id, actor, now);
+      for (const index of moving) this.db.prepare('UPDATE desktops SET pve_vmid=NULL WHERE id=?').run(rows[index].id);
+      for (const index of moving) this.placeVm(rows[index], moves[index].to, actor, now);
+      return states;
     });
   }
   // Inside a transaction, after the caller's checks: this desktop row is that VM now.
@@ -717,13 +745,14 @@ export class Store {
   // SMBIOS UUID): the desktops follow to the places they have now, and keep their ids, names, assignments and Hosts. They
   // may have swapped their numbers, so all of them let go first. A row without a Host that still has one of the numbers
   // (shown nowhere) lets go too and stays: a VM approved later gets a row of its own.
-  placeRegisteredVms(targets, moves, actor, now = Date.now()) {
-    if (JSON.stringify(this.registeredVmTargets()) !== JSON.stringify(targets)) throw new Error('host_registration_changed');
+  // targets: store.registeredVmTargets(conn).
+  placeRegisteredVms(conn, targets, moves, actor, now = Date.now()) {
+    if (JSON.stringify(this.registeredVmTargets(conn)) !== JSON.stringify(targets)) throw new Error('host_registration_changed');
     const registered = this.registeredHostIds();
-    const moving = moves.map(({ desktopId, node, vmid }) => ({ row: this.db.prepare("SELECT id,name,description,pve_node,pve_vmid FROM desktops WHERE id=? AND kind='vm'").get(desktopId), to: { node, vmid } }));
+    const moving = moves.map(({ desktopId, node, vmid }) => ({ row: this.db.prepare("SELECT id,name,description,pve_node,pve_vmid FROM desktops WHERE id=? AND kind='vm' AND pve_conn=?").get(desktopId, conn), to: { node, vmid } }));
     for (const { row } of moving) this.db.prepare('UPDATE desktops SET pve_vmid=NULL WHERE id=?').run(row.id);
     for (const { row, to } of moving) {
-      const holder = this.db.prepare('SELECT id FROM desktops WHERE pve_vmid=?').get(to.vmid)?.id;
+      const holder = this.db.prepare('SELECT id FROM desktops WHERE pve_conn=? AND pve_vmid=?').get(conn, to.vmid)?.id;
       if (holder !== undefined && registered.has(holder)) throw new Error('host_registration_changed');
       if (holder !== undefined) this.db.prepare('UPDATE desktops SET pve_vmid=NULL,pve_available=0 WHERE id=?').run(holder);
       this.placeVm(row, to, actor, now);
@@ -731,7 +760,8 @@ export class Store {
   }
   // check: what the same check read beside the VMs: `answered` (Proxmox said what the token may do), `access` (what that is,
   // proxmox-access.mjs) and `code` (the words for a certificate refusal).
-  refreshRegisteredVms(targets, observations, actor, authorize = () => {}, now = Date.now(), { answered = false, access = null, code = value => value } = {}) {
+  // conn: the connection all of them belong to; targets: store.registeredVmTargets(conn).
+  refreshRegisteredVms(conn, targets, observations, actor, authorize = () => {}, now = Date.now(), { answered = false, access = null, code = value => value } = {}) {
     if (!Array.isArray(targets) || !Array.isArray(observations) || targets.length !== observations.length) throw new Error('invalid_proxmox_inventory');
     const errors = new Set(['proxmox_unreachable','proxmox_permission_denied','proxmox_request_failed','proxmox_invalid_response','proxmox_certificate_error','proxmox_vm_not_found','proxmox_machine_uuid_mismatch','proxmox_machine_uuid_missing']);
     const rows = new Map();
@@ -747,7 +777,7 @@ export class Store {
     }
     return this.transaction(() => {
       authorize();
-      if (JSON.stringify(this.registeredVmTargets()) !== JSON.stringify(targets)) throw new Error('host_registration_changed');
+      if (JSON.stringify(this.registeredVmTargets(conn)) !== JSON.stringify(targets)) throw new Error('host_registration_changed');
       let unavailable = 0;
       for (const target of targets) {
         const row = rows.get(target.node + ':' + target.vmid);
@@ -770,13 +800,13 @@ export class Store {
       // answered stays too, and the connection says why.
       const failure = connectionFailure(observations, { answered, access });
       if (failure) {
-        let before = {}; try { before = JSON.parse(this.setting('proxmox_sync') ?? '{}'); } catch { /* as if it was never read */ }
+        let before = {}; try { before = JSON.parse(this.setting(syncKey(conn)) ?? '{}'); } catch { /* as if it was never read */ }
         const { checkedAt, access: known } = before;
         Object.assign(result, { state: 'error', attemptedAt: result.checkedAt, errorCode: code(failure) });
         if (checkedAt) result.checkedAt = checkedAt; else delete result.checkedAt;
         if (!answered && known) result.access = known;
       }
-      this.keepVmCheck(result, actor, now); this.noteVmRound(observations);
+      this.keepVmCheck(conn, result, actor, now); this.noteVmRound(conn, observations);
       this.db.prepare("INSERT INTO settings(key,value) VALUES('proxmox_initialized','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
       return result;
     });
@@ -1146,20 +1176,21 @@ export class Store {
   // read contains are touched (a missing VM keeps its last values); a VM whose
   // entry carries no tags/pool field at all keeps its values too. Returns the
   // number of VMs whose organization changed. Call inside a transaction.
-  applyOrganization(vms) {
-    const update = this.db.prepare("UPDATE desktops SET pve_tags=?,pve_pool=? WHERE kind='vm' AND pve_vmid=? AND (pve_tags<>? OR pve_pool IS NOT ?)");
+  applyOrganization(conn, vms) {
+    const update = this.db.prepare("UPDATE desktops SET pve_tags=?,pve_pool=? WHERE kind='vm' AND pve_conn=? AND pve_vmid=? AND (pve_tags<>? OR pve_pool IS NOT ?)");
     let changed = 0;
     for (const vm of vms) {
       if (vm.tags === undefined && vm.pool === undefined) continue;
-      const row = this.db.prepare("SELECT pve_tags,pve_pool FROM desktops WHERE kind='vm' AND pve_vmid=?").get(vm.vmid);
+      const row = this.db.prepare("SELECT pve_tags,pve_pool FROM desktops WHERE kind='vm' AND pve_conn=? AND pve_vmid=?").get(conn, vm.vmid);
       if (!row) continue;
       const tags = JSON.stringify(vm.tags === undefined ? storedTags(row.pve_tags) : normalizeTags(vm.tags));
       const pool = vm.pool === undefined ? row.pve_pool : normalizePool(vm.pool);
-      changed += update.run(tags, pool, vm.vmid, tags, pool).changes;
+      changed += update.run(tags, pool, conn, vm.vmid, tags, pool).changes;
     }
     return changed;
   }
-  syncProxmox(vms, actor, now = Date.now()) {
+  // Puts the VMs of one connection in as its whole inventory. Tests and tools only: registration owns the list.
+  syncProxmox(vms, actor, now = Date.now(), conn = 1) {
     // Validate the complete response before any availability flag changes.
     if (!Array.isArray(vms)) throw new Error('invalid_proxmox_inventory');
     const seen = new Set();
@@ -1169,26 +1200,28 @@ export class Store {
       seen.add(vm.vmid);
     }
     return this.transaction(() => {
+      // The same number in another connection is another desktop, with an id no VM number can have (desktop-kind.mjs).
+      const idFor = vm => `pve-${(conn - 1) * 1e10 + vm.vmid}`;
       let added = 0, updated = 0;
-      this.db.prepare("UPDATE desktops SET pve_available=0 WHERE kind='vm' AND pve_vmid IS NOT NULL").run();
+      this.db.prepare("UPDATE desktops SET pve_available=0 WHERE kind='vm' AND pve_vmid IS NOT NULL AND pve_conn=?").run(conn);
       for (const vm of vms) {
-        const existing = this.db.prepare("SELECT id FROM desktops WHERE kind='vm' AND pve_vmid=?").get(vm.vmid);
+        const existing = this.db.prepare("SELECT id FROM desktops WHERE kind='vm' AND pve_conn=? AND pve_vmid=?").get(conn, vm.vmid);
         if (existing) {
-          this.db.prepare("UPDATE desktops SET pve_available=1,pve_node=?,pve_power_status=?,pve_seen_at=?,pve_os_type=?,pve_os_family=?,pve_os_source=? WHERE kind='vm' AND pve_vmid=?").run(vm.node, vm.status, now, vm.pveOsType ?? null, vm.osFamily ?? 'unknown', vm.osSource ?? 'unknown', vm.vmid);
+          this.db.prepare("UPDATE desktops SET pve_available=1,pve_node=?,pve_power_status=?,pve_seen_at=?,pve_os_type=?,pve_os_family=?,pve_os_source=? WHERE kind='vm' AND pve_conn=? AND pve_vmid=?").run(vm.node, vm.status, now, vm.pveOsType ?? null, vm.osFamily ?? 'unknown', vm.osSource ?? 'unknown', conn, vm.vmid);
           updated++;
         } else {
-          this.db.prepare("INSERT INTO desktops(id,name,kind,description,os,enabled,created_at,pve_vmid,pve_available,pve_node,pve_power_status,pve_seen_at) VALUES(?,?,'vm',?,'미확인',1,?,?,1,?,?,?)").run(`pve-${vm.vmid}`, text(vm.name.trim().slice(0, 80), 80), `Proxmox VM ${vm.vmid}`, now, vm.vmid, vm.node, vm.status, now);
-          this.db.prepare('UPDATE desktops SET pve_os_type=?,pve_os_family=?,pve_os_source=? WHERE id=?').run(vm.pveOsType ?? null, vm.osFamily ?? 'unknown', vm.osSource ?? 'unknown', `pve-${vm.vmid}`);
+          this.db.prepare("INSERT INTO desktops(id,name,kind,description,os,enabled,created_at,pve_vmid,pve_available,pve_node,pve_power_status,pve_seen_at,pve_conn) VALUES(?,?,'vm',?,'미확인',1,?,?,1,?,?,?,?)").run(idFor(vm), text(vm.name.trim().slice(0, 80), 80), `Proxmox VM ${vm.vmid}`, now, vm.vmid, vm.node, vm.status, now, conn);
+          this.db.prepare('UPDATE desktops SET pve_os_type=?,pve_os_family=?,pve_os_source=? WHERE id=?').run(vm.pveOsType ?? null, vm.osFamily ?? 'unknown', vm.osSource ?? 'unknown', idFor(vm));
           added++;
         }
-        const uuid = verifiedMachineUuid(vm.machineUuid), id = existing?.id ?? `pve-${vm.vmid}`;
+        const uuid = verifiedMachineUuid(vm.machineUuid), id = existing?.id ?? idFor(vm);
         if (uuid) this.bindMachineIdentity(id, uuid, actor, now);
         else this.db.prepare('UPDATE desktops SET pve_machine_checked_at=NULL WHERE id=?').run(id);
       }
-      this.applyOrganization(vms);
-      const unavailable = this.db.prepare("SELECT count(*) AS n FROM desktops WHERE kind='vm' AND pve_vmid IS NOT NULL AND pve_available=0").get().n;
+      this.applyOrganization(conn, vms);
+      const unavailable = this.db.prepare("SELECT count(*) AS n FROM desktops WHERE kind='vm' AND pve_vmid IS NOT NULL AND pve_available=0 AND pve_conn=?").get(conn).n;
       const result = { state: 'ok', checkedAt: new Date(now).toISOString(), count: vms.length, added, updated, unavailable };
-      this.db.prepare("INSERT INTO settings(key,value) VALUES('proxmox_sync',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(result));
+      this.db.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(syncKey(conn), JSON.stringify(result));
       this.db.prepare("INSERT INTO settings(key,value) VALUES('proxmox_initialized','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
       this.audit('proxmox_synchronized', actor, String(vms.length), now);
       return result;
@@ -1276,9 +1309,10 @@ export class Store {
       if (findingOf(before) !== findingOf(value)) this.audit(event, actor, subject, now);
     });
   }
-  // The check of the registered VMs, as VMs:not readable, with the code when Proxmox itself refused or did not answer.
-  keepVmCheck(check, actor, now = Date.now()) {
-    this.keepFinding('proxmox_sync', check, actor, 'registered_hosts_refreshed', `${check.count ?? 0}:${check.unavailable ?? 0}${check.errorCode ? ':' + check.errorCode : ''}`, now);
+  // The check of the registered VMs of a connection, as VMs:not readable, with the code when Proxmox itself refused or did
+  // not answer. From the second connection on its number stands in front: n2:VMs:not readable.
+  keepVmCheck(conn, check, actor, now = Date.now()) {
+    this.keepFinding(syncKey(conn), check, actor, 'registered_hosts_refreshed', `${conn > 1 ? `n${conn}:` : ''}${check.count ?? 0}:${check.unavailable ?? 0}${check.errorCode ? ':' + check.errorCode : ''}`, now);
   }
   auditLog(now) { return latestAudit(this, now); }
   logout(hash) { this.db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash); noteLoginEnd(this, hash, 'logout'); }

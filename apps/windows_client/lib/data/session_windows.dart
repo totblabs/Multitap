@@ -427,10 +427,12 @@ class SessionWindows {
     required Uri origin,
     required String desktopId,
     required String name,
+    String? formerId,
   }) {
     final asked = _quiet(
       channel.invokeMethod<bool>('prepare', {
         'key': keyOf(origin, desktopId),
+        if (formerId != null) 'formerKey': keyOf(origin, formerId),
         'title': _title(name),
       }),
     );
@@ -471,13 +473,17 @@ class SessionWindows {
     }
   }
 
+  /// [formerId]: the id this desktop had before (desktop_id.dart). Its window
+  /// opens where that one's was left, until it has a place of its own.
   static Future<SessionWindowOpenResult?> open(
-    SessionWindowLaunch launch,
-  ) async {
+    SessionWindowLaunch launch, {
+    String? formerId,
+  }) async {
     // The runner makes one window at a time.
     await _preparing;
     final result = await channel.invokeMapMethod<Object?, Object?>('open', {
       'key': keyOf(launch.origin, launch.desktopId),
+      if (formerId != null) 'formerKey': keyOf(launch.origin, formerId),
       'title': _title(launch.name),
       'payload': launch.toMap(),
     });

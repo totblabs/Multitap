@@ -32,6 +32,9 @@ export async function loadAdmin(t, suffix, user, inventory, { origin = 'https://
   let focused = null, focusOptions = null; const focusProto = window.HTMLElement.prototype, ownFocus = Object.getOwnPropertyDescriptor(focusProto, 'focus');
   focusProto.focus = function (options) { focused = this; focusOptions = options ?? null; };
   t.after(() => { if (ownFocus) Object.defineProperty(focusProto, 'focus', ownFocus); else delete focusProto.focus; });
+  // A question that took the place of another answers nothing for a moment (app.js modal): `later` is the time somebody reads it.
+  const clock = performance.now; let ahead = 0; performance.now = () => clock.call(performance) + ahead;
+  t.after(() => { performance.now = clock; }); const later = (ms = 1000) => { ahead += ms; };
   const writes = [], requests = [];
   const ok = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
   globalThis.fetch = async (url, options = {}) => {
@@ -134,7 +137,7 @@ export async function loadAdmin(t, suffix, user, inventory, { origin = 'https://
   const crumb = () => document.querySelector('#breadcrumb').textContent;
   await settle();
   const emitWindow = name => { const event = new window.Event(name, { cancelable: true }); for (const listener of windowListeners.get(name) ?? []) listener(event); return event; };
-  return { window, writes, requests, dialog, content, click, follow, find, navigate, pickVm, settle, change, crumb, monitor, emitWindow, focused: () => focused, focusOptions: () => focusOptions };
+  return { window, writes, requests, dialog, content, click, follow, find, navigate, pickVm, settle, change, crumb, monitor, emitWindow, later, focused: () => focused, focusOptions: () => focusOptions };
 }
 export const iso = offset => new Date(Date.now() + offset).toISOString();
 export const workspaceFixture = () => {

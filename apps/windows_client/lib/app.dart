@@ -13,6 +13,7 @@ import 'data/console_browser.dart';
 import 'ui/workspace_shell.dart';
 import 'data/broker_api.dart';
 import 'data/preview_desktops.dart';
+import 'models/desktop_id.dart' show desktopNamed;
 import 'models/desktop_machine.dart';
 import 'models/desktop_organize.dart' show DesktopGroup, DesktopGroupDraft;
 import 'data/login_memory.dart';
@@ -465,7 +466,12 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   /// second question here. A refusal is said in a tray notice, since this
   /// window may be behind the stream window.
   Future<void> _consoleFromSessionWindow(String desktopId) async {
-    final machine = _desktops.where((m) => m.id == desktopId).firstOrNull;
+    // The window may have been opened while the desktop had another id.
+    final machine = desktopNamed(
+      _desktops,
+      has: (m) => m.id == desktopId,
+      had: (m) => m.formerId == desktopId,
+    );
     if (!mounted || _previewOpen || machine == null) return;
     try {
       if (machine.kind != MachineKind.vm) {
@@ -511,6 +517,9 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
       if (matches.length != 1 || matches.single.kind != 'vm') {
         throw const BrokerException('desktop_not_found', 404);
       }
+      if (machineFromBroker(matches.single).withoutProxmox) {
+        throw const BrokerException('proxmox_not_configured', 409);
+      }
       ConsoleBrowser.requireSupport(
         origin,
         supported: matches.single.consoleWebViewSupported,
@@ -548,6 +557,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
           origin: origin,
           desktopId: machine.id,
           name: machine.name,
+          formerId: machine.formerId,
         ),
       );
     }
@@ -602,6 +612,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         guideAccountKey: sessionGuideAccountKey(origin, session.accountId),
         requestedAt: DateTime.now(),
       ),
+      formerId: machine.formerId,
     );
   }
 
@@ -2493,6 +2504,8 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
                   action,
                   pending: _powerRequests.containsKey(desktopId),
                 )
+        : target.withoutProxmox
+        ? 'proxmox_not_configured'
         : target.powerStale || target.powerState == 'unknown'
         ? 'power_status_unavailable'
         : !replacing &&
