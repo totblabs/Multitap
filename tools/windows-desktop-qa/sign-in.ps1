@@ -35,7 +35,8 @@ function Look-AtPage {
   # A click while the page still reads its first state goes nowhere: it is made again.
   $null = Wait-For 'the page to say that the password was changed' 90 { $null = Click-Words $ids '^Windows sign-in(, needs attention)?(\s|$)' 20; Start-Sleep 2; Find-Words $ids 'Windows password changed' }
   $null = Wait-For 'its button' 10 { Find-Words $ids '^Save the new password' }; Save-Screen 'password-changed'
-  $line = "$((Find-Words $ids 'If Windows signs out or locks').Current.Name)"; if ($line -match 'restart signs in') { throw "the page still says: $line" }; $line
+  # The first words of Host 1.1.124's line, and of the one before it.
+  $line = "$((Find-Words $ids 'If Windows (signs out or )?locks').Current.Name)"; if (-not $line) { throw 'the page does not say what to do when Windows locks' }; if ($line -match 'restart signs in') { throw "the page still says: $line" }; $line
 }
 
 # After an installation: a changed password is told from the saved one at once, and saving the new one is all it takes.

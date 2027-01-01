@@ -599,7 +599,8 @@ void main() {
       'Windows password changed · save the new one',
       'The saved password is the old one, so auto sign-in does not work.',
       'Save the new password',
-      'If Windows signs out or locks, sign in from Console (or the local PC screen).',
+      'If Windows locks, connect and unlock it there.\n'
+          'If it signs out, sign in from Console (or the local PC screen).',
     ]) {
       expect(find.text(words), findsOneWidget, reason: words);
     }
