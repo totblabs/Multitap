@@ -125,7 +125,7 @@ export async function streamConsoleProof(relay, session) {
   const current = () => relay.current(session) && relay.authorized(session) &&
     session.mode === 'stream' && session.ws?.readyState === 1 &&
     session.host.capabilities?.streamProfileProtocol === streamConsoleProfileProtocol &&
-    !relay.displayBusy.has(session.desktopId) && !relay.powerBusy(session.desktopId);
+    !relay.displayBusy.has(session.desktopId) && !relay.powerBusy(session.desktopId, 'stream');
   if (!current()) throw new HttpError(409, 'stream_profile_not_authorized');
   const desktop = relay.store.assignedDesktop(session.userId, session.desktopId);
   if (!desktop) throw new HttpError(409, 'stream_profile_not_authorized');
@@ -180,5 +180,5 @@ export async function streamConsoleProof(relay, session) {
 export function consoleProofRefusal(relay, session, code) {
   if (['desktop_unavailable', 'desktop_changed', 'host_machine_mismatch'].includes(code)) return code;
   // A power action took the VM, or the Host withdrew the capability meanwhile.
-  return relay.powerBusy(session.desktopId) ? 'power_in_progress' : 'host_maintenance';
+  return relay.powerBusy(session.desktopId, 'stream') ? 'power_in_progress' : 'host_maintenance';
 }

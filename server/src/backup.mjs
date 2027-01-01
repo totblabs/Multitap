@@ -22,6 +22,7 @@ import { BackupError, writeBackup, readBackup, readBackupHeader, backupMaxFileBy
 import { snapshotDatabase, backupExcludedTables, backupExcludedSettings, restorePendingSetting } from './backup-database.mjs';
 import { normalizeServerAccess, serverAccessHash } from '../update/server-access-policy.mjs';
 import { compareVersion } from '../update/protocol.mjs';
+import { accessOf, readRights } from './proxmox-access.mjs';
 
 export const backupProtocol = 'backup-v1';
 // The date of the latest file that was downloaded. A record of server 1.2.106 or before does not say it; its file counts.
@@ -384,7 +385,7 @@ export class BackupService {
       try {
         let config; try { config = this.vault.open(sealed); } catch { throw new HttpError(503, 'proxmox_settings_unreadable'); }
         if (typeof this.proxmox?.call !== 'function') throw new HttpError(503, 'proxmox_validation_unavailable');
-        await this.proxmox.call(config, '/access/permissions?path=%2Fvms');
+        if (accessOf(await readRights(this.proxmox, config)).audit === 'none') throw new HttpError(502, 'proxmox_audit_missing');
         outcome = { state: 'ok' };
       } catch (error) { outcome = { state: 'error', errorCode: error instanceof HttpError && /^[a-z_]{1,60}$/.test(error.code) ? error.code : 'proxmox_request_failed' }; }
       this.updateLast({ proxmox: { ...outcome, checkedAt: new Date(this.now()).toISOString() } });

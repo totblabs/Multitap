@@ -46,6 +46,8 @@ using System.Threading;
   [PreserveSig] int GetService(ref Guid kind, [MarshalAs(UnmanagedType.IUnknown)] out object service); }
 [ComImport, Guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IRender {
   [PreserveSig] int GetBuffer(uint frames, out IntPtr data); [PreserveSig] int ReleaseBuffer(uint frames, uint flags); }
+[ComImport, Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface ICapture {
+  [PreserveSig] int GetBuffer(out IntPtr data, out uint frames, out uint flags, out ulong position, out ulong counter); [PreserveSig] int ReleaseBuffer(uint frames); [PreserveSig] int GetNextPacketSize(out uint frames); }
 [ComImport, Guid("CD63314F-3FBA-4a1b-812C-EF96358728E7"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IClock {
   [PreserveSig] int GetFrequency(out ulong frequency); [PreserveSig] int GetPosition(out ulong position, out ulong counter); }
 [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IVolume {
@@ -135,7 +137,13 @@ static class Desk {
     timeBeginPeriod(1); Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; var clock = Stopwatch.StartNew(); double last = 0;
     var t = new Thread(() => { while (!over()) { Thread.Sleep(1); double now = clock.Elapsed.TotalMilliseconds; if (now - last >= 10) lines.Say("stood", "ms", now - last); last = now; } }); t.IsBackground = true; t.Priority = ThreadPriority.Highest; t.Start();
   }
-  // Once a second how busy all processors were, and above a third of them by whom ("name percent", of all processors): a program of Windows' own that takes them for a while makes holes too.
+  // The same clock as an ordinary program has it, in a process of its own (the one above is never kept waiting by other programs): where it waits, every processor was taken by others, as for the driver's own
+  // thread that brings the speaker its sound. The second's mean hides that: a third of a second with every processor full is 50 % of it.
+  static int Turn(string file, string stop) {
+    timeBeginPeriod(1); var lines = new Lines(file); lines.Say("turns", "priority", Process.GetCurrentProcess().BasePriority); var clock = Stopwatch.StartNew(); double last = 0;
+    for (int n = 1; n % 200 != 0 || !File.Exists(stop); n++) { Thread.Sleep(1); double now = clock.Elapsed.TotalMilliseconds; if (now - last >= 15) lines.Say("waited", "ms", now - last); last = clock.Elapsed.TotalMilliseconds; } return 0;
+  }
+  // Once a second how busy all processors were, in each quarter of it too, and above a third of them by whom ("name percent", of all processors): a program of Windows' own that takes them for a while makes holes too.
   [DllImport("ntdll")] static extern int NtQuerySystemInformation(int what, IntPtr data, int size, out int needed);
   static Dictionary<long, KeyValuePair<string, double>> Times() {
     var all = new Dictionary<long, KeyValuePair<string, double>>(); int size = 1 << 20, needed; var data = Marshal.AllocHGlobal(size);
@@ -146,10 +154,11 @@ static class Desk {
   }
   static void Load(Lines lines, Func<bool> over) {
     var t = new Thread(() => { long i0, k0, u0, i1, k1, u1; GetSystemTimes(out i0, out k0, out u0); var was = Times();
-      while (!over()) { Thread.Sleep(1000); GetSystemTimes(out i1, out k1, out u1); var now = Times(); double whole = (k1 - k0 + u1 - u0) / 1e4, busy = whole - (i1 - i0) / 1e4; if (whole <= 0) continue; var by = new List<KeyValuePair<string, double>>();
+      while (!over()) { var quarters = new List<object>(); long qi = i0, qa = k0 + u0; i1 = i0; k1 = k0; u1 = u0;
+        for (int q = 0; q < 4; q++) { Thread.Sleep(250); GetSystemTimes(out i1, out k1, out u1); if (k1 + u1 > qa) quarters.Add(Math.Round(100 - (i1 - qi) * 100.0 / (k1 + u1 - qa))); qi = i1; qa = k1 + u1; } var now = Times(); double whole = (k1 - k0 + u1 - u0) / 1e4, busy = whole - (i1 - i0) / 1e4; if (whole <= 0) continue; var by = new List<KeyValuePair<string, double>>();
         foreach (var p in now) { KeyValuePair<string, double> before; if (p.Key != 0) by.Add(new KeyValuePair<string, double>(p.Value.Key, (p.Value.Value - (was.TryGetValue(p.Key, out before) && before.Key == p.Value.Key ? before.Value : 0)) / whole * 100)); }
         by.Sort((a, b) => b.Value.CompareTo(a.Value)); var top = new List<object>(); if (busy / whole > 0.33) for (int n = 0; n < 5 && n < by.Count; n++) top.Add(by[n].Key + " " + Math.Round(by[n].Value));
-        lines.Say("busy", "percent", Math.Round(busy / whole * 100), "top", top); i0 = i1; k0 = k1; u0 = u1; was = now; } }); t.IsBackground = true; t.Priority = ThreadPriority.AboveNormal; t.Start();
+        lines.Say("busy", "percent", Math.Round(busy / whole * 100), "top", top, "quarters", quarters); i0 = i1; k0 = k1; u0 = u1; was = now; } }); t.IsBackground = true; t.Priority = ThreadPriority.AboveNormal; t.Start();
   }
   static int WatchIt(string file, string stop) {
     bool ends = false; var lines = new Lines(file); Beat(lines, () => ends); Load(lines, () => ends); var watch = new Watch(lines); var all = (IEnumerator)new Enumerator(); int hr = all.RegisterEndpointNotificationCallback(watch); var d = Default(all); lines.Say("watching", "registered", Hex(hr), "default", Id(d), "name", Name(d));
@@ -190,10 +199,43 @@ static class Desk {
         if (watch.Changed.WaitOne(5)) { var other = Id(Default(all)); if (other != null && other != id) { moved = true; break; } }
       }
       if (clock.GetPosition(out position, out counter) < 0 && hr >= 0) hr = -1; double here = Math.Min(written / rate, frequency > 0 ? position / (double)frequency : 0); if (hr >= 0 && !moved) here = written / rate; played += here;
-      lines.Say(hr < 0 ? "lost" : moved ? "moved" : "closed", "id", id, "error", hr < 0 ? Hex(hr) : null, "played", here, "written", written / rate); if (hr >= 0 && !moved) Thread.Sleep(60); client.Stop(); Marshal.FreeCoTaskMem(format); Marshal.ReleaseComObject(client);
+      lines.Say(hr < 0 ? "lost" : moved ? "moved" : "closed", "id", id, "error", hr < 0 ? Hex(hr) : null, "played", here, "written", written / rate); if (hr >= 0 && !moved) Thread.Sleep(60); client.Stop(); Marshal.FreeCoTaskMem(format);
+      // Everything that holds the old stream is let go at once where TONE_FREES says so. Else .NET does it whenever it next cleans up, and the stream stays at the old device until then.
+      if (Environment.GetEnvironmentVariable("TONE_FREES") == "1") { foreach (var one in new[] { service, timing, held, made, device }) if (one != null && Marshal.IsComObject(one)) Marshal.FinalReleaseComObject(one); lines.Say("freed", "id", id); } else Marshal.ReleaseComObject(client);
       if (hr < 0 && once) return 3;
     }
     lines.Say("end", "played", played, "late", late); all.UnregisterEndpointNotificationCallback(watch); return 0;
+  }
+
+  // A silent stream at one device for some seconds, as a program has that stays open there; then everything of it is let go at once.
+  static int Hold(string file, string id, double seconds) {
+    var lines = new Lines(file); var all = (IEnumerator)new Enumerator(); IDevice device; object made = null, service = null; var kind = typeof(IClient).GUID; IntPtr format = IntPtr.Zero; uint size = 0, padding; int hr = all.GetDevice(id, out device); IClient client = null;
+    if (hr >= 0) hr = device.Activate(ref kind, 23, IntPtr.Zero, out made); if (hr >= 0) { client = (IClient)made; hr = client.GetMixFormat(out format); } if (hr >= 0) hr = client.Initialize(0, 0, 3000000, 0, format, IntPtr.Zero); if (hr >= 0) hr = client.GetBufferSize(out size); kind = typeof(IRender).GUID; if (hr >= 0) hr = client.GetService(ref kind, out service);
+    if (hr < 0) { lines.Say("refused", "error", Hex(hr)); return 1; } var render = (IRender)service; var clock = Stopwatch.StartNew(); bool started = false;
+    while (clock.Elapsed.TotalSeconds < seconds && client.GetCurrentPadding(out padding) >= 0) { IntPtr data; if (size > padding && render.GetBuffer(size - padding, out data) >= 0) render.ReleaseBuffer(size - padding, 2); if (!started) { client.Start(); started = true; lines.Say("holds", "id", id); } Thread.Sleep(50); }
+    client.Stop(); lines.Say("stopped"); foreach (var one in new[] { service, made, device }) Marshal.FinalReleaseComObject(one); lines.Say("letGo", "id", id); return 0;
+  }
+
+  // Hears the default output the way the Host does at a virtual machine (loopback, 0.1 s of buffer), from a program of its own, at the highest priority or (plain) at an ordinary one, as the Host's own thread has. What is lost here too was lost by Windows before anybody
+  // could hear it. lost: the position of the sound jumped ahead; silent: nothing but zeros for 10 ms or more within the sound; told: what Windows itself says of a packet (1 discontinuity, 4 time wrong).
+  static int Listen(string file, string stop, bool plain) {
+    timeBeginPeriod(1); if (!plain) { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; Thread.CurrentThread.Priority = ThreadPriority.Highest; }
+    var lines = new Lines(file); var all = (IEnumerator)new Enumerator(); var device = Default(all); object made = null, service = null; var kind = typeof(IClient).GUID; IntPtr format = IntPtr.Zero; IClient client = null; int hr = device == null ? -1 : device.Activate(ref kind, 23, IntPtr.Zero, out made);
+    if (hr >= 0) { client = (IClient)made; hr = client.GetMixFormat(out format); } if (hr >= 0) hr = client.Initialize(0, 0x20000, 1000000, 0, format, IntPtr.Zero); kind = typeof(ICapture).GUID; if (hr >= 0) hr = client.GetService(ref kind, out service); if (hr >= 0) hr = client.Start();
+    if (hr < 0) { lines.Say("refused", "error", Hex(hr)); return 1; } var capture = (ICapture)service; var wave = (Wave)Marshal.PtrToStructure(format, typeof(Wave)); int channels = wave.Channels; double rate = wave.Rate; lines.Say("listens", "name", Name(device), "rate", wave.Rate, "bits", (int)wave.Bits);
+    ulong next = 0; bool any = false, heard = false; long zeros = 0, frames = 0; var clock = Stopwatch.StartNew(); var second = Stopwatch.StartNew(); double last = 0, longest = 0; var samples = new float[0];
+    for (int n = 1; n % 50 != 0 || !File.Exists(stop); n++) {
+      Thread.Sleep(3); uint size; if ((hr = capture.GetNextPacketSize(out size)) < 0) break;
+      while (size > 0) {
+        IntPtr data; uint count, flags; ulong position, counter; if ((hr = capture.GetBuffer(out data, out count, out flags, out position, out counter)) < 0) break; double now = clock.Elapsed.TotalMilliseconds; if (any) longest = Math.Max(longest, now - last); last = now;
+        if (any && position != next) lines.Say("lost", "ms", ((double)position - next) / rate * 1000, "position", position / rate, "counter", counter / 1e7); if (any && (flags & 5) != 0) lines.Say("told", "flags", flags, "position", position / rate, "ms", ((double)position - next) / rate * 1000);
+        any = true; next = position + count; frames += count; if (samples.Length < count * channels) samples = new float[count * channels]; if ((flags & 2) == 0 && wave.Bits == 32) Marshal.Copy(data, samples, 0, (int)count * channels); else Array.Clear(samples, 0, samples.Length);
+        for (int i = 0; i < count; i++) { bool zero = samples[i * channels] == 0 && (channels < 2 || samples[i * channels + 1] == 0); if (zero) zeros++; else { if (heard && zeros >= rate / 100) lines.Say("silent", "ms", zeros / rate * 1000, "position", (position + (ulong)i) / rate); zeros = 0; heard = true; } }
+        if ((hr = capture.ReleaseBuffer(count)) < 0 || (hr = capture.GetNextPacketSize(out size)) < 0) break;
+      }
+      if (hr < 0) break; if (second.ElapsedMilliseconds >= 1000) { second.Restart(); lines.Say("second", "frames", frames, "longestWaitMs", longest); frames = 0; longest = 0; }
+    }
+    lines.Say("end", "error", hr < 0 ? Hex(hr) : null); client.Stop(); return 0;
   }
 
   [DllImport("kernel32")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
@@ -209,7 +251,7 @@ static class Desk {
   }
   static int Main(string[] a) {
     try {
-      if (a.Length == 1 && a[0] == "list") return List(); if (a.Length == 3 && a[0] == "watch") return WatchIt(a[1], a[2]); if (a.Length >= 2 && a[0] == "work") return Work(a);
+      if (a.Length == 1 && a[0] == "list") return List(); if (a.Length == 3 && a[0] == "watch") return WatchIt(a[1], a[2]); if (a.Length == 3 && a[0] == "turn") return Turn(a[1], a[2]); if (a.Length >= 3 && a[0] == "listen") return Listen(a[1], a[2], a.Length > 3); if (a.Length >= 2 && a[0] == "work") return Work(a); if (a.Length == 4 && a[0] == "hold") return Hold(a[1], a[2], double.Parse(a[3], CultureInfo.InvariantCulture));
       if (a.Length >= 4 && a[0] == "tone") return Tone(a[1], double.Parse(a[2], CultureInfo.InvariantCulture), double.Parse(a[3], CultureInfo.InvariantCulture), a.Length > 4 && a[4] == "once");
       if (a.Length == 3 && a[0] == "show") { int hr = ((IPolicy)new Policy()).SetEndpointVisibility(a[1], int.Parse(a[2])); Console.WriteLine(Lines.Row("at", Lines.Now(), "answer", Hex(hr)).Json); return hr < 0 ? 1 : 0; }
       if (a.Length == 5 && a[0] == "flap") return Flap(a[1], a[2] == "1", int.Parse(a[3]), int.Parse(a[4]));

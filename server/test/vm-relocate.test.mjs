@@ -136,9 +136,11 @@ test('a power task on a node that went down stops holding the desktop once it fo
   f.advance(31000); await f.power.status(desktop, f.user);
   assert.ok(f.power.active('pve-710'), 'a task its node still reports running holds the desktop');
   f.pve.down.add('node-a'); f.advance(2000);
-  await assert.rejects(f.power.status(desktop, f.user), error => error.code === 'proxmox_request_failed');
+  const silent = await f.power.status(desktop, f.user);
+  assert.deepEqual([silent.powerBusy, silent.powerTask.status], [true, 'running'], 'as last known: that Proxmox does not say is no failed request (proxmox-silent-v1)');
   assert.ok(f.power.active('pve-710'), 'a node that does not answer proves nothing while the VM is still there');
-  f.pve.vms.get(710).node = 'node-c'; await f.adminSync(); assert.equal(f.row().pve_node, 'node-c');
+  // (The look at the desktop above searched for the VM too, and that is done once a minute.)
+  f.pve.vms.get(710).node = 'node-c'; f.advance(60000); await f.adminSync(); assert.equal(f.row().pve_node, 'node-c');
   f.advance(2000);
   const view = await f.power.status(desktop, f.user);
   assert.equal(f.power.active('pve-710'), undefined);

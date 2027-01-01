@@ -23,6 +23,7 @@
 #include "service_end.hpp"
 #include "windows_stop_record.hpp"
 #include "live_report.hpp"
+#include "crash_stack.hpp"
 #include "worker_relay_diagnostic.hpp"
 #include "display_call_marks.hpp"
 #include "worker_session_end.hpp"
@@ -120,13 +121,15 @@ inline NativeWorkerViewportReply requestNativeWorkerViewport(HANDLE pipe,const S
 class UserWorker {
  public:
   WinHandle pipe, process, isolatedJob;
+  // crash-place-v1 (crash_stack.hpp): where this worker writes what it stood in when it crashes, read when it is gone (hostAction 314).
+  WorkerCrashPage crashPage;
   // `unexited` (optional, caller closes): a wait handle to this worker when its
   // exit was not observed within the lifetime bounds (OwnedWorkerLifetime).
   // `exit` (optional): how an observed exit ended, for the caller to judge.
   // Without it a worker that crashed by itself is recorded here (hostAction 275,
   // stage 3); a worker the Host ended or that returned normally is not.
   UserWorker(DWORD session, const std::atomic<bool>& stopped,bool* exitObserved=nullptr,bool* createdObserved=nullptr,HANDLE* unexited=nullptr,OwnedWorkerExit* exit=nullptr):lifetime_(pipe.value,process.value,isolatedJob.value,exitObserved,8000,5000,unexited,
-      [exit](const OwnedWorkerExit& value){if(exit)*exit=value;else if(const auto record=workerCrashExit(value))recordProcessExit(*record);}) {
+      [this,exit](const OwnedWorkerExit& value){if(exit)*exit=value;else if(const auto record=workerCrashExit(value))recordProcessExit(*record);recordWorkerCrash(crashPage,value);}) {
     auto physicalCreation=service_workers::reserveCurrent(service_workers::Role::userWorker,true);
     WinHandle physicalJob(physicalCreation.createTrackingJob());
     if(createdObserved)*createdObserved=false;
@@ -136,7 +139,7 @@ class UserWorker {
     struct Environment{void* value=nullptr;~Environment(){if(value)DestroyEnvironmentBlock(value);}}environment;
     winCheck(CreateEnvironmentBlock(&environment.value,token.value,FALSE),"Worker environment");const auto executable=executablePath();std::wstring command=L"\""+executable+L"\" --worker --pipe "+name+L" --service-pid "+std::to_wstring(GetCurrentProcessId());service_workers::JobListStartup ownedStartup(physicalJob.value,isolatedJob.value);auto& startup=ownedStartup.startup.StartupInfo;wchar_t desktop[]=L"winsta0\\default";startup.lpDesktop=desktop;PROCESS_INFORMATION child{};physicalCreation.requireLaunchAllowed();const BOOL created=CreateProcessAsUserW(token.value,executable.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT,environment.value,std::filesystem::path(executable).parent_path().c_str(),&startup,&child);winCheck(created,"Launch interactive worker");process=WinHandle(child.hProcess);WinHandle thread(child.hThread);if(createdObserved)*createdObserved=true;
     physicalCreation.retain(process.value);
-    const auto serviceBinding=createWorkerServiceBinding(process.value,person.value);
+    auto serviceBinding=createWorkerServiceBinding(process.value,person.value);serviceBinding.crash=crashPage.give(process.value);
     if(ResumeThread(thread.value)==DWORD(-1))winCheck(FALSE,"Resume owned worker");
     WinHandle connected(CreateEventW(nullptr,TRUE,FALSE,nullptr));OVERLAPPED operation{};operation.hEvent=connected.value;BOOL success=ConnectNamedPipe(pipe.value,&operation);const DWORD error=GetLastError();if(!success&&error==ERROR_IO_PENDING){for(int i=0;i<80&&!stopped&&WaitForSingleObject(connected.value,100)==WAIT_TIMEOUT;i++){}DWORD bytes=0;success=GetOverlappedResult(pipe.value,&operation,&bytes,FALSE);if(!success){CancelIoEx(pipe.value,&operation);GetOverlappedResult(pipe.value,&operation,&bytes,TRUE);}}else if(!success&&error==ERROR_PIPE_CONNECTED)success=TRUE;if(!success)throw std::runtime_error("Worker connection timeout");ULONG client=0;winCheck(GetNamedPipeClientProcessId(pipe.value,&client),"Worker peer PID");if(client!=child.dwProcessId)throw std::runtime_error("Worker process mismatch");
     std::mutex bindingWrite;const auto bindingPacket=workerServiceBindingPacket(serviceBinding);
@@ -241,7 +244,7 @@ inline void recordSpeakerMuteEvent(uint32_t value) noexcept {
 }
 // virtual-speaker-v1 (virtual_speaker.hpp): hostAction 313, a number that no other record has.
 static_assert([] {
-  constexpr uint32_t taken[]{audioCaptureAction, bootReadyAction, brokerRouteAction, cardWatchAction, clipboardDiagnosticAction, displayV2TraceAction, drive::diagnosticAction, heldAction, liveReportAction, nativeRenderRearmAction,
+  constexpr uint32_t taken[]{audioCaptureAction, bootReadyAction, brokerRouteAction, cardWatchAction, clipboardDiagnosticAction, crashPlaceAction, displayV2TraceAction, drive::diagnosticAction, heldAction, liveReportAction, nativeRenderRearmAction,
                              officeRateAction, pathEdgeAction, pathFloorAction, processExitAction, qemuConsoleParkAction, refreshCeilingAction, speakerMuteAction, thumbnailAction, udpPathAction, udpProbeAction, windowsStopAction,
                              310, 311, 312};
   for (const auto action : taken) if (action == virtualSpeakerAction) return false;
@@ -251,7 +254,9 @@ static_assert(usb::uac::vendor == virtualSpeakerVendor && usb::uac::product == v
 inline void recordVirtualSpeaker(const SpeakerRow& row) noexcept {
   switch(row.stage){
     case SpeakerStage::heard:recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"cause",row.cause},{"readyMs",int64_t(row.readyMs)}});break;
-    case SpeakerStage::unplugged:recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"runSeconds",int64_t(row.runSeconds)},{"active",row.active},{"changed",row.changed}});break;
+    // The fields of what was lost have names that servers since before this record take.
+    case SpeakerStage::unplugged:if(row.lost)recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"runSeconds",int64_t(row.runSeconds)},{"active",row.active},{"changed",row.changed},{"items",int64_t(row.lost->gaps)},{"dropped",int64_t(row.lost->ms)},{"stale",int64_t(row.lost->ownMs)}});
+      else recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"runSeconds",int64_t(row.runSeconds)},{"active",row.active},{"changed",row.changed}});break;
     case SpeakerStage::failed:recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"cause",row.cause},{"error",row.error},{"readyMs",int64_t(row.readyMs)}});break;
     case SpeakerStage::impossible:recordHostEvent("hostAction",{{"action",virtualSpeakerAction},{"ok",row.ok},{"stage",uint32_t(row.stage)},{"cause",row.cause}});break;
   }
@@ -259,7 +264,7 @@ inline void recordVirtualSpeaker(const SpeakerRow& row) noexcept {
 inline VirtualSpeaker::Access virtualSpeakerAccess(usb::SpeakerDevice& device) {
   return {[]{return soundServiceState()==SERVICE_RUNNING;},[&device]{return device.possible();},[&device]{return device.plug();},[&device]{device.unplug();},
           [&device]{return speakerSeen(device);},
-          loadSpeakerNeeded,saveSpeakerNeeded,recordVirtualSpeaker,[]{return usb::platformSupported();}};
+          loadSpeakerNeeded,saveSpeakerNeeded,recordVirtualSpeaker,[]{return usb::platformSupported();},[&device]{return speakerLost(device);}};
 }
 struct WorkerDisplayProbeResult {
   DisplayState display;
@@ -2055,8 +2060,7 @@ class ServiceBridge final : public AgentBridge {
     lockstream::ConsoleNow now;
     try{const auto seen=signin::native::observeConsole(session_);now={seen.session,sameInteractiveConsole(session_),seen.valid&&seen.windows!=signin::WindowsState::noUser,seen.windows==signin::WindowsState::locked,seen.signedInSid};}catch(...){return {};}
     std::vector<lockstream::SessionChange> changes;for(const auto& event:events)changes.push_back({event.type,event.session});
-    if(!lockstream::goesOn(session_,sid,now,changes))return {};
-    return lockstream::lockedAfter(session_,now,changes);
+    return lockstream::after(session_,sid,now,changes,lockstream::needsSas);
   }
   void control(const Json& value) override {
     std::lock_guard lifecycle(lifecycleMutex_);
@@ -2647,7 +2651,10 @@ class ServiceBridge final : public AgentBridge {
 #endif
   DisplayV2Dispatch displayV2Packet(const Json& value,bool authorized,DWORD session){
     if(auto state=displayV2StatePacket(value,authorized,session);state.handled)return state;
-    return dispatchDisplayV2(value,authorized&&v2Mode(),[this](const std::string& monitor,DWORD width,DWORD height){return nativeDisplay_->setOwnedSizeV2(monitor,width,height);},{},
+    return dispatchDisplayV2(value,authorized&&v2Mode(),[this](const std::string& monitor,DWORD width,DWORD height){return nativeDisplay_->setOwnedSizeV2(monitor,width,height);},
+      // One output, for a stream that was opened while Windows was locked and only while its display is prepared after the unlock (startAlone);
+      // two puts back what was there when that failed.
+      [this,session](int requested)->std::optional<std::string>{if(!displayV2CountAuthorized(requested,1,lockDisplay_.told(),false,true,true,displayV2StateSession(session,true)))return {};return nativeDisplay_->setOwnedCountV2(requested);},
       [this](std::span<const DisplayV2Output> outputs){std::vector<NativeRuntimeOutput> sizes;for(const auto& o:outputs)sizes.push_back({o.id,o.width,o.height,o.refreshHz});return nativeDisplay_->setOwnedSizesV2(sizes);});
   }
   static std::optional<DisplayV2State> displayV1ProfileState(const std::string& bytes){
@@ -3272,6 +3279,8 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     throw std::runtime_error("Worker service binding missing");
   const auto bindingPacket=JsonParser::parse(std::string(bindingBytes.begin(),bindingBytes.end()));
   WinHandle boundService=acceptWorkerServiceBinding(bindingPacket,peer,bindingNonce);
+  // crash-place-v1: from here on a crash of this worker says where. Without a page it only goes unsaid.
+  try{(void)noteCrashesIn(parseNativeStreamU64(bindingPacket.get("crash")));}catch(...){ }
   // The files the person copies are opened with that person's ordinary token, for as long as this worker runs.
   uint32_t personTokenFailure=0;clip::setSelectionToken(workerSelectionToken(bindingPacket,personTokenFailure));
   const auto bindingAck=workerServiceBindingAck(nativeStreamProcessIdentity(boundService.value),bindingNonce);
@@ -3420,6 +3429,8 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     access.resize=[&,write,read](const std::string& monitor,DWORD width,DWORD height){return displayV2SizeRpc({utf8(randomName()),monitor,width,height},write,read,v2Interleave,v2RpcTimeout);};
     // Both outputs of a dual-output stream in one SDK reconfiguration.
     access.sizes=[&,write,read](std::span<const DisplayV2Output> outputs){return displayV2SizesRpc({utf8(randomName()),{outputs.begin(),outputs.end()}},write,read,v2Interleave,v2RpcTimeout);};
+    // For startAlone; the service grants it to nobody else (displayV2Packet).
+    access.count=[&,write,read](size_t count){return displayV2CountRpc({utf8(randomName()),int(count)},write,read,v2Interleave,v2RpcTimeout);};
     if(proof)access.identifyConsole=[proof=*proof](const NativeCcdData& ccd,std::span<const NativeDisplayTarget> owned)->std::optional<DisplayV2Console>{
       // The existing positive QEMU std-VGA identification; nothing else is
       // ever deactivated. Failure means "deactivate nothing", not "fail".
@@ -3792,7 +3803,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
         for(unsigned attempt=1;;++attempt){
           Json bound;std::optional<DisplayState> observed;
           const auto confirm=[&]{bound=source;observed=displayV2Capture(bound,width,height);return observed.has_value();};
-          result=displayV2->start(streamSession,width,height,false,GetTickCount64()+uint64_t(std::max<int64_t>(deadline-streamMonotonicMillis()-5000,1000)),confirm);
+          result=displayV2->startAlone(streamSession,width,height,GetTickCount64()+uint64_t(std::max<int64_t>(deadline-streamMonotonicMillis()-5000,1000)),confirm);
           if(result.ok&&observed){display=*observed;return bound;}
           if(result.ok){result.ok=false;result.stage=displayV2Stage::verify;result.restore=displayV2->restore();}
           if(attempt>=3||result.modeUnsupported||stopped||!sessionUnlocked(ownSession)||deadline-streamMonotonicMillis()<20000)break;
@@ -4191,6 +4202,8 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
       emitWindowsStop(reason,ran,readGraphicsCard(),[](auto values){recordHostEvent("hostAction",values);});});}catch(...){ }
   // hostAction 303 (live_report.hpp): what Windows noted about itself while it ran on, on a thread of its own as well.
   std::unique_ptr<LiveReportReporter> liveReports;if(!qaService)try{liveReports=std::make_unique<LiveReportReporter>();}catch(...){ }
+  // hostAction 314 (crash_report.hpp): where a program of the Host crashed, as Windows wrote it down, the same way.
+  std::unique_ptr<ProgramCrashReporter> programCrashes;if(!qaService)try{programCrashes=std::make_unique<ProgramCrashReporter>();}catch(...){ }
   struct RunMarkerRelease{~RunMarkerRelease(){if(serviceRunMarker.exchange(nullptr))SetUnhandledExceptionFilter(serviceRunPreviousFilter());}}runMarkerRelease;
   // Host config `displayManager`: "v2" (default) or "v1". Read once per service
   // lifetime so the SDK owner and the bridge always agree.
@@ -4341,7 +4354,8 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
       loopGuard.run(ServiceLoopStep::displayAdapters,[&]{if(bridge)bridge->maintainDisplayAdapters();});loopPart(ServiceLoopPart::displayAdapters);
       loopGuard.run(ServiceLoopStep::renderObservation,[&]{renderObservation.post(bridge&&bridge->streaming(),GetTickCount64());});loopPart(ServiceLoopPart::renderObservation);
       // host-awake-v1: Host settings wrote the choice and told the service (control 129); read with or without a broker.
-      if(serviceConfigurationChanges.takeSettingsRequest()){try{serviceHostAwake().reload();}catch(...){ }try{unlocked::serviceGuard().chosen(GetTickCount64());}catch(...){ }}
+      // The speaker's: Host settings may have replaced another product's USB controller, and the report that follows says so.
+      if(serviceConfigurationChanges.takeSettingsRequest()){if(speakerDevice)speakerDevice->reconsider();try{serviceHostAwake().reload();}catch(...){ }try{unlocked::serviceGuard().chosen(GetTickCount64());}catch(...){ }}
       try{unlocked::serviceGuard().tick(GetTickCount64());}catch(...){ }
       loopGuard.run(ServiceLoopStep::capabilities,[&]{if(agent&&bridge){const bool changed=bridge->readinessChanged(),requested=serviceConfigurationChanges.takeCapabilitiesRequest();if(requested)bridge->refreshDeviceObservations();if(changed||requested)agent->announceCapabilities();if(boot.window(GetTickCount64())||bridge->activationEnded()||bridge->displayWaits())bridge->bootProbe();}});loopPart(ServiceLoopPart::capabilities);
       if(const auto record=boot.take(GetTickCount64()))recordBootTimeline(*record);
@@ -4358,7 +4372,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();endSpeaker();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();liveReports.reset();if(runMarker)runMarker->stopped();recordHostEvent("serviceState",{{"running",0},{"pending",0}});(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
+    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();endSpeaker();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();liveReports.reset();programCrashes.reset();if(runMarker)runMarker->stopped();recordHostEvent("serviceState",{{"running",0},{"pending",0}});(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
   } catch (...) {
     nativeDisplay.setRenderRearmIdle({});
     physicalWorkers.closeAdmission();serviceStopRequested=true;SetEvent(serviceStopEvent);
@@ -4367,7 +4381,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();endSpeaker();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();liveReports.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
+    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();endSpeaker();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();liveReports.reset();programCrashes.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
   CloseHandle(serviceStopEvent); CloseHandle(serviceChangeEvent); serviceStopEvent = serviceChangeEvent = nullptr;
 }
 inline int runService(const std::wstring& name, bool qa) { if (name.empty() || name.size() > 64 || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::wstring::npos) throw std::runtime_error("Invalid host service name"); serviceName = name; qaService = qa; SERVICE_TABLE_ENTRYW table[] = {{serviceName.data(), serviceMain}, {nullptr, nullptr}}; winCheck(StartServiceCtrlDispatcherW(table), "Start Windows service dispatcher"); serviceEnd.process(serviceEndWaitMs); }

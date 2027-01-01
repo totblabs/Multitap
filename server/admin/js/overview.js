@@ -18,7 +18,7 @@ const daysLeft = iso => { const time = Date.parse(iso); return Number.isFinite(t
 // one item for the banner (app.js) and 홈. A refused certificate comes first
 // (red); otherwise a pinned certificate from 30 days before its expiry, red
 // from 7. Null when there is nothing to say.
-const certificateKinds = ['changed', 'expired', 'untrusted'];
+const certificateKinds = ['changed', 'expired', 'untrusted', 'clock'];
 export function proxmoxCertificateNotice(proxmox) {
   if (!proxmox?.configured) return null;
   const kind = proxmox.certificateFailure?.kind;
@@ -123,6 +123,7 @@ function todoParts(ctx) {
   if (token) (tokenDays <= 7 ? now : later).push(token);
   // The pinned certificate's expiry, like the token's.
   if (certificate && !certificate.failure) (certificate.days <= 7 ? now : later).push(todoItem(certificate.days <= 7 ? 'bad' : 'info', 'shield', certificate.title, certificate.text, [go(ctx, t('overview.9'), 'proxmox')]));
+  if (proxmox.configured && proxmox.powerPrivilege === 'missing') later.push(todoItem('warn', 'power', t('overview.powerMissing'), t('overview.powerMissingText'), [go(ctx, t('overview.31'), 'proxmox')]));
   if (proxmox.configured && proxmox.consolePrivilege === 'missing') later.push(todoItem('warn', 'shield', t('overview.29'), t('overview.30'), [go(ctx, t('overview.31'), 'proxmox')]));
   return { now, later, known: !!known };
 }

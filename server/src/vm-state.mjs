@@ -77,7 +77,10 @@ export function classifyHostPreparation(desktop) {
 const awayLimit = (dropKind, { lostMs, restartMs }) => dropKind === 'silent' ? lostMs : restartMs;
 
 export function deriveVmState({ now, power, powerStale, powerError, task, uptimeSeconds, host, ready, session, agent, droppedAt, reconnected = false, bootMs = 300000, settleMs = 20000, hostConnectedAt = null, preparation = null, preparingMs = 180000, dropKind = null, lostMs = 180000, restartMs = 1800000 }) {
-  if (powerError || powerStale || power === 'unknown') return { state: 'unknown', reason: 'power_status_unavailable' };
+  // Proxmox does not say how the VM is. A connected Host does, its Windows runs: what stands between it and a stream is the same then, and
+  // neither the Console nor a restart (the clients' words for an unknown state) would work without Proxmox.
+  const unread = powerError || powerStale || power === 'unknown';
+  if (unread && (!host || task.active)) return { state: 'unknown', reason: 'power_status_unavailable' };
   const { active, last } = task;
   const lastOk = last && last.status === 'stopped' && last.exit_status === 'OK' && last.checked_at !== null ? last : null;
   const recent = (limit) => lastOk && now - lastOk.checked_at < limit;
@@ -87,7 +90,7 @@ export function deriveVmState({ now, power, powerStale, powerError, task, uptime
     if (active.action === 'reboot') return { state: 'rebooting', reason: 'power_task_reboot' };
     return { state: 'stopping', reason: `power_task_${active.action}` };
   }
-  if (power === 'stopped') {
+  if (power === 'stopped' && !unread) {
     // The start finished but the status read still says stopped.
     if (recent(settleMs) && lastOk.action === 'start') return { state: 'starting', reason: 'awaiting_proxmox' };
     // Proxmox ends a reboot's task at the shutdown and starts the VM after it.
@@ -175,13 +178,20 @@ export class VmStates {
     if (!value) { value = { revision: 0, key: null, agent: null, agentEnabled: null, droppedAt: null, dropKind: null, beforeReboot: null }; this.mem.set(id, value); }
     return value;
   }
+  // This desktop is gone, or is another VM now (desktop-kind.mjs): nothing learned of the old one counts.
+  forget(id) {
+    const memory = this.mem.get(id);
+    if (!memory) return;
+    memory.droppedAt = memory.beforeReboot = null;
+    this.mem.delete(id); this.follows.delete(id); this.save();
+  }
   // --- signals --------------------------------------------------------------
   hostEvent(id, kind, detail) {
     const memory = this.memory(id);
     if (kind === 'connected' || kind === 'ready') { memory.droppedAt = null; memory.agent = null; memory.beforeReboot = null; }
     if (kind === 'connected') { memory.reconnected = true; memory.hostConnectedAt = this.now(); }
     if (kind === 'disconnected') memory.hostConnectedAt = null;
-    if (kind === 'disconnected' && detail?.unexpected && !this.power.active(id)) {
+    if (kind === 'disconnected' && detail?.unexpected && !this.power.holds(id)) {
       memory.droppedAt = this.now();
       memory.dropKind = detail.reason === 'host_timeout' ? 'silent' : 'other';
       this.save();

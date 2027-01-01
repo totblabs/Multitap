@@ -115,7 +115,7 @@ A running service is not streaming readiness: the worker in the user's
 session must find and validate the owned virtual outputs before `streaming` is
 true. Without an interactive user, an owned output or while in maintenance
 the Host reports `streaming:false` and connects are refused with 409
-`stream_unavailable`. One exception: a local PC whose Windows is locked with
+`stream_unavailable`. One exception: a Windows that is locked with
 somebody signed in, on a Host that streams the lock screen
 ([lock screen in the stream](#lock-screen-in-the-stream-lock-stream-v1)).
 
@@ -389,7 +389,7 @@ request and the grant. Sections below give the details.
 | `pen-input-v1` | `penInputProtocol` | `penInputProtocol` | [a Windows pen](#pen-input-pen-input-v1) |
 | `caret-v1` | `caretProtocol` | `caretProtocol` | [text caret position](#caret-follow-caret-v1) |
 | `start-primary-v1` | `startPrimaryProtocol` | - (broker admission only) | a physical PC's [initial viewport](#initial-viewport-epoch-v1) with `'0'` not primary at rest |
-| `lock-stream-v1` | `lockStreamProtocol` (broker shows it, with `windowsLocked` while locked) | `lockStreamProtocol` | [a local PC's lock screen in the stream](#lock-screen-in-the-stream-lock-stream-v1) |
+| `lock-stream-v1` | `lockStreamProtocol` (broker shows it, with `windowsLocked` while locked) | `lockStreamProtocol` | [Windows' lock screen in the stream](#lock-screen-in-the-stream-lock-stream-v1) |
 | `speaker-mute-v1` | `speakerMuteProtocol` | - (the broker adds `speakerMuteProtocol` to a physical PC's `session.start`) | [a physical PC's speakers are silent](#speaker-mute-speaker-mute-v1) while it is streamed |
 | `virtual-speaker-v1` | `virtualSpeakerProtocol` | - (in `stream.stats`: `soundDevice`) | [a desktop without a sound device is heard](#virtual-speaker-virtual-speaker-v1) |
 | `display-scale-v1`, `display-scale-outputs-v1` | `displayScaleProtocol`, `displayScaleOutputsProtocol` | `displayScaleProtocol`, `displayScale`, `displayScaleOutputsProtocol` | [Windows display scale](#display-scale-display-scale-v1) of the owned output |
@@ -1750,12 +1750,13 @@ process name is read or sent.
 
 ## Lock screen in the stream (lock-stream-v1)
 
-A local PC (a desktop without a Proxmox console) whose Windows is locked is
-connected to like any other: the stream shows Windows' own lock screen, the
+A desktop whose Windows is locked, a local PC or a VM, is connected to like any
+other: the stream shows Windows' own lock screen, the
 person unlocks it there, and the same stream goes on. A Windows that locks during
-a stream of one output does not end it either. Nothing of Windows' lock is bypassed, and only
-the account it is assigned to, or an administrator, gets there. A VM has its Console and is not
-part of this.
+a stream of one output does not end it either, unless its lock screen asks for
+Ctrl+Alt+Del. Nothing of Windows' lock is bypassed, and only
+the account it is assigned to, or an administrator, gets there. A VM has its Console beside
+this, offered as ever. Somebody has to be signed in: a sign-in screen is not streamed.
 
 **The Host says it can.** `host.power.hello` carries
 `lockStreamProtocol: 'lock-stream-v1'`. The capability report of a locked
@@ -1769,27 +1770,43 @@ broker refuses as before. Beside it stands what holds for a stream opened now:
 
 `capabilities` holds only the fields a lock changes: readiness, the clipboard, the
 resize, initial viewport and profile markers, drives, `maxStreamFps`, and exactly
-one monitor `'0'`. The broker lays these, and no others, over the report of a local
-PC; the result passes the same checks as any report and adds
+one monitor `'0'`. The broker lays these, and no others, over the report; the
+result passes the same checks as any report and adds
 `windowsLocked: true` for the client. Where the lock screen cannot be streamed
 there is a `reason` in place of `capabilities` (`needs_sas`: this Windows asks for
 Ctrl+Alt+Del first, which cannot be sent; `display_unavailable`;
-`host_maintenance`), and the PC is refused as a locked one always was. With
+`host_maintenance`), and the desktop is refused as a locked one always was: a VM's
+list entry then names the Console. With
 nobody signed in there is no `lockStream`.
 
 **An older Host** is refused the same way. The list says `hostUpdate.streamsLocked:
 true` for a local PC whose connected Host did not say that it can, where the newest
 Host in the catalog can (1.1.123 and later). The card of such a locked PC then says
 that updating its Host is enough, while that update is on offer. Nothing is updated
-by itself for it.
+by itself for it. A VM with an older Host is unlocked in its Console, and its card
+says that.
 
 **Connecting.** The client names `lockStreamProtocol` where the list shows it, and
-the response repeats it. `session.start` of a local PC carries it on every Host
-that said so, locked or not, one output or two, also for a client that did not
-ask: that one sees the lock screen and can unlock it. A stream that starts while
-Windows is locked has one output. Two are refused with
+the response repeats it. `session.start` carries it on every Host
+that said so, locked or not, also for a client that did not
+ask: that one sees the lock screen and can unlock it. The start of a VM carries
+`hasConsole: true` beside it: where a security prompt or the lock screen cannot be
+shown, the Host's notice in the picture then names the Console, and on a PC what there
+is instead. Host 1.1.123 does not read that field: in a VM's stream of one output it
+shows the notices of a PC ("when the prompt closes, the screen comes back" and a forced
+restart). Two outputs of a VM therefore go without the marker: the Host ends such a
+stream at a lock either way. A stream that starts while Windows is locked has one output. Two are refused with
 `track_streaming_unavailable`; the apps ask for one, and two can be chosen after
 the unlock.
+
+A VM's start carries the proof of Proxmox's own display
+(`consoleProfile`) only while Windows is unlocked: the Host refuses
+a locked start that names a display. Whose VM it is is asked of Proxmox as ever. After
+the unlock every display that is not the Host's goes off for the stream all the same.
+The stream before may have left the Host two outputs, and nothing can change that while
+Windows is locked: the Host takes the second one away itself before it prepares the
+display. Host 1.1.123 does not, and ends up with `display_failed` there, on a PC as on
+a VM, until a stream that starts unlocked has set one output.
 
 **During the stream.** On the control channel, only in a session with the marker:
 
@@ -1832,8 +1849,10 @@ A stream of two outputs (`tracks-v1`) still ends at a lock: the Host closes it w
 `no_interactive_session`, marker or not, and sends no `stream.lock` for it. The next
 connection has one output and shows the lock screen, and the apps say so on the
 card of the stream that ended. (The broker would keep such a
-stream through a lock and for 20 s after `ready`; no Host asks that of it.) Signing
-out, or another person signing in at that PC, ends any stream with
+stream through a lock and for 20 s after `ready`; no Host asks that of it.) So does
+a stream of one output whose lock screen asks for Ctrl+Alt+Del: nobody could open it
+there, and the report then says `needs_sas`. (Host 1.1.123 leaves the viewer in front of
+it.) Signing out, or another person signing in at that PC, ends any stream with
 `no_interactive_session` as ever.
 
 ## Speaker mute (speaker-mute-v1)
@@ -1939,7 +1958,11 @@ is sent.
   (`cause` 1 the device was missing, 2 remembered; `readyMs` since the stream
   needed it until it was Windows' output), 2 unplugged (`runSeconds` how long it
   was plugged in, `active` whether Windows played into it, `changed` whether
-  the desktop needs it no more), 3 it did not work out (`cause` 1 the device
+  the desktop needs it no more, and in Hosts after 1.1.123 what never played:
+  `items` how often its sound stood still for longer than is caught up
+  (100 ms), `dropped` for how many ms in all, `stale` for how many of them
+  because the Host itself answered late, the rest being lost on the way
+  through Windows; left out where not known), 3 it did not work out (`cause` 1 the device
   refused, 2 it was not plugged in, `error` as of hostAction 250's speaker
   stage, 3 Windows did not take it in time, 4 Windows took it and has no output
   all the same, 5 it went away during the stream), 4 nothing was plugged in

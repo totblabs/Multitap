@@ -197,7 +197,7 @@ client -> tunnel -> service: keeps the client's event, numbers it
 
 ## The lock screen (lock-stream-v1)
 
-A local PC is streamed through its lock: see "Lock screen in the stream" in
+A desktop is streamed through its lock: see "Lock screen in the stream" in
 `docs/remote-session-protocol.md` for what the broker and the client hear. This is
 how the Host does it. Everything here needs the broker's marker in
 `session.start`; without it, and for independent outputs, a lock ends the stream
@@ -260,7 +260,8 @@ as it always did.
 * **Signing out, another person at the PC, the console going to RDP**, and whatever
   cannot be read end the stream as ever.
 * A Windows that asks for Ctrl+Alt+Del first cannot be opened from afar: the report
-  says `needs_sas`, and the way out is a forced restart.
+  says `needs_sas`, and a lock during a stream ends it. The way out is the Console of a
+  VM, and of a local PC its own keyboard or a forced restart.
 
 ## Boundary
 

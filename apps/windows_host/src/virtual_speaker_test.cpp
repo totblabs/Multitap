@@ -239,6 +239,11 @@ void plans() {
     d.begin("e"); d.go(5s); d.device(false); d.go(2s); require(d.in() && d.saved.back(), "needed again"); d.end(); d.go(3s); }
   // The headset is pulled out again in the same stream: the speaker is still there. Nothing is forgotten, however long that stream was.
   { Desktop d(true); d.real = true; d.begin("a"); d.go(3min); d.device(false); d.go(3min); d.device(true); d.go(30min); d.end(); d.go(3s); require(d.plan.needed() && d.plugs == 1, "forgotten though the device went away meanwhile"); }
+  // The headset goes as the next stream begins, before the thread has unplugged the speaker that was just forgotten: that one is taken
+  // over, and the desktop needs it after all. Neither the memory nor the record of its end says that it was forgotten.
+  { Desktop d(true); d.real = true; d.begin("a"); d.go(2min); d.watch.reset(); d.plan.end(d.now, "a"); require(d.plan.in() && !d.plan.needed(), "forgotten, and still plugged in"); require(!d.plan.begin(d.now, "b", true), "a forgotten speaker was asked for");
+    d.plan.output(d.now, "b", {Output::none, false}); require(d.plan.work(d.now) == SpeakerPlan::Work::none && d.plan.needed(), "the speaker that was still there was not taken over"); d.pass(); require(d.saved == std::vector{true} && !d.unplugs, "a take-over was not remembered");
+    d.plan.end(d.now, "b"); d.now += 3s; d.pass(); require(d.unplugs == 1 && d.rows.back().stage == Stage::unplugged && !d.rows.back().changed, "the record calls a speaker forgotten that is needed"); }
   // Another device beside the speaker that is not the default one counts as well: it is there.
   { Desktop d(true); d.real = true; d.realDefault = false; d.begin("a"); d.go(2min); d.end(); d.go(3s); require(!d.plan.needed(), "a device that is not the default one"); }
   // A device that Windows never names: whose the output is stays open for five seconds, then it counts as another one, and the memory goes.
@@ -277,11 +282,14 @@ void plans() {
 // --- The thread -------------------------------------------------------------------
 template<class F> bool soon(F&& condition, std::chrono::milliseconds limit = 10000ms) { for (const auto until = std::chrono::steady_clock::now() + limit; std::chrono::steady_clock::now() < until; std::this_thread::sleep_for(2ms)) if (condition()) return true; return condition(); }
 struct Speaker {
-  std::atomic<bool> in{false}, holdUnplug{false}, holdPlug{false}, needed{false}, runs{true}; std::atomic<unsigned> plugs{0}, unplugs{0}, holding{0}, records{0}, saves{0};
+  std::atomic<bool> in{false}, holdUnplug{false}, holdPlug{false}, needed{false}, runs{true}; std::atomic<unsigned> plugs{0}, unplugs{0}, holding{0}, records{0}, saves{0}, asked{0}, early{0};
+  std::mutex mutex; std::optional<SpeakerRow> gone;                      // the last record of an end
+  std::optional<SpeakerLost> lost() { std::lock_guard lock(mutex); require(gone.has_value(), "no record of its end"); return gone->lost; }
   void gate(std::atomic<bool>& hold) { ++holding; while (hold) std::this_thread::sleep_for(1ms); --holding; }
   VirtualSpeaker::Access access() {
     return {[this] { return runs.load(); }, [] { return true; }, [this] { gate(holdPlug); ++plugs; in = true; return true; }, [this] { gate(holdUnplug); ++unplugs; in = false; }, [this] { return SpeakerSeen{in, in, 0}; },
-            [this] { return needed.load(); }, [this](bool value) { needed = value; ++saves; }, [this](const SpeakerRow&) { ++records; }};
+            [this] { return needed.load(); }, [this](bool value) { needed = value; ++saves; }, [this](const SpeakerRow& row) { if (row.stage == Stage::unplugged) { std::lock_guard lock(mutex); gone = row; } ++records; }, {},
+            [this] { ++asked; if (in) ++early; return SpeakerLost{3, 570, 240}; }};
   }
 };
 // `act` in a thread: whether it came back while the device was held.
@@ -290,7 +298,10 @@ void threads() {
   // Nobody needs it: no thread, no file, no question.
   { Speaker s; VirtualSpeaker speaker(s.access()); for (int i = 0; i < 30; ++i) { require(!speaker.begin("a", true), "whose"); speaker.output("a", {Output::there, false}); speaker.end("a"); } require(!speaker.threaded() && !s.plugs && !s.saves && !s.records, "a thread without a need"); }
   { Speaker s; VirtualSpeaker speaker(s.access()); (void)speaker.begin("a", true); speaker.output("a", {Output::none, false}); require(soon([&] { return s.in.load(); }), "plugged in"); speaker.output("a", {Output::own, false}); require(soon([&] { return s.records == 1; }) && s.needed, "heard and remembered");
-    const auto ended = std::chrono::steady_clock::now(); speaker.end("a"); require(soon([&] { return !s.in; }) && std::chrono::steady_clock::now() - ended >= 1900ms, "unplugged after the hand-over"); require(soon([&] { return s.records == 2; }) && s.plugs == 1 && s.unplugs == 1 && s.saves == 1, "one of each"); }
+    const auto ended = std::chrono::steady_clock::now(); speaker.end("a"); require(soon([&] { return !s.in; }) && std::chrono::steady_clock::now() - ended >= 1900ms, "unplugged after the hand-over"); require(soon([&] { return s.records == 2; }) && s.plugs == 1 && s.unplugs == 1 && s.saves == 1, "one of each");
+    require(s.lost() == SpeakerLost{3, 570, 240} && s.asked == 1 && !s.early, "what was lost is not in the record of its end, or was asked before the end"); }
+  // Not known is not nothing: no question set, or no answer to it.
+  for (const bool set : {false, true}) { Speaker s; s.needed = true; auto access = s.access(); if (set) access.lost = []() -> SpeakerLost { throw std::runtime_error("x"); }; else access.lost = {}; VirtualSpeaker speaker(access); (void)speaker.begin("a", true); require(soon([&] { return s.in.load(); }), "in"); speaker.stop(); require(!s.lost(), "a number that nobody knows was written"); }
   // No caller waits for a slow device: not while it is plugged in, not while it is unplugged. A stream that begins while the speaker of
   // the one before goes gets its own.
   { Speaker s; s.needed = true; VirtualSpeaker speaker(s.access()); s.holdPlug = true; require(returns([&] { (void)speaker.begin("a", true); }), "begin waited for the plug"); require(soon([&] { return s.holding == 1; }), "plugging");
@@ -302,7 +313,7 @@ void threads() {
     Speaker s; s.needed = true; VirtualSpeaker speaker(s.access()); if (when == 2) s.holdPlug = true; (void)speaker.begin("a", true);
     if (when == 2) { require(soon([&] { return s.holding == 1; }), "plugging"); std::thread open([&] { std::this_thread::sleep_for(50ms); s.holdPlug = false; }); speaker.stop(); open.join(); }
     else { require(soon([&] { return s.in.load(); }), "in"); if (when == 1) speaker.end("a"); const auto at = std::chrono::steady_clock::now(); speaker.stop(); require(std::chrono::steady_clock::now() - at < 1500ms, "stop() waited for the hand-over"); }
-    require(!s.in && s.plugs == s.unplugs && s.plugs == 1 && !speaker.in(), "the speaker stayed after the service's stop"); speaker.end("a"); require(!speaker.begin("b", true), "a stream after the stop"); speaker.output("b", {Output::none, false}); std::this_thread::sleep_for(20ms); require(s.plugs == 1, "plugged in after the stop");
+    require(!s.in && s.plugs == s.unplugs && s.plugs == 1 && !speaker.in(), "the speaker stayed after the service's stop"); require(s.lost() == SpeakerLost{3, 570, 240} && !s.early, "the service's stop does not say what was lost"); speaker.end("a"); require(!speaker.begin("b", true), "a stream after the stop"); speaker.output("b", {Output::none, false}); std::this_thread::sleep_for(20ms); require(s.plugs == 1, "plugged in after the stop");
   }
   // A remembered desktop whose sound service does not run: nothing is plugged in until the worker says that there is no device.
   { Speaker s; s.needed = true; s.runs = false; VirtualSpeaker speaker(s.access()); require(speaker.begin("a", true), "remembered"); std::this_thread::sleep_for(50ms); require(!s.plugs, "plugged in with a stopped sound service"); speaker.output("a", {Output::none, false}); require(soon([&] { return s.in.load(); }) && s.plugs == 1, "the worker's word"); }
@@ -325,7 +336,7 @@ void threads() {
   { Speaker s; s.needed = true; std::atomic<unsigned> tries{0}, rows{0}, error{0}; std::atomic<bool> hold{false}; usb::SpeakerDevice::Options options;
     options.driver.platformSupported = options.driver.packagePresent = options.driver.packageVerified = options.driver.protect = options.driver.protectionProven = [] { return true; }; options.driver.controllerState = [] { return 1; }; options.driver.install = [](bool&) { return DWORD(5); }; options.driver.detachAll = [] { return 0; };
     options.attach = [&](const std::string&, uint16_t, const std::string&) { ++tries; while (hold) std::this_thread::sleep_for(1ms); return 0; }; options.detach = [](int) { return true; };
-    usb::SpeakerDevice device(options); auto access = s.access(); access.possible = [&] { return device.possible(); }; access.plug = [&] { return device.plug(); }; access.unplug = [&] { device.unplug(); }; access.seen = [&] { return speakerSeen(device); };
+    usb::SpeakerDevice device(options); auto access = s.access(); access.possible = [&] { return device.possible(); }; access.plug = [&] { return device.plug(); }; access.unplug = [&] { device.unplug(); }; access.seen = [&] { return speakerSeen(device); }; require(speakerLost(device) == SpeakerLost{}, "a speaker that never played lost something");
     access.record = [&](const SpeakerRow& row) { error = row.stage == Stage::failed && row.cause == uint32_t(Fault::attach) ? row.error : 999; ++rows; };
     VirtualSpeaker speaker(access); (void)speaker.begin("a", true); require(soon([&] { return rows == 1; }) && error == usb::speakerAttachFailed && tries == 2, "a refused plug"); const unsigned each = tries; std::this_thread::sleep_for(600ms); require(tries == each && !speaker.in(), "tried again in the same stream"); speaker.end("a");
     hold = true; (void)speaker.begin("b", true); require(soon([&] { return tries == each + 1; }), "the next stream did not try"); std::this_thread::sleep_for(600ms); require(rows == 1, "the next stream was given up for the failure of the one before"); hold = false; require(soon([&] { return rows == 2; }) && tries == each * 2, "the second failure"); speaker.end("b"); }
@@ -389,6 +400,9 @@ void sources() {
   // Both ends of the service: after the streams are gone, before the USB parts.
   require(count(service, "endSpeaker();") == 2 && count(service, "bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();endSpeaker();") == 2, "an end of the service keeps the speaker");
   require(count(service, "virtualSpeakerCapabilityField(") == 1, "the capability");
+  const auto replaced = service.find("takeSettingsRequest()){if(speakerDevice)speakerDevice->reconsider();"); require(replaced != std::string::npos && replaced < service.find("requested=serviceConfigurationChanges.takeCapabilitiesRequest()"), "a replaced USB controller stays refused, or is reported before that is known");
+  // What was lost, in fields that servers since before this record take (host-diagnostics.mjs drops a name it does not know), and only where it is known.
+  require(count(service, "if(row.lost)recordHostEvent(") == 1 && count(service, "{\"items\",int64_t(row.lost->gaps)},{\"dropped\",int64_t(row.lost->ms)},{\"stale\",int64_t(row.lost->ownMs)}") == 1 && count(service, "[&device]{return speakerLost(device);}") == 1, "the record of what was lost");
   // Only Windows' own "there is none" is a need, and its sound service is asked, never touched.
   require(native.find("Output::none") == std::string::npos && count(native, "noOutputAnswer(found, soundServiceState())") == 1, "an answer that is none was made one");
   require(count(native, "SERVICE_QUERY_STATUS)") == 1 && count(native, "SC_MANAGER_CONNECT)") == 1 && count(native, "OpenServiceW(") == 1 && native.find("StartService") == std::string::npos && native.find("ControlService") == std::string::npos && native.find("ChangeServiceConfig") == std::string::npos, "the sound service is changed");

@@ -119,7 +119,7 @@ inline ControlAnswer control(const uint8_t* setup, const Bytes& sent, Level& lev
 namespace host::usb {
 // When each transfer is over. One follows the other without a gap while Windows keeps sending; a transfer that comes up to `slack`
 // too late is still played where it belongs, so that a busy moment does not slow the sound down for good. After a longer pause the
-// sound begins anew.
+// sound begins anew, and what was missing until then is lost for good: how much, and how much of that was the Host's own doing.
 class SpeakerPace {
  public:
   using Clock = std::chrono::steady_clock;
@@ -127,15 +127,22 @@ class SpeakerPace {
   // that took 65.9 s: what comes later than this is time that the sound's clock has lost.
   static constexpr std::chrono::milliseconds usual{100};
   explicit SpeakerPace(std::chrono::milliseconds slack = usual) : slack_(slack) {}
-  Clock::time_point add(Clock::time_point now, uint32_t packets) {
-    if (!running_ || now > end_ + slack_) { if (running_) ++gaps_; end_ = now; running_ = true; }
+  // `answered`: when Windows had the answer of the transfer before (not set: it still waits for it). Until then Windows could not know that
+  // it was over, so that part of a pause is the Host's; the rest is the way through Windows and back.
+  Clock::time_point add(Clock::time_point now, uint32_t packets, std::optional<Clock::time_point> answered = std::nullopt) {
+    if (!running_ || now > end_ + slack_) {
+      if (running_) { ++gaps_; lost_ += now - end_; own_ += std::clamp<Clock::duration>(answered.value_or(now) - end_, Clock::duration{}, now - end_); }
+      end_ = now; running_ = true;
+    }
     end_ += std::chrono::milliseconds(packets);
     return end_;
   }
   void stop() { running_ = false; }
   uint32_t gaps() const { return gaps_; }
+  Clock::duration lost() const { return lost_; }
+  Clock::duration own() const { return own_; }
  private:
-  std::chrono::milliseconds slack_; Clock::time_point end_{}; bool running_ = false; uint32_t gaps_ = 0;
+  std::chrono::milliseconds slack_; Clock::time_point end_{}; bool running_ = false; uint32_t gaps_ = 0; Clock::duration lost_{}, own_{};
 };
 
 // The kernel's side of the speaker (called from the loopback server's connection thread, and its own clock's thread).
@@ -171,7 +178,7 @@ class SpeakerDeviceCore {
     {
       std::lock_guard lock(mutex_);
       if (bus != busId() || imported_) return std::nullopt;
-      imported_ = true; toKernel_ = std::move(toKernel); closeKernel_ = std::move(closeKernel); waiting_.clear();
+      imported_ = true; toKernel_ = std::move(toKernel); closeKernel_ = std::move(closeKernel); waiting_.clear(); answered_ = {};
       pace_ = SpeakerPace(slack); setting_ = 0; level_ = {}; counted_ = {}; began_ = now(); configured_ = known_ = false;
     }
     if (!beginClock()) {                                                 // without it no transfer would ever be answered
@@ -191,7 +198,7 @@ class SpeakerDeviceCore {
       if (endpoint == (uac::endpoint & 15) && urb.direction == 0) {
         if (urb.packets <= 0 || size_t(urb.packets) != packets.size() || !isoPacketsFill(packets, data.size(), uac::packetBytes) || waiting_.size() >= maxWaiting) return false;
         if (std::any_of(waiting_.begin(), waiting_.end(), [&](const Waiting& one) { return one.seq == urb.seq; })) return false;   // a repeated sequence number
-        const auto at = now(), due = pace_.add(at, uint32_t(packets.size()));
+        const auto at = now(), due = pace_.add(at, uint32_t(packets.size()), waiting_.empty() ? std::optional(answered_) : std::nullopt);
         ++counted_.transfers; counted_.packets += packets.size(); counted_.bytes += data.size(); counted_.longestAhead = std::max<Clock::duration>(counted_.longestAhead, due - at);
         first = waiting_.empty();
         waiting_.push_back({urb.seq, due, std::move(packets)});
@@ -247,7 +254,7 @@ class SpeakerDeviceCore {
         counted_.latest = std::max<Clock::duration>(counted_.latest, at - next.due);
         const auto frame = std::chrono::duration_cast<std::chrono::milliseconds>(next.due - began_).count() - int64_t(next.packets.size());
         reply = encodeRetIsoOut(next.seq, usb::deviceId(exportedDevice()), uac::endpoint & 15, uint32_t(std::max<int64_t>(0, frame)) & 0x7fffffffu, next.packets);
-        waiting_.pop_front(); ++counted_.completed;
+        waiting_.pop_front(); ++counted_.completed; answered_ = at;
         send = toKernel_;
       }
       if (send && !send(reply)) return std::nullopt;                     // the connection has ended; its own thread says so
@@ -282,8 +289,9 @@ class SpeakerDeviceCore {
   struct Counted {
     uint32_t controls = 0, stalled = 0, lastStalled = 0, transfers = 0, completed = 0, cancelled = 0, gaps = 0; uint64_t packets = 0, bytes = 0;
     Clock::duration latest{}, longestAhead{};    // the latest answer, and the most sound Windows had on its way
+    Clock::duration lost{}, own{};               // the sound that never played (the gaps), and how much of it the Host's late answers took
   };
-  Counted counted() const { std::lock_guard lock(mutex_); auto out = counted_; out.gaps = pace_.gaps(); return out; }
+  Counted counted() const { std::lock_guard lock(mutex_); auto out = counted_; out.gaps = pace_.gaps(); out.lost = pace_.lost(); out.own = pace_.own(); return out; }
 
  private:
   struct Waiting { uint32_t seq = 0; Clock::time_point due; std::vector<IsoPacket> packets; };
@@ -323,7 +331,7 @@ class SpeakerDeviceCore {
   mutable std::mutex mutex_;
   bool imported_ = false, configured_ = false, known_ = false; uint8_t setting_ = 0;
   std::function<bool(const Bytes&)> toKernel_; std::function<void()> closeKernel_, gone_;
-  std::deque<Waiting> waiting_; SpeakerPace pace_; uac::Level level_; Counted counted_; Clock::time_point began_{};
+  std::deque<Waiting> waiting_; SpeakerPace pace_; uac::Level level_; Counted counted_; Clock::time_point began_{}, answered_{};
   HANDLE wake_ = nullptr; std::atomic<bool> ending_{false}; std::thread clockThread_;
 };
 
@@ -371,8 +379,9 @@ class SpeakerDevice {
     catch (...) { std::lock_guard lock(mutex_); busy_ = false; failure_ = speakerAttachFailed; }
     return true;
   }
-  // The controller was replaced: what was refused before says nothing any more.
-  void reconsider() { std::lock_guard lock(mutex_); refusedUntil_.reset(); }
+  // Something was changed in Host settings, perhaps the controller (the service is not told what): what was refused for some minutes is
+  // asked again. A driver that waits for the next start of Windows goes on waiting for it.
+  void reconsider() { std::lock_guard lock(mutex_); if (refusedUntil_ != SpeakerPace::Clock::time_point::max()) refusedUntil_.reset(); }
   // Unplugs it, or stops it on its way, and ends its server.
   void unplug() { std::lock_guard one(turn_); settle(); }
   bool plugged() const { std::lock_guard lock(mutex_); return port_ > 0 && core_.imported(); }

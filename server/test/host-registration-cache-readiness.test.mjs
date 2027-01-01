@@ -14,7 +14,10 @@ function fixture(t,{unchecked=false,shown=true,observed=uuid}={}){
   store.saveSetting('proxmox_initialized','1','fixture');
   store.saveSetting('proxmox',vault.seal({endpoint:'https://fixture.invalid',tokenId:'synthetic@pve!fixture',secret:'synthetic'}),'fixture');
   proxmox.call=async(_config,path,method='GET')=>{
-    calls.push({path,method});assert.equal(method,'GET');assert.equal(path,'/nodes/node-a/qemu/710/config?current=1');
+    calls.push({path,method});assert.equal(method,'GET');
+    // Whether the VM is on: a Host that is heard from cannot be in one that is off (desktop-kind.test.mjs).
+    if(path==='/nodes/node-a/qemu/710/status/current')return {status:'running'};
+    assert.equal(path,'/nodes/node-a/qemu/710/config?current=1');
     return {smbios1:'uuid='+observed,ostype:'win11'};
   };
   const requests=new HostRequests({store,vault,proxmox}),request=requests.create({requestKey:newToken(),hostname:'Synthetic fixture Host',machineUuid:uuid,version:'1.0.12'},'fixture',shown);
@@ -27,7 +30,7 @@ for(const unchecked of [false,true])test('Host-first explicit mapping approves w
   const syncsBefore=f.store.db.prepare("SELECT count(*) n FROM audit_events WHERE event='proxmox_synchronized'").get().n;
   const result=await f.requests.approve(f.request.requestId,{node:'node-a',vmid:710,acknowledgeCode:true},()=> 'fixture');
   assert.equal(result.ok,true);assert.equal(result.status,'approved');assert.equal(result.desktopId,'pve-710');
-  assert.deepEqual(f.calls,[{path:'/nodes/node-a/qemu/710/config?current=1',method:'GET'}]);
+  assert.deepEqual(f.calls,[{path:'/nodes/node-a/qemu/710/config?current=1',method:'GET'},{path:'/nodes/node-a/qemu/710/status/current',method:'GET'}]);
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM audit_events WHERE event='proxmox_synchronized'").get().n,syncsBefore);
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM desktops').get().n,1);
   assert.equal(f.store.db.prepare('SELECT machine_uuid FROM hosts').get().machine_uuid,uuid);

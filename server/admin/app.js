@@ -194,7 +194,7 @@ async function api(path, method = 'GET', data, { accept } = {}) {
       if (response.status === 401 && path !== '/login') { const signedIn = !!state.user, kept = signedIn && keepDrafts(); showLogin(); if (signedIn) $('#login-error').textContent = kept ? t('app.signedOutKept') : t('app.signedOut'); }
       // A page that needs Proxmox goes to the Proxmox step; the other first-setup pages stay where they are.
       if (sessionCurrent(owner) && body.error?.code === 'proxmox_setup_required') { state.onboarding = { proxmoxRequired: true, complete: false }; if (!firstSetupPages.includes(state.route.page)) state.route = { page: 'proxmox', id: null }; if (state.data) render(); }
-      const error = new Error((typeof body.error?.code === 'string' && Object.hasOwn(messages, body.error.code) ? messages[body.error.code] : null) || t('app.6')); error.code = body.error?.code; error.status = response.status; throw error;
+      const error = new Error((typeof body.error?.code === 'string' && Object.hasOwn(messages, body.error.code) ? messages[body.error.code] : null) || t('app.6')); error.code = body.error?.code; error.status = response.status; error.details = body.error?.details; throw error;
     }
     return accept ? accept({ status: response.status, body }) : body;
   };
@@ -241,6 +241,8 @@ async function load(name, { force = false, maxAge } = {}) {
     if (!sessionCurrent(owner)) return;
     if (!def.valid(result)) throw new Error(t('app.7'));
     entry.value = result; entry.error = ''; entry.code = null;
+    // The same answer says how the Proxmox connection is by now; not over a check that is under way.
+    if (name === 'resources' && result.proxmoxConnection && !state.pveBusy && result.proxmoxConnection.revision === state.data?.proxmox?.revision) Object.assign(state.data.proxmox, result.proxmoxConnection);
   } catch (error) { if (!sessionCurrent(owner)) return; entry.error = error.message || t('app.8'); entry.code = typeof error.code === 'string' ? error.code : null; }
   finally { if (sessionCurrent(owner) && state.resources.get(name) === entry) { entry.loading = false; entry.at = Date.now(); } }
   // Redrawn when what the answer says changed; with nothing changed, once a minute, so "3분 전" keeps moving.
@@ -631,7 +633,9 @@ async function syncProxmox() {
     const status = await readProxmoxStatus();
     if (!sessionCurrent(owner)) return;
     if (status.unavailableCount === null && Number.isSafeInteger(result.unavailable) && result.unavailable >= 0) status.unavailableCount = result.unavailable;
-    if (status.unavailableCount > 0) {
+    // Proxmox itself does not answer: why is said once, not every desktop it was asked about.
+    if (status.state === 'error') notice(messages[status.errorCode] ?? t('common.37'), true);
+    else if (status.unavailableCount > 0) {
       // By name where the list has them, five at most; why stands with each desktop.
       const names = state.data.desktops.filter(d => d.pve_power_error).map(d => d.name), first = names.slice(0, 5).join(', ');
       notice(t('app.19', { unavailableCount: names.length || status.unavailableCount, names: names.length ? ': ' + (names.length > 5 ? t('desktops.deleteNamesMore', { names: first, more: names.length - 5 }) : first) : '' }), true);
@@ -1131,7 +1135,8 @@ function modal(title, descriptors, action, { save = t('common.20'), description 
   };
   activeModalSubmission = { revision, run };
   form.onsubmit = event => { event.preventDefault(); return run(action); };
-  dialog.showModal();
+  // One question may take the place of another (js/system.js ask): the dialog is open then.
+  if (!dialog.open) dialog.showModal();
   // Focus starts in the first field; a confirmation starts on its safe choice.
   const first = $('#modal-fields').querySelector?.('input:not([type=hidden]):not(:disabled),select:not(:disabled),textarea:not(:disabled)');
   (safeFocus && !info ? $('#modal-cancel') : first ?? (danger && !info ? $('#modal-cancel') : $('#modal-save')))?.focus?.();

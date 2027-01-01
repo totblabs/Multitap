@@ -45,7 +45,7 @@
 - **One or two screens.** Streaming uses virtual displays that Multitap owns; the Windows app can put one on each of two monitors.
 - **Permissions for each account on each desktop**, all off until an administrator allows them: copying text, copying files and images (each direction separately), shared folders, printers and USB devices.
 - **Clipboard, folders, printing, USB.** Copy and paste including files, dragging files between your PC and the desktop, shared folders, printing to a printer on your side, and USB redirection. On Android: text, sending photos and files, shared folders and printing.
-- **Proxmox power and Console.** Start, shut down, restart and stop assigned VMs, and open the emergency Console (the Proxmox VNC console) when Windows is locked or does not start.
+- **Proxmox power and Console.** Start, shut down, restart and stop assigned VMs, and open the emergency Console (the Proxmox VNC console) when Windows is signed out or does not start.
 - **Two-step sign-in** with an authenticator app and recovery codes, for users and administrators.
 - **Monitoring and notices.** Sign-in and connection history, connection time for each person and desktop, and notices to people who are signed in.
 - **Checked updates.** Windows app and Host updates are verified against the project's own Ed25519 release signature. A normal Host update does not restart Windows.

@@ -51,7 +51,7 @@ export const unknownFields = session => Object.keys(session).filter(key => !know
 export function carriable(relay, session) {
   const capabilities = session.host?.capabilities;
   return resumable(session) && !session.trackState && !session.signinPolicy && !session.trackHeld && !session.profileTracks && !unknownFields(session).length &&
-    (relay.current(session) || !!session.hostHeld) && (!!session.ws || !!session.detached) && relay.authorized(session) && !relay.powerBusy(session.desktopId) &&
+    (relay.current(session) || !!session.hostHeld) && (!!session.ws || !!session.detached) && relay.authorized(session) && !relay.powerBusy(session.desktopId, 'stream') &&
     hostResumeCapability(capabilities) && sessionResumeCapability(capabilities) && (session.channelResume === true || !(session.clipboardEnabled || session.print || session.driveEnabled || session.usb));
 }
 const away = value => value ? { reason: value.reason, ...(value.detail === undefined ? {} : { detail: value.detail }), at: value.at, until: value.until } : null;

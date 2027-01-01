@@ -177,7 +177,8 @@ class OutputWatch {
 // hostAction 313 `stage`.
 //  heard       the speaker is plugged in and Windows plays into it. readyMs: since the stream needed it.
 //  unplugged   it is gone again. runSeconds: how long it was plugged in; active: Windows played into it; changed: the desktop is
-//              not one that needs it any more.
+//              not one that needs it any more; items, dropped, stale: how often its sound stood still, for how many ms in all, and for
+//              how many of them because the Host itself answered late (SpeakerLost; not there where that is not known).
 //  failed      it did not work out (ok false): `cause` is the SpeakerFault, `error` the device's own number of it
 //              (hostAction 250 stage speakerFailed), readyMs since the stream needed it.
 //  impossible  nothing was plugged in (ok false): `cause` is the SpeakerBar.
@@ -195,13 +196,21 @@ enum class SpeakerBar : uint32_t {
   driver = 1,    // no USB controller to plug into
   service = 2,   // Windows' sound service does not run
 };
-struct SpeakerRow { SpeakerStage stage{}; uint32_t cause = 0, error = 0, readyMs = 0, runSeconds = 0; bool ok = true, active = false, changed = false; };
+// The sound that never played while it was plugged in (speaker_device.hpp SpeakerPace). What is not `ownMs` was lost on the way through
+// Windows, as where the controller's own thread, an ordinary one, gets no turn on a busy desktop.
+struct SpeakerLost { uint32_t gaps = 0, ms = 0, ownMs = 0; bool operator==(const SpeakerLost&) const = default; };
+struct SpeakerRow { SpeakerStage stage{}; uint32_t cause = 0, error = 0, readyMs = 0, runSeconds = 0; bool ok = true, active = false, changed = false; std::optional<SpeakerLost> lost{}; };
 
 // --- The service's rules -----------------------------------------------------------
 // What the device says of itself. `failure`: why the last wish could not be carried out, 0 none.
 struct SpeakerSeen { bool plugged = false, ready = false; uint32_t failure = 0; };
 // Of speaker_device.hpp's SpeakerDevice. While a try runs, nothing is known of a failure yet.
 template<class Device> SpeakerSeen speakerSeen(const Device& device) { const bool tried = device.idle(); return {device.plugged(), device.ready(), tried ? device.failure() : 0}; }
+// Of the same device, from its last plugging in on: also once it is unplugged.
+template<class Device> SpeakerLost speakerLost(const Device& device) {
+  const auto counted = device.core().counted(); const auto ms = [](auto value) { return uint32_t(std::clamp<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(value).count(), 0, UINT32_MAX)); };
+  return {counted.gaps, ms(counted.lost), ms(counted.own)};
+}
 
 // When the speaker is plugged in and out. Not thread-safe (VirtualSpeaker's lock); it never calls the device itself.
 class SpeakerPlan {
@@ -264,9 +273,9 @@ class SpeakerPlan {
     if (!taken) { fail(now, SpeakerFault::refused, 0); return; }
     in_ = true; ready_ = false; failed_ = false; played_ = false; forgotten_ = false; inAt_ = now; leaveAt_.reset();
   }
-  void unplugged(Time now) {
+  void unplugged(Time now, std::optional<SpeakerLost> lost = std::nullopt) {
     if (!in_) return;
-    if (!failed_) say({SpeakerStage::unplugged, 0, 0, 0, uint32_t(std::clamp<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(now - inAt_).count(), 0, UINT32_MAX)), true, played_, forgotten_});
+    if (!failed_) say({SpeakerStage::unplugged, 0, 0, 0, uint32_t(std::clamp<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(now - inAt_).count(), 0, UINT32_MAX)), true, played_, forgotten_, lost});
     in_ = failed_ = forgotten_ = false; leaveAt_.reset();
   }
   // Plugged in, or on its way: the device is asked (seen) on every pass.
@@ -341,6 +350,7 @@ class VirtualSpeaker {
     std::function<void(bool)> save;
     std::function<void(const SpeakerRow&)> record;
     std::function<bool()> supported;                       // asked once; not set: it is
+    std::function<SpeakerLost()> lost;                     // asked once it is unplugged; not set: not known
   };
   explicit VirtualSpeaker(Access access) : access_(std::move(access)), plan_(call(access_.load, false), call(access_.supported, true)) {}
   ~VirtualSpeaker() { stop(); }
@@ -359,7 +369,7 @@ class VirtualSpeaker {
     wake_.notify_all();
     if (thread.joinable()) thread.join();
     std::unique_lock lock(mutex_);
-    if (plan_.in()) { call(access_.unplug); plan_.unplugged(Clock::now()); }
+    if (plan_.in()) { call(access_.unplug); plan_.unplugged(Clock::now(), lost()); }
     write(lock);
   }
   // Tests: whether a thread was ever needed, and whether the speaker is in or on its way.
@@ -374,6 +384,7 @@ class VirtualSpeaker {
 
   template<class R> static R call(const std::function<R()>& run, R otherwise) { try { return run ? run() : otherwise; } catch (...) { return otherwise; } }
   static void call(const std::function<void()>& run) { try { if (run) run(); } catch (...) { } }
+  std::optional<SpeakerLost> lost() const { try { return access_.lost ? std::optional(access_.lost()) : std::nullopt; } catch (...) { return std::nullopt; } }
   template<class Act> bool input(Act&& act) noexcept {
     try {
       std::lock_guard lock(mutex_);
@@ -404,8 +415,8 @@ class VirtualSpeaker {
         lock.unlock(); const bool audible = told || call(access_.audible, false), possible = audible && call(access_.possible, false), taken = possible && call(access_.plug, false); lock.lock();
         if (audible) plan_.plugged(Clock::now(), possible, taken); else plan_.dropped();
       } else if (work == SpeakerPlan::Work::unplug) {
-        lock.unlock(); call(access_.unplug); lock.lock();
-        plan_.unplugged(Clock::now());
+        lock.unlock(); call(access_.unplug); const auto missed = lost(); lock.lock();
+        plan_.unplugged(Clock::now(), missed);
       }
       write(lock);
       if (work != SpeakerPlan::Work::none || stopped_) continue;

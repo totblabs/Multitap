@@ -37,7 +37,9 @@ inline bool hostLogField(const std::string& name) {
     // hostAction 286 (windows_stop_record.hpp): the graphics card at the start after Windows stopped.
     "graphicsVendor","graphicsDevice","graphicsDriver",
     // hostAction 303 (live_report.hpp): when Windows wrote a report about itself, and how long before the row that was.
-    "reportUtc","reportAgeSeconds"};
+    "reportUtc","reportAgeSeconds",
+    // hostAction 314 (crash_report.hpp, crash_stack.hpp): where a program of the Host crashed, and how it had got there.
+    "moduleOffset","moduleBuild","hostVersion","frame","module1","offset1","module2","offset2","module3","offset3","module4","offset4"};
   return allowed.count(name)!=0;
 }
 inline bool hostLogBoolean(const std::string& name) {
@@ -45,7 +47,8 @@ inline bool hostLogBoolean(const std::string& name) {
     "mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaWarm",
     "mediaCapGdiMs","mediaCapDeviceMs","mediaCapItemMs","mediaCapPoolMs","mediaCapSessionMs","mediaCapStartMs","mediaEncoderOpenMs","mediaEarly","mediaCapListMs","mediaCapHold",
     "uptimeMs","configMs","brokerMs","virtualDisplayMs","logonMs","sessionWorkerMs","readyMs","runSeconds",
-    "graphicsVendor","graphicsDevice","graphicsDriver","reportUtc","reportAgeSeconds"};
+    "graphicsVendor","graphicsDevice","graphicsDriver","reportUtc","reportAgeSeconds",
+    "moduleOffset","moduleBuild","hostVersion","frame","module1","offset1","module2","offset2","module3","offset3","module4","offset4"};
   return numbers.count(name)==0;
 }
 inline std::string hostLogTime() {

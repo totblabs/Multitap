@@ -36,6 +36,7 @@ test('the hint needs a passed-through device and a Host that just said nobody is
   const check = (h, snapshot = value.snapshot) => { relay.hosts.set('pve-149', h); return consoles.signinElsewhere({ ...value, snapshot }); };
   assert.equal(check(host({ interactiveSession: false })), true, 'signed out or locked');
   assert.equal(check(host({ interactiveSession: true, secureDesktop: true })), true, 'a security prompt');
+  assert.equal(check(host({ interactiveSession: true, windowsLocked: true })), true, 'locked, with a Host that could stream it (lock-stream-v1)');
   assert.equal(check(host({ interactiveSession: true })), false, 'signed in and unlocked: the worker turns the other display off');
   assert.equal(check(host({ interactiveSession: false }), {}), false, 'no PCI device in Proxmox');
   assert.equal(check(host({ interactiveSession: false }, { capabilitiesAt: Date.now() - 30001 })), false, 'old capabilities say nothing');
@@ -75,11 +76,17 @@ test('the Console page shows the one line while connected when the server sends 
   await page.open();
   assert.equal(page.$('frame-note').hidden, false);
   assert.equal(page.$('frame-note').textContent, '로그인 화면이 콘솔에 보이지 않는 다른 화면에 있을 수 있어요. 데스크톱을 다시 시작하면 자동으로 로그인돼요.');
+  // A locked Windows that a stream unlocks: no restart.
+  const locked = consolePage(grant({ consoleHint: 'lock_other_display' }));
+  await locked.open();
+  assert.equal(locked.$('frame-note').textContent, '잠금 화면이 콘솔에 보이지 않는 다른 화면에 있을 수 있어요. 콘솔을 닫고 앱에서 연결해 잠금을 푸세요.');
   const plain = consolePage(grant({}));
   await plain.open();
   assert.equal(plain.$('frame-note').hidden, true);
-  const other = consolePage(grant({ consoleHint: 'something_else' }));
-  await other.open();
-  assert.equal(other.$('frame-note').hidden, true, 'only the one known hint');
-  assert.equal(t('console.console.101').includes('\n'), false, 'one line');
+  for (const consoleHint of ['something_else', 'toString']) {
+    const other = consolePage(grant({ consoleHint }));
+    await other.open();
+    assert.equal(other.$('frame-note').hidden, true, 'only the two known hints');
+  }
+  for (const key of ['console.console.101', 'console.console.104']) assert.equal(t(key).includes('\n'), false, 'one line');
 });

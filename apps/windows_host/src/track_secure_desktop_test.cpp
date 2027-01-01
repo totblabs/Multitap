@@ -71,6 +71,8 @@ void noticeOfPc(){
   require(!host::bindOwnedTrackSources(request,display(),observed()).pc,"A VM was taken for a PC");
   host::streamField(request,"lockStreamProtocol",std::string("lock-stream-v1"));
   require(host::bindOwnedTrackSources(request,display(),observed()).pc,"The start of a PC was not known as one");
+  std::get<host::Json::Object>(request.value)["hasConsole"].value=true;
+  require(!host::bindOwnedTrackSources(request,display(),observed()).pc,"A VM whose start says that it has a Console was taken for a PC");
 }
 // A prompt appears, closes, appears again (as a capture error this time), and the session is locked under it.
 void survivesAndResumes(){

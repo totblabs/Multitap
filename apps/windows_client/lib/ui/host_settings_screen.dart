@@ -4839,9 +4839,9 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
           _windowsDetail(l10n.signChecked, status.observedAt!),
         const SizedBox(height: 8),
         // No in-stream sign-in screen: a signed-out Windows is reached
-        // through the Proxmox console or a restart, and so is a VM's locked
-        // one. A 로컬 PC streams its lock screen (lock-stream-v1). A restart
-        // does not sign in with an account that needs a look.
+        // through the Proxmox console or a restart. A locked one is streamed
+        // (lock-stream-v1). A restart does not sign in with an account that
+        // needs a look.
         KeepAllText(
           hostMachineKind(_state['desktopId']) == HostMachineKind.pc
               ? status.state == 'needs_update'

@@ -41,6 +41,9 @@ inline bool requested(const Json& start) {
   return start.get("type").string() == "session.start" && start.get("mode").string() == "stream" &&
          start.get("mediaProtocol").string() != "tracks-v1" && start.get("lockStreamProtocol").string() == protocol;
 }
+// The Broker's word beside that marker: this desktop has a Console (Proxmox's), a VM. Without it a marked start is a PC's, which has none. It
+// only chooses the words of a notice.
+inline bool hasConsole(const Json& start) { return start.get("hasConsole").boolean(); }
 
 // Between the service and the stream's worker, never to the Broker.
 inline constexpr char workerPrefix[] = "worker.lock.";
@@ -270,6 +273,14 @@ inline bool lockedAfter(uint32_t stream, const ConsoleNow& now, const std::vecto
   for (auto change = changes.rbegin(); change != changes.rend(); ++change)
     if (change->session == stream && (change->type == sessionLock || change->type == sessionUnlock)) return change->type == sessionLock;
   return now.locked;
+}
+// What a change of the sessions makes of the stream: locked or open now; nothing where it ends. So does a lock whose screen asks for
+// Ctrl+Alt+Del (sas), which cannot be sent: it would stay there and nobody could open it, as no stream is opened at such a one either.
+inline std::optional<bool> after(uint32_t stream, const std::string& sid, const ConsoleNow& now, const std::vector<SessionChange>& changes, const std::function<bool()>& sas) {
+  if (!goesOn(stream, sid, now, changes)) return {};
+  const bool locked = lockedAfter(stream, now, changes);
+  if (locked && sas()) return {};
+  return locked;
 }
 
 // Where the whole picture, bars and all, would be on the desktop when that display lies in it so: a place in the picture is then the same

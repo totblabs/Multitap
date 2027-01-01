@@ -287,8 +287,9 @@ test('Proxmox orchestration uses encrypted credentials, synchronizes all returne
   const requests = []; const secret = 'test-token-secret-not-production';
   // This is an adapter fixture, not evidence of a real Proxmox deployment or VM power test.
   const adapter = {
-    call: async () => ({}),
-    inventory: async (cfg, { targets }) => { assert.equal(cfg.secret, secret); return targets.map(target => ({ vmid: target.vmid, node: target.node, machineUuid: target.expectedUuid, name: 'Windows Test', status: 'stopped' })); },
+    call: async () => ({ '/vms': { 'VM.Audit': 1, 'VM.PowerMgmt': 1 } }),
+    // The VM is on pve.example only.
+    inventory: async (cfg, { targets }) => { assert.equal(cfg.secret, secret); return targets.map(target => cfg.endpoint !== 'https://pve.example:8006' ? { ...target, status: 'unknown', powerError: 'proxmox_request_failed' } : ({ vmid: target.vmid, node: target.node, machineUuid: target.expectedUuid, name: 'Windows Test', status: 'stopped' })); },
     power: async (cfg, vmid, action) => { requests.push({ vmid, action }); return { task: 'UPID:pve-a:0001:0002:0003:qmstart:710:user@pve:', node: 'pve-a', status: 'submitted' }; },
     task: async () => ({ status: 'stopped', exitStatus: 'OK' }),
   };

@@ -341,13 +341,13 @@ For a storage device, use **Safely Remove Hardware** on the desktop before you d
 If a device on your PC could not be read, the tab shows a line such as **1 USB device(s) could not be read. Unplug and plug in again.**
 Unplug that device from your PC and plug it in again.
 
-## Console — when signed out or locked
+## When locked or signed out — Connect and Console
 
-For a locked **local PC**, click **Connect** as usual. You see that PC's lock screen, and once you unlock it you go on in the same connection.
+For a locked desktop, click **Connect** as usual. You see its lock screen, and once you unlock it you go on in the same connection.
 If Windows locks while you stream, the connection stays. If it locks while you use two monitors, the connection ends; connect again.
-A PC whose lock screen asks for Ctrl+Alt+Del first cannot be connected to.
+A desktop whose lock screen asks for Ctrl+Alt+Del first cannot be connected to. Unlock a VM in its Console.
 
-If the Windows of a **VM** is signed out or locked, you cannot connect by streaming. The sign-in screen is not streamed.
+If the Windows of a **VM** is signed out, you cannot connect by streaming. The sign-in screen is not streamed.
 In that case, use Console or restart.
 
 - **Console:** opens the Proxmox VM's built-in screen inside the app. Sign in to Windows or unlock it there.

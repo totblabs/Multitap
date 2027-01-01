@@ -87,9 +87,10 @@ export class QemuConsolePreparation {
   // action runs: a Windows on its way out would leave the request unanswered,
   // and that keeps the stop of a restart that hangs waiting (assertPowerAllowed).
   resume(host) {
-    if (!this.supported(host) || host.capabilities.interactiveSession !== true) return;
+    // A locked Windows that could be streamed (lock-stream-v1) reads like one in use; the Host could only park there too.
+    if (!this.supported(host) || host.capabilities.interactiveSession !== true || host.capabilities.windowsLocked === true) return;
     const r = this.r, desktopId = host.identity.desktop_id;
-    if (r.displayBusy.has(desktopId) || r.powerBusy(desktopId)) return;
+    if (r.displayBusy.has(desktopId) || r.powerBusy(desktopId, 'stream')) return;
     for (const grant of r.console.grants.values()) {
       const last = grant.qemuOperation;
       if (grant.closed || grant.desktopId !== desktopId || grant.state === 'preparing' || (last && this.operations.has(last.id))) continue;
@@ -169,7 +170,7 @@ export class QemuConsolePreparation {
       if (value.ok) return; // Status/duplicate prepare cannot extend a lease.
       // Its own hold ran out: no renewal had reached the Host for that long. The other reasons are answers. During a power action they
       // only say that Windows is on its way out: its session is gone, and the Host gives the display back.
-      this.cancel(operation, value.reason === 'qemu_console_timeout' || r.powerBusy(operation.desktopId) ? 'console_timeout' : 'console_display_' + value.reason.slice('qemu_console_'.length));
+      this.cancel(operation, value.reason === 'qemu_console_timeout' || r.powerBusy(operation.desktopId, 'stream') ? 'console_timeout' : 'console_display_' + value.reason.slice('qemu_console_'.length));
       if (value.workerQuiescent && released.has(value.reason)) this.finish(operation);
       return;
     }

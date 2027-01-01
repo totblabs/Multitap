@@ -1,5 +1,5 @@
-// lock-stream-v1 (lock-stream.mjs): a locked PC is streamed, its lock screen first. Real broker and WebSockets, memory
-// Store; the Host and the client are this test's own connections. No Windows, no Proxmox, no real credential.
+// lock-stream-v1 (lock-stream.mjs): a locked desktop, PC or VM, is streamed, its lock screen first. Real broker and
+// WebSockets, memory Store; the Host, the client and Proxmox are this test's own. No Windows, no real credential.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -48,7 +48,10 @@ async function fixture(t) {
   store.replaceVmAssignments('alice', [vm, pc], 'fixture');
   const all = keys => Object.fromEntries(keys.map(key => [key, true]));
   for (const id of [vm, pc]) store.updateAssignmentPolicy('alice', id, { devicePolicy: all(devicePolicyKeys), clipboardPolicy: all(clipboardPolicyKeys) }, 'fixture');
-  const server = await buildServer({ store, vault, proxmox: { inventory: async () => [], machineIdentity: async () => ({ machineUuid: uuids[vm] }) }, publicOrigin: origin, relayOptions: { authorizationMs: 20, heartbeatMs: 10000 }, logger: { error: value => assert.fail(JSON.stringify(value)) } });
+  const proxmox = { asked: 0, identity: { machineUuid: uuids[vm], model: 'std' }, inventory: async () => [{ vmid: 910, node: 'pve', name: 'VM 910', status: 'running' }], machineIdentity: async () => ({ machineUuid: uuids[vm] }), consoleIdentity: async () => { proxmox.asked++; return proxmox.identity; } };
+  // A server that knows its Proxmox: what names the VM's own display is read and, unlocked, goes with the start.
+  const connected = () => store.saveSetting('proxmox', vault.seal({ endpoint: 'https://pve.example', tokenId: 'fixture@pve!fixture', secret: 'isolated-fixture-only' }), 'fixture');
+  const server = await buildServer({ store, vault, proxmox, publicOrigin: origin, relayOptions: { authorizationMs: 20, heartbeatMs: 10000 }, logger: { error: value => assert.fail(JSON.stringify(value)) } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`, peers = [];
   t.after(async () => { for (const ws of peers) ws.terminate(); await new Promise(resolve => server.close(resolve)); store.close(); });
@@ -75,8 +78,8 @@ async function fixture(t) {
   const client = (id, headers = {}) => socket('/api/v1/sessions/' + id, 'Bearer ' + tokens.alice, headers);
   const picture = (epoch, mark) => { const bytes = Buffer.alloc(32); bytes[0] = 1; bytes[1] = 1; bytes.writeUInt16LE(epoch, 2); bytes[12] = mark; return bytes; };
   // A stream with its first picture.
-  async function streaming(line, data = asking) {
-    const granted = await connect(data); assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  async function streaming(line, data = asking, id = pc) {
+    const granted = await connect(data, id); assert.equal(granted.status, 200, JSON.stringify(granted.body));
     const viewer = await client(granted.body.sessionId), start = await line.take(type('session.start'), 'the start'), at = start.initialViewport;
     const shown = (w, h, more = {}) => ({ type: 'stream.info', codec: 'h264', width: w, height: h, sourceWidth: w, sourceHeight: h, fpsTarget: 60, audio: { sampleRate: 48000, channels: 2, format: 's16le', available: true }, sessionId: start.sessionId, ...more });
     line.json(shown(at.width, at.height, { requestId: at.requestId, resizeId: at.resizeId, epoch: 1 })); await viewer.take(type('stream.info'), 'the first info');
@@ -84,7 +87,7 @@ async function fixture(t) {
     const lock = state => line.json({ type: 'stream.lock', sessionId: start.sessionId, state });
     return { id: start.sessionId, grant: granted.body, viewer, start, lock, shown };
   }
-  return { store, relay: server.relay, call, socket, host, hosts, listed, connect, client, streaming, picture, tokens };
+  return { store, relay: server.relay, call, socket, host, hosts, listed, connect, client, streaming, picture, tokens, proxmox, connected, uuids };
 }
 const refusal = result => [result.status, result.body.error?.code, result.body.error?.details?.reason ?? result.body.error?.reason];
 
@@ -95,7 +98,7 @@ test('A locked PC whose Host streams its lock screen is ready, says that it is l
   // What a released app reads: an unlocked PC with one display.
   assert.equal(row.host.capabilities.interactiveSession, true); assert.equal(row.host.capabilities.virtualDisplayReady, true); assert.equal(row.display.supported, true); assert.equal(row.display.activeCount, 1); assert.equal(row.host.capabilities.viewportFailureReason, undefined);
   const s = await f.streaming(host);
-  assert.equal(s.start.lockStreamProtocol, 'lock-stream-v1'); assert.equal(s.grant.lockStreamProtocol, 'lock-stream-v1');
+  assert.equal(s.start.lockStreamProtocol, 'lock-stream-v1'); assert.equal(s.grant.lockStreamProtocol, 'lock-stream-v1'); assert.equal('hasConsole' in s.start, false, 'a PC has none');
   assert.deepEqual([s.start.initialViewport.width, s.start.initialViewport.height], [2560, 1440]);
   // Every grant is the one that holds after the unlock: none is given again later.
   for (const name of ['clipboardWebSocketUrl', 'printWebSocketUrl', 'usbWebSocketUrl', 'driveWebSocketUrl']) assert.equal(typeof s.grant[name], 'string', name);
@@ -106,21 +109,71 @@ test('A locked PC whose Host streams its lock screen is ready, says that it is l
   await host.tell(open); await delay(60); assert.equal(f.relay.sessions.has(s.id), true); assert.equal((await f.listed()).host.capabilities.windowsLocked, undefined);
 });
 
-test('A VM with the same report is refused as it always was, and carries no marker', async t => {
-  const f = await fixture(t), host = await f.host({ id: vm }), row = await f.listed(vm);
-  assert.equal(row.canConnect, false); assert.equal(row.host.capabilities.windowsLocked, undefined); assert.equal(row.host.capabilities.lockStreamProtocol, undefined); assert.equal(row.host.capabilities.interactiveSession, false);
-  assert.deepEqual(refusal(await f.connect(asking, vm)), [409, 'stream_unavailable', 'no_interactive_session']);
-  const plain = { ...open }; delete plain.streamProfileProtocol; delete plain.streamProfileViewportProtocol; await host.tell(plain);
-  const { lockStreamProtocol: _asked, ...without } = asking;
-  for (const data of [asking, without]) {
-    const granted = await f.connect(data, vm); assert.equal(granted.status, 200, JSON.stringify(granted.body)); assert.equal(granted.body.lockStreamProtocol, undefined);
-    await f.client(granted.body.sessionId); assert.equal('lockStreamProtocol' in await host.take(type('session.start'), 'the start'), false);
-    await f.call('/sessions/' + granted.body.sessionId, { method: 'DELETE' }); const stop = await host.take(type('session.stop'), 'the stop');
-    host.json({ type: 'host.session.stopped', sessionId: granted.body.sessionId, sessionStopProtocol: 'stop-v1', stopRequestId: stop.stopRequestId, workerQuiescent: true, profileRequired: false, profileRestored: true }); await delay(20); await host.tell(plain);
+// What keeps a VM's display apart from the stream's: only an unlocked Windows can take it (the Host refuses a locked start that names it).
+const proof = (id, f) => ({ protocol: 'console-profile-v1', sessionId: id, machineUuid: f.uuids[vm], model: 'std' });
+
+test('A locked VM is connected to like a locked PC: ready, its Console still offered, and a start that names no display of Proxmox\'s', async t => {
+  const f = await fixture(t); f.connected(); const host = await f.host({ id: vm }), row = await f.listed(vm);
+  assert.equal(row.canConnect, true); assert.equal(row.connectionModes.stream, true); assert.equal(row.desktopState?.code ?? 'ready', 'ready');
+  assert.equal(row.host.capabilities.windowsLocked, true); assert.equal(row.host.capabilities.lockStreamProtocol, 'lock-stream-v1'); assert.equal('lockStream' in row.host.capabilities, false); assert.equal(row.host.capabilities.interactiveSession, true);
+  assert.deepEqual([row.consoleWebViewProtocol, row.consoleBrowserProtocol, row.consolePreparation.reason], ['console-webview-v1', 'console-browser-v1', 'windows_session_locked'], 'the Console as ever');
+  const s = await f.streaming(host, asking, vm);
+  assert.equal(s.grant.lockStreamProtocol, 'lock-stream-v1'); assert.equal(s.start.lockStreamProtocol, 'lock-stream-v1'); assert.equal('consoleProfile' in s.start, false); assert.equal(f.proxmox.asked, 1, 'whose VM it is was still asked'); assert.equal(s.start.hasConsole, true, 'the Host names the Console in its notices');
+  s.viewer.json({ type: 'input', event: 'key', vk: 13, scan: 28, down: true, extended: false }); assert.equal((await host.take(type('input'), 'the key')).vk, 13);
+  for (const state of ['locked', 'unlocked', 'ready']) { s.lock(state); assert.deepEqual(await s.viewer.take(type('stream.lock'), state), { type: 'stream.lock', sessionId: s.id, state }); }
+  await host.tell(open); await delay(60); assert.equal(f.relay.sessions.has(s.id), true); assert.equal((await f.listed(vm)).host.capabilities.windowsLocked, undefined);
+});
+
+test('An unlocked VM starts as ever, with the marker beside it, and a lock during its stream does not end it', async t => {
+  const f = await fixture(t); f.connected(); const host = await f.host({ id: vm, capabilities: open }), s = await f.streaming(host, asking, vm);
+  assert.deepEqual(s.start.consoleProfile, proof(s.id, f)); assert.equal(s.start.lockStreamProtocol, 'lock-stream-v1'); assert.equal(s.grant.lockStreamProtocol, 'lock-stream-v1'); assert.equal(s.start.hasConsole, true);
+  s.lock('locked'); await host.tell(locked); await delay(80); assert.equal(f.relay.sessions.has(s.id), true); assert.equal((await s.viewer.take(type('stream.lock'), 'the lock')).state, 'locked');
+  const resize = async requestId => { s.viewer.json({ type: 'stream.resize', requestId, width: 1920, height: 1080, fps: 60, monitor: '0' }); return host.take(type('stream.resize'), 'the size'); };
+  const first = await resize('while-locked'); host.json({ type: 'stream.resize.failed', sessionId: s.id, requestId: first.requestId, resizeId: first.resizeId, epoch: first.epoch, reason: 'desktop_unavailable', unchanged: true });
+  assert.deepEqual(await s.viewer.take(type('stream.resize.failed'), 'the refusal'), { type: 'stream.resize.failed', requestId: 'while-locked', reason: 'desktop_unavailable', unchanged: true });
+  s.lock('unlocked'); s.lock('ready'); await host.tell(open);
+  const again = await resize('after-it'); host.json({ type: 'stream.resize.accepted', sessionId: s.id, requestId: again.requestId, resizeId: again.resizeId, epoch: again.epoch }); await s.viewer.take(type('stream.resizing'), 'the change');
+  host.json(s.shown(1920, 1080, { requestId: again.requestId, resizeId: again.resizeId, epoch: again.epoch })); assert.equal((await s.viewer.take(type('stream.info'), 'the new size')).width, 1920);
+});
+
+test('A VM whose display did not come after the unlock is asked for it again by a new size, like a PC', async t => {
+  const f = await fixture(t); f.connected(); const host = await f.host({ id: vm }), s = await f.streaming(host, asking, vm); s.lock('locked'); s.lock('unlocked'); s.lock('display_failed');
+  await host.tell({ ...always, interactiveSession: true, streaming: false, virtualDisplayReady: false, virtualMonitorControl: false, clipboard: false, clipboardSync: false, dynamicResolution: false, viewportProvisioning: false, viewportFailureReason: 'virtual_display_inactive', consoleRecoveryReason: 'console_ready', monitors: [] });
+  await until(() => f.relay.sessions.get(s.id).lock.state === 'display_failed', 'the word');
+  s.viewer.json({ type: 'stream.resize', requestId: 'again', width: 1920, height: 1080, fps: 60, monitor: '0' }); const asked = await host.take(type('stream.resize'), 'the size at the Host');
+  const named = { sessionId: s.id, requestId: asked.requestId, resizeId: asked.resizeId, epoch: asked.epoch };
+  host.json({ type: 'stream.resize.accepted', ...named }); await s.viewer.take(type('stream.resizing'), 'the change'); s.lock('ready'); await host.tell(open);
+  host.json(s.shown(1920, 1080, named)); assert.equal((await s.viewer.take(type('stream.info'), 'the new size')).width, 1920);
+});
+
+test('A VM that Proxmox says is another one is not streamed while locked either; a Proxmox that says nothing keeps nobody out', async t => {
+  const f = await fixture(t); f.connected(); const host = await f.host({ id: vm });
+  f.proxmox.identity = { machineUuid: '99999999-1234-1234-1234-123456789af2', model: 'std' };
+  const granted = await f.connect(asking, vm), viewer = await f.client(granted.body.sessionId); assert.equal((await viewer.take(type('stream.unavailable'), 'the refusal')).reason, 'host_machine_mismatch'); assert.equal(host.all('session.start').length, 0);
+  const two = await fixture(t), other = await two.host({ id: vm }), s = await two.streaming(other, asking, vm); assert.equal(two.proxmox.asked, 0); assert.equal('consoleProfile' in s.start, false); assert.equal(s.start.lockStreamProtocol, 'lock-stream-v1');
+});
+
+test('A released app connects to a locked VM too, and a VM that cannot be unlocked in the stream keeps its Console only', async t => {
+  const f = await fixture(t), host = await f.host({ id: vm }), s = await f.streaming(host, request, vm);
+  assert.equal(s.grant.lockStreamProtocol, undefined); assert.equal(s.start.lockStreamProtocol, 'lock-stream-v1'); s.lock('locked'); s.lock('unlocked'); host.json({ type: 'pong', id: 'after' }); await s.viewer.take(type('pong'), 'what comes after'); assert.deepEqual(s.viewer.all('stream.lock'), []);
+  for (const [why, report, said] of [['a Host from before it', lockedBefore, hello({})], ['only Ctrl+Alt+Del opens it', { ...lockedBefore, lockStream: lockStream(null, { reason: 'needs_sas' }) }, hello()], ['signed out', { ...locked, consoleRecoveryReason: 'windows_login_required' }, hello()]]) {
+    const one = await fixture(t); await one.host({ id: vm, capabilities: report, said }); const row = await one.listed(vm);
+    assert.equal(row.canConnect, false, why); assert.equal(row.host.capabilities.windowsLocked, undefined, why); assert.equal(row.host.capabilities.interactiveSession, false, why); assert.equal(row.consoleWebViewProtocol, 'console-webview-v1', why); assert.equal(row.consolePreparation.reason, report.consoleRecoveryReason, why);
+    assert.deepEqual(refusal(await one.connect(asking, vm)), [409, 'stream_unavailable', 'no_interactive_session'], why);
   }
-  // Nor does a VM's stream take the Host's word of a lock: to this broker that is no message of it.
-  const granted = await f.connect(asking, vm); await f.client(granted.body.sessionId); host.json({ type: 'stream.lock', sessionId: granted.body.sessionId, state: 'locked' });
-  assert.equal((await host.ended)[0] !== 1000, true);
+});
+
+test('Two monitors of a VM: not while locked; unlocked they start without the marker, and the Host alone says how a lock ends them', async t => {
+  const f = await fixture(t), plain = { ...twoOutputs }; for (const key of ['streamProfileProtocol', 'streamProfileViewportProtocol']) delete plain[key];
+  const ask = { mode: 'stream', options: trackOptions, mediaProtocol: 'tracks-v1', tracks: requests, lockStreamProtocol: 'lock-stream-v1' }, host = await f.host({ id: vm });
+  assert.deepEqual(refusal(await f.connect(ask, vm)).slice(0, 2), [409, 'track_streaming_unavailable']);
+  const count = await f.call(`/desktops/${vm}/display`, { method: 'POST', data: { count: 2 } }); assert.deepEqual([count.status, count.body.error?.code], [409, 'display_control_unavailable']); assert.deepEqual(host.all('host.display.configure'), []);
+  await host.tell(plain); const granted = await f.connect(ask, vm); assert.equal(granted.status, 200, JSON.stringify(granted.body)); assert.equal(granted.body.lockStreamProtocol, 'lock-stream-v1');
+  const viewer = await f.client(granted.body.sessionId), start = await host.take(type('session.start'), 'the start'), tunnel = await f.socket(new URL(start.tunnelUrl).pathname, 'Host ' + f.hosts[vm]);
+  assert.equal('lockStreamProtocol' in start, false, 'with it Host 1.1.123 would only take the PC\'s words for a security prompt'); assert.equal('hasConsole' in start, false); const metadata = info(start.sessionId); tunnel.json(metadata); await viewer.take(type('stream.tracks.info'), 'the outputs');
+  for (const track of ['0', '1']) { tunnel.send(packet({ track, pts: 1 })); await viewer.take(Buffer.isBuffer, 'a picture'); } viewer.json(acknowledgement(metadata)); await tunnel.take(type('stream.tracks.ready'), 'ready');
+  await host.tell(locked); await delay(120); assert.equal(f.relay.sessions.has(start.sessionId), true, 'the report of a locked Windows names one output');
+  host.json({ type: 'stream.unavailable', sessionId: start.sessionId, reason: 'no_interactive_session' }); assert.equal((await viewer.take(type('stream.unavailable'), 'the end')).reason, 'no_interactive_session');
 });
 
 test('Hosts that cannot do it, and a lock screen that cannot be shown, stay as they were: locked, no stream', async t => {
@@ -158,7 +211,7 @@ test('The list says where a newer Host is what a locked PC lacks, and only there
   assert.equal(await said(), undefined, 'a PC that is away');
   const before = await f.host({ capabilities: lockedBefore, said: hello({}) }); assert.equal(await said(), true);
   for (const [version, expected] of [['1.1.122', undefined], [null, undefined], ['1.2.0', true]]) { newest = version; assert.equal(await said(), expected, String(version)); }
-  await f.host({ id: vm, capabilities: lockedBefore, said: null }); assert.equal(await said(vm), undefined, 'a VM');
+  await f.host({ id: vm, capabilities: lockedBefore, said: null }); assert.equal(await said(vm), undefined, 'a VM has its Console meanwhile');
   before.terminate(); await until(() => !f.relay.hosts.has(pc), 'the older Host to be gone'); await f.host(); assert.equal(await said(), undefined, 'one that has it');
   assert.equal(lockStreamUpdate('pc', { lockStream: false }, '1.1.123'), true); assert.equal(lockStreamUpdate('pc', undefined, '1.1.123'), false);
 });
@@ -166,10 +219,9 @@ test('The list says where a newer Host is what a locked PC lacks, and only there
 test('Only the fields a lock changes are taken from it', () => {
   const host = {}, seen = [], read = value => { seen.push(value); return { read: true }; };
   const report = { ...locked, secureDesktop: true, thumbnailPrivacy: { protocol: 'thumbnail-privacy-v1', epoch: 'a'.repeat(32), allowed: true }, lockStream: lockStream({ ...unlockedFields, service: false, consoleRecoveryReason: 'console_ready', videoTrackProtocol: 'tracks-v1', windowsLocked: false }) };
-  assert.deepEqual(lockStreamReport(host, report, read, () => true), { read: true, windowsLocked: true }); assert.equal(host.lockStream, true);
+  assert.deepEqual(lockStreamReport(host, report, read), { read: true, windowsLocked: true }); assert.equal(host.lockStream, true);
   const [laid] = seen; assert.equal(laid.service, true); assert.equal(laid.consoleRecoveryReason, 'windows_session_locked'); assert.equal(laid.videoTrackProtocol, undefined); assert.equal(laid.secureDesktop, undefined);
   assert.equal(laid.thumbnailPrivacy, undefined, 'a locked Windows gives no preview'); assert.equal(laid.streaming, true); assert.equal(laid.usbProtocol, 'usb-v1');
-  const other = {}; lockStreamReport(other, report, read, () => false); assert.equal(other.lockStream, undefined); assert.equal(seen.at(-1), report, 'a VM\'s report is read as it is');
 });
 
 test('The marker goes to a Host that knows it, locked or not; a Host from before it never sees a word of this', async t => {

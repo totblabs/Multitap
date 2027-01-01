@@ -64,6 +64,8 @@ async function state(f,id){for(let i=0;i<60;i++){const response=await f.call(pat
 
 test('Assigned client explicitly resumes a Windows session, shares mutation locks and waits for actual streaming readiness',async t=>{
  const f=await fixture(t),host=await f.host(recoveryCaps());
+ // Also while Proxmox is silent about a power action whose Windows is there (power.mjs, proxmox-silent-v1).
+ f.server.relay.powerBusy=(_id,what)=>what!=='stream';
  assert.equal((await f.call(path)).body.consolePreparation.available,true);
  const response=await post(f);assert.equal(response.status,202);const op=response.body.consolePreparation.operation;assert.equal(op.status,'pending');assert.equal(op.attempted,null);
  const request=await host.take(v=>v.type==='host.console.prepare');assert.deepEqual(Object.keys(request).sort(),['nonce','operationId','type','userConfirmed']);assert.equal(request.userConfirmed,true);assert.equal(request.operationId,op.id);assert.match(request.nonce,/^[A-Za-z0-9_-]{43}$/);

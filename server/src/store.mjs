@@ -16,6 +16,7 @@ import { installRecords, recordsClose } from './records.mjs';
 import { installNotices } from './notices.mjs';
 import { hostMachineTag } from './same-pc.mjs';
 import { latestAudit } from './audit-log.mjs';
+import { connectionFailure } from './proxmox-access.mjs';
 import { readFileSync } from 'node:fs';
 
 // Registered is not the same as online. Keep approved offline VM records, but
@@ -426,6 +427,9 @@ export class Store {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='via_admin'").get()) this.db.exec('ALTER TABLE assignments ADD COLUMN via_admin INTEGER NOT NULL DEFAULT 0 CHECK(via_admin IN (0,1))');
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('users') WHERE name='password_change_required'").get()) this.db.exec('ALTER TABLE users ADD COLUMN password_change_required INTEGER NOT NULL DEFAULT 0 CHECK(password_change_required IN (0,1))');
     });
+    // desktop-kind.mjs: the id this desktop had before a local PC became a VM or the other way round. Additive; an
+    // older broker ignores it.
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('desktops') WHERE name='former_id'").get()) this.db.exec('ALTER TABLE desktops ADD COLUMN former_id TEXT');
     // Old releases could already have cached UUID B beside a Host for UUID A.
     // Repair only known mismatches; do not manufacture a fresh Proxmox check.
     this.transaction(() => {
@@ -648,6 +652,15 @@ export class Store {
       FROM desktops d JOIN hosts h ON h.desktop_id=d.id AND h.revoked=0
       WHERE d.kind='vm' AND d.pve_vmid IS NOT NULL AND ${registeredDesktopSql} ORDER BY d.id`).all().map(row => ({ ...row }));
   }
+  // Readings of all registered VMs in a row in which Proxmox answered about none of them (admin-http.mjs connection). In
+  // memory: after a restart two rounds say it again.
+  silentVmRounds = 0;
+  noteVmRound(observations) { this.silentVmRounds = connectionFailure(observations, { answered: true, access: { audit: 'all' } }) ? this.silentVmRounds + 1 : 0; }
+  // What the last reading of every registered VM said, and when. The rounds that go on in the background (power.mjs) write
+  // it too, so it can be newer than the last check of the connection.
+  registeredVmReadings() {
+    return this.db.prepare(`SELECT d.pve_power_error AS powerError,d.pve_power_checked_at AS at FROM desktops d WHERE d.kind='vm' AND ${registeredDesktopSql}`).all().map(row => ({ powerError: row.powerError ?? undefined, at: row.at }));
+  }
   // Only a definitive result from the exact registered config can quarantine
   // or restore availability. Unknown/status-only samples never assert identity.
   // The SQL CAS also protects direct callers from a replaced registration.
@@ -687,16 +700,38 @@ export class Store {
       if (!row || row.pve_node !== target.node || row.pve_vmid !== target.vmid || verifiedMachineUuid(row.pve_machine_uuid) !== target.expectedUuid ||
           !this.db.prepare('SELECT 1 FROM hosts WHERE id=? AND desktop_id=? AND revoked=0 AND lower(machine_uuid)=?').get(target.hostId, row.id, target.expectedUuid)) return 'changed';
       if (to.vmid !== target.vmid && this.db.prepare('SELECT 1 FROM desktops WHERE pve_vmid=? AND id<>?').get(to.vmid, row.id)) return 'conflict';
-      // Only the texts this server wrote itself carry the VM ID.
-      const name = row.name === `VM ${target.vmid}` ? `VM ${to.vmid}` : row.name;
-      const description = row.description === `Proxmox VM ${target.vmid}` ? `Proxmox VM ${to.vmid}` : row.description;
-      this.db.prepare("UPDATE desktops SET pve_node=?,pve_vmid=?,name=?,description=? WHERE id=? AND kind='vm'").run(to.node, to.vmid, name, description, row.id);
-      this.qemuAgentOption.delete(row.id);
-      this.audit('desktop_vm_relocated', actor, `${row.id}:${target.node}:${target.vmid}:${to.node}:${to.vmid}`, now);
+      this.placeVm(row, to, actor, now);
       return 'moved';
     });
   }
-  refreshRegisteredVms(targets, observations, actor, authorize = () => {}, now = Date.now()) {
+  // Inside a transaction, after the caller's checks: this desktop row is that VM now.
+  placeVm(row, to, actor, now) {
+    // Only the texts this server wrote itself carry the VM ID.
+    const name = row.name === `VM ${row.pve_vmid}` ? `VM ${to.vmid}` : row.name;
+    const description = row.description === `Proxmox VM ${row.pve_vmid}` ? `Proxmox VM ${to.vmid}` : row.description;
+    this.db.prepare("UPDATE desktops SET pve_node=?,pve_vmid=?,name=?,description=? WHERE id=? AND kind='vm'").run(to.node, to.vmid, name, description, row.id);
+    this.qemuAgentOption.delete(row.id);
+    this.audit('desktop_vm_relocated', actor, `${row.id}:${row.pve_node}:${row.pve_vmid}:${to.node}:${to.vmid}`, now);
+  }
+  // Inside the transaction that saves a new address of Proxmox (proxmox-address.mjs found every one of these there by its
+  // SMBIOS UUID): the desktops follow to the places they have now, and keep their ids, names, assignments and Hosts. They
+  // may have swapped their numbers, so all of them let go first. A row without a Host that still has one of the numbers
+  // (shown nowhere) lets go too and stays: a VM approved later gets a row of its own.
+  placeRegisteredVms(targets, moves, actor, now = Date.now()) {
+    if (JSON.stringify(this.registeredVmTargets()) !== JSON.stringify(targets)) throw new Error('host_registration_changed');
+    const registered = this.registeredHostIds();
+    const moving = moves.map(({ desktopId, node, vmid }) => ({ row: this.db.prepare("SELECT id,name,description,pve_node,pve_vmid FROM desktops WHERE id=? AND kind='vm'").get(desktopId), to: { node, vmid } }));
+    for (const { row } of moving) this.db.prepare('UPDATE desktops SET pve_vmid=NULL WHERE id=?').run(row.id);
+    for (const { row, to } of moving) {
+      const holder = this.db.prepare('SELECT id FROM desktops WHERE pve_vmid=?').get(to.vmid)?.id;
+      if (holder !== undefined && registered.has(holder)) throw new Error('host_registration_changed');
+      if (holder !== undefined) this.db.prepare('UPDATE desktops SET pve_vmid=NULL,pve_available=0 WHERE id=?').run(holder);
+      this.placeVm(row, to, actor, now);
+    }
+  }
+  // check: what the same check read beside the VMs: `answered` (Proxmox said what the token may do), `access` (what that is,
+  // proxmox-access.mjs) and `code` (the words for a certificate refusal).
+  refreshRegisteredVms(targets, observations, actor, authorize = () => {}, now = Date.now(), { answered = false, access = null, code = value => value } = {}) {
     if (!Array.isArray(targets) || !Array.isArray(observations) || targets.length !== observations.length) throw new Error('invalid_proxmox_inventory');
     const errors = new Set(['proxmox_unreachable','proxmox_permission_denied','proxmox_request_failed','proxmox_invalid_response','proxmox_certificate_error','proxmox_vm_not_found','proxmox_machine_uuid_mismatch','proxmox_machine_uuid_missing']);
     const rows = new Map();
@@ -729,11 +764,19 @@ export class Store {
           this.db.prepare('UPDATE desktops SET pve_tags=?,pve_pool=? WHERE id=?').run(tags,pool,target.desktopId);
         }
       }
-      const result = { state: 'ok', checkedAt: new Date(now).toISOString(), count: targets.length, added: 0, updated: targets.length, unavailable };
-      // Every registered VM failed on the certificate: the connection itself is refused (a pinned certificate was
-      // replaced, for one). The rows stay as recorded above; the connection says why.
-      const refused = observations.length > 0 && observations.every(row => row.powerError === 'proxmox_certificate_error');
-      this.keepVmCheck(refused ? { ...result, state: 'error', attemptedAt: result.checkedAt, errorCode: 'proxmox_certificate_error' } : result, actor, now);
+      const result = { state: 'ok', checkedAt: new Date(now).toISOString(), count: targets.length, added: 0, updated: targets.length, unavailable, ...(access ? { access } : {}) };
+      // Not one registered VM could be read and Proxmox said nothing about any of them: the connection itself is not well
+      // (the node is down, the token or the certificate is refused). The rows stay as recorded above, the time Proxmox last
+      // answered stays too, and the connection says why.
+      const failure = connectionFailure(observations, { answered, access });
+      if (failure) {
+        let before = {}; try { before = JSON.parse(this.setting('proxmox_sync') ?? '{}'); } catch { /* as if it was never read */ }
+        const { checkedAt, access: known } = before;
+        Object.assign(result, { state: 'error', attemptedAt: result.checkedAt, errorCode: code(failure) });
+        if (checkedAt) result.checkedAt = checkedAt; else delete result.checkedAt;
+        if (!answered && known) result.access = known;
+      }
+      this.keepVmCheck(result, actor, now); this.noteVmRound(observations);
       this.db.prepare("INSERT INTO settings(key,value) VALUES('proxmox_initialized','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
       return result;
     });
@@ -769,7 +812,7 @@ export class Store {
       this.db.prepare('DELETE FROM local_pc_approvals WHERE desktop_id=?').run(id);
       this.db.prepare('DELETE FROM pc_wake WHERE desktop_id=?').run(id);
       if (kind === 'pc') this.db.prepare("DELETE FROM desktops WHERE id=? AND kind='pc'").run(id);
-      else this.db.prepare("UPDATE desktops SET description='Proxmox VM ' || pve_vmid WHERE id=? AND kind='vm' AND pve_vmid IS NOT NULL").run(id);
+      else this.db.prepare("UPDATE desktops SET description='Proxmox VM ' || pve_vmid,former_id=NULL WHERE id=? AND kind='vm' AND pve_vmid IS NOT NULL").run(id);
       this.audit('host_registration_removed', actor, `${expectedHostId}:${id}:${removedAssignments}`);
       return { desktopId: id, hostId: expectedHostId, removedAssignments };
     });
@@ -778,6 +821,8 @@ export class Store {
   // when something was removed (subject desktopId:count).
   dropDesktopAssignments(id, actor, now = Date.now()) {
     const removed = this.db.prepare('DELETE FROM assignments WHERE desktop_id=?').run(id).changes;
+    // Nor does another machine get the old one's shortcut or window place in the apps.
+    this.db.prepare('UPDATE desktops SET former_id=NULL WHERE id=? AND former_id IS NOT NULL').run(id);
     if (removed) this.audit('desktop_assignments_removed', actor, `${id}:${removed}`, now);
     return removed;
   }
@@ -1023,10 +1068,11 @@ export class Store {
     // removes its assignments). Offline registration remains valid authority.
     // group: the id of the account's own group holding the desktop, or null.
     // hostMachineTag (same-pc.mjs): derived from the current Host's machine UUID;
-    // the UUID itself is not part of the row. An administrator lists every
+    // the UUID itself is not part of the row. formerId (desktop-kind.mjs): the id this desktop had before; released
+    // apps ignore it. An administrator lists every
     // such desktop (adminDesktop), with its own marks where it has a row.
-    return reusable(this.db, `SELECT d.id,d.name,d.kind,d.description,d.os,d.pve_os_type,d.pve_os_family,d.pve_os_source,d.pve_tags,d.pve_pool,a.favorite,a.last_used_at,(SELECT g.id FROM desktop_groups g WHERE g.id=a.group_id AND g.user_id=u.id) AS group_id,(SELECT ch.machine_uuid FROM hosts ch WHERE ch.desktop_id=d.id AND ch.revoked=0) AS host_machine_uuid ${listedDesktopSql} ORDER BY d.pve_vmid IS NULL,d.pve_vmid,d.name,d.id`).all(userId)
-      .map(({ pve_tags, pve_pool, favorite, last_used_at, group_id, host_machine_uuid, ...row }) => ({ ...row, ...(row.kind === 'pc' ? { localPcApproved: true } : {}), ...sameMachineTag(row.id, host_machine_uuid), tags: storedTags(pve_tags), pool: pve_pool ?? null, favorite: favorite === 1, lastUsedAt: Number.isFinite(last_used_at) ? new Date(last_used_at).toISOString() : null, group: group_id ?? null, status: 'host_not_registered', canConnect: false }));
+    return reusable(this.db, `SELECT d.id,d.name,d.kind,d.description,d.os,d.pve_os_type,d.pve_os_family,d.pve_os_source,d.pve_tags,d.pve_pool,d.former_id,a.favorite,a.last_used_at,(SELECT g.id FROM desktop_groups g WHERE g.id=a.group_id AND g.user_id=u.id) AS group_id,(SELECT ch.machine_uuid FROM hosts ch WHERE ch.desktop_id=d.id AND ch.revoked=0) AS host_machine_uuid ${listedDesktopSql} ORDER BY d.pve_vmid IS NULL,d.pve_vmid,d.name,d.id`).all(userId)
+      .map(({ pve_tags, pve_pool, former_id, favorite, last_used_at, group_id, host_machine_uuid, ...row }) => ({ ...row, ...(former_id ? { formerId: former_id } : {}), ...(row.kind === 'pc' ? { localPcApproved: true } : {}), ...sameMachineTag(row.id, host_machine_uuid), tags: storedTags(pve_tags), pool: pve_pool ?? null, favorite: favorite === 1, lastUsedAt: Number.isFinite(last_used_at) ? new Date(last_used_at).toISOString() : null, group: group_id ?? null, status: 'host_not_registered', canConnect: false }));
   }
   // The account's own desktop groups, [{id, name}] in its order.
   desktopGroups(userId) {

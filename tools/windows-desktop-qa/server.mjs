@@ -17,6 +17,7 @@
 // POST /second (desktop-drag-v1): a second desktop, a stand-in (second-desktop.mjs), for the same account; GET /second says what was dropped
 // on it and what its own drags carry.
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
+// PROBE_CONSOLE=1: the made-up Proxmox also names its VM's own display, for the start of a stream and for a Console (lock-screen.ps1 -LockVm).
 // PROBE_PC=1: this machine is no VM the server knows but a PC the administrator approves as one ("local PC";
 // lock-screen.ps1, tools/win11-qa/job-stream.ps1).
 // POST /away?ms=<ms>: the app's PC has no network for so long; the server and the Host go on, and nobody is told.
@@ -53,6 +54,9 @@ if (!localPc) store.updateAssignmentPolicy('probe', 'pve-60000', { ...(devices.i
 const listDesktops = store.listDesktops.bind(store);
 store.listDesktops = id => listDesktops(id).map(({ hostMachineTag, ...row }) => row);
 const proxmox = { inventory: async () => vms, machineIdentity: async (config, vmid) => ({ machineUuid: (vms.find(v => v.vmid === vmid) ?? vm).machineUuid, pveOsType: 'win11', osFamily: 'windows', osSource: 'proxmox-config' }) };
+if (process.env.PROBE_CONSOLE === '1') { const one = async (config, vmid) => ({ node: vm.node, vmid, machineUuid: vm.machineUuid, model: 'std' }); Object.assign(proxmox, { consoleIdentity: one, consoleSnapshot: one }); }
+// How each stream was started: was Windows locked, is its lock screen to be shown, was Proxmox's display named, how many monitors.
+const starts = [];
 const port = Number(new URL(publicOrigin).port || 80), line = withLine === 'line' ? new Line(seeded(1)) : null, inner = line ? port + 10 : port;
 const directory = mkdtempSync(join(tmpdir(), 'multitap-probe-')), ends = []; let server;
 async function start() {
@@ -60,6 +64,7 @@ const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsec
   relayOptions: { carried: takeCarried(directory), udp: { host: '127.0.0.1', port: port + 2, media: true, logger: console,
     relays: { host: [{ host: '127.0.0.1', port: port + 2 }], client: [{ host: process.env.PROBE_CLIENT_RELAY || '127.0.0.1', port: line ? port + 3 : port + 2 }] } } },
   logger: { error: (...a) => say('broker error', ...a) } });
+const send = next.relay.send.bind(next.relay); next.relay.send = (ws, value, ...rest) => { if (value?.type === 'session.start') { const row = { at: new Date().toISOString(), locked: next.relay.hosts.get(desk)?.capabilities?.windowsLocked === true, marker: value.lockStreamProtocol ?? null, console: value.hasConsole === true, proof: !!value.consoleProfile, monitors: value.mediaProtocol === 'tracks-v1' ? value.tracks?.length ?? 2 : 1 }; starts.push(row); say('a start', JSON.stringify(row)); } return send(ws, value, ...rest); };
 next.prependListener('request', q => say('http', q.method, q.url.split('?')[0]));
 next.prependListener('upgrade', q => say('upgrade', q.url.split('?')[0].replace(/[0-9a-f-]{36}/, ':id')));
 next.listen(inner, '127.0.0.1'); await once(next, 'listening'); server = next;
@@ -202,7 +207,7 @@ const state = () => {
   if (!server) return { version: VERSION, host: { connected: false }, sessions: [], events: [], hostRows: [] };
   const host = server.relay.hosts.get(desk);
   return { version: VERSION, host: host ? { connected: true, version: host.version, capabilities: host.capabilities } : { connected: false },
-    sessions: [...server.relay.sessions.values()].map(s => ({ id: s.id, attached: !!s.ws, ready: s.streamReady === true })), ends: ends.slice(-6),
+    sessions: [...server.relay.sessions.values()].map(s => ({ id: s.id, attached: !!s.ws, ready: s.streamReady === true })), ends: ends.slice(-6), starts,
     events: store.db.prepare('SELECT event,subject,created_at FROM audit_events ORDER BY created_at').all(),
     hostRows: store.db.prepare("SELECT row FROM records.host_diagnostic_events ORDER BY received_at").all().map(r => JSON.parse(r.row)) };
 };

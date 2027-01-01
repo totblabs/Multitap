@@ -337,8 +337,8 @@ test('a restart nobody follows is read by the server, and its VM is started when
   const w = pve({ written: s => 5e9 + s * 400000 }), d = desktop(w);
   await d.submit('reboot');
   for (let second = 1; second <= 600; second++) { w.clock += 1000; if (second === 300) w.status = 'stopped'; if (second % 10 === 0) await d.power.startLate(); }
-  assert.deepEqual([w.log, w.status], [['reboot', 'start'], 'stopped']);
-  await d.follow();
+  // The start too is followed to its end without anybody asking (proxmox-silent-v1).
+  assert.deepEqual(w.log, ['reboot', 'start']);
   assert.deepEqual([w.status, d.row().action, d.row().exit_status], ['running', 'start', 'OK']);
 });
 

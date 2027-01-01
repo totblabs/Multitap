@@ -38,6 +38,8 @@ export class VmRelocation {
     this.missing = new Map(); // desktopId -> placeOf the registration the last lookup that ended found nowhere
     this.running = null;
   }
+  // Another Proxmox address was saved: what lookups at the old one found says nothing about it.
+  forget() { this.attempts.clear(); this.missing.clear(); }
   due(desktopId, now, force) {
     const last = this.attempts.get(desktopId);
     return !last || now - last.at >= (force ? this.minIntervalMs : Math.max(this.minIntervalMs, last.retryAfter));
@@ -81,15 +83,14 @@ export class VmRelocation {
       if (!Array.isArray(found) || found.length !== wanted.length) throw new Error('invalid_relocation');
     } catch { found = wanted.map(() => ({ state: 'unavailable' })); }
     const settingsChanged = this.store.setting('proxmox') !== revision;
+    // What the old settings found says nothing about these: no note, no wait, no move.
+    if (settingsChanged) return wanted.map(target => ({ desktopId: target.desktopId, state: 'unavailable', from: from(target) }));
     return wanted.map((target, index) => {
       const result = found[index];
       let state = ['moved', 'present', 'replaced', 'ambiguous', 'not_found'].includes(result?.state) ? result.state : 'unavailable';
       if (state === 'moved') {
-        if (settingsChanged) state = 'unavailable';
-        else {
-          try { state = this.store.relocateRegisteredVm(target, { node: result.node, vmid: result.vmid }, this.actor, this.now()); }
-          catch { state = 'unavailable'; }
-        }
+        try { state = this.store.relocateRegisteredVm(target, { node: result.node, vmid: result.vmid }, this.actor, this.now()); }
+        catch { state = 'unavailable'; }
       }
       // A full lookup that did not place the VM is not repeated every minute.
       if (['ambiguous', 'not_found', 'conflict'].includes(state)) this.attempts.set(target.desktopId, { at: this.now(), retryAfter: this.retryMs });

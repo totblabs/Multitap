@@ -19,8 +19,8 @@
     },
     {
       "path": "console.js",
-      "bytes": 52095,
-      "sha256": "55e374fb516e35b1280816b1be8f4f6b58be3f9f8365f5fd119a9113704f49df"
+      "bytes": 52220,
+      "sha256": "473a12708b854cd0a8be0c36db7483522094924f4a2e57dcc46ea0222d6d26da"
     },
     {
       "path": "fonts/LICENSE.txt",
@@ -44,8 +44,8 @@
     },
     {
       "path": "i18n.js",
-      "bytes": 34931,
-      "sha256": "aeed9c00ede59693d31b152d466bbae509ceb534528d9798e49e40524436433f"
+      "bytes": 35250,
+      "sha256": "a2046962e6cc0336a93b04d818b2ece490e7cebd4174cc65946cab0240800ab0"
     },
     {
       "path": "index.html",

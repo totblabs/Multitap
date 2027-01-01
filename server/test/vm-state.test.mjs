@@ -80,6 +80,20 @@ test('derive: every state and reason is decided by the four signals', () => {
   assert.deepEqual(d({ power: 'stopped', task: { active: null, last: failed } }), { state: 'off', reason: 'power_task_failed' });
 });
 
+test('derive: a connected Host says what Proxmox does not', () => {
+  // An unknown state reads "sign in at the Console or restart" in the apps, and neither works without Proxmox.
+  const unread = [{ power: 'unknown', powerError: 'proxmox_unreachable' }, { powerStale: true }, { power: 'stopped', powerStale: true }];
+  for (const patch of unread) {
+    const d = more => deriveVmState({ ...base, ...patch, ...more }), signing = { host: true, hostConnectedAt: base.now - 5000, preparation: { transient: 'windows_login' } };
+    assert.deepEqual(d({ host: true, ready: true }), { state: 'ready', reason: 'host_ready' });
+    assert.deepEqual(d({ host: true, ready: true, session: true }), { state: 'in_use', reason: 'session_active' });
+    assert.deepEqual(d(signing), { state: 'preparing', reason: 'windows_login' });
+    // What is not known without Proxmox: what an action came to, and a VM whose Host is away.
+    for (const action of ['start', 'shutdown', 'reboot', 'stop']) assert.deepEqual(d({ ...signing, task: { active: { action }, last: null } }), { state: 'unknown', reason: 'power_status_unavailable' });
+    assert.deepEqual(d({ droppedAt: base.now - 2000 }), { state: 'unknown', reason: 'power_status_unavailable' });
+  }
+});
+
 test('start from the client: 켜는 중 -> Windows 시작 중 -> 연결 준비 중 -> 연결 가능, one VM probe per step and no inventory reads', async () => {
   const w = world();
   const m = machine(w, { script: [

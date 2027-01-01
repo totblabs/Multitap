@@ -472,9 +472,11 @@ test('A Host that gives the display back while a power action runs takes only th
   assert.equal(grant.closed, false); assert.equal(f.relay.qemuConsole.preparation(grant).status, 'unknown'); assert.equal(f.relay.displayBusy.size, 0);
   // Asked now, a Windows on its way out would leave the request without an answer, and that would keep back the stop of a restart that hangs.
   f.clock.time += 5000; report(); assert.equal(asked(), 1);
-  f.relay.powerBusy = () => false; report(); assert.equal(asked(), 2, 'the restart did not come about: Windows is still the same');
+  // (Neither counts an action whose Windows is there and that only Proxmox has not called done: power.mjs, proxmox-silent-v1.)
+  const over = (_id, what) => what !== 'stream';
+  f.relay.powerBusy = over; report(); assert.equal(asked(), 2, 'the restart did not come about: Windows is still the same');
   // Without a power action the same answer ends the Console, as before.
-  const other = await heldFixture(t); other.operation.grant.state = 'active'; other.reply({ ok: false, reason: 'qemu_console_identity_changed' });
+  const other = await heldFixture(t); other.operation.grant.state = 'active'; other.relay.powerBusy = over; other.reply({ ok: false, reason: 'qemu_console_identity_changed' });
   assert.equal(other.operation.grant.closed, true);
 });
 
@@ -500,6 +502,10 @@ test('A Host that comes back under an open console is asked again once it report
   // At the sign-in screen the Host could only park its own outputs: nothing is asked yet.
   back.report({ interactiveSession: false, streaming: false, virtualDisplayReady: false });
   assert.deepEqual(back.prepares(), []);
+  // Nor at the lock screen, also where that could be streamed (lock-stream-v1 makes such a report read like one of an unlocked Windows).
+  const unlocked = { interactiveSession: true, streaming: true, virtualDisplayReady: true };
+  back.report({ interactiveSession: false, streaming: false, virtualDisplayReady: false, consoleRecoverySupported: true, consoleRecoveryAvailable: false, consoleRecoveryReason: 'windows_session_locked', lockStream: { protocol: 'lock-stream-v1', capabilities: unlocked } });
+  assert.equal(back.host.capabilities.windowsLocked, true); assert.deepEqual(back.prepares(), []);
   back.report();
   const [request] = back.prepares();
   assert.notEqual(request.operationId, first.id); assert.notEqual(request.nonce, first.nonce);

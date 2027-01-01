@@ -111,9 +111,26 @@ When the Proxmox connection has a problem or an expiry is near, a warning appear
 | **Proxmox certificate expires in N days** | The node certificate pinned in the connection settings expires soon. Renewing it in Proxmox stops the connection, so paste the connection settings again after renewing. |
 | **Proxmox token expires in N days** | Extend it with **Renew token** below. |
 | **Check the Proxmox token or access permissions** | Proxmox refuses the saved token (removed in Proxmox, or a backup restored from another server, for example). **Renew token** only extends its expiry, so press **Reconnect**, make a new integration account with the command shown, and paste the connection settings. |
+| **Can't connect to Proxmox because of a wrong clock** | Set the date and time of the Multitap server. If they are right, check the clock of the Proxmox server. |
+| **Couldn't connect to the Proxmox server** | Check that the Proxmox server is on. If its address changed, use **Change address** below. |
+| **The token may not see VMs (VM.Audit)** | Connect again with **Reconnect**, or grant `VM.Audit` at `/vms` in Proxmox. |
 
 Expiry warnings start 30 days before and turn red 7 days before.
 The pinned certificate's expiry date is in the **Proxmox certificate** row on the **Proxmox connection** page.
+
+Desktops that are on keep streaming while Proxmox does not answer. Only power and the Console stop.
+
+## When the address of Proxmox changed
+
+1. Press **Change address** on the **Proxmox connection** page.
+2. Enter the new address and press **Change address**.
+
+The server first looks for the registered desktops at the new address by their unique IDs, and says how many it found.
+If only some are there, it names the missing ones and asks. If none are there, if another VM has the VM ID, or if only a copy that is off is there, nothing changes and it says what to do first.
+Assignments stay. An open Console ends, and the result of a running power action is not known.
+
+The token is sent only when the certificate at the new address matches the saved certificate or CA. With a public certificate you enter the API token secret once more.
+If the certificate couldn't be verified, use **Reconnect** with the Proxmox at the new address.
 
 <details>
 <summary>Later: check and renew the token's validity</summary>

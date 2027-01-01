@@ -1,0 +1,11 @@
+# Included at the end of apps/windows_host/CMakeLists.txt by amf-rounds.yml.
+set(MULTITAP_ROUNDS "${CMAKE_CURRENT_LIST_DIR}")
+add_library(amfrt64 SHARED EXCLUDE_FROM_ALL "${MULTITAP_ROUNDS}/runtime.cpp")
+target_link_options(amfrt64 PRIVATE /EXPORT:AMFInit=RoundsInit /EXPORT:AMFQueryVersion=RoundsVersion)
+add_executable(AmfRounds EXCLUDE_FROM_ALL "${MULTITAP_ROUNDS}/rounds.cpp")
+foreach(target amfrt64 AmfRounds)
+  target_include_directories(${target} PRIVATE "${MULTITAP_ROUNDS}" src "${CMAKE_CURRENT_SOURCE_DIR}/third_party/amf/include")
+  target_link_libraries(${target} PRIVATE host_engine)
+  target_compile_options(${target} PRIVATE /W3 /permissive- /EHsc /utf-8 /Zi)
+  target_link_options(${target} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+endforeach()

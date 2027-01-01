@@ -58,8 +58,8 @@ export class ConsoleRelay {
       subject.qemu = value.qemuOperation ? (typeof status === 'string' && /^[a-z_]{1,32}$/.test(status) ? status : 'requested')
         : !this.r.qemuConsole?.supported(this.r.hosts.get(value.desktopId)) ? 'host_unsupported'
         : model === 'std' ? 'not_requested' : 'model_' + (['virtio', 'qxl', 'cirrus', 'vmware', 'none', 'serial'].includes(model) ? model : 'other');
-      // The page was told the sign-in screen may be on another display (signinElsewhere).
-      if (value.consoleHint === 'signin_other_display') subject.hint = value.consoleHint;
+      // The page was told the sign-in or lock screen may be on another display (signinElsewhere).
+      if (['signin_other_display', 'lock_other_display'].includes(value.consoleHint)) subject.hint = value.consoleHint;
     }
     if (event === 'console_ended' && ['console_limits_exceeded', 'console_backpressure'].includes(subject.code) && auditLimitScopes.has(limitScope)) subject.limitScope = limitScope;
     if (event === 'console_ended' && auditEndTriggers.has(diagnostic?.trigger)) {
@@ -87,7 +87,7 @@ export class ConsoleRelay {
   idle(value) {
     // A power action refuses a Console that is being opened. One that is open goes on: whoever restarts the desktop
     // from it, or beside it, watches Windows go down and come up.
-    if (value.state !== 'active' && this.r.powerBusy?.(value.desktopId)) throw busy('power', { action: this.r.powerAction?.(value.desktopId) ?? undefined });
+    if (value.state !== 'active' && this.r.powerBusy?.(value.desktopId, 'stream')) throw busy('power', { action: this.r.powerAction?.(value.desktopId) ?? undefined });
     if ([...this.r.sessions.values()].some(session => session.desktopId === value.desktopId)) throw busy('stream');
     const others = [...this.grants.values()].filter(other => other.desktopId === value.desktopId && other.id !== value.id);
     if (others.length) throw this.inUse(value, others.find(other => !other.closed));
@@ -189,7 +189,8 @@ export class ConsoleRelay {
     const host = this.r.hosts.get(value.desktopId), caps = host?.capabilities;
     if (value.snapshot?.passthrough !== true || !host || host.ws?.readyState !== 1 || host.capabilitiesPending || !caps || caps.service !== true) return false;
     if (Date.now() - (host.capabilitiesAt ?? 0) > this.r.heartbeatMs * 3) return false;
-    return caps.interactiveSession === false || caps.secureDesktop === true;
+    // A locked Windows that could be streamed (lock-stream-v1) reads like one in use, and is parked for the Console all the same.
+    return caps.interactiveSession === false || caps.windowsLocked === true || caps.secureDesktop === true;
   }
   async create(user, hash, desktopId, { signal, origin = this.r.publicOrigin, profile = 'native' } = {}) {
     this.r.assertAccessAdmission?.();
@@ -220,7 +221,8 @@ export class ConsoleRelay {
       if (signal?.aborted) throw new HttpError(409, 'console_cancelled');
       await this.snapshot(value); this.current(value);
       // Read before the preparation, which withdraws the Host's capabilities.
-      if (profile === 'novnc' && this.signinElsewhere(value)) value.consoleHint = 'signin_other_display';
+      // A locked Windows that a stream unlocks (lock-stream-v1) needs no restart: the page names the connection instead.
+      if (profile === 'novnc' && this.signinElsewhere(value)) value.consoleHint = this.r.hosts.get(value.desktopId).capabilities.windowsLocked === true ? 'lock_other_display' : 'signin_other_display';
       const qemuConsolePreparation = await this.r.qemuConsole?.prepare(value);
       this.current(value);
       if (qemuConsolePreparation) await this.snapshot(value);

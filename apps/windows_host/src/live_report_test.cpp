@@ -68,7 +68,7 @@ struct Host {
   std::vector<uint32_t> rows; std::optional<LiveReportIds> saved; std::optional<LiveReportWatch> watch;
   Host() { start(); }
   void start() {
-    watch.emplace(LiveReportAccess{[this] { return registered; }, [this] { ++listed; return listLiveReports(folder.path); }, [this](const LiveReportFile& file) { ++opened; return readLiveReport(file); },
+    watch.emplace(LiveReportAccess{[this] { return registered; }, [this](const ToldStopping&) { ++listed; return listLiveReports(folder.path); }, [this](const LiveReportFile& file) { ++opened; return readLiveReport(file); },
       [this](const LiveReport& report) { rows.push_back(report.code); return journal; }, [this] { return saved; }, [this](const LiveReportIds& told) { if (!disk) throw std::runtime_error("disk"); saved = told; ++saves; }});
   }
   // The rows of one look.
@@ -115,7 +115,7 @@ void failures() {
   { Host host; for (int n = 1; n <= 14; ++n) host.put(n, 0x100u + unsigned(n), unsigned(n) * day); require(host.look(3) == Rows{0x101, 0x102, 0x103}, "A stop did not end the look"); host.start(); require(host.look() == Rows{0x104, 0x105, 0x106, 0x107, 0x108, 0x109, 0x10a} && host.look().empty(), "A stop in the middle lost reports or repeated them"); }
   // The folder cannot be read now: nothing is decided and nothing forgotten.
   { bool readable = true; LiveReportIds kept; int told = 0; const std::vector<LiveReportFile> one{{L"a", 7, serviceRunUtcNow(), 1}};
-    LiveReportWatch watch({[] { return true; }, [&] { return readable ? std::optional(one) : std::nullopt; }, [](const LiveReportFile& file) { return std::optional(LiveReport{file.kind, 0x141, file.written}); }, [&](const LiveReport&) { ++told; return true; }, [] { return std::nullopt; }, [&](const LiveReportIds& ids) { kept = ids; }});
+    LiveReportWatch watch({[] { return true; }, [&](const ToldStopping&) { return readable ? std::optional(one) : std::nullopt; }, [](const LiveReportFile& file) { return std::optional(LiveReport{file.kind, 0x141, file.written}); }, [&](const LiveReport&) { ++told; return true; }, [] { return std::nullopt; }, [&](const LiveReportIds& ids) { kept = ids; }});
     const auto going = [] { return false; }; readable = false; watch.look(going); require(told == 0 && kept.empty(), "A folder that cannot be read was taken for an empty one"); readable = true; watch.look(going); readable = false; watch.look(going); readable = true; watch.look(going);
     require(told == 1 && kept == LiveReportIds{7}, "A folder that could not be read for a while made the Host repeat itself"); }
 }
@@ -181,7 +181,7 @@ void reporter() {
 }
 void real() {
   // Started as an administrator: the reports this PC's Windows has made. Nothing is told and nothing remembered.
-  const bool administrator = elevated(); const auto found = liveReportAccess().files(); std::string shown;
+  const bool administrator = elevated(); const auto found = liveReportAccess().files({}); std::string shown;
   if (administrator) require(found.has_value(), "An administrator cannot read this PC's reports: " + std::to_string(GetLastError()));
   if (found) for (const auto& file : *found) {
     const auto report = readLiveReport(file); const FILETIME at{DWORD(file.written), DWORD(file.written >> 32)}; SYSTEMTIME utc{}; FileTimeToSystemTime(&at, &utc); char text[80];

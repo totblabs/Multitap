@@ -29,11 +29,33 @@ export function decode(packets, opus) {
 
 const middle = list => { const v = [...list].sort((a, b) => a - b); return v.length ? v[v.length >> 1] : NaN; }, at = (v, share) => v[Math.min(v.length - 1, Math.floor(v.length * share))], round = (v, n = 1) => +Number(v).toFixed(n);
 const ms = samples => samples * 1000 / RATE;
+// Where the stream's time runs ahead and comes back within 0.1 s of sound: [{ n, ms, back, to }] of the packets n to `to`. Windows gave the sound late and caught up, and the Host's clock of the stream started anew
+// twice; the samples themselves go on, and an app plays them one after another (53109006726, speaker-vm: +26.7 and -21.1 ms three packets later, every sample of a minute there). packets: [{ pts, samples }].
+export function takenBack(packets) {
+  const out = []; let end = packets.length ? packets[0].pts : 0; const steps = packets.map(p => { const gap = (p.pts - end) / 1000; end = p.pts + p.samples * 1e6 / RATE; return gap; });
+  for (let n = 1; n < packets.length; n++) { if (steps[n] <= 1) continue; let back = 0, to = 0, held = 0; for (let k = n + 1; k < packets.length && (held += packets[k - 1].samples) <= RATE / 10 && steps[k] <= 1; k++) if (steps[k] < -1) { back -= steps[k]; to = k; } if (back >= steps[n] / 2) out.push({ n, ms: round(steps[n]), back: round(back), to }); }
+  return out;
+}
+// Whether the tone runs on through the packets n to `to` as if nothing had been left out: the phase of 440 Hz in each 10 ms against the 10 ms before. null: there is no tone to judge by. A loss of whole waves
+// (2.27 ms each) is not seen by it.
+export function runsOn(packets, n, to) {
+  const from = Math.max(0, n - 1), until = Math.min(packets.length, to + 2), all = []; for (let k = from; k < until; k++) for (let i = 0; i < packets[k].pcm.length; i += 2) all.push(packets[k].pcm[i] / 32768); const size = 480, w = 2 * Math.PI * 440 / RATE; let was = null;
+  if (all.length < 3 * size) return null;
+  for (let i = 0; i + size <= all.length; i += size) { let cc = 0, ss = 0, cs = 0, xc = 0, xs = 0, xx = 0; for (let k = 0; k < size; k++) { const c = Math.cos(w * (i + k)), s = Math.sin(w * (i + k)), x = all[i + k]; cc += c * c; ss += s * s; cs += c * s; xc += x * c; xs += x * s; xx += x * x; }
+    const d = cc * ss - cs * cs, a = (xc * ss - xs * cs) / d, b = (xs * cc - xc * cs) / d, height = Math.hypot(a, b), phase = Math.atan2(-b, a); if (height < 0.003) return null; if (Math.sqrt(Math.max(0, xx - a * xc - b * xs) / size) > height / 10) return false;
+    if (was !== null) { const turn = phase - was; if (Math.abs(turn - 2 * Math.PI * Math.round(turn / (2 * Math.PI))) > 0.1) return false; } was = phase; }
+  return true;
+}
 // packets: [{ at, pts, pcm }]. `from`: the moment the viewer asked for the connection, in the same clock as `at`.
 export function measure(packets, { from = null } = {}) {
   const heard = { packets: packets.length, ...(packets.missing ? { missing: packets.missing } : {}), tone: false }; if (!packets.length) return heard; if (from !== null) heard.firstPacketMs = Math.round(packets[0].at - from);
   // Each packet begins where the one before it ended, or later: then nothing was sent for that long. Its time may be off by less than a millisecond.
-  let length = 0, end = packets[0].pts, silent = 0, back = 0; const places = packets.map(p => { const gap = Math.round((p.pts - end) * RATE / 1e6); if (gap > 48) { length += gap; silent++; } else if (gap < -48) back++; const place = length; length += p.pcm.length / 2; end = p.pts + p.pcm.length / 2 * 1e6 / RATE; return place; });
+  // Time that ran ahead and came back is no pause where the tone runs on through it: told as `late`, with how far it was ahead.
+  const late_ = new Map(takenBack(packets.map(p => ({ pts: p.pts, samples: p.pcm.length / 2 }))).filter(t => runsOn(packets, t.n, t.to)).map(t => [t.n, t]));
+  // Time that goes back by more than 0.1 s is a stream that began anew (another size). Its time says nothing of how long the sound was away, so what came says it: when the samples came against how many they are,
+  // half a second before and after (53114290136: 0.45 to 0.65 s at each size, where the times alone showed two silences of 31 ms).
+  let sent = 0; const off = packets.map(p => { const v = p.at - ms(sent); sent += p.pcm.length / 2; return v; }), away = n => { const v = middle(off.slice(n + 10, n + 60)) - middle(off.slice(Math.max(0, n - 60), Math.max(1, n - 10))); return v > 5 ? Math.round(v * RATE / 1000) : 0; }, anew = [];
+  let length = 0, end = packets[0].pts, silent = 0, back = 0; const places = packets.map((p, n) => { let gap = late_.has(n) ? 0 : Math.round((p.pts - end) * RATE / 1e6); if (gap < -RATE / 10) { back++; gap = away(n); anew.push({ n, place: length, ms: round(ms(gap)) }); } if (gap > 48) { length += gap; silent++; } else if (gap < -48) back++; const place = length; length += p.pcm.length / 2; end = p.pts + p.pcm.length / 2 * 1e6 / RATE; return place; });
   heard.pauses = silent; if (back) heard.backwards = back;
   const left = new Float32Array(length), right = new Float32Array(length); packets.forEach((p, n) => { for (let i = 0, o = places[n]; i < p.pcm.length; i += 2, o++) { left[o] = p.pcm[i] / 32768; right[o] = p.pcm[i + 1] / 32768; } });
   const height = new Float32Array(length); for (let i = 0; i < length; i++) height[i] = Math.hypot(left[i], i + LAG < length ? left[i + LAG] : 0);
@@ -52,12 +74,21 @@ export function measure(packets, { from = null } = {}) {
   Object.assign(heard, { tone: blocks.length > 0, pitch: round(pitch, 2), level: round(level, 4), right: round(middle(rights), 4), lengthMs: round(ms(last - first)), soundMs: round(ms(last - first) - holes.reduce((sum, h) => sum + h.ms, 0)), holes: holes.length, over20: holes.filter(h => h.ms > 20).length, longestHoleMs: holes.reduce((m, h) => Math.max(m, h.ms), 0), holesAt: [...holes].sort((a, b) => b.ms - a.ms).slice(0, 12), long: holes.filter(h => h.ms > 20),
     jumps: jumps.length, jumpsAt: jumps.slice(0, 12), noiseDb: round(20 * Math.log10(middle(noise) || 1e-9)), worstNoiseDb: round(20 * Math.log10(at(noise, 0.99) || 1e-9)) });
   // When the tone came, and how late each packet was beside the quickest of them: a player has to hold that much.
-  const inside = packets.filter((p, n) => places[n] + p.pcm.length / 2 > first && places[n] < last); if (from !== null) heard.firstToneMs = Math.round(inside[0].at - from); heard.toneAt = inside[0].at; heard.toneEndAt = inside.at(-1).at;
-  const late = inside.map(p => p.at - p.pts / 1000), least = Math.min(...late), sorted = late.map(v => v - least).sort((a, b) => a - b); let wait = 0; for (let n = 1; n < inside.length; n++) wait = Math.max(wait, inside[n].at - inside[n - 1].at);
+  const inside = packets.filter((p, n) => places[n] + p.pcm.length / 2 > first && places[n] < last); if (from !== null) heard.firstToneMs = Math.round(inside[0].at - from); heard.toneAt = inside[0].at; heard.toneEndAt = inside.at(-1).at; if (anew.length) heard.anew = anew.map(a => ({ at: round(ms(a.place - first) / 1000, 2), ms: a.ms })); if (late_.size) heard.ranAhead = [...late_.values()].map(t => ({ at: round(ms(places[t.n] - first) / 1000, 2), ms: t.ms, back: t.back }));
+  // Each against the quickest of the same clock: a stream that began anew counts its time anew.
+  const ours = new Set(inside), clocks = [0, ...anew.map(a => a.n), packets.length], sorted = clocks.slice(1).flatMap((to, k) => { const late = packets.slice(clocks[k], to).filter(p => ours.has(p)).map(p => p.at - p.pts / 1000), least = late.reduce((m, v) => Math.min(m, v), Infinity); return late.map(v => v - least); }).sort((a, b) => a - b); let wait = 0; for (let n = 1; n < inside.length; n++) wait = Math.max(wait, inside[n].at - inside[n - 1].at);
   Object.assign(heard, { lateMs: { median: round(at(sorted, 0.5)), p99: round(at(sorted, 0.99)), most: round(sorted.at(-1)) }, longestWaitMs: round(wait) });
   // The samples against the stream's own clock, in millionths: how even the device that Windows plays to runs. Only where nothing paused.
-  if (!silent && packets.length > 500) { const span = packets.at(-1).pts - packets[0].pts, sent = packets.slice(0, -1).reduce((sum, p) => sum + p.pcm.length / 2, 0) * 1e6 / RATE; heard.clockPpm = Math.round((sent / span - 1) * 1e6); }
+  if (!silent && !anew.length && packets.length > 500) { const span = packets.at(-1).pts - packets[0].pts, sent = packets.slice(0, -1).reduce((sum, p) => sum + p.pcm.length / 2, 0) * 1e6 / RATE; heard.clockPpm = Math.round((sent / span - 1) * 1e6); }
   return heard;
+}
+// Where a device went while the tone played, at `from` in the clock of `toneAt`: of the holes from then until `most` ms later the longest, and those with less than 0.2 s of sound between, belong to
+// that one change. It is silent in pieces: Windows still gives a bit of sound between the end of the old capture and the beginning of the new one (53109006726, "hidden", first: 113 ms, 16 ms of
+// tone, 1768 ms). `ms`: from the first of them to the end of the last, which is what has to keep the limit. `rest`: the holes that belong to no change. `all`: where the device comes and goes
+// several times, every hole of that time.
+export function change(long, toneAt, from, most, all = false) {
+  const inside = long.filter(h => toneAt + h.at * 1000 + h.ms > from - 50 && toneAt + h.at * 1000 < from + most).sort((a, b) => a.at - b.at), end = h => h.at * 1000 + h.ms, longest = inside.reduce((m, h, n) => h.ms > inside[m].ms ? n : m, 0); let a = longest, b = longest;
+  while (a > 0 && inside[a].at * 1000 - end(inside[a - 1]) < 200) a--; while (b < inside.length - 1 && inside[b + 1].at * 1000 - end(inside[b]) < 200) b++; const its = all ? inside : inside.slice(a, b + 1); return { ms: its.length ? round(end(its.at(-1)) - its[0].at * 1000) : 0, its, rest: long.filter(h => !its.includes(h)) };
 }
 // The holes in which the machine itself stood still. `stood`: [{ at, ms }] of a clock beside the sound (sound.exe watch), `at` the end of each standstill, in the clock of `toneAt`. A hole is the machine's
 // where such a standstill within the 0.2 s before its end explains all of it but 20 ms; it is told and not judged.
@@ -66,7 +97,7 @@ export const machines = (long, toneAt, stood) => long.map(h => { const to = tone
 // first second is left out, and 0.3 s before one: how long the change takes is another question.
 export function stretches(uses, { toneAt, long = [] }) {
   const out = []; let from = null, name = null, changed = false;
-  for (const u of uses) { if (u.event === 'plays') { from = u.at + (changed ? 1000 : 0); name = u.name; } else if (from !== null) { const last = u.event === 'closed', to = u.at - (last ? 0 : 300); if (to - from >= 500) { const inside = long.filter(h => toneAt + h.at * 1000 >= from && toneAt + h.at * 1000 < to + (last ? 1000 : 0)), its = inside.filter(h => h.machine || h.start || h.end).map(h => h.ms); out.push({ name, seconds: round((to - from) / 1000), holes: inside.filter(h => !h.machine && !h.start && !h.end).map(h => h.ms), ...(its.length ? { told: its } : {}) }); } from = null; changed = true; } }
+  for (const u of uses) { if (u.event === 'plays') { from = u.at + (changed ? 1000 : 0); name = u.name; } else if (from !== null) { const last = u.event === 'closed', to = u.at - (last ? 0 : 300); if (to - from >= 500) { const inside = long.filter(h => toneAt + h.at * 1000 >= from && toneAt + h.at * 1000 < to + (last ? 1000 : 0)), its = inside.filter(h => h.machine || h.start || h.end || h.change).map(h => h.ms); out.push({ name, seconds: round((to - from) / 1000), holes: inside.filter(h => !h.machine && !h.start && !h.end && !h.change).map(h => h.ms), ...(its.length ? { told: its } : {}) }); } from = null; changed = true; } }
   return out;
 }
 // Of one job, at each load: no hole over 20 ms where the speaker played (isOurs). What the machine's own device had (isOwn) is told beside it.

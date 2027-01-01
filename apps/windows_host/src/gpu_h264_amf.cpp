@@ -25,6 +25,13 @@ namespace amftesting {
 std::atomic<::amf::AMFFactory*> factory{nullptr};
 void forget() { std::lock_guard lock(learnedMutex); learned = {}; }
 }
+HMODULE keptLibrary(const wchar_t* name, DWORD& error) noexcept {
+  const HMODULE module = LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!module) { error = GetLastError(); return nullptr; }
+  error = 0; HMODULE kept = nullptr;
+  (void)GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(module), &kept);
+  return module;
+}
 void forgetAdapterFailures(uint64_t luid) { std::lock_guard lock(learnedMutex); learned.forget(luid); }
 namespace {
 using amf_detail::Ask;
@@ -98,7 +105,6 @@ void sameAdapter(ID3D11Device* device, const Adapter& selected) {
     throw Failure(encoderGpuAdapterUnavailable, "AMF did not retain the selected physical adapter");
 }
 struct State {
-  HMODULE module = nullptr;
   amf::AMFFactory* factory = nullptr; // Factory singleton has no Acquire/Release.
   amf::AMFContextPtr context;
   amf::AMFComponentPtr encoder;
@@ -122,7 +128,6 @@ struct State {
     if (context) { context->Terminate(); context.Release(); }
     lent.clear();
     deviceContext.Reset(); device.Reset(); factory = nullptr;
-    if (module) FreeLibrary(module);
     if (timer) CloseHandle(timer);
   }
 };
@@ -369,13 +374,13 @@ class AmfEncoder final : public EncoderImplementation {
  private:
   void openRuntime(amf::AMFFactory* injected) {
     if (injected) { state_->factory = injected; return; }
-    state_->module = LoadLibraryExW(L"amfrt64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!state_->module) throw Failure(encoderGpuDriverUnavailable, "Installed AMD AMF runtime is unavailable", failureDetail(Site::amfLibrary, GetLastError()));
+    DWORD error = 0; const HMODULE runtime = keptLibrary(L"amfrt64.dll", error);
+    if (!runtime) throw Failure(encoderGpuDriverUnavailable, "Installed AMD AMF runtime is unavailable", failureDetail(Site::amfLibrary, error));
     amf_uint64 version = 0;
-    requireAmf(exported<AMFQueryVersion_Fn>(state_->module, AMF_QUERY_VERSION_FUNCTION_NAME)(&version), encoderGpuApiUnsupported, "AMF runtime version query failed", Site::amfContext, 1);
+    requireAmf(exported<AMFQueryVersion_Fn>(runtime, AMF_QUERY_VERSION_FUNCTION_NAME)(&version), encoderGpuApiUnsupported, "AMF runtime version query failed", Site::amfContext, 1);
     if (version < AMF_FULL_VERSION) throw Failure(encoderGpuApiUnsupported, "Installed AMF runtime predates the pinned API",
       failureDetail(Site::amfVersion, uint32_t(std::min<uint64_t>(AMF_GET_MAJOR_VERSION(version), 255) << 24 | std::min<uint64_t>(AMF_GET_MINOR_VERSION(version), 255) << 16 | AMF_GET_SUBMINOR_VERSION(version))));
-    requireAmf(exported<AMFInit_Fn>(state_->module, AMF_INIT_FUNCTION_NAME)(AMF_FULL_VERSION, &state_->factory), encoderGpuApiUnsupported, "AMF API initialization failed", Site::amfContext, 2);
+    requireAmf(exported<AMFInit_Fn>(runtime, AMF_INIT_FUNCTION_NAME)(AMF_FULL_VERSION, &state_->factory), encoderGpuApiUnsupported, "AMF API initialization failed", Site::amfContext, 2);
     if (!state_->factory) throw Failure(encoderGpuApiUnsupported, "AMF did not return its factory", failureDetail(Site::amfContext, 200));
   }
   // Ultra low latency is the usage for a stream like this one. From driver 23.7.1 on, cards before RDNA did not initialize

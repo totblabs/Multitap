@@ -105,6 +105,9 @@ if (-not $SkipTests) {
     # What Windows noted about itself while it ran on (each report told once, whatever fails). Started as an administrator
     # it writes and reads a real private file and shows the reports of this PC.
     'MultitapHostLiveReportTest',
+    # Where a program of the Host crashed: Windows' own record read by its fields, each told once, and the way to the place from children
+    # of this test that really crash (no window; one of them leaves an event 1000 in this PC's log).
+    'MultitapHostCrashPlaceTest',
     # The highest frame rate the Host says its encoder takes: kept during a stream and across a service start (pure rules).
     'MultitapHostRefreshCeilingTest',
     # ... and the file a service start takes it from. Started as an administrator it writes and reads real private

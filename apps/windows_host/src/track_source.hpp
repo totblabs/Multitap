@@ -75,7 +75,7 @@ inline TrackSourcePlan bindOwnedTrackSources(const Json& request,const DisplaySt
   // brokers never send more than 20 Mbps. Independent outputs stay fixed-rate.
   plan.bitrate=int(trackInteger(request.get("bitrate"),4000000,uint32_t(encoderMaximumBitrate)));
   if(!std::holds_alternative<bool>(request.get("audio").value))throw std::runtime_error("invalid_track_request");plan.audio=request.get("audio").boolean();plan.audioOpus=trackAudioOpusGranted(request);
-  plan.pc=request.get("lockStreamProtocol").string()==lockstream::protocol;
+  plan.pc=request.get("lockStreamProtocol").string()==lockstream::protocol&&!lockstream::hasConsole(request);
   const bool sizesV2=streamSizeV2(request);
   const auto declared=streamSizeRequest(request);
   const auto decoder=sizesV2?declared:std::optional<DecoderLimits>{};

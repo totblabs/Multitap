@@ -1,4 +1,4 @@
-# From run.ps1 (-LockScreen): this machine is a PC of the server's (server.mjs, PROBE_PC). Its Windows is locked, and the lock screen is opened in the
+# From run.ps1 (-LockScreen): this machine is a PC of the server's (server.mjs, PROBE_PC), or with -LockVm a VM of a made-up Proxmox. Its Windows is locked, and the lock screen is opened in the
 # stream the way a person does it in the apps (lock-screen.mjs): with a password by the places of the keys, by its characters, after a wrong one,
 # without a password, locked under the stream, with a display that cannot be prepared, with the real display taken away so that only the Host's own is left, with the screen turned off, and
 # after a restart of the Host's service. After each unlock the desktop has to go on in the same stream. The password of the account that runs this is
@@ -49,6 +49,9 @@ $null = Step 'lockTwice' { Test-Lock 'watch' 'watch' $lockWord; Look-At 'again' 
 # Its display cannot be prepared after the unlock, twice, and then it can. It fails at its first step here (the file of the displays of before), at once:
 # a slow attempt while the pictures go on is not seen, only that the client is not kept waiting for any.
 $null = Step 'lockNoDisplay' { Test-Lock 'failed' 'key,places,failed' $lockWord }
+# Two monitors: a lock ends their stream, one is offered while it is locked and opened there, although the Host still has the two; and two again after it.
+# Host 1.1.123 could not prepare one of two after the unlock (53132347891). The last part leaves one, whatever became of the others.
+$null = Step 'lockTwo' { $v = @(Look-At 'both' 'both' $lockWord); $bad = $null; try { $v += Look-At 'bothopen' 'key,places' $lockWord } catch { $bad = $_ }; $v += Look-At 'bothagain' 'again' $lockWord; if ($bad) { throw $bad }; $v }
 }
 # The service stops under an open lock screen. No helper of it stays, and the PC is not shut afterwards: it is offered again, and opened.
 $null = Step 'lockRestart' {
@@ -71,6 +74,24 @@ $null = Step 'lockNoMonitor' {
   try { $during = Get-Screens; $v = Test-Lock 'nomonitor' $whole $lockWord; [ordered]@{ taken = @($real.FriendlyName); before = $before; during = $during; result = $v } }
   finally { foreach ($one in $real) { Enable-PnpDevice -InstanceId $one.InstanceId -Confirm:$false }; Start-Sleep 4 }
 }
+# What a VM has besides: the Console while it is locked, for which the Host takes its own displays away, and a start with the name of Proxmox's own display,
+# which goes only to an unlocked Windows. The machine's own display here stands in that one's place.
+if ($LockVm -and $unlocks) {
+  $null = Step 'vmSize' { Test-Lock 'size' 'key,size,places' $lockWord }
+  $null = Step 'vmConsole' { Test-Lock 'console' 'console' $lockWord; Look-At 'consoleopen' 'key,places' $lockWord }
+  # Nobody signed in at the machine's own screen: this session is taken from it, and given back by SYSTEM, which needs no password for that.
+  $null = Step 'vmSignedOut' {
+    $mine = (Get-Process -Id $PID).SessionId; $give = { $null = & schtasks.exe /create /f /tn ProbeGiveBack /ru SYSTEM /sc once /st 00:00 /tr "tscon.exe $mine /dest:console"; $null = & schtasks.exe /run /tn ProbeGiveBack }
+    & tsdiscon.exe $mine; if ($LASTEXITCODE) { throw "tsdiscon: $LASTEXITCODE" }
+    try {
+      $null = Wait-For 'the Host to say that nobody is there' 40 { $c = (Invoke-RestMethod "$control/state").host.capabilities; $c -and $c.interactiveSession -eq $false -and $c.consoleRecoveryReason -ne 'windows_session_locked' }
+      $sessions = @((& query.exe session 2>$null) -replace '\s+', ' '); $reason = Get-Reason; $seen = Look-At 'signedout' 'refused' ''
+    } finally { & $give }
+    $null = Wait-For 'this session to be back at the screen' 60 { @((& query.exe session 2>$null) -match "console\s+\S+\s+$mine\s+Active") }
+    $null = Wait-For 'the Host to offer the desktop again' 60 { (Invoke-RestMethod "$control/state").host.capabilities.streaming }; $null = & schtasks.exe /delete /f /tn ProbeGiveBack
+    [ordered]@{ sessions = $sessions; reason = $reason; refused = $seen; lockedNow = (Get-Reason) -eq 'windows_session_locked'; after = $(if ((Get-Reason) -eq 'windows_session_locked') { Look-At 'signedback' 'key,places' $lockWord } else { Look-At 'signedback' 'under,key,places' $lockWord }) }
+  }
+}
 # An account without a password. A server's own rules ask for one: they are put aside on this machine first. Where no clock is held over the lock
 # screen, Windows signs such an account in again by itself, before anybody looks: then that is what is said here.
 if ($unlocks) { $null = Step 'lockNoPassword' {
@@ -81,10 +102,16 @@ if ($unlocks) { $null = Step 'lockNoPassword' {
   if ((Get-Reason) -ne 'windows_session_locked') { return [ordered]@{ byItself = $true; saidLockedBefore = $seen } }
   [ordered]@{ byItself = $false; result = Look-At 'none' 'key,none' '' }
 } }
-# With Ctrl+Alt+Del asked for nothing can be opened from afar: no stream is offered, and no helper is started. The last of them: Windows reads that
-# setting again while it is locked, and then nothing that a program sends unlocks this machine any more.
-# The Host looks at it with each of its reports, one in ten seconds.
-$null = Step 'lockSas' { if ($unlocks) { Set-OwnPassword $lockWord }; Test-Lock 'sas' 'refused' '' { Set-AskForKeys $true; $null = Wait-For 'the Host to say that nothing can be opened here' 30 { $c = (Invoke-RestMethod "$control/state").host.capabilities; $c -and $c.windowsLocked -ne $true } } }
+# With Ctrl+Alt+Del asked for nothing can be opened from afar: a lock ends the stream of one monitor too (Host 1.1.123 left the viewer in front of that
+# lock screen), no stream is offered, and no helper is started. The last of them: nothing that a program sends unlocks this machine any more. Windows
+# reads that setting again while it is locked, and the Host with each of its reports, one in ten seconds.
+if ($unlocks) { $null = Step 'lockSasUnder' { Set-OwnPassword $lockWord; if ((Get-Reason) -eq 'windows_session_locked') { throw 'still locked from before' }; Set-AskForKeys $true; Look-At 'sasunder' 'sas' '' } }
+$null = Step 'lockSas' { Lock-It; Set-AskForKeys $true; $null = Wait-For 'the Host to say that nothing can be opened here' 30 { $c = (Invoke-RestMethod "$control/state").host.capabilities; $c -and $c.windowsLocked -ne $true }; Look-At 'sas' 'refused' '' }
+# How the server started each of them: a locked Windows never with the name of Proxmox's display, an unlocked VM with it, and two monitors without the marker. The Console is named beside the marker.
+if ($LockVm) { $null = Step 'vmStarts' {
+  $starts = @((Invoke-RestMethod "$control/state").starts); $told = @($starts | ForEach-Object { "$($_.at.ToString().Substring(11)) locked=$($_.locked) marker=$($_.marker) console=$($_.console) proof=$($_.proof) monitors=$($_.monitors)" })
+  $wrong = @($starts | Where-Object { ($_.locked -and ($_.proof -or $_.monitors -ne 1)) -or (-not $_.locked -and -not $_.proof) -or ([bool]$_.marker -ne ($_.monitors -eq 1)) -or ($_.console -ne [bool]$_.marker) }); if ($wrong -or -not @($starts | Where-Object locked)) { throw "started otherwise: $($told -join ' | ')" }; $told
+} }
 # What the Host wrote down of it: action 200 stage 266. 1, the lock screen came into the picture; 16 to 19, what it told the app; 20, a stream that began there.
 $null = Step 'lockRows' {
   $rows = Wait-For 'the Host to have told its record' 60 { ,@((Invoke-RestMethod "$control/state").hostRows | Where-Object { $_.values.action -eq 200 -and $_.values.stage -eq 266 }) }

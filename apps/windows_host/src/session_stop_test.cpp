@@ -657,6 +657,26 @@ void stateRpcBridgeCases(){
   stopCheck(sized.handled&&JsonParser::parse(sized.response).get("ok").boolean()&&nativeDisplayTargets(f.state())[0].width==1600,"The size request stopped reaching the SDK owner");
   f.transport.checkForeign();
 }
+// lock-stream-v1: the count of the outputs is granted to the worker of a stream that was opened while Windows was locked, while it prepares
+// its display after the unlock (DisplaySessionV2::startAlone), and to no other stream.
+void lockedStartCountCases(){
+  constexpr DWORD consoleSession=7,otherSession=8;bool unlocked=true;unsigned serial=0;
+  Fixture f(true);f.service->setDisplayManagerV2(true);ServiceBridge bridge(Credentials{},nullptr,f.service.get());
+  SessionStopTestAccess::stateFixture(bridge,[]{return DisplayV2Store{};},[&](DWORD session,bool needUnlocked){return session==consoleSession&&(!needUnlocked||unlocked);});
+  const auto granted=[&](int count,bool authorized=true,DWORD session=7){char nonce[33]{};sprintf_s(nonce,"%032x",++serial);
+    const auto reply=SessionStopTestAccess::statePacket(bridge,JsonParser::parse(displayV2CountRequestBytes({nonce,count})),authorized,session);stopCheck(reply.handled&&!reply.response.empty(),"A count request got no answer from the bridge");
+    return JsonParser::parse(reply.response).get("ok").boolean();};
+  const auto outputs=[&]{return nativeDisplayTargets(f.state()).size();};
+  stopCheck(f.service->setOwnedCountV2(2).has_value()&&outputs()==2,"Fixture count failed");
+  stopCheck(!granted(1)&&!granted(2)&&outputs()==2,"Another stream's worker changed the count");
+  SessionStopTestAccess::openedAtLock(bridge,consoleSession,[](bool,std::vector<uint8_t>){});
+  stopCheck(!granted(1,false)&&!granted(1,true,otherSession)&&outputs()==2,"Another pipe or Windows session changed the count");
+  unlocked=false;stopCheck(!granted(1)&&outputs()==2,"The count was changed while Windows was locked");unlocked=true;
+  stopCheck(granted(1)&&outputs()==1,"The one output was refused while the display was prepared");
+  stopCheck(granted(2)&&outputs()==2&&granted(1)&&outputs()==1,"The count could not be put back after a failure");
+  SessionStopTestAccess::failedLongAgo(bridge);stopCheck(!granted(2)&&!granted(1)&&outputs()==1,"The count was still granted after the worker's answer");
+  f.transport.checkForeign();
+}
 // A stream that ended because Windows was locked, or because its user signed out, left its layout in force: our output alone,
 // so a PC's own monitor was dark at the lock screen. The service takes the outputs away until somebody is back
 // (ServiceBridge::leftLayout); then they return first and the recovery after them. The production bridge and SDK owner over the
@@ -751,7 +771,7 @@ int main(int argc,char** argv){if(argc==2&&std::string(argv[1])=="--qemu-hold-mo
  if(argc==2&&std::string(argv[1])=="--capability-cost")return capabilityCost();
  try{protocolCases();agentCases();serviceCases();busyWorkerCases();busyWorkerClipboardCases();failedLockDisplayCases();hungPrinterCases();unexitedWorkerCases();qemuWorkerCases();capabilityInputCases();
 #ifdef MULTITAP_NATIVE_DISPLAY
- nativeCases();qemuParkCases();stateRpcBridgeCases();leftLayoutCases();
+ nativeCases();qemuParkCases();stateRpcBridgeCases();lockedStartCountCases();leftLayoutCases();
 #endif
  std::cout<<"{\"kind\":\"session-stop-correlation\",\"checks\":"<<stopChecks<<",\"lateWorkerExitReopensSessions\":true,\"agentBridgeAndServiceProductionMethods\":true,\"sdkAndWorkerFacts\":\"injected\",\"installedDriverContacted\":false,\"windowsDisplayChanges\":0}\n";return 0;
  }catch(const std::exception& error){std::cerr<<"Session stop: "<<error.what()<<'\n';return 1;}}

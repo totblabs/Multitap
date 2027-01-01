@@ -1,5 +1,6 @@
 # From run.ps1 (-Speaker <parts>): the sound of a desktop that has no sound device (virtual-speaker-v1). GitHub's Windows has none: the case itself. A
 # program at the desktop (sound.cs) plays a tone as programs do, and speaker.mjs hears it at the viewer's end. Nothing is installed for it.
+if ($Speaker -eq 'sizes') { . (Join-Path $here 'sizes.ps1'); return }
 Get-Process MultitapHostSettings -ErrorAction SilentlyContinue | Stop-Process -Force
 if ($screen -and -not $screen.HasExited) { Stop-Process -Id $screen.Id -Force; $null = $screen.WaitForExit(5000) }
 $env:HOST_VERSION = "$hostVersion"; if (-not $env:SPEAKER_HOST) { $env:SPEAKER_HOST = 'released' }; Write-Host "the Host program: $env:SPEAKER_HOST $hostVersion $((Get-FileHash (Join-Path $bin 'MultitapHost.exe')).Hash)"; $env:SPEAKER_SCREEN = Join-Path $here 'screen.ps1'; $env:SOUND_EXE = Join-Path $Out 'sound.exe'

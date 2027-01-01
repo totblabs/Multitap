@@ -343,6 +343,8 @@ test('The client can resume while the session waits for its track tunnel', async
   const hostWs = await host(f, resumeHost), s = await tracks(f, hostWs, resume);
   await ready(s);
   const token = (await s.client.take(type('session.resume.token'))).token;
+  // Also while Proxmox is silent about a power action whose Windows is there (power.mjs, proxmox-silent-v1).
+  f.server.relay.powerBusy = (_id, what) => what !== 'stream';
   s.tunnel.terminate(); await s.client.take(type('session.resuming'));
   s.client.terminate();
   const back = await socket(s.url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token });

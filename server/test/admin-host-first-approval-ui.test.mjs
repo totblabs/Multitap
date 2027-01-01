@@ -174,8 +174,8 @@ for (const change of ['node', 'vmid', 'existing-host', 'lost', 'now-known']) tes
   if (change === 'now-known') f.request.candidates = [candidate];
   await assert.rejects(form.action(ticked()), /Proxmox에서 찾은 VM이 바뀌었어요/); assert.deepEqual(f.writes, []);
 });
-for (const [vmLookup, reason] of [[{ state: 'not_found' }, 'Proxmox에서 맞는 VM을 찾지 못했어요.'], [{ state: 'unavailable', errorCode: 'proxmox_unreachable' }, '서버에서 Proxmox에 연결하지 못했어요. 주소와 방화벽을 확인하세요.'],
-  [{ state: 'unavailable', errorCode: 'proxmox_permission_denied' }, 'Proxmox 토큰 또는 접근 권한을 확인하세요.'], [{ state: 'unavailable', errorCode: 'proxmox_certificate_error' }, '서버 인증서를 검증하지 못했어요. 호스트 이름과 Proxmox CA 인증서를 확인하세요.'],
+for (const [vmLookup, reason] of [[{ state: 'not_found' }, 'Proxmox에서 맞는 VM을 찾지 못했어요.'], [{ state: 'unavailable', errorCode: 'proxmox_unreachable' }, 'Proxmox 서버에 연결하지 못했어요. 켜져 있는지, 주소가 맞는지 확인하세요.'],
+  [{ state: 'unavailable', errorCode: 'proxmox_permission_denied' }, 'Proxmox 토큰 또는 접근 권한을 확인하세요.'], [{ state: 'unavailable', errorCode: 'proxmox_certificate_error' }, 'Proxmox 서버의 인증서를 확인하지 못했어요. 주소와 CA 인증서를 확인하세요.'],
   [{ state: 'unavailable', errorCode: 'proxmox_timeout' }, 'Proxmox에 연결하지 못했어요.'],
   [{ state: 'unavailable', errorCode: 'proxmox_lookup_incomplete' }, 'Proxmox에서 맞는 VM을 찾지 못했어요.'], [{ state: 'ambiguous', count: 2 }, '식별 정보가 같은 VM이 여러 대예요.'], [undefined, 'Proxmox에서 맞는 VM을 찾지 못했어요.']]) test('an unplaced request shows one reason line and the manual link: ' + (vmLookup?.errorCode ?? vmLookup?.state ?? 'no lookup field'), t => {
   const f = fixture(t, { vmLookup }), root = f.render(), line = root.querySelector('.request-match');

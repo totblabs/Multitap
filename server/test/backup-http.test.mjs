@@ -32,7 +32,7 @@ const hashOf = async seed => hashes[seed] ??= await hashPassword(password[seed])
 
 // One installation: a data directory, the broker running on it, and (when
 // asked) an updater that can restore into it.
-async function site(t, { seed = 'a', fresh = false, updater = true, options = {}, proxmoxFails = false, healthy = () => true } = {}) {
+async function site(t, { seed = 'a', fresh = false, updater = true, options = {}, proxmoxFails = false, proxmoxRights = { '/vms': { 'VM.Audit': 1, 'VM.PowerMgmt': 1 } }, healthy = () => true } = {}) {
   // Hooks run in the order they were registered: the broker must be closed
   // before its directory is removed.
   const state = {}; t.after(() => state.stop?.());
@@ -49,7 +49,7 @@ async function site(t, { seed = 'a', fresh = false, updater = true, options = {}
   const accessClient = { status: async () => ({ protocol: 'server-access-v1', managed: true, applySupported: true, deploymentKind: 'systemd', revision: 'c'.repeat(64), config: null, pendingConfig: null, ...state.accessState }),
     test: async (input, context) => { state.accessCalls.push({ kind: 'test', input, context }); return { testId: 'b'.repeat(64), baseRevision: input.baseRevision }; },
     save: async (input, context) => { state.accessCalls.push({ kind: 'save', input, context: { managementOrigin: context.managementOrigin } }); state.accessState = { state: 'succeeded', operationId: context.fence.operationId }; return { accepted: true, operationId: context.fence.operationId, state: 'waiting_idle' }; } };
-  const proxmox = { call: async (config, path) => { state.proxmoxCalls.push({ endpoint: config.endpoint, secret: config.secret, path }); if (proxmoxFails) throw new HttpError(502, 'proxmox_permission_denied'); return {}; } };
+  const proxmox = { call: async (config, path) => { state.proxmoxCalls.push({ endpoint: config.endpoint, secret: config.secret, path }); if (proxmoxFails) throw new HttpError(502, 'proxmox_permission_denied'); return proxmoxRights; } };
   let engine = null;
   const restoreClient = updater ? { status: async () => engine.status(), apply: async (input, context) => { state.restoreCalls.push({ input, context }); return engine.apply(input, context); } } : null;
   state.start = async () => {
@@ -298,6 +298,16 @@ test('round trip into a different, populated server: nothing changes until the r
   assert.deepEqual(a.restoreCalls, []); assert.equal(a.starts, 1);
 });
 
+test('a restored Proxmox token that may not see any VM is not called well', { skip: rootStorage }, async t => {
+  const a = await site(t, { seed: 'a' }), b = await site(t, { seed: 'b', proxmoxRights: { '/vms': {} } });
+  await a.login('ownera', password.a); await b.login('ownerb', password.b);
+  const file = await exported(t, a), begun = await b.upload(file.bytes);
+  await b.call('/backup/restore/inspect', 'POST', { uploadId: begun.body.uploadId, passphrase });
+  assert.equal((await b.call('/backup/restore/apply', 'POST', { uploadId: begun.body.uploadId, confirm: true, restoreAccess: false, password: password.b })).status, 202);
+  await b.settled(); await b.login('ownera', password.a);
+  const last = (await b.call('/backup')).body.last;
+  assert.deepEqual([last.proxmox.state, last.proxmox.errorCode], ['error', 'proxmox_audit_missing']);
+});
 test('the access settings travel only when asked, through the ordinary access pipeline; a dead Proxmox token is said plainly', { skip: rootStorage }, async t => {
   const a = await site(t, { seed: 'a', options: { accessConfig: accessOf('vdi-a.fixture.example') } }), b = await site(t, { seed: 'b', proxmoxFails: true, options: { accessConfig: accessOf('vdi-b.fixture.example') } });
   await a.login('ownera', password.a); await b.login('ownerb', password.b);

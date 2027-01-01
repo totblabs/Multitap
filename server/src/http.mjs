@@ -20,8 +20,9 @@ import { prefersHtml, renderLanding, renderDownloadPage, renderMissingRelease, l
 import { serverUpdateDownloads } from './server-update-downloads.mjs';
 import { BackupService } from './backup.mjs';
 import { sendFile } from './send-file.mjs';
+import { assertDesktopIdle, forgetDesktop } from './desktop-kind.mjs';
 import { activitySnapshot, localActivityRequest, localDesktopActivityTarget, desktopActivitySnapshot, connectionCounts, endConnections } from './activity.mjs';
-import { PowerControl, atMost } from './power.mjs';
+import { PowerControl } from './power.mjs';
 import { VmRelocation } from './vm-relocate.mjs';
 import { PcPower, dockerWakeBlock } from './pc-power.mjs';
 import { VmAudioControl, vmAudioProtocol } from './vm-audio.mjs';
@@ -218,7 +219,10 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // When a sign-in ends, and how long that is from now: the clock of a PC can be hours off this server's.
   const sessionEnd = at => ({ expiresAt: new Date(sessionClock.wall(at)).toISOString(), expiresInMs: Math.max(0, at - sessionClock()) });
   const browserConsole = new BrowserConsole({ store, vault, relay, sessionTtlMs, sessionMaxLifetimeMs, now: sessionClock, ...browserConsoleOptions });
-  const hostRequests = new HostRequests({ store, vault, proxmox, changed: () => relay.revalidate(), ...hostRequestOptions });
+  // changed: an approval can end a desktop's id or move it to another VM (desktop-kind.mjs); its old Host's channel goes
+  // first, and then what this process remembered of it.
+  const hostRequests = new HostRequests({ store, vault, proxmox, hostOnline: id => relay.hostConnected(id), assertIdle: id => assertDesktopIdle({ store, relay, vmAudio }, id),
+    changed: ids => { relay.revalidate(); for (const id of ids ?? []) forgetDesktop({ relay, power, vmStates, pcPower }, id); }, ...hostRequestOptions });
   const power = new PowerControl({ store, vault, proxmox, relocation: vmRelocation, ...powerOptions, mutationGuard: id => relay.assertPowerAllowed(id) });
   let desktopEvents;
   // 공지 보내기 (notices.mjs): a send or a withdrawal reaches the clients that
@@ -254,8 +258,10 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // Approved physical PCs: 종료/다시 시작 through their Host, 켜기 by Wake-on-LAN.
   const pcPower = new PcPower(relay, { onChange: () => desktopEvents?.notify(), wakeBlocked: () => dockerWakeBlock(deploymentKind, serverAddress), ...pcPowerOptions });
   relay.pcPower = pcPower; power.pc = pcPower;
-  relay.powerBusy = id => !!power.active(id) || pcPower.asking(id);
-  relay.powerAction = id => power.active(id)?.action ?? null; relay.powerReturning = id => power.returning(id);
+  // what: 'stream' asks what a stream or a Console needs to know, whether the desktop may still go down. Without it the answer is
+  // whether an action is under way at all, also one whose Windows is there while Proxmox does not say so (proxmox-silent-v1, power.mjs).
+  relay.powerBusy = (id, what) => (what === 'stream' ? power.holds(id) : !!power.active(id)) || pcPower.asking(id);
+  relay.powerAction = id => power.holds(id) ? power.active(id).action : null; relay.powerReturning = id => power.returning(id);
   // A sound-card state change reaches clients as an ordinary list change.
   const vmAudio = new VmAudioControl({ store, vault, proxmox, relay, onChange: () => desktopEvents?.notify() });
   relay.vmConfigOperations = vmAudio.operations;
@@ -310,8 +316,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       // What this process alone knows of ends with it: a Host update that still waits for its desktop counts for an hour.
       const { hostUpdates } = activitySnapshot({ relay, desktopEvents, store }).operations, now = Date.now();
       if (hostUpdates || [...relay.hostUpdate.operations.values()].some(operation => operation.status === 'waiting' && now - operation.submittedAt < 3600000)) return 'host_update';
-      // The next process follows a virtual machine's action to its end (above). One whose answer never came stays marked
-      // as under way until somebody looks at that desktop, and nothing takes this long.
+      // The next process follows a virtual machine's action to its end (above). No action takes this long; one that Proxmox
+      // says nothing about ends sooner (power.mjs, silentMs), one that it calls running all the time does not.
       return pcPower.working() || store.db.prepare('SELECT 1 FROM power_tasks WHERE active=1 AND submitted_at>? LIMIT 1').get(now - 15 * 60000) ? 'power' : null;
     }, ...serverAutoUpdateOptions }) : null;
   // A save of the server access settings is no longer refused while a Host
@@ -370,7 +376,9 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     if (!rows.length) { powerTaskCursor = 0; return; }
     const batch = Array.from({ length: Math.min(16, rows.length) }, (_, index) => rows[(powerTaskCursor + index) % rows.length]);
     powerTaskCursor = (powerTaskCursor + batch.length) % rows.length;
-    await atMost(power.answerMs, Promise.allSettled(batch.map(row => power.poll(row))));
+    // Nobody's list waits for these answers, the next look a second later shows them: a Proxmox that was silent about one desktop
+    // held everybody's list for answerMs each time.
+    for (const row of batch) void power.poll(row).catch(() => {});
   }
   desktopEvents = new DesktopEvents({ store, publicOrigin, refresh: refreshDesktopObservations, snapshot: hash => desktopSnapshot(hash, { refresh: false }), otherDevices: (hash, userId) => sessionAuthority.otherDevices(hash, userId), ...desktopEventOptions });
   // A published/replaced release shows at once: the Host update view forgets

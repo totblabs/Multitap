@@ -40,6 +40,21 @@ inline bool windowsShutDownProperly(const std::vector<WindowsStopEvent>& events,
   return !windowsStopReason(events, bootUtc) && std::any_of(events.begin(), events.end(), [&](const auto& event) { return event.start && windowsEventOfThisBoot(event, bootUtc); });
 }
 struct EvtOwned { EVT_HANDLE value = nullptr; ~EvtOwned() { if (value) EvtClose(value); } };
+// What a render context picks out of one event. The texts lie behind the values, in the same storage.
+struct EventValues {
+  std::vector<EVT_VARIANT> storage; size_t count = 0;
+  size_t size() const { return count; }
+  const EVT_VARIANT& operator[](size_t n) const { return storage[n]; }
+  auto begin() const { return storage.begin(); }
+  auto end() const { return storage.begin() + ptrdiff_t(count); }
+};
+inline std::optional<EventValues> renderEventValues(EVT_HANDLE context, EVT_HANDLE event) {
+  DWORD used = 0, count = 0; EvtRender(context, event, EvtRenderEventValues, 0, nullptr, &used, &count);
+  if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || used > 1 << 16) return std::nullopt;
+  EventValues values; values.storage.resize(used / sizeof(EVT_VARIANT) + 1);
+  if (!EvtRender(context, event, EvtRenderEventValues, DWORD(values.storage.size() * sizeof(EVT_VARIANT)), values.storage.data(), &used, &count) || count > values.storage.size()) return std::nullopt;
+  values.count = count; return values;
+}
 // The newest of both events, back to the first of the boot at `bootUtc`: Windows writes 41 a few seconds after 12, so
 // nothing older says more about this boot, and the rest of the log (slow on a busy disk) is not searched. Without
 // `bootUtc` the newest `most`. nullopt: the log cannot be read (yet).
@@ -52,10 +67,8 @@ inline std::optional<std::vector<WindowsStopEvent>> readWindowsStopEvents(uint64
   while (events.size() < most) {
     EvtOwned event; DWORD returned = 0;
     if (!EvtNext(found.value, 1, &event.value, 2000, 0, &returned) || returned != 1) { if (events.empty() && GetLastError() != ERROR_NO_MORE_ITEMS) return std::nullopt; break; }
-    DWORD used = 0, count = 0; EvtRender(context.value, event.value, EvtRenderEventValues, 0, nullptr, &used, &count);
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || used > 1 << 16) return std::nullopt;
-    std::vector<EVT_VARIANT> values(used / sizeof(EVT_VARIANT) + 1);
-    if (!EvtRender(context.value, event.value, EvtRenderEventValues, DWORD(values.size() * sizeof(EVT_VARIANT)), values.data(), &used, &count) || count != std::size(paths)) return std::nullopt;
+    const auto rendered = renderEventValues(context.value, event.value); if (!rendered || rendered->size() != std::size(paths)) return std::nullopt;
+    const auto& values = *rendered;
     if (values[0].Type != EvtVarTypeFileTime || values[2].Type != EvtVarTypeUInt16) continue;
     uint32_t code = 0;
     switch (values[1].Type) { case EvtVarTypeUInt32: case EvtVarTypeHexInt32: code = values[1].UInt32Val; break; case EvtVarTypeUInt64: case EvtVarTypeHexInt64: code = uint32_t(values[1].UInt64Val); break; default: break; }

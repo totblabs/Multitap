@@ -1,5 +1,5 @@
-// lock-stream-v1: a local PC whose Windows is locked is connected to like any
-// other, and its stream shows Windows' own lock screen. What the list makes of
+// lock-stream-v1: a desktop whose Windows is locked (a local PC, a VM) is
+// connected to like any other, and its stream shows Windows' own lock screen. What the list makes of
 // it, what the connect request asks, and the Windows view while the Host says
 // that Windows is locked. The broker, the socket, the decoder and the window
 // are fixtures: nothing here locks or unlocks a Windows. Android's side is in
@@ -36,7 +36,7 @@ const _origin = 'https://fixture.invalid';
 const _pcId = 'pc-a1234567-89ab-cdef-8123-0123456789ab';
 const _sessionId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 
-/// What a broker with lock-stream-v1 lists of a PC. [locked]: with the fields
+/// What a broker with lock-stream-v1 lists of a desktop. [locked]: with the fields
 /// its Host gives for a stream opened now laid over the report.
 Map<String, Object?> _capabilities({
   bool locked = false,
@@ -173,8 +173,12 @@ Map<String, Object> _word(String state, {String session = 'lock-session'}) => {
 };
 
 class _Rig {
-  _Rig({bool granted = true, this.scale, bool caret = false})
-    : connection = BrokerConnection(
+  _Rig({
+    bool granted = true,
+    this.scale,
+    bool caret = false,
+    bool two = false,
+  }) : connection = BrokerConnection(
         sessionId: 'lock-session',
         webSocketUrl: Uri.parse(
           'wss://fixture.invalid/api/v1/sessions/lock-session',
@@ -185,6 +189,8 @@ class _Rig {
         displayScaleControl: true,
         displayScale: scale,
         caret: caret,
+        trackPlan: two ? track.plan() : null,
+        options: two ? track.options : const StreamOptions(),
       );
   final int? scale;
   final BrokerConnection connection;
@@ -193,7 +199,7 @@ class _Rig {
   late final session = RemoteSession(
     connection: connection,
     token: 'fixture-only-not-a-real-token',
-    media: media,
+    media: connection.trackPlan == null ? media : track.TrackMedia(),
     dialer: (_, _) async => socket,
   );
 
@@ -224,7 +230,8 @@ class _Rig {
 
 /// The Windows view over one such session.
 class _View {
-  _View(this.tester, {bool granted = true}) : rig = _Rig(granted: granted);
+  _View(this.tester, {bool granted = true, bool two = false})
+    : rig = _Rig(granted: granted, two: two);
   final WidgetTester tester;
   final _Rig rig;
   final order = <String>[];
@@ -264,6 +271,7 @@ class _View {
     DesktopMachine? machine,
     Future<DesktopMachine> Function()? refresh,
     bool tracks = false,
+    Future<void> Function()? console,
   }) async {
     window();
     await tester.pumpWidget(
@@ -273,6 +281,7 @@ class _View {
           initialDisplayMode: SessionDisplayMode.windowed,
           load: () async => rig.session,
           onRefreshDesktop: refresh,
+          onOpenConsole: console,
           onConnectTracks: tracks
               ? (_, _) async => throw const BrokerException('network_error')
               : null,
@@ -416,8 +425,23 @@ void main() {
       expect(r.detail, 'Connect, then unlock it.');
     });
 
-    test('only for a PC, and only from a server that says both', () {
-      expect(_machine(locked: true, kind: 'vm').windowsLocked, isFalse);
+    test('a locked VM is the same card: it connects, and nothing sends the '
+        'person to the Console', () {
+      final machine = _machine(locked: true, kind: 'vm');
+      expect(machine.windowsLocked, isTrue);
+      final r = DesktopReadiness.of(machine);
+      expect(r.phase, TilePhase.ready);
+      expect(r.canStream, isTrue);
+      expect(r.primary, isNull);
+      expect(r.headline, 'Windows가 잠겨 있어요');
+      expect(r.detail, '연결한 뒤 잠금을 해제하세요.');
+      expect(
+        DesktopReadiness.of(_machine(kind: 'vm')).headline,
+        '연결 준비됨',
+      );
+    });
+
+    test('only from a server that says both', () {
       for (final value in <Object?>[
         null,
         'lock-stream-v1',
@@ -474,7 +498,9 @@ void main() {
       expect(read(const {'streamsLocked': false}).detail, before);
       expect(read(const {'streamsLocked': null}).detail, before);
       expect(read(const {'available': false}).detail, before);
-      expect(read(const {}, kind: 'vm').detail, 'Console에서 잠금을 해제하세요.');
+      final vm = read(const {}, kind: 'vm');
+      expect(vm.detail, 'Console에서 잠금을 해제하세요.');
+      expect(vm.canStream, isFalse);
       AppLanguageController.debugSystemLanguage = 'en';
       AppLanguageController.instance.debugReset();
       addTearDown(() {
@@ -498,21 +524,25 @@ void main() {
       expect(launcher.opened, isEmpty);
     });
 
-    testWidgets('the card shows it and its button connects', (tester) async {
-      final launcher = _Launcher(_machine(locked: true));
-      await launcher.show(tester);
-      expect(find.text('Windows가 잠겨 있어요'), findsOneWidget);
-      expect(find.text('연결한 뒤 잠금을 해제하세요.'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('open-$_pcId')));
-      await tester.pumpAndSettle();
-      final agree = find.byKey(const Key('confirm-connect-$_pcId'));
-      if (agree.evaluate().isNotEmpty) {
-        await tester.tap(agree);
+    for (final kind in ['pc', 'vm']) {
+      testWidgets('the card of a locked $kind shows it and its button '
+          'connects', (tester) async {
+        final launcher = _Launcher(_machine(locked: true, kind: kind));
+        final id = launcher.machine.id;
+        await launcher.show(tester);
+        expect(find.text('Windows가 잠겨 있어요'), findsOneWidget);
+        expect(find.text('연결한 뒤 잠금을 해제하세요.'), findsOneWidget);
+        await tester.tap(find.byKey(Key('open-$id')));
         await tester.pumpAndSettle();
-      }
-      expect(launcher.opened, hasLength(1));
-      expect(tester.takeException(), isNull);
-    });
+        final agree = find.byKey(Key('confirm-connect-$id'));
+        if (agree.evaluate().isNotEmpty) {
+          await tester.tap(agree);
+          await tester.pumpAndSettle();
+        }
+        expect(launcher.opened, hasLength(1));
+        expect(tester.takeException(), isNull);
+      });
+    }
   });
 
   group('Connection', () {
@@ -729,15 +759,16 @@ void main() {
     });
 
     // A stream of two monitors ends with the lock. Connecting again opens the
-    // lock screen, where the PC can show it.
-    for (final granted in [true, false]) {
-      testWidgets('the card of a stream that a lock ended, '
+    // lock screen, where the PC can show it. One monitor goes on over a lock:
+    // its end is a sign-out, or a lock screen that asks for Ctrl+Alt+Del.
+    for (final (granted, two) in [(true, true), (true, false), (false, false)]) {
+      testWidgets('the card of a stream of ${two ? 2 : 1} that ended, '
           '${granted ? 'on a PC that streams its lock screen' : 'on an older one'}', (
         tester,
       ) async {
-        final view = _View(tester, granted: granted);
+        final view = _View(tester, granted: granted, two: two);
         await view.mount();
-        await view.picture();
+        if (!two) await view.picture();
         await view.say({
           'type': 'stream.unavailable',
           'sessionId': 'lock-session',
@@ -747,11 +778,44 @@ void main() {
         expect(
           find.text(
             'Windows가 로그아웃됐거나 잠겨 있어요.\n'
-            '${granted ? '잠겼으면 다시 연결해 잠금을 해제하세요.' : '로컬 PC에서 직접 로그인하세요.'}',
+            '${two ? '잠겼으면 다시 연결해 잠금을 해제하세요.' : '로컬 PC에서 직접 로그인하세요.'}',
           ),
           findsOneWidget,
         );
         expect(find.textContaining('Console'), findsNothing);
+        await view.close();
+      });
+    }
+
+    // A VM has its Console too, for a Windows that is signed out.
+    for (final (granted, two) in [(true, true), (true, false), (false, false)]) {
+      testWidgets('the same of a VM and ${two ? 2 : 1}, '
+          '${granted ? 'whose lock screen is streamed' : 'on an older Host'}', (
+        tester,
+      ) async {
+        final view = _View(tester, granted: granted, two: two);
+        var consoles = 0;
+        await view.mount(
+          machine: _machine(initial: false, kind: 'vm'),
+          console: () async => consoles++,
+        );
+        if (!two) await view.picture();
+        await view.say({
+          'type': 'stream.unavailable',
+          'sessionId': 'lock-session',
+          'reason': 'no_interactive_session',
+        });
+        await tester.pump(const Duration(seconds: 1));
+        expect(
+          find.text(
+            'Windows가 로그아웃됐거나 잠겨 있어요.\n'
+            '${two ? '다시 연결하거나 Console로 여세요.' : 'Console로 열어 로그인하세요.'}',
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Console로 열기'));
+        await tester.pump();
+        expect(consoles, 1);
         await view.close();
       });
     }

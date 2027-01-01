@@ -124,12 +124,13 @@
 .request-code{display:contents;color:var(--ink-2)}
 .request-code>span{margin-right:-8px}
 .request-code-value{color:var(--ink);font:700 14px var(--mono);letter-spacing:.04em}
-.request-code .field-hint,.request-pc-hint,.request-duplicate{order:5;flex-basis:100%;margin:0}
+.request-code .field-hint,.request-pc-hint,.request-same-hint,.request-duplicate{order:5;flex-basis:100%;margin:0}
 /* The heading of 승인 대기 already says to compare the code. */
 .requests-panel .field-hint.is-routine{display:none}
 .request-duplicate{color:var(--red);line-height:1.55}
 .request-match{display:flex;align-items:baseline;gap:6px;margin:0;color:var(--ink-2);font-size:13px}
 .request-match.no-match{color:var(--warn)}
+.request-match span,.request-same-hint{white-space:pre-line}
 .request-match button.request-manual{min-height:var(--h-sm);padding:0 8px}
 .request-card .actions{margin-left:auto;flex-wrap:nowrap}
 .request-card .actions :is(button,.button){min-height:var(--h-sm);padding:0 10px;font-size:12.5px}

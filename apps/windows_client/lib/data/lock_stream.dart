@@ -1,11 +1,11 @@
 /// lock-stream-v1 (docs/remote-session-protocol.md "Lock screen in the
-/// stream"): a local PC whose Windows is locked is connected to like any
-/// other. The stream shows Windows' own lock screen, the person unlocks it
-/// there and the same stream goes on; a lock during a stream does not end it.
-/// A VM is unlocked in its Console.
+/// stream"): a desktop whose Windows is locked, a local PC or a VM, is
+/// connected to like any other. The stream shows Windows' own lock screen, the
+/// person unlocks it there and the same stream goes on; a lock during a stream
+/// does not end it. A VM has its Console beside it.
 const lockStreamProtocol = 'lock-stream-v1';
 
-/// The broker shows the marker for a PC whose Host can do it. An earlier
+/// The broker shows the marker where the Host can do it. An earlier
 /// broker never does, and refuses the connect field.
 bool lockStreamAdvertised(Object? capabilities) =>
     capabilities is Map &&

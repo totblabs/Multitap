@@ -156,6 +156,16 @@ function accounts(store) {
   store.addUser({name:'owner',passwordHash:'fixture',role:'admin'});store.addUser({name:'alice',passwordHash:'fixture'});store.addUser({name:'bob',passwordHash:'fixture'});
   store.syncProxmox([{vmid:149,node:'fixture',name:'TESTER',status:'running'},{vmid:170,node:'fixture',name:'OTHER',status:'running'}],'fixture');store.assign('alice','pve-149');store.assign('bob','pve-170');
 }
+test('Rows about a desktop that is gone or under a new id are left out; the rest of the batch is kept', () => {
+  const store=small(new Store(':memory:'));accounts(store);const alice=store.findUser('alice');
+  try {
+    const raw=report(),[row]=raw.events,{desktopId:_id,...generic}=row;raw.events=[{...row,desktopId:'pc-00000000-0000-4000-8000-000000000001'},row,{...row,desktopId:'pve-170'},generic];
+    receiveClientDiagnostics(store,alice,raw);
+    assert.deepEqual(JSON.parse(store.db.prepare('SELECT report FROM records.client_diagnostics').get().report).events.map(value=>value.desktopId),['pve-149',undefined]);
+    // Nothing but rows of desktops this account does not have: refused as before, whether they exist or not.
+    for(const desktopId of ['pve-170','pc-00000000-0000-4000-8000-000000000001']){const only=report();only.sequence=2;only.events=[{...row,desktopId}];assert.throws(()=>receiveClientDiagnostics(store,alice,only),e=>e.status===404&&e.code==='desktop_not_found');}
+  } finally {store.close();}
+});
 test('Diagnostic storage is idempotent, assignment gated, bounded and expires without granting host readiness', () => {
   const store=small(new Store(':memory:'));accounts(store);const alice=store.findUser('alice'), bob=store.findUser('bob'), now=Date.now();
   try {

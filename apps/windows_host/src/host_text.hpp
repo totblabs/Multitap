@@ -39,9 +39,10 @@
   X(SecureNoticeLines, L"이 창은 스트리밍 화면에 보여 주지 못했어요.\n연결을 끊고 Console로 열어 응답하세요.", L"It could not be shown in the stream.\nDisconnect, then open Console to answer it.") \
   /* On a PC without a console of Proxmox's */ \
   X(SecureNoticeLinesPc, L"이 창은 스트리밍 화면에 보여 주지 못했어요.\n창이 닫히면 화면이 다시 나와요.", L"It could not be shown in the stream.\nThe picture comes back when it closes.") \
-  /* The same for the lock screen of a locked PC, until it is there (lock_stream.hpp) */ \
+  /* The same for the lock screen of a locked Windows, until it is there (lock_stream.hpp): a PC's, then a VM's */ \
   X(LockNoticeTitle, L"Windows가 잠겨 있어요", L"Windows is locked") \
   X(LockNoticeLines, L"잠금 화면을 불러오고 있어요.\n계속 나오지 않으면 연결을 끊고 강제로 다시 시작하세요.", L"Loading the lock screen.\nIf it doesn't appear, disconnect and force a restart.") \
+  X(LockNoticeLinesVm, L"잠금 화면을 불러오고 있어요.\n계속 나오지 않으면 연결을 끊고 Console로 여세요.", L"Loading the lock screen.\nIf it doesn't appear, disconnect and open Console.") \
   /* Windows' shutdown notice for a remote power request */ \
   X(PowerMessage, L"Multitap에서 원격으로 요청했어요.", L"Requested remotely from Multitap.") \
   /* The session printer (Settings > Printers) */ \

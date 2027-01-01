@@ -39,7 +39,7 @@ export class ConsolePreparation {
     if (!host || r.store.authenticateHost(host.tokenHash)?.id !== host.identity.id) throw new HttpError(409, 'host_offline');
     if (!this.available(host)) throw new HttpError(409, 'console_recovery_unavailable');
     r.assertDisplayIdle(desktopId,'console');
-    if (r.powerBusy(desktopId)) throw new HttpError(409, 'power_in_progress');
+    if (r.powerBusy(desktopId, 'stream')) throw new HttpError(409, 'power_in_progress');
     if (r.hasSession(desktopId)) throw new HttpError(409, 'desktop_busy');
     if (r.displayBusy.size >= 500 || this.operations.size >= 10000) throw new HttpError(503, 'console_busy');
     const now = Date.now(), operation = { ...binding, kind: 'console', id: randomUUID(), nonce: newToken(), host, status: 'pending', attempted: null, error: null, submittedAt: now, checkedAt: now, deadline: now + this.timeoutMs };

@@ -4,6 +4,7 @@ import { newToken, tokenHash, text } from './security.mjs';
 import { hostRequestCode } from './verification-codes.mjs';
 import { pcRegistration, approveLocalPc } from './local-pc.mjs';
 import { HostVmLookup } from './host-vm-lookup.mjs';
+import { addVmDesktop, assertDesktopIdle, dropDesktop, joinDesktop, leftPlace, moveVmDesktop, pcDesktop, trustedVm, vmDesktops, vmPlan } from './desktop-kind.mjs';
 
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const key=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{43}$/.test(value);
@@ -26,19 +27,26 @@ const maxClaimsPerMachine=4;
 // Live pending requests one address may hold by default (as many as it may
 // file in a minute): a single address cannot fill the server-wide pending limit.
 const defaultPendingPerAddress=20;
+// A waiting Host asks every 3 s. Quiet for longer than this, its machine may be off.
+const quietMs=10000;
+const desktopIdShape=/^(?:pve-[0-9]{1,12}|pc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 export class HostRequests {
-  constructor({store,vault,proxmox,changed=()=>{},now=Date.now,ttlMs=600000,maxPending=100,maxRows=1000,createLimit=20,statusLimit=60,statusAddressLimit=600,pendingPerAddress=defaultPendingPerAddress,code=hostRequestCode,lookup,lookupOptions={},lookupWaitMs=2500}) {
-    Object.assign(this,{store,vault,proxmox,changed,now,ttlMs,code,lookupWaitMs,pendingPerAddress,maxPending:Math.min(100,maxPending),maxRows:Math.min(1000,maxRows)});
+  constructor({store,vault,proxmox,changed=()=>{},now=Date.now,ttlMs=600000,maxPending=100,maxRows=1000,createLimit=20,statusLimit=60,statusAddressLimit=600,pendingPerAddress=defaultPendingPerAddress,code=hostRequestCode,lookup,lookupOptions={},lookupWaitMs=2500,hostOnline=()=>false,assertIdle=id=>assertDesktopIdle({store},id,now())}) {
+    // hostOnline(desktopId): its registered Host is connected now. assertIdle(desktopId): refuses while it is in use.
+    Object.assign(this,{store,vault,proxmox,changed,now,ttlMs,code,hostOnline,assertIdle,lookupWaitMs,pendingPerAddress,maxPending:Math.min(100,maxPending),maxRows:Math.min(1000,maxRows)});
     this.lookup=lookup??new HostVmLookup({proxmox,now,...lookupOptions});
     this.creates=new Limit(createLimit);this.polls=new Limit(statusLimit);this.addressPolls=new Limit(statusAddressLimit);
     // Requests whose Host declared (X-Multitap-Host-Request-Code) that it shows
     // the code. Self-reported and kept in memory: Hosts poll every 3 s, so a
     // restart relearns it at once. A Host that does not show the code never sends it.
+    // id -> { since, at }: heard last at `at`, without a pause since `since`.
     this.codeHosts=new Map();
     // The requests each address filed (in memory; a restart forgets them).
     this.byAddress=new Map();
   }
-  showsCode(id,shows){if(!shows)return;this.codeHosts.delete(id);this.codeHosts.set(id,true);if(this.codeHosts.size>2*this.maxRows)this.codeHosts.delete(this.codeHosts.keys().next().value);}
+  showsCode(id,shows){if(!shows)return;const at=this.now(),since=this.alive(id)?.since??at;this.codeHosts.delete(id);this.codeHosts.set(id,{since,at});if(this.codeHosts.size>2*this.maxRows)this.codeHosts.delete(this.codeHosts.keys().next().value);}
+  // While the Host that asks is being heard, its machine is on.
+  alive(id){const heard=this.codeHosts.get(id);return heard&&this.now()-heard.at<=quietMs?heard:null;}
   // Other live pending requests that claim the same machine (and so the same VM).
   rivalRows(row,now=this.now()){return this.store.db.prepare("SELECT id,key_hash FROM host_requests WHERE machine_uuid=? AND status='pending' AND expires_at>? AND id<>? ORDER BY created_at,id").all(row.machine_uuid,now,row.id);}
   rivals(row,now=this.now()){return this.rivalRows(row,now).map(value=>value.id);}
@@ -117,17 +125,46 @@ export class HostRequests {
   }
   // The stored Proxmox settings while they can be used, else null.
   lookupRevision(){try{this.commissioned();return this.store.setting('proxmox')??null;}catch{return null;}}
+  view(row,revision=this.store.setting('proxmox')){return this.lookup.view(revision,row.machine_uuid,row.created_at,this.alive(row.id));}
+  places(row,revision=this.store.setting('proxmox')){return this.lookup.places?.(revision,row.machine_uuid)??null;}
   // Where Proxmox says this request's machine is, for a request the desktops
-  // table cannot place. state: known (the table places it) | matched |
+  // table cannot place. state: known (the table places it) | matched | copy |
   // ambiguous | not_found | unavailable | searching (host-vm-lookup.mjs).
-  vmLookup(row,candidates,revision=this.lookupRevision()){
-    if(candidates.length)return {state:'known'};
-    if(!revision)return {state:'unavailable',errorCode:'proxmox_setup_required'};
-    const view=this.lookup.view(revision,row.machine_uuid,row.created_at);
+  // rows: the VM desktops of this machine; candidates: those of them that may
+  // still be where the table says.
+  vmLookup(row,candidates,revision=this.lookupRevision(),rows=candidates){
+    if(rows.some(trustedVm))return {state:'known'};
+    if(!revision)return candidates.length?{state:'known'}:{state:'unavailable',errorCode:'proxmox_setup_required'};
+    const view=this.view(row,revision);
+    if(candidates.length&&(['searching','ambiguous'].includes(view.state)||(view.state==='matched'&&candidates.some(vm=>vm.pve_vmid===view.vm.vmid&&vm.pve_node===view.vm.node))))return {state:'known'};
+    if(view.state==='copy')return {state:'copy',vm:{node:view.vm.node,vmid:view.vm.vmid,name:view.vm.name??`VM ${view.vm.vmid}`}};
     if(view.state!=='matched')return view;
-    const rows=this.store.db.prepare("SELECT d.id,EXISTS(SELECT 1 FROM hosts h WHERE h.desktop_id=d.id) AS has_host FROM desktops d WHERE d.kind='vm' AND d.pve_vmid=? ORDER BY d.id").all(view.vm.vmid);
-    return {state:'matched',vm:{node:view.vm.node,vmid:view.vm.vmid,name:view.vm.name??`VM ${view.vm.vmid}`,desktopId:rows.length===1?rows[0].id:null,hasExistingHost:rows.some(value=>!!value.has_host)}};
+    // desktopId: the desktop that is this machine, or the row of another
+    // machine under that number (replacesName: a registered one, which goes).
+    const {plan:{keep,here,drop},...replaced}=this.replaced(row,view.vm.vmid,this.places(row,revision));
+    return {state:'matched',vm:{node:view.vm.node,vmid:view.vm.vmid,name:view.vm.name??`VM ${view.vm.vmid}`,desktopId:(keep??here)?.id??null,...replaced,...(drop?.host_id?{replacesName:drop.name}:{})}};
   }
+  // The Host that approving this machine as the VM under `vmid` ends, on whichever of its desktops that is (the VM row
+  // can be without one while the local PC beside it has one). hasExistingHost: approve() wants replaceExisting.
+  // hostname, online: the registered one and whether it is connected right now. A clone asks with the identity of its
+  // original, so the administrator has to see that the original is on; this server cannot tell which of them asks.
+  replaced(row,vmid,places){
+    let plan;try{plan=vmPlan(this.store,row.machine_uuid,vmid,places);}catch{plan={};}
+    const rows=[plan.keep,plan.drop,...(plan.taken??[])].filter(Boolean),hosts=rows.filter(value=>value.host_id),host=hosts.find(value=>this.hostOnline(value.id))??hosts[0];
+    return {plan,hasExistingHost:rows.some(value=>!!value.had_host),...(host?{hostname:host.host_name,online:this.hostOnline(host.id)}:{})};
+  }
+  // The desktop this machine already is, where that is not simply the VM row
+  // Proxmox finds it under: a local PC, or a VM that left its place. `another`:
+  // its own Host is connected right now and was registered under another Windows
+  // name: two machines with one UUID, or one that was renamed since (no Host
+  // tells its present name), which can be approved once that Host is off.
+  sameMachine(row,rows,lookup,revision){
+    const pc=pcDesktop(this.store,row.machine_uuid),places=this.places(row,revision);
+    const same=pc??rows.find(value=>value.pve_vmid!==lookup.vm?.vmid&&leftPlace(value,places));
+    if(!same)return null;
+    return {desktopId:same.id,name:same.name,kind:same.kind,vmid:same.pve_vmid??null,node:same.pve_node??null,hostname:same.host_name??null,lastSeenAt:same.host_seen_at?new Date(same.host_seen_at).toISOString():null,online:!!same.host_id&&this.hostOnline(same.id),another:this.another(same,row)};
+  }
+  another(desktop,row){return !!desktop?.host_id&&desktop.host_name.toLowerCase()!==row.hostname.toLowerCase()&&this.hostOnline(desktop.id);}
   // The console's request list: first let Proxmox place the requests the
   // table cannot (bounded and rate-limited there), waiting only briefly. A
   // read that takes longer shows as 'searching'; the next poll picks it up.
@@ -135,7 +172,8 @@ export class HostRequests {
     const revision=this.lookupRevision();
     if(revision){
       this.prune();
-      const wanted=this.store.db.prepare("SELECT r.machine_uuid AS uuid,r.created_at AS createdAt FROM host_requests r WHERE r.status='pending' AND NOT EXISTS (SELECT 1 FROM desktops d WHERE d.kind='vm' AND d.pve_available=1 AND d.pve_machine_uuid=r.machine_uuid AND d.pve_machine_checked_at IS NOT NULL) ORDER BY r.created_at,r.id LIMIT ?").all(this.maxPending);
+      const wanted=this.store.db.prepare("SELECT id,machine_uuid AS uuid,created_at AS createdAt FROM host_requests WHERE status='pending' ORDER BY created_at,id LIMIT ?").all(this.maxPending)
+        .filter(row=>!vmDesktops(this.store,row.uuid).some(trustedVm)).map(({id,...row})=>({...row,since:this.alive(id)?.since??null}));
       let config=null;try{config=this.vault.open(revision);}catch{/* Unreadable settings: nothing is looked up. */}
       const running=config?this.lookup.refresh(revision,config,wanted):null;
       if(running){let timer;await Promise.race([running,new Promise(resolve=>{timer=setTimeout(resolve,this.lookupWaitMs);timer.unref?.();})]);clearTimeout(timer);}
@@ -145,12 +183,15 @@ export class HostRequests {
   pending(){
     this.prune();const revision=this.lookupRevision();
     const requests=this.store.db.prepare("SELECT * FROM host_requests WHERE status='pending' ORDER BY created_at,id LIMIT ?").all(this.maxPending).map(row=>{
-      const candidates=this.store.db.prepare("SELECT d.id,d.pve_vmid,d.name,d.pve_node,EXISTS(SELECT 1 FROM hosts h WHERE h.desktop_id=d.id) AS has_host FROM desktops d WHERE d.kind='vm' AND d.pve_available=1 AND d.pve_machine_uuid=? AND d.pve_machine_checked_at IS NOT NULL ORDER BY d.pve_vmid").all(row.machine_uuid).map(vm=>({desktopId:vm.id,vmid:vm.pve_vmid,name:vm.name,node:vm.pve_node,hasExistingHost:!!vm.has_host}));
+      const rows=vmDesktops(this.store,row.machine_uuid),places=revision?this.places(row,revision):null,there=rows.filter(vm=>vm.pve_available===1&&vm.pve_machine_checked_at!==null&&!leftPlace(vm,places));
+      const vmLookup=this.vmLookup(row,there,revision,rows);
+      // A VM that is a copy of the machine that asks is no candidate.
+      const candidates=(vmLookup.state==='copy'?[]:there).sort((a,b)=>a.pve_vmid-b.pve_vmid).map(vm=>{const {plan,...replaced}=this.replaced(row,vm.pve_vmid,places);return {desktopId:vm.id,vmid:vm.pve_vmid,name:vm.name,node:vm.pve_node,...replaced};});
       // codeDisplay: 'shown' when this Host declared that its settings window
       // shows the same code; 'unavailable' for released Hosts that cannot.
-      const rivals=this.rivals(row),vmLookup=this.vmLookup(row,candidates,revision);
+      const rivals=this.rivals(row);
       return {...this.public(row),hostname:row.hostname,machineUuid:row.machine_uuid,version:row.version,createdAt:new Date(row.created_at).toISOString(),matchState:candidates.length===1?'matched':candidates.length?'ambiguous':'unknown',suggestedDesktopId:candidates.length===1?candidates[0].desktopId:null,candidates,
-        verificationCode:this.code(row.key_hash),codeDisplay:this.codeHosts.has(row.id)?'shown':'unavailable',duplicateRequestIds:rivals,vmLookup,localPcRegistration:pcRegistration(this,row,candidates,vmLookup)};
+        verificationCode:this.code(row.key_hash),codeDisplay:this.codeHosts.has(row.id)?'shown':'unavailable',duplicateRequestIds:rivals,vmLookup,sameMachine:this.sameMachine(row,rows,vmLookup,revision),localPcRegistration:pcRegistration(this,row,vmLookup)};
     });return {requests,pendingCount:requests.length};
   }
   request(id){if(typeof id!=='string'||!uuid.test(id))throw new HttpError(400,'invalid_host_request');this.prune();const row=this.store.db.prepare('SELECT * FROM host_requests WHERE id=?').get(id);if(!row)throw new HttpError(404,'host_request_not_found');return row;}
@@ -162,10 +203,10 @@ export class HostRequests {
     return {ok:true,requestId:row.id,status:'approved',desktopId:row.desktop_id};
   }
   async approve(id,input,authorize){
-    this.commissioned();fields(input,['desktopId','node','vmid','acknowledgeCode','replaceExisting','acknowledgeDuplicates','serverMatch']);
+    this.commissioned();fields(input,['desktopId','node','vmid','acknowledgeCode','replaceExisting','acknowledgeDuplicates','serverMatch','sameDesktopId']);
     const known=input.desktopId!==undefined;
     if((known ? typeof input.desktopId!=='string'||!/^pve-[0-9]+$/.test(input.desktopId)||input.node!==undefined||input.vmid!==undefined : typeof input.node!=='string'||!/^[A-Za-z0-9_.-]{1,128}$/.test(input.node)||!Number.isSafeInteger(input.vmid)||input.vmid<100)||
-      (input.replaceExisting!==undefined&&typeof input.replaceExisting!=='boolean')||(input.acknowledgeDuplicates!==undefined&&typeof input.acknowledgeDuplicates!=='boolean')||(input.acknowledgeCode!==undefined&&typeof input.acknowledgeCode!=='boolean')||(input.serverMatch!==undefined&&(typeof input.serverMatch!=='boolean'||known)))throw new HttpError(400,'invalid_host_approval');
+      (input.replaceExisting!==undefined&&typeof input.replaceExisting!=='boolean')||(input.acknowledgeDuplicates!==undefined&&typeof input.acknowledgeDuplicates!=='boolean')||(input.acknowledgeCode!==undefined&&typeof input.acknowledgeCode!=='boolean')||(input.serverMatch!==undefined&&(typeof input.serverMatch!=='boolean'||known))||(input.sameDesktopId!==undefined&&(typeof input.sameDesktopId!=='string'||!desktopIdShape.test(input.sameDesktopId))))throw new HttpError(400,'invalid_host_approval');
     // serverMatch: the console sends back the node and VM ID that this server
     // found for the request's UUID (vmLookup 'matched'). The client cannot
     // choose the VM this way: see assertServerMatch.
@@ -176,39 +217,59 @@ export class HostRequests {
     const replaceExisting=input.replaceExisting===true,auto=!known&&input.serverMatch===true;authorize();const first=this.request(id);
     this.assertCodeVerified(id,input);
     if(auto)this.assertServerMatch(first,input);
-    const matches=known?this.store.db.prepare("SELECT * FROM desktops WHERE id=? AND kind='vm' AND pve_vmid IS NOT NULL").all(input.desktopId):this.store.db.prepare("SELECT * FROM desktops WHERE kind='vm' AND pve_vmid=?").all(input.vmid);
-    if(matches.length>1)throw new HttpError(409,'desktop_changed');
-    const desktop=matches[0]??null;
-    if(known&&!desktop)throw new HttpError(404,'desktop_not_found');
-    const targetId=desktop?.id??this.freeVmDesktopId(input.vmid),vmid=desktop?.pve_vmid??input.vmid,node=known?desktop.pve_node:input.node;
-    const vmRows=this.store.db.prepare("SELECT id FROM desktops WHERE kind='vm' AND pve_vmid=? ORDER BY id").all(vmid).map(value=>value.id);
-    if(vmRows.length>1)throw new HttpError(409,'desktop_changed');
+    const row=known?this.store.db.prepare("SELECT * FROM desktops WHERE id=? AND kind='vm' AND pve_vmid IS NOT NULL").get(input.desktopId):null;
+    if(known&&!row)throw new HttpError(404,'desktop_not_found');
+    const vmid=row?.pve_vmid??input.vmid,node=known?row.pve_node:input.node;
+    const repeated=request=>{
+      if(request?.status!=='approved')return null;
+      const bound=this.store.db.prepare('SELECT id,pve_node,pve_vmid FROM desktops WHERE id=?').get(request.desktop_id);
+      return this.approved(request,bound&&bound.pve_vmid===vmid&&bound.pve_node===node&&(!known||bound.id===row.id)?bound.id:null,replaceExisting);
+    };
+    // sameDesktopId: a desktop this machine already is (sameMachine) goes on as
+    // this VM, so the administrator has to have seen which one it is. Without
+    // it nothing is approved, and no second desktop appears beside the first.
+    const planned=()=>{
+      const plan=vmPlan(this.store,first.machine_uuid,vmid,this.places(first));
+      if(plan.joins.some(desktop=>this.another(desktop,first)))throw new HttpError(409,'local_pc_uuid_shared');
+      if(plan.joins.length?input.sameDesktopId!==plan.joins[0].id:input.sameDesktopId!==undefined&&input.sameDesktopId!==plan.keep?.id)throw new HttpError(409,'host_request_same_desktop_required');
+      // Another machine is registered there. Only the dialog of a VM this server found names it (replacesName); with a
+      // typed number, or beside a desktop that joins, nobody has been asked about it.
+      if(plan.drop?.host_id&&(!auto||plan.joins.length))throw new HttpError(409,'host_vm_number_in_use');
+      if([plan.keep,plan.drop,...plan.taken].some(desktop=>desktop?.had_host)&&!replaceExisting)throw new HttpError(409,'host_already_registered');
+      return plan;
+    };
+    const duplicate=this.store.db.prepare("SELECT count(*) AS n FROM desktops WHERE kind='vm' AND pve_vmid=?").get(vmid).n>1;
+    if(duplicate)throw new HttpError(409,'desktop_changed');
     if(typeof node!=='string'||!/^[A-Za-z0-9_.-]{1,128}$/.test(node))throw new HttpError(409,'host_vm_mapping_required');
-    if(!desktop&&this.store.db.prepare('SELECT 1 FROM desktops WHERE id=?').get(targetId))throw new HttpError(409,'desktop_changed');
-    const idempotent=this.approved(first,targetId,replaceExisting);if(idempotent){if(!known&&desktop?.pve_node!==node)throw new HttpError(409,'host_request_conflict');return idempotent;}
+    const idempotent=repeated(first);if(idempotent)return idempotent;
     if(first.status!=='pending')throw new HttpError(409,'host_request_'+first.status);
     this.assertSingleClaim(first,input.acknowledgeDuplicates);
-    const originalHost=this.store.db.prepare('SELECT id FROM hosts WHERE desktop_id=?').get(targetId)?.id??null;
-    if(originalHost&&!replaceExisting)throw new HttpError(409,'host_already_registered');
+    const before=planned();
     const revision=this.store.setting('proxmox'),config=this.vault.open(revision);
     const identity=await this.proxmox.machineIdentity(config,vmid,{node,expectedUuid:first.machine_uuid});
+    await this.assertNoCopy(first,config,node,vmid);
     const actor=authorize();this.commissioned();
     if(this.store.setting('proxmox')!==revision)throw new HttpError(409,'proxmox_settings_changed');
     if(!validUuid(identity?.machineUuid)||identity.machineUuid.toLowerCase()!==first.machine_uuid)throw new HttpError(409,'host_machine_mismatch');
-    const result=this.store.transaction(()=>{
+    const gone=[],result=this.store.transaction(()=>{
       authorize();this.commissioned();const now=this.now(),row=this.store.db.prepare('SELECT * FROM host_requests WHERE id=?').get(id);
       if(this.store.setting('proxmox')!==revision)throw new HttpError(409,'proxmox_settings_changed');
-      const repeated=this.approved(row,targetId,replaceExisting);if(repeated){const bound=this.store.db.prepare('SELECT pve_node,pve_vmid FROM desktops WHERE id=?').get(targetId);if(bound?.pve_node!==node||bound.pve_vmid!==vmid)throw new HttpError(409,'host_request_conflict');return repeated;}
+      const again=repeated(row);if(again)return again;
       if(!row||row.status!=='pending'||row.expires_at<=now)throw new HttpError(409,row?.expires_at<=now?'host_request_expired':'host_request_conflict');
       if(['key_hash','machine_uuid','hostname','version','created_at','expires_at'].some(key=>row[key]!==first[key]))throw new HttpError(409,'host_request_conflict');
       this.assertCodeVerified(id,input);
       if(auto)this.assertServerMatch(row,input,revision);
       this.assertSingleClaim(row,input.acknowledgeDuplicates,now);
-      const current=this.store.db.prepare('SELECT * FROM desktops WHERE id=?').get(targetId);
-      if(JSON.stringify(this.store.db.prepare("SELECT id FROM desktops WHERE kind='vm' AND pve_vmid=? ORDER BY id").all(vmid).map(value=>value.id))!==JSON.stringify(vmRows))throw new HttpError(409,'desktop_changed');
-      if(desktop ? !current||['id','kind','pve_vmid','pve_node','pve_machine_uuid','pve_available'].some(key=>current[key]!==desktop[key]) : !!current||!!this.store.db.prepare('SELECT 1 FROM desktops WHERE pve_vmid=?').get(vmid))throw new HttpError(409,'desktop_changed');
-      if((this.store.db.prepare('SELECT id FROM hosts WHERE desktop_id=?').get(targetId)?.id??null)!==originalHost)throw new HttpError(409,'host_registration_changed');
-      if(!desktop)this.store.db.prepare("INSERT INTO desktops(id,name,kind,description,os,enabled,created_at,pve_vmid,pve_available,pve_node,pve_power_status,pve_seen_at) VALUES(?,?,'vm',?,'Windows',1,?,?,1,?,'unknown',?)").run(targetId,(auto&&this.matchedName(row,revision))||`VM ${vmid}`,`Proxmox VM ${vmid}`,now,vmid,node,now);
+      const plan=planned();if(plan.key!==before.key)throw new HttpError(409,'desktop_changed');
+      // An ordinary installation of the Host anew ends the old Host's sessions; a desktop that changes its place or id
+      // does not do that to people.
+      for(const desktop of [...plan.joins,plan.drop,plan.swap])if(desktop)this.assertIdle(desktop.id);
+      let targetId=plan.keep?.id;const context={store:this.store,vault:this.vault};
+      if(plan.drop)dropDesktop(this.store,plan.drop.id,actor,now);
+      if(plan.moves)moveVmDesktop(this.store,plan.keep,{node,vmid},plan.swap,actor,now);
+      targetId??=addVmDesktop(this.store,{name:this.vmName(identity.name)??((auto&&this.matchedName(row,revision))||`VM ${vmid}`),vmid,node,now});
+      plan.taken.forEach((desktop,index)=>joinDesktop(context,desktop.id,targetId,{take:index===0&&!plan.keep?.host_id,actor,now}));
+      for(const desktop of [...plan.joins,plan.drop,plan.swap])if(desktop)gone.push(desktop.id);
       this.store.db.prepare('UPDATE desktops SET pve_available=1,pve_node=?,pve_os_type=?,pve_os_family=?,pve_os_source=? WHERE id=?').run(node,identity.pveOsType??null,identity.osFamily??'unknown',identity.osSource??'unknown',targetId);
       const hostId=randomUUID(),hostToken=newToken(),credentials={hostId,hostToken,desktopId:targetId};
       const sealed=this.vault.seal({kind:'host-request-v1',requestId:id,credentials});
@@ -222,7 +283,14 @@ export class HostRequests {
       this.store.db.prepare("UPDATE host_requests SET status='approved',desktop_id=?,host_id=?,credentials_sealed=?,decision_actor=?,decided_at=?,replace_existing=? WHERE id=? AND status='pending'").run(targetId,hostId,sealed,actor,now,replaceExisting?1:0,id);
       this.store.audit('host_request_approved',actor,id,now);this.store.audit('host_enrolled',hostId,targetId,now);
       return {ok:true,requestId:id,status:'approved',desktopId:targetId};
-    });this.changed();return result;
+    });this.changed(gone);return result;
+  }
+  // The Host that asks is on. A VM that is off at this moment is not its
+  // machine but a copy of it, whatever its UUID says.
+  async assertNoCopy(row,config,node,vmid){
+    if(!this.alive(row.id)||typeof this.proxmox.vmStatus!=='function')return;
+    const {status}=await this.proxmox.vmStatus(config,node,vmid);
+    if(status==='stopped'&&this.alive(row.id))throw new HttpError(409,'host_request_vm_stopped');
   }
   // The Host showed this request's code (host-request-code-v1) and the
   // administrator ticked that it matches. A Host too old to show the code
@@ -231,25 +299,14 @@ export class HostRequests {
   // The node and VM ID of a serverMatch approval must be the single VM this
   // server itself found for the request's UUID under the current settings.
   assertServerMatch(row,input,revision=this.store.setting('proxmox')){
-    const view=this.lookup.view(revision,row.machine_uuid,row.created_at);
+    const view=this.view(row,revision);
     if(view.state!=='matched'||view.vm.node!==input.node||view.vm.vmid!==input.vmid)throw new HttpError(409,'host_request_match_changed');
   }
-  // The id of a desktop this approval creates for a VM no row has. A desktop
-  // keeps its id when its VM moves to another number (vm-relocate.mjs), so
-  // pve-<vmid> can belong to a desktop on another VM; the new one then takes an
-  // id no VM number can have (Proxmox numbers have at most nine digits).
-  // Released apps accept pve- with at most twelve digits.
-  freeVmDesktopId(vmid){
-    for(let k=0;k<100;k++){const id=`pve-${k*1e10+vmid}`;if(!this.store.db.prepare('SELECT 1 FROM desktops WHERE id=?').get(id))return id;}
-    throw new HttpError(409,'desktop_changed');
-  }
+  vmName(name){try{return typeof name==='string'&&name.trim()?text(name.trim().slice(0,80),80):null;}catch{return null;}}
   // Proxmox's name of the matched VM, for a desktop row this approval creates.
-  matchedName(row,revision){
-    const name=this.lookup.view(revision,row.machine_uuid,row.created_at).vm?.name;
-    try{return typeof name==='string'&&name.trim()?text(name.trim().slice(0,80),80):null;}catch{return null;}
-  }
+  matchedName(row,revision){return this.vmName(this.view(row,revision).vm?.name);}
   // Whether Proxmox places this request's machine on a VM (so it is no local PC).
-  liveVm(row){const revision=this.lookupRevision();return !!revision&&['matched','ambiguous'].includes(this.lookup.view(revision,row.machine_uuid,row.created_at).state);}
+  liveVm(row){const revision=this.lookupRevision();return !!revision&&['matched','ambiguous'].includes(this.view(row,revision).state);}
   approveLocalPc(id,input,authorize){return approveLocalPc(this,id,input,authorize);}
   reject(id,authorize){
     const actor=authorize();this.commissioned();const row=this.request(id);

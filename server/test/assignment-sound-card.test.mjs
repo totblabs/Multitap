@@ -124,7 +124,7 @@ test('schema15 migration preserves rows and all old permissions while adding onl
   previous.close(); store = new Store(path);
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 19);
   assert.equal(store.setting('hostless_assignments_cleanup'), '0', 'the one-time cleanup found nothing to remove');
-  for (const table of ['users', 'desktops', 'settings', 'audit_events']) assert.deepEqual(store.db.prepare(`SELECT rowid,* FROM ${table}${table === 'settings' ? " WHERE key NOT IN ('hostless_assignments_cleanup','usage_backfill')" : ''} ORDER BY rowid`).all().map(row => ({ ...row })), old[table].map(row => table === 'users' ? { password_change_required: 0, ...row, authorization_revision: 1 } : { ...row }));
+  for (const table of ['users', 'desktops', 'settings', 'audit_events']) assert.deepEqual(store.db.prepare(`SELECT rowid,* FROM ${table}${table === 'settings' ? " WHERE key NOT IN ('hostless_assignments_cleanup','usage_backfill')" : ''} ORDER BY rowid`).all().map(row => ({ ...row })), old[table].map(row => table === 'users' ? { password_change_required: 0, ...row, authorization_revision: 1 } : table === 'desktops' ? { ...row, former_id: null } : { ...row }));
   const upgraded = store.db.prepare('SELECT rowid,* FROM assignments ORDER BY rowid').all();
   assert.deepEqual(upgraded.map(({ sound_card_add, group_id, via_admin, ...row }) => { assert.equal(sound_card_add, 0); assert.equal(group_id, null); assert.equal(via_admin, 0); return { ...row }; }), old.assignments.map(({ via_admin, ...row }) => ({ ...row })));
   assert.throws(() => store.db.prepare('UPDATE assignments SET sound_card_add=2').run(), /CHECK/);

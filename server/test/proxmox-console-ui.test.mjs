@@ -167,6 +167,6 @@ test('a failure that a new token does not fix offers no 다시 연결 in the ale
     fixture(t, { state: 'error', errorCode });
     const failure = document.querySelector('.pve-connection-card .inline-alert.is-error');
     assert.equal(failure.querySelector('.pve-reconnect-hint'), null, errorCode);
-    assert.deepEqual([...failure.querySelectorAll('button')].map(node => node.textContent), ['다시 확인'], errorCode);
+    assert.deepEqual([...failure.querySelectorAll('button')].map(node => node.textContent), ['다시 확인', '주소 바꾸기'], errorCode);
   }
 });

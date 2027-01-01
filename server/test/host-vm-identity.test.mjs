@@ -190,8 +190,12 @@ test('A replacement approved for another machine drops the assignments even when
   f.store.db.prepare('UPDATE desktops SET pve_machine_uuid=NULL,pve_machine_checked_at=NULL WHERE id=?').run('pve-710');
   assert.ok(f.store.authenticateHost(old.hash)); f.setIdentity(uuidB);
   const input = { requestKey: newToken(), machineUuid: uuidB, hostname: 'Host B', version: '1.0.44' }, created = requests.create(input, 'address', true);
-  await requests.approve(created.requestId, { node: 'fixture', vmid: 710, acknowledgeCode: true, replaceExisting: true }, () => f.admin);
-  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM assignments WHERE desktop_id='pve-710'").get().n, 0);
+  const approval = { node: 'fixture', vmid: 710, acknowledgeCode: true, replaceExisting: true }, people = () => f.store.db.prepare("SELECT count(*) AS n FROM assignments WHERE desktop_id='pve-710'").get().n;
+  // With a typed number nobody was told which desktop goes; the dialog of a VM the server found names it.
+  await assert.rejects(requests.approve(created.requestId, approval, () => f.admin), errorCode('host_vm_number_in_use')); assert.equal(people(), 1); assert.ok(f.store.authenticateHost(old.hash));
+  f.proxmox.machineIndex = async () => ({ machines: new Map([[uuidB, [{ node: 'fixture', vmid: 710, name: 'B', status: 'running' }]]]), total: 1, unread: 0 }); await requests.pendingResolved();
+  await requests.approve(created.requestId, { ...approval, serverMatch: true }, () => f.admin);
+  assert.equal(people(), 0);
   assert.deepEqual({ ...f.store.db.prepare("SELECT actor,subject FROM audit_events WHERE event='desktop_assignments_removed'").get() }, { actor: f.admin, subject: 'pve-710:1' });
   assert.equal(f.store.authenticateHost(old.hash), undefined);
 });

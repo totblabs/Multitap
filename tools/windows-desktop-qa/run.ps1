@@ -5,7 +5,7 @@
 #   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops,drags]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]] [-Speaker hear,off,life,idle,load [-SpeakerPc]]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [string]$Phone = '', [string]$PhoneGames = '', [string]$PhoneApi = '34', [string]$PhoneGpu = 'swangle_indirect', [string]$KeyEater = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '', [switch]$LockScreen, [ValidatePattern('^((hear|off|life|idle|load)(,(hear|off|life|idle|load))*)?$')][string]$Speaker = '', [switch]$SpeakerPc)
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [string]$Phone = '', [string]$PhoneGames = '', [string]$PhoneApi = '34', [string]$PhoneGpu = 'swangle_indirect', [string]$KeyEater = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '', [switch]$LockScreen, [switch]$LockVm, [ValidatePattern('^(sizes|(hear|off|life|idle|load)(,(hear|off|life|idle|load))*)?$')][string]$Speaker = '', [switch]$SpeakerPc)
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -13,6 +13,7 @@ if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_M
 if ($Browsers -and ($Devices -or $From)) { throw '-Browsers belongs to the plain run: not with -Devices or -From' }
 # -Phone: the released Android app in Android's emulator, and through it games.json's games and Edge (../whole-chain-qa/chain.mjs), instead of the plain run's other streams.
 if ($Phone) { if ($Browsers -or $Devices -or $From -or $App -or $LockScreen) { throw '-Phone stands alone' }; $Phone = (Resolve-Path $Phone).Path; $PhoneGames = (Resolve-Path $PhoneGames).Path; if ($KeyEater) { $KeyEater = (Resolve-Path $KeyEater).Path } }
+if ($LockVm -and -not $LockScreen) { throw '-LockVm belongs to -LockScreen' }
 # These run other streams than the plain run's.
 $special = $Devices -or $Phone -or $LockScreen -or $Speaker
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }; if ($Before) { $Before = (Resolve-Path $Before).Path }; $appInstaller = if ($App) { (Resolve-Path $App).Path }
@@ -101,8 +102,8 @@ if ($From -and $Catalog) {
   $env:PROBE_DOWNLOADS = (New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'multitap-offered')).FullName; Copy-Item -LiteralPath $Installer $env:PROBE_DOWNLOADS
   [IO.File]::WriteAllText((Join-Path $env:PROBE_DOWNLOADS 'releases.json'), (ConvertTo-Json @($offered) -Depth 5))
 }
-# -LockScreen: this machine is approved as a PC, the only kind whose lock screen is streamed (lock-screen.ps1).
-$env:PROBE_PC = if ($LockScreen -or $SpeakerPc) { '1' } else { '' }
+# -LockScreen: this machine is approved as a PC (lock-screen.ps1); with -LockVm it is a VM of a made-up Proxmox that names its own display.
+$env:PROBE_PC = if (($LockScreen -and -not $LockVm) -or $SpeakerPc) { '1' } else { '' }; $env:PROBE_CONSOLE = if ($LockVm) { '1' } else { '' }
 $env:PROBE_DEVICES = $Devices; $env:PROBE_CLIENT_RELAY = if ($Phone) { '10.0.2.2' } else { '' }; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 # A helper that has ended leaves its number to any other program, and then the end of this script would stop that one (2026-12-27: a part of

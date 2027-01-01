@@ -1,6 +1,6 @@
 // What the tests of the lock screen in the stream (lock-stream-v1) share: lock-screen.mjs beside this file (GitHub's own Windows Server) and
-// ../win11-qa/lock-stream.mjs (a real Windows 11). This machine is an approved local PC of the real server (server.mjs, PROBE_PC), viewer.mjs is
-// the app. Windows is locked with its own LockWorkStation and opened only with what goes through the stream.
+// ../win11-qa/lock-stream.mjs (a real Windows 11). This machine is an approved local PC of the real server (server.mjs, PROBE_PC) or a VM of it,
+// viewer.mjs is the app. Windows is locked with its own LockWorkStation and opened only with what goes through the stream.
 // The pictures are kept as <what>-<width>x<height>.h264 and looked at here with ffmpeg (FFMPEG): while Windows is locked not one of them may show
 // the desktop (the four colours of screen.ps1), and from "ready" on they must.
 import { execFile } from 'node:child_process';

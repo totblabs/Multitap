@@ -549,7 +549,7 @@ class DesktopReadiness {
               l10n.takeOverWindowsScreenConnect,
               l10n.bringsWindowsScreenUsedRdp,
             )
-          // A locked 로컬 PC opens at its lock screen (lock-stream-v1).
+          // A locked desktop opens at its lock screen (lock-stream-v1).
           : make(
               TilePhase.ready,
               l10n.running,

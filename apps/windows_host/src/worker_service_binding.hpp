@@ -10,12 +10,14 @@ namespace host {
 // `person`: the person's ordinary token (worker_token.hpp ordinaryWorkerToken),
 // given to the child the same way; 0 for a worker that runs with it already,
 // all ones when it needs one and could not be given it.
+// `crash`: the page this worker writes into when it crashes (crash_stack.hpp), 0 for none.
 struct WorkerServiceBinding {
   NativeStreamProcessIdentity service;
   DWORD workerPid=0;
   uint64_t handle=0;
   std::string nonce;
   uint64_t person=0;
+  uint64_t crash=0;
 };
 inline WorkerServiceBinding createWorkerServiceBinding(HANDLE child,HANDLE person=nullptr) {
   WorkerServiceBinding result;result.service=nativeStreamProcessIdentity(GetCurrentProcess());
@@ -37,10 +39,10 @@ inline std::string workerServiceBindingPacket(const WorkerServiceBinding& bindin
   return "{\"type\":\"worker.service.bind\",\"servicePid\":"+std::to_string(binding.service.pid)+
     ",\"serviceCreated\":"+jsonQuote(nativeStreamU64(binding.service.created))+
     ",\"workerPid\":"+std::to_string(binding.workerPid)+",\"handle\":"+jsonQuote(nativeStreamU64(binding.handle))+
-    ",\"nonce\":"+jsonQuote(binding.nonce)+",\"person\":"+jsonQuote(nativeStreamU64(binding.person))+'}';
+    ",\"nonce\":"+jsonQuote(binding.nonce)+",\"person\":"+jsonQuote(nativeStreamU64(binding.person))+",\"crash\":"+jsonQuote(nativeStreamU64(binding.crash))+'}';
 }
 inline WinHandle acceptWorkerServiceBinding(const Json& value,DWORD peer,std::string& nonce) {
-  nativeStreamJournalFields(value,7);
+  nativeStreamJournalFields(value,8);
   const NativeStreamProcessIdentity service{nativeStreamJournalU32(value.get("servicePid"),1,UINT32_MAX-1),parseNativeStreamU64(value.get("serviceCreated"))};
   const auto raw=parseNativeStreamU64(value.get("handle"));const auto correlation=value.get("nonce").string();
   if(value.get("type").string()!="worker.service.bind"||service.pid!=peer||!service.created||

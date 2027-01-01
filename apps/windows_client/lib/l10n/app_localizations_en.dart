@@ -2487,6 +2487,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Windows is signed out or locked.\nIf it\'s locked, reconnect to unlock it.';
 
   @override
+  String get windowsSignedOutLockedEither =>
+      'Windows is signed out or locked.\nReconnect, or open it with Console.';
+
+  @override
   String get serverIsntRespondingMomentRetrying =>
       'Server not responding · retrying';
 
@@ -8802,11 +8806,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get ifWindowsSignsOutLocks =>
-      'If Windows signs out or locks, sign in from Console (or the local PC screen).\nA restart signs in automatically.';
+      'If Windows locks, connect and unlock it there.\nIf it signs out, sign in from Console (or the local PC screen).\nA restart signs in automatically.';
 
   @override
   String get ifWindowsSignsOutLocksConsole =>
-      'If Windows signs out or locks, sign in from Console (or the local PC screen).';
+      'If Windows locks, connect and unlock it there.\nIf it signs out, sign in from Console (or the local PC screen).';
 
   @override
   String get pcLocksConnectSignsOutRestart =>

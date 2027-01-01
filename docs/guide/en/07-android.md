@@ -349,9 +349,9 @@ The TV's **Screen settings** have fill, zoom, orientation, scale (auto, 100–30
 When you disconnect, the desktop's power and running work stay as they are.
 While you are connected, a notification stays, so even after you leave the app you can use **Back to app** or **Disconnect** in the notification.
 
-For a locked local PC, tap **Connect** as usual. You see that PC's lock screen, and once you unlock it you go on in the same connection.
+For a locked desktop, tap **Connect** as usual. You see its lock screen, and once you unlock it you go on in the same connection.
 
-For a VM that cannot stream because Windows is signed out or locked, open **Console** from **▾** on the card.
+For a VM that cannot stream because Windows is signed out, open **Console** from **▾** on the card.
 It opens as a screen inside the app, and you do not sign in again.
 Console is for Proxmox VMs and is not available for local PCs.
 

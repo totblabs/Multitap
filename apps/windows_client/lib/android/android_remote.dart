@@ -6101,14 +6101,16 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         (session?.closed == true && !_reconnecting
             ? session?.error ?? session?.status
             : null);
-    // A 로컬 PC has no Console: the signed-out text names the PC itself, or
-    // the way back where its lock screen can be streamed.
+    // A 로컬 PC has no Console: the signed-out text names the PC itself. After
+    // two monitors, which a lock ends, it names the way back.
     final failed =
-        widget.localPc &&
-            said == const BrokerException('no_interactive_session').message
-        ? _error == null && session?.connection.lockStream == true
-              ? lockedLocalPcMessage
-              : signedOutLocalPcMessage
+        said == null ||
+            said != const BrokerException('no_interactive_session').message
+        ? said
+        : _error == null && session?.nextUnlocks == true
+        ? (widget.localPc ? lockedLocalPcMessage : lockedVmMessage)
+        : widget.localPc
+        ? signedOutLocalPcMessage
         : said;
     // While the resolution changes, or the connection is made again, the
     // previous picture stays up at its own size until the new texture has a

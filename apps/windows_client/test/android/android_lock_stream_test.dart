@@ -25,6 +25,7 @@ import 'package:multitap_client/models/stream_preparation.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 
 import '../remote_session_test.dart' show SessionSocket;
+import '../track_stream_test.dart' as track;
 import 'android_launcher_test.dart' show FakeBroker, MemoryStore, mainButton;
 import 'android_session_contract_test.dart' show AndroidNativeFake;
 import 'android_stream_preparation_test.dart' show FakeTrackApi;
@@ -135,6 +136,7 @@ Future<_Harness> _open(
   bool granted = true,
   bool hold = false,
   bool localPc = false,
+  bool two = false,
   Size picture = const Size(540, 1200),
 }) async {
   tester.view.physicalSize = const Size(1080, 2400);
@@ -173,6 +175,8 @@ Future<_Harness> _open(
             viewportProvisioning: true,
             textInput: true,
             lockStream: granted,
+            trackPlan: two ? track.plan() : null,
+            options: two ? track.options : const StreamOptions(),
             cursor: hold,
             relativeMouse: hold,
             cursorEcho: hold,
@@ -184,7 +188,7 @@ Future<_Harness> _open(
             h.session = RemoteSession(
               connection: connection,
               token: 'not-persisted',
-              media: media,
+              media: two ? track.TrackMedia() : media,
               statsSink: statsSink,
               dialer: (_, _) async => h.socket,
             ),
@@ -194,6 +198,8 @@ Future<_Harness> _open(
     ),
   );
   await _settle(tester);
+  // Two monitors: no picture is needed of them here.
+  if (two) return h;
   if (before != null) await _lock(tester, h, before);
   await _say(tester, h, {
     'type': 'stream.info',
@@ -345,10 +351,12 @@ void main() {
   });
 
   group('Stream', () {
-    for (final granted in [true, false]) {
-      testWidgets('a lock that ended the stream: what to do next, '
+    // Two monitors end with the lock. One goes on over it: its end is a
+    // sign-out, or a lock screen that asks for Ctrl+Alt+Del.
+    for (final (granted, two) in [(true, true), (true, false), (false, false)]) {
+      testWidgets('a stream of ${two ? 2 : 1} that ended: what to do next, '
           '${granted ? 'where the lock screen is streamed' : 'on an older Host'}', (t) async {
-        final h = await _open(t, granted: granted, localPc: true);
+        final h = await _open(t, granted: granted, two: two, localPc: true);
         await _say(t, h, {
           'type': 'stream.unavailable',
           'sessionId': 'android-session',
@@ -358,7 +366,28 @@ void main() {
         expect(
           find.text(
             'Windows가 로그아웃됐거나 잠겨 있어요.\n'
-            '${granted ? '잠겼으면 다시 연결해 잠금을 해제하세요.' : '로컬 PC에서 직접 로그인하세요.'}',
+            '${two ? '잠겼으면 다시 연결해 잠금을 해제하세요.' : '로컬 PC에서 직접 로그인하세요.'}',
+          ),
+          findsOneWidget,
+        );
+        await _close(t);
+      });
+    }
+
+    for (final (granted, two) in [(true, true), (true, false), (false, false)]) {
+      testWidgets('the same of a VM and ${two ? 2 : 1}, which has its Console too, '
+          '${granted ? 'where the lock screen is streamed' : 'on an older Host'}', (t) async {
+        final h = await _open(t, granted: granted, two: two);
+        await _say(t, h, {
+          'type': 'stream.unavailable',
+          'sessionId': 'android-session',
+          'reason': 'no_interactive_session',
+        });
+        await t.pump(const Duration(seconds: 1));
+        expect(
+          find.text(
+            'Windows가 로그아웃됐거나 잠겨 있어요.\n'
+            '${two ? '다시 연결하거나 Console로 여세요.' : 'Console로 열어 로그인하세요.'}',
           ),
           findsOneWidget,
         );

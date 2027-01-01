@@ -132,8 +132,10 @@ inline std::string displayV2SizesReplyBytes(const std::string& nonce,const std::
   return "{\"type\":\"worker.v2.display.sizes.result\",\"nonce\":"+jsonQuote(nonce)+",\"ok\":"+(snapshot?"true":"false")+",\"snapshot\":"+(snapshot?*snapshot:std::string("null"))+'}';
 }
 // ----------------------------------------------- worker -> service count RPC
-// Owned output count (1 or 2), used only by the display-operation worker of a
-// client "virtual monitor count" request. Streams and recovery never get it.
+// Owned output count (1 or 2), used by the display-operation worker of a
+// client "virtual monitor count" request, and by a stream that was opened while
+// Windows was locked, for its one output (DisplaySessionV2::startAlone). Other
+// streams and recovery never get it.
 struct DisplayV2CountRequest {std::string nonce;int count=0;};
 inline std::string displayV2CountRequestBytes(const DisplayV2CountRequest& request){
   return "{\"type\":\"worker.v2.display.count\",\"nonce\":"+jsonQuote(request.nonce)+",\"count\":"+std::to_string(request.count)+'}';

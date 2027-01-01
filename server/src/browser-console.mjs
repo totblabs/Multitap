@@ -264,7 +264,7 @@ export class BrowserConsole {
         }
         try { const fresh = this.current(req, origin, current, true); this.desktop(fresh, id); if (abort.signal.aborted || res.destroyed) throw new HttpError(409, 'console_cancelled'); }
         catch (error) { try { this.relay.console.cancel(current.user, current.hash, id, grant.id); } catch {} throw error; }
-        send(200, { id: grant.id, wsPath: '/console/ws/' + grant.id, expiresAt: grant.expiresAt, desktop: { id, name: desktop.name }, clipboardPolicy: { textToRemote: grant.clipboardPolicy?.textToRemote === true, textToLocal: grant.clipboardPolicy?.textToLocal === true }, qemuConsolePreparation: grant.qemuConsolePreparation ?? { status: 'unknown' }, ...(grant.consoleHint === 'signin_other_display' ? { consoleHint: grant.consoleHint } : {}) });
+        send(200, { id: grant.id, wsPath: '/console/ws/' + grant.id, expiresAt: grant.expiresAt, desktop: { id, name: desktop.name }, clipboardPolicy: { textToRemote: grant.clipboardPolicy?.textToRemote === true, textToLocal: grant.clipboardPolicy?.textToLocal === true }, qemuConsolePreparation: grant.qemuConsolePreparation ?? { status: 'unknown' }, ...(['signin_other_display', 'lock_other_display'].includes(grant.consoleHint) ? { consoleHint: grant.consoleHint } : {}) });
       } finally { res.off('close', closed); }
       return true;
     }

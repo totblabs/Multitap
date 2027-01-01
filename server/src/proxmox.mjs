@@ -1,10 +1,12 @@
 import { Agent, request } from 'node:https';
+import { rootCertificates } from 'node:tls';
 import { X509Certificate } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { HttpError } from './errors.mjs';
 import { standardConsoleModel, consoleDisplayMissing, consoleModelIssue } from './stream-console-profile.mjs';
 import { normalizeTags, normalizePool } from './desktop-organize.mjs';
 import { ProxmoxHealth, certificateFailure } from './proxmox-health.mjs';
+import { reachesAll } from './proxmox-access.mjs';
 
 const validNode = node => typeof node === 'string' && node.length <= 128 && /^[A-Za-z0-9_.-]+$/.test(node) && node !== '.' && node !== '..';
 const validVmid = vmid => Number.isSafeInteger(vmid) && vmid >= 100 && vmid <= 999999999;
@@ -59,13 +61,28 @@ export function smbiosUuid(value) {
   return match && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(match[1]) ? match[1].toLowerCase() : null;
 }
 
+const pemBlocks = text => text.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g)?.map(block => block.replace(/\s/g, '')) ?? [];
+let publicRoots = null;
+// Whether the token may be used at a new address without being typed again: only Proxmox itself can answer there. That is so
+// with a pinned certificate and with a CA of one's own, because the certificate is checked before anything is sent
+// (proxmoxTls). Without either, or with a CA everybody can get a certificate from, the new address could be anyone's.
+export function tokenMoves(config) {
+  if (typeof config?.ca !== 'string' || !config.ca) return false;
+  if (config.fingerprint) return true;
+  publicRoots ??= new Set(rootCertificates.flatMap(pemBlocks));
+  const anchors = pemBlocks(config.ca);
+  return anchors.length > 0 && anchors.length === config.ca.split('-----BEGIN ').length - 1 && !anchors.some(anchor => publicRoots.has(anchor));
+}
 export function validateProxmox(input, previous) {
   let url;
   try { url = new URL(input.endpoint); } catch { throw new HttpError(400, 'invalid_proxmox_endpoint'); }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || !['', '/'].includes(url.pathname)) throw new HttpError(400, 'invalid_proxmox_endpoint');
   if (typeof input.tokenId !== 'string' || !/^[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+![A-Za-z0-9_.-]+$/.test(input.tokenId)) throw new HttpError(400, 'invalid_proxmox_token_id');
   const endpoint = url.origin;
-  const unchanged = endpoint === previous?.endpoint && input.tokenId === previous?.tokenId;
+  // The stored secret, certificate and expiry stay with the address they were given for, or go along to a new one where the
+  // same certificate or CA has to answer (and then only with exactly those).
+  const unchanged = input.tokenId === previous?.tokenId && (endpoint === previous?.endpoint || (!input.secret && tokenMoves(previous) &&
+    [undefined, previous.ca].includes(input.ca) && [undefined, previous.fingerprint ?? ''].includes(input.fingerprint)));
   const secret = input.secret || (unchanged ? previous?.secret : undefined);
   if (typeof secret !== 'string' || !/^[\x21-\x7e]{8,256}$/.test(secret)) throw new HttpError(400, 'proxmox_secret_required');
   const ca = input.ca === undefined ? (unchanged ? previous?.ca ?? '' : '') : input.ca;
@@ -134,7 +151,7 @@ export class Proxmox {
         res.on('data', chunk => { length += chunk.length; if (length > 1048576) req.destroy(new Error('response_too_large')); else chunks.push(chunk); });
         res.on('error', () => reject(new HttpError(502, 'proxmox_unreachable')));
         res.on('end', () => {
-          if (res.statusCode !== 200) { reject(new HttpError(502, res.statusCode === 401 || res.statusCode === 403 ? 'proxmox_permission_denied' : 'proxmox_request_failed')); return; }
+          if (res.statusCode !== 200) { reject(Object.assign(new HttpError(502, res.statusCode === 401 || res.statusCode === 403 ? 'proxmox_permission_denied' : 'proxmox_request_failed'), { proxmoxStatus: res.statusCode })); return; }
           try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')).data); }
           catch { reject(new HttpError(502, 'proxmox_invalid_response')); }
         });
@@ -275,7 +292,7 @@ export class Proxmox {
   }
   async machineIdentity(config, vmid, { node, expectedUuid } = {}) {
     const { value, machineUuid } = await this._registeredTarget(config, { node, vmid, expectedUuid }, { withStatus: false });
-    return { machineUuid, ...classifyOs(value.ostype) };
+    return { machineUuid, ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name } : {}), ...classifyOs(value.ostype) };
   }
   // The one read that looks at the whole cluster: which VM carries which
   // SMBIOS UUID, so a Host request from a VM that never had a Host can be
@@ -285,7 +302,9 @@ export class Proxmox {
   // their exact targets above. It decides nothing; approval re-reads the one
   // VM through machineIdentity.
   async machineIndex(config, { signal, maxVms = 1000 } = {}) {
-    const resources = await this.call(config, '/cluster/resources?type=vm', 'GET', '', { signal });
+    // Proxmox leaves out the VMs the token may not see, without a word: whether it sees all of them is asked beside.
+    const [resources, whole] = await Promise.all([this.call(config, '/cluster/resources?type=vm', 'GET', '', { signal }),
+      this.call(config, '/access/permissions?path=%2Fvms', 'GET', '', { signal }).then(rights => reachesAll(rights, 'VM.Audit'), () => null)]);
     if (!Array.isArray(resources)) throw new HttpError(502, 'proxmox_invalid_response');
     const seen = new Set(), vms = [];
     for (const row of resources) {
@@ -293,7 +312,7 @@ export class Proxmox {
       seen.add(row.vmid); vms.push(row);
     }
     const listed = vms.slice(0, maxVms), machines = new Map();
-    let unread = vms.length - listed.length, next = 0;
+    let unread = vms.length - listed.length + (whole === null ? 1 : 0), next = 0;
     await Promise.all(Array.from({ length: Math.min(4, listed.length) }, async () => {
       while (next < listed.length) {
         const row = listed[next++];
@@ -305,12 +324,12 @@ export class Proxmox {
           if (!validMachineUuid(machineUuid)) continue;
           const name = [value.name, row.name].find(text => typeof text === 'string' && text.length > 0 && text.length <= 256) ?? null;
           if (!machines.has(machineUuid)) machines.set(machineUuid, []);
-          machines.get(machineUuid).push({ node: row.node, vmid: row.vmid, name });
+          machines.get(machineUuid).push({ node: row.node, vmid: row.vmid, name, ...(['running', 'stopped'].includes(row.status) ? { status: row.status } : {}) });
         } catch { unread++; }
       }
     }));
     for (const list of machines.values()) list.sort((a, b) => a.vmid - b.vmid);
-    return { machines, total: vms.length, unread };
+    return { machines, total: vms.length, unread, ...(whole === false ? { scoped: true } : {}) };
   }
   // Where are these registered VMs now? Asked only for registered targets
   // whose exact config read failed as if the VM was not there (vm-relocate.mjs:
@@ -448,7 +467,10 @@ export class Proxmox {
   }
   async task(config, node, task) {
     if (!/^[A-Za-z0-9_.-]+$/.test(node) || !/^UPID:[A-Za-z0-9_.:@!-]+:$/.test(task) || task.length > 400) throw new HttpError(400, 'invalid_task');
-    const result = await this.call(config, `/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(task)}/status`);
+    let result;
+    try { result = await this.call(config, `/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(task)}/status`); }
+    // noTask: the node answered that it has no such task (400). A node that does not answer is 595, from the one that was asked.
+    catch (error) { if (error.proxmoxStatus === 400) error.noTask = true; throw error; }
     if (!result || typeof result !== 'object' || !['running', 'stopped'].includes(result.status)) throw new HttpError(502, 'proxmox_invalid_response');
     // A task that ended with warnings (WARNINGS: 1) did its work: Proxmox itself lists it as done and not among the errors. A VM
     // whose start warns every time would otherwise be reported as not started while it runs.

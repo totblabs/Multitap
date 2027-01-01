@@ -5898,16 +5898,18 @@ class _RemoteViewState extends State<RemoteView>
     _tellOver();
     final session = _session;
     final rawFailure = _error ?? session?.error;
-    // A 로컬 PC has no Console: the signed-out text names the machine itself,
-    // or the way back where its lock screen can be streamed.
+    // A 로컬 PC has no Console: the signed-out text names the machine itself.
+    // After two monitors, which a lock ends, it names the way back.
+    final localPc = _machine.kind == MachineKind.pc;
     final failure =
-        rawFailure != null &&
-            _machine.kind == MachineKind.pc &&
-            (_requestErrorCode ?? session?.diagnosticCode) ==
+        rawFailure == null ||
+            (_requestErrorCode ?? session?.diagnosticCode) !=
                 'no_interactive_session'
-        ? _requestErrorCode == null && session?.connection.lockStream == true
-              ? lockedLocalPcMessage
-              : signedOutLocalPcMessage
+        ? rawFailure
+        : _requestErrorCode == null && session?.nextUnlocks == true
+        ? (localPc ? lockedLocalPcMessage : lockedVmMessage)
+        : localPc
+        ? signedOutLocalPcMessage
         : rawFailure;
     // A dialog or menu route above this one takes the mouse back.
     _routeCurrent = ModalRoute.isCurrentOf(context) ?? true;

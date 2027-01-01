@@ -44,7 +44,7 @@ void sealedProcessProof(){
   require(nativeStreamLaunchWorkerProofFailure(changed,mismatched,serviceIdentity.pid,self,false,query.value)==7,"Bounded diagnostic lost delegated lifetime mismatch");
   WorkerServiceBinding binding{serviceIdentity,self.pid,uint64_t(reinterpret_cast<uintptr_t>(query.value)),std::string(64,'c')};
   const auto original=JsonParser::parse(workerServiceBindingPacket(binding));
-  for(int n=0;n<8;n++){
+  for(int n=0;n<9;n++){
     auto bad=original;auto& fields=std::get<Json::Object>(bad.value);
     if(n==0)fields["servicePid"].value=double(self.pid);
     if(n==1)fields["serviceCreated"].value=nativeStreamU64(serviceIdentity.created+1);
@@ -54,6 +54,7 @@ void sealedProcessProof(){
     if(n==5)fields["unexpected"].value=true;
     if(n==6)fields["type"].value=std::string("worker.probe");
     if(n==7)fields.erase("person");
+    if(n==8)fields.erase("crash");
     bool refused=false;try{std::string nonce;auto value=acceptWorkerServiceBinding(bad,serviceIdentity.pid,nonce);}catch(...){refused=true;}
     require(refused&&nativeStreamProcessIdentity(query.value)==serviceIdentity,"Malformed binding adopted/closed an unrelated valid handle");
   }
@@ -113,6 +114,9 @@ int boundChild(const std::wstring& pipeName,DWORD parent){
     require(SetThreadToken(nullptr,person.value)&&impersonating()&&SetThreadToken(nullptr,nullptr),"The ordinary token that crossed cannot be put on a thread");
     HANDLE more=nullptr;require(!DuplicateTokenEx(person.value,TOKEN_ALL_ACCESS,nullptr,SecurityImpersonation,TokenPrimary,&more)&&GetLastError()==ERROR_ACCESS_DENIED,"The ordinary token that crossed can be copied");
   }
+  // The page for a crash has crossed too (crash_stack.hpp), once: what this child writes there its parent reads when it is gone.
+  require(noteCrashesIn(parseNativeStreamU64(packet.get("crash")))&&!noteCrashesIn(parseNativeStreamU64(packet.get("crash"))),"The page for a crash did not cross with the binding");
+  crashNote.page->frames[0]={1,0x1234};crashNote.page->count=1;crashNote.page->code=0xC0000005;crashNote.page->state=2;
   const auto identity=nativeStreamProcessIdentity(service.value),self=nativeStreamProcessIdentity(GetCurrentProcess());const auto launch=receipt(identity,self);
   require(nativeStreamLaunchWorkerProof(launch,profile(launch),peer,self,false,service.value),"Cross-process delegated handle failed exact launch proof");
   require(!TerminateProcess(service.value,1)&&GetLastError()==ERROR_ACCESS_DENIED,"Query-only delegation included process termination rights");
@@ -122,7 +126,8 @@ void actualBindingPipe(){
   const auto name=L"\\\\.\\pipe\\Multitap.Binding.QA."+randomName();
   WinHandle pipe(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr));require(pipe.value!=INVALID_HANDLE_VALUE,"Own binding listener failed");
   Child child(L"--bound "+name+L" "+std::to_wstring(GetCurrentProcessId()));
-  const auto binding=createWorkerServiceBinding(child.process.value,ordinaryWorkerToken(ownProcessToken().value).value);
+  const WorkerCrashPage crash;auto binding=createWorkerServiceBinding(child.process.value,ordinaryWorkerToken(ownProcessToken().value).value);
+  require(!binding.crash&&!crash.read(),"A worker that was given no page for a crash got one");binding.crash=crash.give(child.process.value);require(binding.crash!=0,"The page for a crash was not handed over");
   WinHandle event(CreateEventW(nullptr,TRUE,FALSE,nullptr));OVERLAPPED operation{};operation.hEvent=event.value;
   BOOL connected=ConnectNamedPipe(pipe.value,&operation);const auto error=GetLastError();
   if(!connected&&error==ERROR_IO_PENDING){require(WaitForSingleObject(event.value,5000)==WAIT_OBJECT_0,"Own child pipe connection timed out");DWORD bytes=0;connected=GetOverlappedResult(pipe.value,&operation,&bytes,FALSE);}
@@ -131,7 +136,8 @@ void actualBindingPipe(){
   std::atomic<bool> stopped{false};std::mutex write;const auto packet=workerServiceBindingPacket(binding);
   require(pipePacket(pipe.value,true,{packet.begin(),packet.end()},stopped,write),"Own binding packet write failed");
   bool text=false;std::vector<uint8_t> data;require(readPipePacket(pipe.value,text,data,stopped,std::chrono::seconds(5))&&text&&data.size()<4096&&workerServiceBindingAckMatches(JsonParser::parse(std::string(data.begin(),data.end())),binding),"Actual child ACK differs");
-  child.successfulExit();
+  child.successfulExit();const auto left=crash.read();
+  require(left&&left->code==0xC0000005&&left->frames==std::vector<CrashFrame>{{1,0x1234}},"What a worker left in its page was not read when it was gone");
 }
 }
 int wmain(int argc,wchar_t** argv){
@@ -139,6 +145,6 @@ int wmain(int argc,wchar_t** argv){
     if(argc==3&&std::wstring(argv[1])==L"--idle"){WinHandle release(OpenEventW(SYNCHRONIZE,FALSE,argv[2]));return release.value&&WaitForSingleObject(release.value,20000)==WAIT_OBJECT_0?0:2;}
     if(argc==4&&std::wstring(argv[1])==L"--bound")return boundChild(argv[2],DWORD(_wtol(argv[3])));
     sealedProcessProof();personToken();actualBindingPipe();
-    std::cout<<"{\"kind\":\"owned-worker-service-binding\",\"checks\":"<<checks<<",\"ordinaryTokenCrossed\":"<<(splitToken()?"true":"false")<<",\"actualDeniedProcessReopen\":true,\"actualDuplicateHandle\":true,\"actualPrivatePipeHandshake\":true,\"terminationRightDenied\":true,\"installedServicesChanged\":false,\"windowsPolicyChanged\":false,\"crossSessionRuntimeTested\":false}\n";return 0;
+    std::cout<<"{\"kind\":\"owned-worker-service-binding\",\"checks\":"<<checks<<",\"ordinaryTokenCrossed\":"<<(splitToken()?"true":"false")<<",\"crashPageCrossed\":true,\"actualDeniedProcessReopen\":true,\"actualDuplicateHandle\":true,\"actualPrivatePipeHandshake\":true,\"terminationRightDenied\":true,\"installedServicesChanged\":false,\"windowsPolicyChanged\":false,\"crossSessionRuntimeTested\":false}\n";return 0;
   }catch(const std::exception& e){std::cerr<<"Worker service binding failed: "<<e.what()<<'\n';return 1;}
 }

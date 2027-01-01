@@ -255,11 +255,12 @@ function markQemuConsole(isolated){
   document.body.dataset.qemuConsole=isolated?'isolated':'unconfirmed';
   if(isolated)$('connection-state').removeAttribute('title');else $('connection-state').title=t('console.console.72');
 }
-// hint: the server's consoleHint ('signin_other_display', console-relay.mjs
-// signinElsewhere): one line for the first 20 seconds, in place of the
+// hint: the text of the server's consoleHint (console-relay.mjs
+// signinElsewhere) or nothing: one line for the first 20 seconds, in place of the
 // black-screen note, since it explains that picture too. It then goes away:
 // it lay over the bottom of the picture for the whole connection.
-function observeFrame(instance,generation,isolated,hint=false){
+const consoleHints={signin_other_display:'console.console.101',lock_other_display:'console.console.104'};
+function observeFrame(instance,generation,isolated,hint=null){
   let observed=false,waited=false;
   const current=()=>rfb===instance&&generation===epoch;
   // Whether the Host proved a console-only topology stays observable (data
@@ -267,11 +268,11 @@ function observeFrame(instance,generation,isolated,hint=false){
   const render=()=>{
     markQemuConsole(isolated);
     if(observed)status(t('console.console.73'));
-    if(hint){$('frame-note').textContent=t('console.console.101');$('frame-note').hidden=false;}
+    if(hint){$('frame-note').textContent=t(hint);$('frame-note').hidden=false;}
     else if(observed)$('frame-note').hidden=true;
     else if(waited){$('frame-note').textContent=t('console.console.74');$('frame-note').hidden=false;}
   };
-  if(hint){render();frameTimers.push(setTimeout(()=>{if(!current())return;hint=false;$('frame-note').hidden=true;render();},20000));}
+  if(hint){render();frameTimers.push(setTimeout(()=>{if(!current())return;hint=null;$('frame-note').hidden=true;render();},20000));}
   const inspect=()=>{
     if(observed)return;
     const canvas=$('remote').querySelector('canvas');
@@ -380,7 +381,7 @@ async function connect({takeover=null,retries=20,waiting=false,left:tries=passTr
       $('send-cad').hidden=false;$('fullscreen').hidden=!fullscreenWorks;
       $('clipboard-open').hidden=!clipboard;$('clipboard-open').disabled=!clipboard;$('clipboard-send').disabled=!policy.textToRemote;
       status(t('console.console.80'));
-      observeFrame(instance,generation,isolated,data.consoleHint==='signin_other_display');
+      observeFrame(instance,generation,isolated,Object.hasOwn(consoleHints,data.consoleHint)?consoleHints[data.consoleHint]:null);
     });
     instance.addEventListener('disconnect',()=>{
       if(rfb!==instance||epoch!==generation)return;clearTransport();

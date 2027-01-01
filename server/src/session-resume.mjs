@@ -303,7 +303,7 @@ export class SessionResume {
     if (session.hostHeld) return true; // ws reports an error and then its close
 
     const transport = hostLosses.has(reason) || (reason === 'host_disconnected' && (detail === undefined || detail === hostRedialDetail)) || (reason === 'host_error' && detail === 'host_transport_error');
-    if (!transport || !resumable(session) || !hostResumeCapability(session.host.capabilities) || (session.trackState && !trackResumeCapability(session.host.capabilities)) || r.powerBusy(session.desktopId)) return false;
+    if (!transport || !resumable(session) || !hostResumeCapability(session.host.capabilities) || (session.trackState && !trackResumeCapability(session.host.capabilities)) || r.powerBusy(session.desktopId, 'stream')) return false;
     const now = Date.now();
     session.trackState?.suspend();
     session.hostHeld = { reason, detail, at: now, until: now + this.hostGraceMs };
@@ -359,7 +359,7 @@ export class SessionResume {
   trackLost(session, reason, detail, transport) {
     const r = this.relay, ws = session.trackTunnel;
     if (!ws || r.sessions.get(session.id) !== session) return true;
-    if (!transport || !resumable(session) || !trackResumeCapability(session.host.capabilities) || r.powerBusy(session.desktopId)) return false;
+    if (!transport || !resumable(session) || !trackResumeCapability(session.host.capabilities) || r.powerBusy(session.desktopId, 'stream')) return false;
     const now = Date.now();
     session.trackTunnel = null;
     session.trackState.suspend();

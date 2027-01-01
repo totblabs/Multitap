@@ -38,7 +38,7 @@ test('schema9→10 defaults every retained account to deny and preserves identit
   assert.deepEqual(users,before.users);
   assert.deepEqual(store.db.prepare('SELECT rowid,* FROM assignments ORDER BY rowid').all().map(({clipboard_permissions,rdp_redirections,favorite,last_used_at,sound_card_add,group_id,via_admin, ...row})=>{ assert.equal(via_admin, 0);assert.equal(clipboard_permissions,0);assert.equal(rdp_redirections,0);assert.equal(group_id,null);return row;}),before.assignments);
   assert.equal(store.setting('hostless_assignments_cleanup'),'0');
-  for(const table of ['sessions','desktops','settings'])assert.deepEqual(store.db.prepare('SELECT rowid,* FROM '+table+(table==='settings'?" WHERE key NOT IN ('hostless_assignments_cleanup','usage_backfill')":'')+' ORDER BY rowid').all().map(({pve_tags,pve_pool,issuer,replaced_at,...row})=>({...row})),before[table]);
+  for(const table of ['sessions','desktops','settings'])assert.deepEqual(store.db.prepare('SELECT rowid,* FROM '+table+(table==='settings'?" WHERE key NOT IN ('hostless_assignments_cleanup','usage_backfill')":'')+' ORDER BY rowid').all().map(({pve_tags,pve_pool,former_id,issuer,replaced_at,...row})=>{if(table==='desktops')assert.equal(former_id,null);return{...row};}),before[table]);
   assert.deepEqual(store.clipboardPolicy(member,'pve-710'),deny);
   // 관리자는 모든 데스크톱 (2026-11-16): an administrator has every permission on every registered desktop.
   assert.deepEqual(store.clipboardPolicy(admin,'pve-710'),Object.fromEntries(Object.keys(deny).map(key=>[key,true])));

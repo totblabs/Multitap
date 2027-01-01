@@ -419,9 +419,10 @@ void main() {
         isEmpty,
       );
       expect(
-        // Signed out or locked: Console or a restart; no switch.
+        // Locked: a connection. Signed out: Console or a restart; no switch.
         find.textContaining(
-          'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.',
+          'Windows가 잠겨도 연결해서 풀 수 있어요.\n'
+          '로그아웃되면 Console(로컬 PC는 본체 화면)에서 로그인하세요.',
         ),
         findsOneWidget,
       );

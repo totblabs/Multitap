@@ -4128,6 +4128,12 @@ abstract class AppLocalizations {
   /// **'Windows가 로그아웃됐거나 잠겨 있어요.\n잠겼으면 다시 연결해 잠금을 해제하세요.'**
   String get windowsSignedOutLockedReconnect;
 
+  /// No description provided for @windowsSignedOutLockedEither.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows가 로그아웃됐거나 잠겨 있어요.\n다시 연결하거나 Console로 여세요.'**
+  String get windowsSignedOutLockedEither;
+
   /// No description provided for @serverIsntRespondingMomentRetrying.
   ///
   /// In ko, this message translates to:
@@ -14188,13 +14194,13 @@ abstract class AppLocalizations {
   /// No description provided for @ifWindowsSignsOutLocks.
   ///
   /// In ko, this message translates to:
-  /// **'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.\n다시 시작하면 자동으로 로그인돼요.'**
+  /// **'Windows가 잠겨도 연결해서 풀 수 있어요.\n로그아웃되면 Console(로컬 PC는 본체 화면)에서 로그인하세요.\n다시 시작하면 자동으로 로그인돼요.'**
   String get ifWindowsSignsOutLocks;
 
   /// No description provided for @ifWindowsSignsOutLocksConsole.
   ///
   /// In ko, this message translates to:
-  /// **'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.'**
+  /// **'Windows가 잠겨도 연결해서 풀 수 있어요.\n로그아웃되면 Console(로컬 PC는 본체 화면)에서 로그인하세요.'**
   String get ifWindowsSignsOutLocksConsole;
 
   /// No description provided for @pcLocksConnectSignsOutRestart.

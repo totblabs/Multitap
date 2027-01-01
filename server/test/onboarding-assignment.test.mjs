@@ -23,7 +23,7 @@ async function fixture(t, { credentialsRequired = false } = {}) {
   store.addUser({ name: 'bobby', passwordHash: hash });
   if (credentialsRequired) store.db.prepare("UPDATE users SET must_change_credentials=1 WHERE username='admin'").run();
   let inventory = [vm(1000), vm(110), vm(101)];
-  const adapter = { call: async () => { if (inventory instanceof Error) throw inventory; return {}; }, inventory: async (_config, { targets }) => {
+  const adapter = { call: async () => { if (inventory instanceof Error) throw inventory; return { '/vms': { 'VM.Audit': 1, 'VM.PowerMgmt': 1 } }; }, inventory: async (_config, { targets }) => {
     if (inventory instanceof Error) throw inventory;
     return targets.map(target => { const row = inventory.find(vm => vm.vmid === target.vmid); return row ? { ...row, node: target.node, machineUuid: target.expectedUuid } : { ...target, status: 'unknown', powerError: 'proxmox_vm_not_found' }; });
   }, tokenStatus: async () => { throw new HttpError(502, 'proxmox_permission_denied'); } };

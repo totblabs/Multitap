@@ -97,6 +97,14 @@ void pace() {
   require(pace.add(at(271), 10) == at(281) && pace.gaps() == 1, "What came later than that did not begin anew");
   require(pace.add(at(400), 10) == at(410) && pace.gaps() == 2, "After a pause the sound did not begin anew");
   pace.stop(); require(pace.add(at(412), 10) == at(422) && pace.gaps() == 2, "After a stop the sound did not begin anew, or the stop was counted as a gap");
+  // What never played, and whose doing it was. Answered in time and the next one late: lost on the way through Windows. Answered late: that
+  // much of it the Host's. Not answered at all yet: all of it. What is caught up is not lost.
+  usb::SpeakerPace lost; const auto missed = [&](int all, int own, unsigned gaps) { return lost.lost() == std::chrono::milliseconds(all) && lost.own() == std::chrono::milliseconds(own) && lost.gaps() == gaps; };
+  (void)lost.add(at(0), 10); (void)lost.add(at(150), 10, at(10)); require(missed(140, 0, 1), "A pause after a punctual answer was not Windows'");
+  (void)lost.add(at(400), 10, at(230)); require(missed(380, 70, 2), "A late answer's part of a pause was not told");
+  (void)lost.add(at(600), 10); require(missed(570, 260, 3), "A pause without an answer was not the Host's");
+  (void)lost.add(at(800), 10, Clock::time_point{}); require(missed(760, 260, 4), "An answer from before the sound's end took something away");
+  (void)lost.add(at(900), 10, at(890)); lost.stop(); (void)lost.add(at(5000), 10, at(4000)); require(missed(760, 260, 4), "What was caught up, or a stop, counts as lost");
   // An hour of it is an hour: no rounding adds up.
   usb::SpeakerPace hour; Clock::time_point end{}; for (int i = 0; i < 360000; ++i) end = hour.add(at(0), 10); require(end == t + 1h, "An hour of sound is not an hour");
 }
@@ -143,6 +151,17 @@ void core() {
   require(core.submit(1, soundUrb(7, 1), soundOf(1), packetsOf(1)) && !core.submit(1, soundUrb(7, 1), soundOf(1), packetsOf(1)), "A repeated sequence number was accepted");
   // The connection ended under an answer: nothing more is written to it.
   takes = false; now += 1s; { const auto count = writes.size(); require(!core.complete() && writes.size() == count + 1, "It went on writing to a connection that had ended"); }
+  // The sound that was lost, by its own clock: a pause of Windows' (190 ms), one with an answer that was 50 ms late, and one whose answer was
+  // still due. It can be asked after the unplugging, and the next plugging in begins at nothing.
+  {
+    usb::SpeakerDeviceCore late; auto t = Clock::time_point{} + 1000s; late.clock = [&] { return t; }; require(late.importDevice("1-1", [](const usb::Bytes&) { return true; }).has_value(), "The speaker was not exported");
+    const auto plays = [&](uint32_t seq) { require(late.submit(1, soundUrb(seq, 10), soundOf(10), packetsOf(10)), "A transfer was refused"); };
+    const auto is = [&](unsigned gaps, std::chrono::milliseconds lost, std::chrono::milliseconds own) { const auto c = late.counted(); return c.gaps == gaps && c.lost == lost && c.own == own; };
+    plays(1); t += 10ms; (void)late.complete(); t += 190ms; plays(2); require(is(1, 190ms, 0ms), "Windows' pause");
+    t += 60ms; (void)late.complete(); t += 140ms; plays(3); require(is(2, 380ms, 50ms), "a late answer");
+    t += 200ms; plays(4); require(is(3, 570ms, 240ms), "an answer that was still due");
+    late.kernelClosed(1); require(is(3, 570ms, 240ms), "What was lost is forgotten with the unplugging"); require(late.importDevice("1-1", [](const usb::Bytes&) { return true; }) && is(0, 0ms, 0ms), "The next plugging in does not begin at nothing");
+  }
 }
 
 SOCKET connectLoopback(uint16_t port) {
@@ -267,7 +286,8 @@ void failures() {
   { FakeController fake; fake.state = 3; auto options = fake.options(); options.refusedFor = 300ms; usb::SpeakerDevice speaker(options); require(speaker.plug() && waitFor([&] { return speaker.idle(); }) && !speaker.possible(), "A refusal was not kept");
     fake.state = 1; require(waitFor([&] { return speaker.possible(); }) && speaker.plug() && waitFor([&] { return speaker.plugged(); }), "A refusal never ended"); }
   { FakeController fake; fake.state = 2; fake.restart = true; auto options = fake.options(); options.refusedFor = 50ms; usb::SpeakerDevice speaker(options); require(speaker.plug() && waitFor([&] { return speaker.idle(); }) && speaker.failure() == uint32_t(usb::Prepare::restartRequired), "A driver that waits for a restart did not say so");
-    Sleep(150); require(!speaker.possible() && !speaker.plug() && fake.prepares == 1, "A driver that waits for a restart of Windows was asked again"); }
+    Sleep(150); require(!speaker.possible() && !speaker.plug() && fake.prepares == 1, "A driver that waits for a restart of Windows was asked again");
+    speaker.reconsider(); require(!speaker.possible() && !speaker.plug() && fake.prepares == 1, "A change in Host settings ended the wait for a restart of Windows"); }
   // Somebody else's cancel ends the first try (a USB session that ends stops every plug-in of the machine).
   { FakeController fake; fake.refusals = 1; usb::SpeakerDevice speaker(fake.options()); require(speaker.plug() && waitFor([&] { return speaker.plugged(); }) && fake.attaches == 2 && speaker.failure() == 0, "A plug-in that somebody cancelled was not tried once more"); }
   // The connection ends before the port is known: the number is not ours any more, and is never unplugged.

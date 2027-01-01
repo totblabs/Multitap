@@ -893,7 +893,7 @@ struct DisplayV2Access {
   // target recreations for Windows to react to); else `resize` per output.
   std::function<std::optional<std::vector<NativeDisplayTarget>>(std::span<const DisplayV2Output>)> sizes;
   // SDK owned output count (1 or 2); returns the new owned targets. Count
-  // changes only (DisplaySessionV2::count); streams never call it.
+  // changes only (DisplaySessionV2::count), and startAlone's; no other stream calls it.
   std::function<std::optional<std::vector<NativeDisplayTarget>>(size_t)> count;
   // Optional final proof for a count change that Windows' GDI/capture side
   // lists exactly these owned outputs (checked before the change is kept).
@@ -1091,6 +1091,12 @@ class DisplaySessionV2 {
     }catch(...){if(!result.stage)result.stage=displayV2Stage::internal;result.ok=false;if(result.reason.empty())result.reason="display_v2_internal";}
     if(!result.ok&&active_)result.restore=restore();
     result.owned=owned_;return result;
+  }
+  // The one output of a stream that was opened while Windows was locked (lock-stream-v1). The last stream may have left two, and a start of "0"
+  // alone beside a leased "1" is never confirmed: the count goes to one first, as a client has it done before an ordinary start of one. Nothing
+  // could be changed while it was locked.
+  DisplayV2Result startAlone(const std::string& session,DWORD width,DWORD height,uint64_t deadline,const Confirm& confirm={}){
+    auto one=count(session,1,false,deadline);return one.ok?start(session,width,height,false,deadline,confirm):one;
   }
   // What refuses a single-output resize before anything changes (no SDK
   // call, no Windows read, no restore): an inactive session (a failure), a

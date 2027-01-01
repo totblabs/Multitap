@@ -382,8 +382,8 @@ test('Console grant carries the sign-in hint only for a parked console on a VM w
   f.store.consumeEnrollment(tokenHash(enrollment),machine(149),{hostname:'MemoryHost',version:'9.0.0',tokenHash:tokenHash(secret)});
   const wire=new Wire();relay.attachHost(wire,f.store.authenticateHost(tokenHash(secret)),tokenHash(secret),true);
   let passthrough=true;f.proxmox.consoleSnapshot=async()=>({node:'fixture',vmid:149,machineUuid:machine(149),model:'std',...(passthrough?{passthrough:true}:{})});
-  const open=async interactiveSession=>{
-    wire.packet({type:'host.capabilities',capabilities:{service:true,interactiveSession,streaming:interactiveSession,virtualDisplayReady:true,qemuConsoleProtocol:'qemu-console-v2'}});
+  const open=async (interactiveSession,more={})=>{
+    wire.packet({type:'host.capabilities',capabilities:{service:true,interactiveSession,streaming:interactiveSession,virtualDisplayReady:true,qemuConsoleProtocol:'qemu-console-v2',...more}});
     const before=wire.sent.length,pending=f.connect(auth);let request;
     await until(()=>{request=wire.sent.slice(before).map(bytes=>JSON.parse(bytes)).find(value=>value.type==='host.qemu-console.prepare');return !!request;});
     // The park answers with the protocol's existing words (Host qemu_console_route.hpp).
@@ -397,6 +397,11 @@ test('Console grant carries the sign-in hint only for a parked console on a VM w
   assert.equal(parked.consoleHint,'signin_other_display');
   const audit=JSON.parse(f.store.db.prepare("SELECT subject FROM audit_events WHERE event='console_granted' ORDER BY id DESC LIMIT 1").get().subject);
   assert.equal(audit.hint,'signin_other_display','the administrator can see it was said');
+  // Locked, with a Host whose stream unlocks it (lock-stream-v1): the page names the connection, not a restart.
+  const recovery={consoleRecoverySupported:true,consoleRecoveryAvailable:false,consoleRecoveryReason:'windows_session_locked'},lockStream={protocol:'lock-stream-v1',capabilities:{interactiveSession:true,streaming:true,virtualDisplayReady:true,monitors:[{id:'0',width:1920,height:1080,primary:true}]}};
+  assert.equal((await open(false,recovery)).consoleHint,'signin_other_display','an older Host, or a lock screen that asks for Ctrl+Alt+Del');
+  assert.equal((await open(false,{...recovery,lockStream})).consoleHint,'lock_other_display');
+  assert.equal(JSON.parse(f.store.db.prepare("SELECT subject FROM audit_events WHERE event='console_granted' ORDER BY id DESC LIMIT 1").get().subject).hint,'lock_other_display');
   assert.equal(Object.hasOwn(await open(true),'consoleHint'),false,'signed in and unlocked: the worker turns the other display off');
   passthrough=false;
   assert.equal(Object.hasOwn(await open(false),'consoleHint'),false,'no PCI device in Proxmox');

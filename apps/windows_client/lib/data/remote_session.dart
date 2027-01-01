@@ -1315,6 +1315,12 @@ class RemoteSession extends ChangeNotifier {
   Map<String, int> get trackTextures => _tracks?.textures ?? const {};
   bool get independentOutputs => _tracks != null;
 
+  /// lock-stream-v1: a lock ends this stream, and the next one shows the lock
+  /// screen. Only one of two monitors does. One of one monitor goes on over a
+  /// lock, so its end is a Windows that is signed out, or whose lock screen
+  /// asks for Ctrl+Alt+Del: connecting again does not help there.
+  bool get nextUnlocks => connection.lockStream && independentOutputs;
+
   /// direct-present-v1: the one picture that is shown now and could go straight
   /// to Windows; null while none is, while another size is on its way or the
   /// connection comes back, and with every monitor in the window.

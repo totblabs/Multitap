@@ -25,7 +25,13 @@ const trustKey = config => createHash('sha256').update(JSON.stringify([config?.e
 //          regenerated it); the chain check usually refuses it before the pin
 //          check does, so every non-expiry refusal under a pin counts.
 // untrusted: no pin, and the certificate does not verify (CA, name).
+// clock: the certificate is not valid yet. Nobody is given such a
+//          certificate, so one of the two clocks is wrong: this server's is
+//          behind, or Proxmox's was ahead when it made the certificate. A
+//          clock that is ahead cannot be told from a certificate that really
+//          expired: that stays `expired`.
 export function certificateFailureKind(config, error) {
+  if (error?.code === 'CERT_NOT_YET_VALID') return 'clock';
   if (error?.code === 'CERT_HAS_EXPIRED') return 'expired';
   return config?.fingerprint ? 'changed' : 'untrusted';
 }
@@ -48,6 +54,10 @@ export class ProxmoxHealth {
     return { kind: failure.kind, since: new Date(failure.since).toISOString(), lastAt: new Date(failure.lastAt).toISOString() };
   }
 }
+
+// The code a check of the connection keeps and shows: a certificate refused because of a clock is told as the clock.
+// (A single VM's reading keeps proxmox_certificate_error, which released apps know.)
+export const connectionCode = (code, proxmox, config) => code === 'proxmox_certificate_error' && proxmox?.health?.status?.(config)?.kind === 'clock' ? 'proxmox_clock_wrong' : code;
 
 // The pinned certificate's expiry, or null without a pin (or with one that
 // does not belong to the stored certificate: that never connects anyway).

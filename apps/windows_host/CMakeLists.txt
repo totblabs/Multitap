@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.123 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.124 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -183,6 +183,7 @@ if(MULTITAP_X264_SRC OR MULTITAP_NASM)
   add_executable(MultitapHostAmfEncoderTest EXCLUDE_FROM_ALL src/gpu_h264_amf_test.cpp ../windows_client/windows/runner/remote_decoder.cpp)
   target_include_directories(MultitapHostAmfEncoderTest PRIVATE ../windows_client/windows/runner "${CMAKE_CURRENT_SOURCE_DIR}/third_party/amf/include")
   target_link_libraries(MultitapHostAmfEncoderTest PRIVATE host_engine)
+  target_compile_definitions(MultitapHostAmfEncoderTest PRIVATE "MULTITAP_AMF_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_h264_amf.cpp\"")
   target_compile_options(MultitapHostAmfEncoderTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
   # encoder_gpu_retry.hpp: the bounded way back to the GPU encoder (injected backend, clock and factory).
   add_executable(MultitapHostGpuRetryTest EXCLUDE_FROM_ALL src/gpu_retry_test.cpp ../windows_client/windows/runner/remote_decoder.cpp)
@@ -960,6 +961,11 @@ target_compile_options(MultitapHostWindowsStopTest PRIVATE /W4 /WX /permissive- 
 add_executable(MultitapHostLiveReportTest EXCLUDE_FROM_ALL src/live_report_test.cpp)
 target_link_libraries(MultitapHostLiveReportTest PRIVATE host_engine)
 target_compile_options(MultitapHostLiveReportTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# crash-place-v1: where a program of the Host crashed (Windows' own record, and children of this test that really crash).
+add_executable(MultitapHostCrashPlaceTest EXCLUDE_FROM_ALL src/crash_place_test.cpp)
+target_link_libraries(MultitapHostCrashPlaceTest PRIVATE host_engine)
+target_compile_definitions(MultitapHostCrashPlaceTest PRIVATE "MULTITAP_SERVICE_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/service.hpp\"")
+target_compile_options(MultitapHostCrashPlaceTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # The capture loop's window diagnostics (skipped ticks by reason, pacing lateness, tail, pipe write maximum).
 add_executable(MultitapHostLosslessMovesTest EXCLUDE_FROM_ALL src/lossless_moves_test.cpp)
 target_compile_features(MultitapHostLosslessMovesTest PRIVATE cxx_std_20)

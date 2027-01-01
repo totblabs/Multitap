@@ -174,6 +174,9 @@ test('a flood of new UUIDs cannot make Proxmox reads more frequent than the mini
 test('nothing is read from Proxmox without a request that needs placing, or from the Host-facing calls', async t => {
   const f = fixture(t);
   await f.requests.pendingResolved(); assert.equal(f.scans, 0, 'no pending request');
+  // The table places it: a registered VM that Proxmox was asked about lately.
+  const code = tokenHash(newToken()); f.store.issueEnrollment('pve-710', uuidKnown, code, f.admin);
+  f.store.consumeEnrollment(code, uuidKnown, { hostname: 'KNOWN', version: '1.0.40', tokenHash: tokenHash(newToken()) });
   const known = f.create(metadata(uuidKnown)); const listed = await f.listed(known.id);
   assert.equal(listed.matchState, 'matched'); assert.deepEqual(listed.vmLookup, { state: 'known' }); assert.equal(f.scans, 0, 'the table places it');
   const fresh = f.create();
@@ -224,10 +227,12 @@ test('another machine found under a VM number that had a Host needs the explicit
   f.store.assign('earlier-user', 'pve-174', f.admin); f.store.assign('earlier-user', 'pve-710', f.admin);
   const request = f.create(), listed = await f.listed(request.id), input = { node: 'pve-node-a', vmid: 174, serverMatch: true, acknowledgeCode: true };
   assert.deepEqual(listed.candidates, []);
-  assert.deepEqual(listed.vmLookup, { state: 'matched', vm: { node: 'pve-node-a', vmid: 174, name: 'CRAFT-VM', desktopId: 'pve-174', hasExistingHost: true } });
+  assert.deepEqual(listed.vmLookup, { state: 'matched', vm: { node: 'pve-node-a', vmid: 174, name: 'CRAFT-VM', desktopId: 'pve-174', hasExistingHost: true, hostname: 'OLD-MACHINE', online: false, replacesName: f.store.desktopName('pve-174') } });
   await assert.rejects(f.requests.approve(request.id, input, f.authorize), error('host_already_registered'));
   assert.equal(f.store.userAssignments(user).length, 2);
-  assert.equal((await f.requests.approve(request.id, { ...input, replaceExisting: true }, f.authorize)).desktopId, 'pve-174');
+  // Another machine is another desktop: the old id, its connection history and what the apps remember are not given on.
+  assert.equal((await f.requests.approve(request.id, { ...input, replaceExisting: true }, f.authorize)).desktopId, 'pve-10000000174');
+  assert.equal(f.store.desktopName('pve-174'), null);
   assert.deepEqual(f.store.userAssignments(user).map(value => value.desktopId), ['pve-710'], 'the new machine starts with nobody assigned');
   assert.deepEqual({ ...f.store.db.prepare("SELECT actor,subject FROM audit_events WHERE event='desktop_assignments_removed'").get() }, { actor: f.admin, subject: 'pve-174:1' });
   assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM hosts WHERE id=?').get(old.hostId).n, 0);
@@ -281,6 +286,7 @@ function cluster(vms, { fail = new Set() } = {}) {
   proxmox.call = async (config, path, method, body, options) => {
     paths.push(path); assert.equal(method ?? 'GET', 'GET'); assert.ok(options?.signal instanceof AbortSignal, 'every read carries the deadline');
     if (path === '/cluster/resources?type=vm') return vms.map(({ smbios1, ...row }) => row);
+    if (path === '/access/permissions?path=%2Fvms') return { '/vms': { 'VM.Audit': 1 } };
     const match = /^\/nodes\/([^/]+)\/qemu\/(\d+)\/config\?current=1$/.exec(path); assert.ok(match, path);
     active++; peak = Math.max(peak, active); await delay(2); active--;
     if (fail.has(Number(match[2]))) throw new HttpError(502, 'proxmox_unreachable');
@@ -307,17 +313,17 @@ test('Proxmox.machineIndex reads one listing and each QEMU VM once, four at a ti
   assert.deepEqual(result.machines.get(uuidNew), [{ node: 'pve1', vmid: 100, name: 'one' }, { node: 'pve2', vmid: 101, name: 'copy' }], 'the same UUID on two VMs is reported as two');
   assert.deepEqual(result.machines.get(uuidOther), [{ node: 'pve1', vmid: 102, name: 'other' }]);
   assert.equal(result.machines.has(uuidKnown), false); assert.equal(result.total, 17); assert.equal(result.unread, 1);
-  assert.equal(f.paths.filter(path => path.startsWith('/cluster/')).length, 1); assert.equal(f.paths.length, 1 + 17);
+  assert.equal(f.paths.filter(path => path.startsWith('/cluster/')).length, 1); assert.equal(f.paths.length, 2 + 17);
   assert.equal(new Set(f.paths).size, f.paths.length, 'no VM is read twice'); assert.ok(f.peak() <= 4 && f.peak() >= 2, 'peak ' + f.peak());
-  assert.ok(f.paths.every(path => path === '/cluster/resources?type=vm' || /\/config\?current=1$/.test(path)), 'read-only config reads, nothing else');
+  assert.ok(f.paths.every(path => ['/cluster/resources?type=vm', '/access/permissions?path=%2Fvms'].includes(path) || /\/config\?current=1$/.test(path)), 'the listing, what the token may see of it, and read-only config reads, nothing else');
 });
 test('Proxmox.machineIndex caps the work and stops at the deadline', async () => {
   const vms = Array.from({ length: 30 }, (_, i) => ({ type: 'qemu', node: 'pve1', vmid: 100 + i, name: 'vm' + i, smbios1: smbios('ffffffff-6666-4666-8666-' + String(i).padStart(12, '0')) }));
   const capped = cluster(vms), result = await capped.proxmox.machineIndex({}, { signal: AbortSignal.timeout(5000), maxVms: 10 });
-  assert.equal(capped.paths.length, 1 + 10); assert.equal(result.machines.size, 10); assert.equal(result.unread, 20); assert.equal(result.total, 30);
+  assert.equal(capped.paths.length, 2 + 10); assert.equal(result.machines.size, 10); assert.equal(result.unread, 20); assert.equal(result.total, 30);
   const aborted = cluster(vms), controller = new AbortController(); controller.abort();
   const late = await aborted.proxmox.machineIndex({}, { signal: controller.signal });
-  assert.equal(late.machines.size, 0); assert.equal(late.unread, 30); assert.equal(aborted.paths.length, 1, 'no VM is read after the deadline');
+  assert.equal(late.machines.size, 0); assert.equal(late.unread, 30); assert.equal(aborted.paths.length, 2, 'no VM is read after the deadline');
   const broken = new Proxmox(); broken.call = async () => ({ not: 'a list' });
   await assert.rejects(broken.machineIndex({}, { signal: AbortSignal.timeout(1000) }), error('proxmox_invalid_response'));
 });

@@ -40,7 +40,10 @@ const logNumbers = new Set(['action', 'stage', 'runSeconds', 'monitors', 'width'
   'graphicsVendor', 'graphicsDevice', 'graphicsDriver',
   // live-report-v1: hostAction 303 (apps/windows_host/src/live_report.hpp), when Windows wrote a report about itself (UTC,
   // seconds) and how long before the row that was.
-  'reportUtc', 'reportAgeSeconds']);
+  'reportUtc', 'reportAgeSeconds',
+  // crash-place-v1: hostAction 314, where a program of the Host crashed (stage 1, apps/windows_host/src/crash_report.hpp: a place
+  // in a file, that file's build and the version of the program) and how it had got there (stage 2, crash_stack.hpp: four places a row).
+  'moduleOffset', 'moduleBuild', 'hostVersion', 'frame', 'module1', 'offset1', 'module2', 'offset2', 'module3', 'offset3', 'module4', 'offset4']);
 const logBooleans = new Set(['ok', 'installed', 'started', 'active', 'owned', 'pending', 'recovery', 'reboot', 'remote', 'running', 'registered', 'online', 'changed', 'restartAttempted', 'consoleExpected', 'consoleActive', 'remapped']);
 const time = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 // Optional native profile-recovery explanation. Fixed

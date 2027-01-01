@@ -1459,7 +1459,7 @@ class Agent {
   // shows comes from the service's helper (LockFeed), and the client's input goes there without passing here. It says
   // when the desktop is back (worker.lock.back) and keeps the last picture until it is stopped for that.
   // asItIs: the same loop over the desktop (desktopAsItIs), which it draws itself until Windows is locked again.
-  struct LockView { const std::string& session; const std::string& epochFields; const std::string& scale; RECT source; int width, height, fps, bitrate, floorBitrate; const AdaptiveBitrateRequest& rate; bool cursorSeparated, asItIs; Clock::time_point beginning; };
+  struct LockView { const std::string& session; const std::string& epochFields; const std::string& scale; RECT source; int width, height, fps, bitrate, floorBitrate; const AdaptiveBitrateRequest& rate; bool cursorSeparated, asItIs, pc; Clock::time_point beginning; };
   void lockLoop(const LockView& view, const std::function<std::string()>& audioInfo, std::atomic<bool>& audioGo, const char*& failureReason, uint32_t& captureStage, bool& announced) {
     if (view.asItIs) lockBase_.entered = true; else lockReturning_ = true;
     const auto asked = Clock::now();
@@ -1575,7 +1575,7 @@ class Agent {
         if (const int which = !unlocked ? 0 : desktop ? 1 : 2; which != std::exchange(noticeShown, which)) {
           noticeNv12.assign(nvBytes, 0);
           if (which == 1) { std::fill_n(noticeNv12.begin(), size_t(width) * height, uint8_t(16)); std::fill(noticeNv12.begin() + size_t(width) * height, noticeNv12.end(), uint8_t(128)); }
-          else { const auto bgra = which == 2 ? secureDesktopNoticePicture(width, height, ui_text::Id::SecureNoticeTitle, secureNoticeLines(true)) : secureDesktopNoticePicture(width, height, ui_text::Id::LockNoticeTitle, ui_text::Id::LockNoticeLines); bgraToNv12(bgra.data(), noticeNv12.data(), width, height); }
+          else { const auto bgra = which == 2 ? secureDesktopNoticePicture(width, height, ui_text::Id::SecureNoticeTitle, secureNoticeLines(view.pc)) : secureDesktopNoticePicture(width, height, ui_text::Id::LockNoticeTitle, lockNoticeLines(view.pc)); bgraToNv12(bgra.data(), noticeNv12.data(), width, height); }
         }
         show(noticeNv12);
       } else if (feed.has()) {
@@ -1643,9 +1643,9 @@ class Agent {
     const bool speakerMute=local_&&speakerMuteSessionRequested(control)&&(show!=lockstream::Show::lockScreen||(lockBase_.session==sessionId_&&lockBase_.entered));
     // cursor-v1: only a session.start carrying the granted marker separates it.
     configureCursor(control,source);textInput_=textInputSessionRequested(control);touchInput_=touchInputSessionRequested(control);penInput_=penInputSessionRequested(control);relativeMouse_=relativeMouseSessionRequested(control);configureCaret(control,source);configureCursorEcho(control);configureBackground(control);const bool cursorSeparated=cursorSeparated_,cursorEchoAllowed=cursorSeparated&&cursorEchoGranted_;
-    const bool lockMarked=local_&&!bridge_&&lockstream::requested(control);lockShown_=show==lockstream::Show::lockScreen;
+    const bool lockMarked=local_&&!bridge_&&lockstream::requested(control),noConsole=lockMarked&&!lockstream::hasConsole(control);lockShown_=show==lockstream::Show::lockScreen;
     streamStop_ = false; active_ = true; if (local_) stopped_ = false;
-    capture_ = std::thread([this, lockMarked, show, maximumWidth, maximumHeight, fps, bitrate,source,sourceWidth,sourceHeight,device,audioRequested,audioOpusRequested,selectedCapture,epochFields,resized,session=sessionId_,rate,resumeBitrate,cursorSeparated,cursorEchoAllowed,viewportLimits,sizesV2,pixelBudget,sizeLimits,pixelCap,resizeStages,startBegan,speakerMute] {
+    capture_ = std::thread([this, lockMarked, noConsole, show, maximumWidth, maximumHeight, fps, bitrate,source,sourceWidth,sourceHeight,device,audioRequested,audioOpusRequested,selectedCapture,epochFields,resized,session=sessionId_,rate,resumeBitrate,cursorSeparated,cursorEchoAllowed,viewportLimits,sizesV2,pixelBudget,sizeLimits,pixelCap,resizeStages,startBegan,speakerMute] {
       std::thread audio; std::atomic<bool> audioGo{false};
       speakerMuteFlush();
       const char* failureReason="encoder_failed";uint32_t captureStage=1;
@@ -1743,7 +1743,7 @@ class Agent {
         const auto audioAnswer=[&]{return audioRequested&&ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready && ready.get();};
         if(show!=lockstream::Show::desktop){
           const std::string scale=scaler?",\"encodeScale\":"+std::to_string(scaler->scalePermille())+",\"encodeLimit\":\""+encodeLimitName(scaler->reason())+'"':std::string();
-          lockLoop({session,epochFields,scale,source,width,height,fps,applied,floorBitrate,rate,cursorSeparated,show==lockstream::Show::asItIs,beginning},
+          lockLoop({session,epochFields,scale,source,width,height,fps,applied,floorBitrate,rate,cursorSeparated,show==lockstream::Show::asItIs,noConsole,beginning},
             // Nothing is heard at the lock screen, and a desktop without a device gets the Host's speaker once it is entered: no sound is told only then.
             [&]{return streamAudioInfoJson(audioRequested&&(show!=lockstream::Show::asItIs||audioAnswer()),audioOpus);},audioGo,failureReason,captureStage,announced);
           throw CaptureStopped{};
@@ -2052,7 +2052,7 @@ class Agent {
         };
         const auto noticeTick=[&]{
           const size_t noticeBytes=size_t(width)*size_t(height)*3/2;
-          if(noticeNv12.size()!=noticeBytes){const auto bgra=secureDesktopNoticePicture(width,height,ui_text::Id::SecureNoticeTitle,secureNoticeLines(lockMarked));noticeNv12.assign(noticeBytes,0);bgraToNv12(bgra.data(),noticeNv12.data(),width,height);}
+          if(noticeNv12.size()!=noticeBytes){const auto bgra=secureDesktopNoticePicture(width,height,ui_text::Id::SecureNoticeTitle,secureNoticeLines(noConsole));noticeNv12.assign(noticeBytes,0);bgraToNv12(bgra.data(),noticeNv12.data(),width,height);}
           stillTick(noticeNv12);
         };
         // Role::secure (secure_desktop_switch.hpp): while the secure desktop shows, the service's SYSTEM helper

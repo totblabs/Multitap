@@ -86,7 +86,11 @@ on:
         type: boolean
         default: false
       lock:
-        description: Instead of the stream test, this machine is approved as a local PC, its Windows is locked, and the lock screen is opened in the stream (a password, a wrong one, none, no monitor, the screen off, the service started anew)
+        description: Instead of the stream test, this machine is approved as a local PC, its Windows is locked, and the lock screen is opened in the stream (a password, a wrong one, none, two monitors, no monitor, the screen off, the service started anew, Ctrl+Alt+Del asked for)
+        type: boolean
+        default: false
+      vm:
+        description: With lock, this machine is a VM of a made-up Proxmox instead, and its Console, another size while it is locked and nobody signed in are looked at too
         type: boolean
         default: false
       windows:
@@ -100,7 +104,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}-${{ inputs.ask }}-${{ inputs.via }}-${{ inputs.stops || 0 }}-${{ inputs.heap || false }}-${{ inputs.use || 0 }}-${{ inputs.browsers || false }}-${{ inputs.lock || false }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}-${{ inputs.ask }}-${{ inputs.via }}-${{ inputs.stops || 0 }}-${{ inputs.heap || false }}-${{ inputs.use || 0 }}-${{ inputs.browsers || false }}-${{ inputs.lock || false }}-${{ inputs.vm || false }}
   cancel-in-progress: true
 
 jobs:
@@ -203,6 +207,7 @@ jobs:
           HEAP: ${{ inputs.heap || false }}
           USE: ${{ inputs.use || 0 }}
           LOCK: ${{ inputs.lock || false }}
+          VM: ${{ inputs.vm || false }}
         run: |
           $installer = @(Get-ChildItem installer -Filter *.exe)
           if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
@@ -211,7 +216,7 @@ jobs:
           if (Test-Path before) { $more.Before = (Get-ChildItem before -Filter *.exe).FullName }
           if ($env:APP -eq 'true') { $more.App = (Get-ChildItem installer\app -Filter *.exe).FullName; $more.Devices = "$env:DEVICES" }
           if ($env:BROWSERS) { $more.Browsers = $env:BROWSERS }
-          if ($env:LOCK -eq 'true') { $more.LockScreen = $true }
+          if ($env:LOCK -eq 'true') { $more.LockScreen = $true; $more.LockVm = $env:VM -eq 'true' }
           & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -SoakOnly "$env:ONLY" -RemoveAfter ([int]$env:WAIT) -AppRounds ([Math]::Min(500, [int]$env:ROUNDS)) -Stops ([Math]::Min(300, [int]$env:STOPS)) -StopsHeap:($env:HEAP -eq 'true') -StopsMinutes ([Math]::Min(60, [double]$env:USE))
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

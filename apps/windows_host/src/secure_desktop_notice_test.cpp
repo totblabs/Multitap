@@ -122,6 +122,8 @@ void pictures(const char* directory) {
     const std::wstring vm = host::ui_text::get(Id::SecureNoticeLines, language), pc = host::ui_text::get(Id::SecureNoticeLinesPc, language);
     expect(vm.find(L"Console") != std::wstring::npos && pc.find(L"Console") == std::wstring::npos && pc.find(L"콘솔") == std::wstring::npos, "no Console for a PC");
     expect(std::count(pc.begin(), pc.end(), L'\n') == 1, "two lines");
+    const std::wstring lockVm = host::ui_text::get(host::lockNoticeLines(false), language), lockPc = host::ui_text::get(host::lockNoticeLines(true), language);
+    expect(lockVm.find(L"Console") != std::wstring::npos && lockPc.find(L"Console") == std::wstring::npos && std::count(lockVm.begin(), lockVm.end(), L'\n') == 1, "a lock screen that does not come: a VM's Console, and a PC's restart");
   }
   expect(host::secureDesktopNoticePicture(1280, 720, Id::SecureNoticeTitle, host::secureNoticeLines(true)) != host::secureDesktopNoticePicture(1280, 720), "the picture of a PC");
   bool threw = false; try { (void)host::secureDesktopNoticePicture(1, 1); } catch (const std::exception&) { threw = true; }

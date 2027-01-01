@@ -214,7 +214,7 @@ test('the Proxmox page shows a refusal met by power, Console or status even when
   doc = page(t, { ...pinned, certificateFailure: { kind: 'expired', since, lastAt: since } });
   alert = doc.querySelector('.pin-changed-alert');
   assert.equal(alert.querySelector('strong').textContent, 'Proxmox 인증서가 만료됐어요');
-  assert.equal(alert.querySelector('span').textContent, 'Proxmox에서 인증서를 갱신하세요.\nProxmox Shell에서 아래 명령을 다시 실행하고, 나온 연결 설정을 ‘연결 설정 변경’에 붙여넣으세요.');
+  assert.equal(alert.querySelector('span').textContent, 'Proxmox에서 인증서를 갱신하세요. Multitap 서버의 시계가 빨라도 이렇게 나와요.\nProxmox Shell에서 아래 명령을 다시 실행하고, 나온 연결 설정을 ‘연결 설정 변경’에 붙여넣으세요.');
   assert.ok(alert.querySelector('.shell-command code'));
   doc = page(t, { ca: '', certificateFailure: { kind: 'untrusted', since, lastAt: since } });
   assert.equal(doc.querySelector('.pin-changed-alert'), null);

@@ -25,6 +25,7 @@ void marker() {
   require(!requested(start("")) && !requested(start(R"(,"lockStreamProtocol":"lock-stream-v2")")) && !requested(start(R"(,"lockStreamProtocol":true)")), "no marker, no lock stream");
   require(!requested(start(R"(,"lockStreamProtocol":"lock-stream-v1","mediaProtocol":"tracks-v1")")), "independent outputs end at a lock as they did");
   require(!requested(parse(R"({"type":"session.start","mode":"console","lockStreamProtocol":"lock-stream-v1"})")), "and nothing but a stream");
+  require(hasConsole(start(R"(,"lockStreamProtocol":"lock-stream-v1","hasConsole":true)")) && !hasConsole(start(R"(,"lockStreamProtocol":"lock-stream-v1")")) && !hasConsole(start(R"(,"hasConsole":"yes")")), "a VM's start says that it has a Console");
   require(workerMessage(workerEnter, "s") == R"({"type":"worker.lock.enter","sessionId":"s"})" && workerMessage(workerResult, "s", false) == R"({"type":"worker.lock.result","sessionId":"s","ok":false})", "the words between service and worker");
   require(clientMessage("s", Said::displayFailed) == R"({"type":"stream.lock","sessionId":"s","state":"display_failed"})", "three fields, as agreed");
   // The report: every name of the contract's table, whole JSON, small.
@@ -86,6 +87,10 @@ void sessions() {
   require(!goesOn(3, me, locked, {{6, 3}}) && !goesOn(3, me, locked, {{sessionLock, 3}, {2, 3}}) && !goesOn(3, me, locked, {{9, 3}}) && !goesOn(3, me, locked, {{sessionLock, 0xffffffffu}}), "a sign-out, a disconnect, another control, and what says no session");
   require(!goesOn(3, me, {3, false, true, true, me}, {{sessionLock, 3}}), "the console went to RDP");
   require(!goesOn(3, me, {3, true, false, true, me}, {{sessionLock, 3}}) && !goesOn(3, "", locked, {{sessionLock, 3}}) && !goesOn(0, me, {0, true, true, true, me}, C{}), "nothing that cannot be read");
+  // A lock screen that asks for Ctrl+Alt+Del cannot be opened from afar: the lock ends the stream. Asked only then.
+  int asked = 0; const auto sas = [&asked](bool needed) { return [&asked, needed] { ++asked; return needed; }; };
+  require(after(3, me, locked, {{sessionLock, 3}}, sas(false)) == true && asked == 1 && !after(3, me, locked, {{sessionLock, 3}}, sas(true)) && !after(3, me, locked, C{}, sas(true)) && asked == 3, "a lock that can be opened, and one that cannot");
+  require(after(3, me, open, {{sessionUnlock, 3}}, sas(true)) == false && after(3, me, open, C{}, sas(true)) == false && !after(3, me, locked, {{6, 3}}, sas(false)) && asked == 3, "an open Windows is not asked, and every other end stays one");
 }
 
 void shapes() {
@@ -392,7 +397,7 @@ void purposes() {
 // The worker itself: its lock loop, a real encoder and section, and Windows as this test says it is.
 struct Worker {
   std::mutex mutex; std::condition_variable changed;
-  std::vector<std::string> texts; struct Video { uint64_t pts; bool key; size_t at; }; std::vector<Video> videos; std::vector<std::pair<uint32_t, uint32_t>> records;
+  std::vector<std::string> texts; struct Video { uint64_t pts; bool key; size_t at; }; std::vector<Video> videos; std::vector<uint8_t> first; std::vector<std::pair<uint32_t, uint32_t>> records;
   std::atomic<bool> unlocked{false}, desktop{false}, answers{true}; uint32_t asked = 0;
   HANDLE section = nullptr, event = nullptr; uint8_t* view = nullptr; uint32_t width = 0, height = 0;
   std::string id = "s1"; std::atomic<int> desk{-1}; std::atomic<int> drawn{0};  // the desktop's colour (-1: Windows gives no picture of it)
@@ -417,7 +422,7 @@ struct Worker {
   void take(bool text, std::vector<uint8_t> bytes) {
     std::lock_guard lock(mutex);
     if (text) { texts.emplace_back(bytes.begin(), bytes.end()); }
-    else if (bytes.size() > 12 && bytes[0] == 1) { uint64_t pts = 0; for (int i = 7; i >= 0; --i) pts = pts << 8 | bytes[size_t(4 + i)]; videos.push_back({pts, (bytes[1] & 1) != 0, texts.size()}); }
+    else if (bytes.size() > 12 && bytes[0] == 1) { uint64_t pts = 0; for (int i = 7; i >= 0; --i) pts = pts << 8 | bytes[size_t(4 + i)]; if (videos.empty()) first.assign(bytes.begin() + 12, bytes.end()); videos.push_back({pts, (bytes[1] & 1) != 0, texts.size()}); }
     changed.notify_all();
   }
   template <class F> bool wait(F ready, int ms = 8000) { std::unique_lock lock(mutex); return changed.wait_for(lock, std::chrono::milliseconds(ms), ready); }
@@ -434,8 +439,8 @@ struct Worker {
   }
   void frame(uint8_t value) { const std::vector<uint8_t> p(size_t(width) * height * 4, value); secure::ipc::writeFrame(view, p.data(), width, height); secure::ipc::writeAlive(view); SetEvent(event); }
 };
-std::string start(bool marked, int epoch = 1) {
-  return std::string(R"({"type":"session.start","sessionId":"s1","mode":"stream","resizeProtocol":"epoch-v1","requestId":"r1","resizeId":"z1","epoch":)") + std::to_string(epoch) + (marked ? R"(,"lockStreamProtocol":"lock-stream-v1")" : "") +
+std::string start(bool marked, int epoch = 1, bool console = false) {
+  return std::string(R"({"type":"session.start","sessionId":"s1","mode":"stream","resizeProtocol":"epoch-v1","requestId":"r1","resizeId":"z1","epoch":)") + std::to_string(epoch) + (marked ? R"(,"lockStreamProtocol":"lock-stream-v1")" : "") + (console ? R"(,"hasConsole":true)" : "") +
     R"(,"width":640,"height":400,"fps":60,"bitrate":4000000,"audio":false,"monitor":"0","captureLeft":0,"captureTop":0,"captureWidth":640,"captureHeight":400,"displayDeviceName":"","captureDisplays":[{"left":0,"top":0,"right":640,"bottom":400,"name":"\\\\.\\NOTHERE9","identity":"none"}]})";
 }
 // A stream that is opened while Windows is locked: what the worker is told, what its picture says, and that it is what was asked for.
@@ -564,7 +569,9 @@ void worker() {
     { std::lock_guard lock(w.mutex); unsigned retried = 0; for (const auto& r : w.records) retried += r.first == recordStage && (r.second & 255u) == uint32_t(Record::retried); require(retried == 6, "each try is recorded"); }
   }
   {
-    // No helper: the notice, and the stream goes on.
+    // No helper: the notice, and the stream goes on. A VM's names its Console: another picture than a PC's.
+    const auto said = [](bool console) { Worker w; w.agent.lockScreen(parse(start(true, 1, console))); require(w.wait([&] { return !w.videos.empty(); }), "a notice"); std::lock_guard lock(w.mutex); return w.first; };
+    const auto pc = said(false); require(pc == said(false) && pc != said(true), "a PC's words, and a VM's");
     Worker w; w.agent.lockScreen(parse(start(true)));
     require(w.wait([&] { return w.has("worker.secure.request"); }), "asked"); w.agent.localControl(R"({"type":"worker.secure.failed","sessionId":"s1","seq":1})");
     require(w.wait([&] { return !w.videos.empty(); }, 6000) && !w.has("stream.unavailable"), "a notice instead of the end");

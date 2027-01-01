@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { act, connect, connectBoth, desktop, displays, keepsLayout, layout, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
+import { growth, samplesOf } from './soak-growth.mjs';
 
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
 let random = seed >>> 0; const roll = n => { random = (Math.imul(random, 1664525) + 1013904223) >>> 0; return Math.floor(random / 2 ** 32 * n); };
@@ -157,14 +158,8 @@ for (const file of dumps) try { writeFileSync(file.replace(/dmp$/, 'txt'), execF
 const by = {}; for (const r of rows) { const b = by[r.name] ??= { times: 0, failed: 0, ms: [] }; b.times++; if (!r.ok) b.failed++; const v = r.value?.ms ?? r.value?.pictureMs ?? r.value?.firstPictureMs; if (v !== undefined) b.ms.push(v); }
 for (const b of Object.values(by)) { b.ms.sort((x, y) => x - y); const at = q => b.ms[Math.min(b.ms.length - 1, Math.floor(q * b.ms.length))]; b.ms = b.ms.length ? { half: at(.5), p95: at(.95), most: b.ms.at(-1) } : undefined; }
 const report = { minutes: Math.round((now() - began) / 60_000), seed, actions: rows.length, failed: rows.filter(r => !r.ok).length, by, growth: {}, grew: [] };
-const samples = existsSync(join(out, 'samples.csv')) ? readFileSync(join(out, 'samples.csv'), 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/).slice(1).map(l => l.split(',')) : [];
-// Windows' own window manager keeps about ten handles for every change of the display and the process of the display
-// driver (a signed driver that is taken as it is) about one, both with memory that stays flat.
+const samples = existsSync(join(out, 'samples.csv')) ? samplesOf(readFileSync(join(out, 'samples.csv'), 'utf8')) : [];
 const changes = [by.size, by.drag, by.again].reduce((sum, b) => sum + (b?.times ?? 0), 0) + 3 * (by.count?.times ?? 0);
-const quarter = (list, n) => { const from = Math.floor(list.length * (n - 1) / 4), part = list.slice(from, Math.floor(list.length * n / 4)).sort((a, b) => a - b); return part[part.length >> 1]; };
-for (const what of new Set(samples.map(s => s[1]))) for (const [column, name, ratio, least] of [[2, 'privateMB', 1.25, 25], [3, 'handles', 1.2, 150], [4, 'threads', 1.3, 10], [5, 'gdi', 1.3, 100], [6, 'user', 1.3, 100]]) {
-  const list = samples.filter(s => s[1] === what).map(s => Number(s[column])); if (list.length < 40) continue;
-  const early = quarter(list, 2), late = quarter(list, 4); (report.growth[what] ??= {})[name] = [early, late]; if (late > early * ratio && late - early > least + (name === 'handles' ? ({ dwm: 25, WUDFHost: 3 }[what] ?? 0) * changes : 0)) report.grew.push(`${what} ${name} ${early} -> ${late}`);
-}
+Object.assign(report, growth(samples, changes));
 writeFileSync(join(out, 'soak.json'), JSON.stringify(report, null, 1)); console.log(JSON.stringify(report, null, 1));
 process.exit(report.failed || report.grew.length ? 1 : 0);

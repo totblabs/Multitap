@@ -367,7 +367,7 @@ Without a request from a user, the server connects out only to these.
 | --- | --- | --- |
 | `github.com` (the project's releases) | While the admin console is open, at most once an hour: the signed information about a new version | `MULTITAP_DOCKER_UPDATE_FEED=off` in `/opt/multitap/.env` |
 | `1.1.1.1` (Cloudflare's address echo) | Only while **Follow the public IP** is on, every 10 minutes: the server's public IP | Turn off public IP following in **Server access** |
-| The Proxmox you connected | For the desktop list, power and Console | Remove the Proxmox connection |
+| The Proxmox you connected | For the desktop list, power and Console | There is no switch. Delete the Multitap connection user in Proxmox to end it |
 
 The install command and `multitap update` download files when you run them: from `github.com`, `ghcr.io` (the server image) and `download.docker.com` (when Docker is missing).
 The install command looks up the public IP once, for the second question.

@@ -93,8 +93,10 @@ inline bool secureDesktopInsteadOfEnd(SecureDesktopNotice& notice, bool desktopA
 // a title and two short lines in the signed-in person's language (host_text.hpp; this runs in the stream's worker,
 // with that person's token). Grayscale antialiasing only: ClearType's colour
 // fringes do not survive NV12 chroma subsampling. A picture too small for text keeps the panel and the mark.
-// What it says: a PC without a console of Proxmox's (a start with lock-stream-v1's marker) has nowhere else to answer the prompt from.
+// What it says: a PC without a console of Proxmox's (a start with lock-stream-v1's marker and no hasConsole) has nowhere else to answer the
+// prompt from. The same of a lock screen that does not come.
 inline ui_text::Id secureNoticeLines(bool pc) noexcept { return pc ? ui_text::Id::SecureNoticeLinesPc : ui_text::Id::SecureNoticeLines; }
+inline ui_text::Id lockNoticeLines(bool pc) noexcept { return pc ? ui_text::Id::LockNoticeLines : ui_text::Id::LockNoticeLinesVm; }
 inline std::vector<uint8_t> secureDesktopNoticePicture(int width, int height, ui_text::Id titleText = ui_text::Id::SecureNoticeTitle, ui_text::Id lineText = ui_text::Id::SecureNoticeLines) {
   if (width < 2 || height < 2) throw std::runtime_error("Invalid notice size");
   std::vector<uint8_t> bgra(size_t(width) * size_t(height) * 4);

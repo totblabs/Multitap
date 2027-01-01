@@ -388,9 +388,11 @@ export function safeClientDiagnosticReport(raw) {
 export function receiveClientDiagnostics(store, user, input, now = Date.now()) {
   const report = safeClientDiagnosticReport(input);
   if (!report) throw new HttpError(400, 'invalid_client_diagnostics');
-  for (const row of report.events) {
-    if (row.desktopId && !store.assignedDesktop(user.id, row.desktopId)) throw new HttpError(404, 'desktop_not_found');
-  }
+  // A desktop can go between the event and the upload, or go on under a new id (desktop-kind.mjs). Its rows are left
+  // out, and what the app says of other desktops and of itself still counts.
+  const kept = report.events.filter(row => !row.desktopId || store.assignedDesktop(user.id, row.desktopId));
+  if (!kept.length) throw new HttpError(404, 'desktop_not_found');
+  report.events = kept;
   try { store.transaction(() => {
     const limits = limitsOf(store);
     expireClientDiagnostics(store, now);

@@ -107,8 +107,7 @@ class DesktopMachine {
   final bool? hostOnline, interactiveSession, virtualDisplayReady;
 
   /// Windows is locked there and a connection shows its lock screen
-  /// (lock-stream-v1, local PCs). It is ready like any other meanwhile, with
-  /// one monitor.
+  /// (lock-stream-v1). It is ready like any other meanwhile, with one monitor.
   final bool windowsLocked;
   final String powerState;
   final DateTime? powerCheckedAt;

@@ -8,6 +8,7 @@
 #include "refresh_ceiling.hpp"
 #include "support.hpp"
 #include "remote_decoder.h"
+#include <fstream>
 #include <iostream>
 
 namespace host {
@@ -458,6 +459,22 @@ void textures() {
     expect(!seen.early && !seen.live && !fakeamf::Marker::live, std::string(what) + " at " + std::to_string(from) + ": " + std::to_string(seen.early) + " went too early, " + std::to_string(fakeamf::Marker::live) + " stayed");
   }
 }
+// The runtime stays in the process when the encoder that loaded it is gone. (No AMD runtime here: a library of Windows
+// that nothing in this test uses stands for it.)
+void runtimeKept() {
+  group = "the runtime stays loaded"; constexpr const wchar_t* name = L"avicap32.dll"; DWORD error = 1;
+  expect(!GetModuleHandleW(name), "the library is there before anyone asked for it");
+  const HMODULE first = gpu::keptLibrary(name, error); expect(first && !error && GetModuleHandleW(name) == first, "it did not load: " + std::to_string(error));
+  for (int n = 0; first && n < 3; ++n) FreeLibrary(first);
+  expect(first && GetModuleHandleW(name) == first, "it went when it was let go");
+  expect(gpu::keptLibrary(name, error) == first && !error, "the next encoder got another one");
+  expect(!gpu::keptLibrary(L"multitap-no-such.dll", error) && error == ERROR_MOD_NOT_FOUND, "a missing one is not told as missing: " + std::to_string(error));
+  // No driver here to open one with: that an encoder gets AMD's library this way, and nothing lets it go, only the source says.
+  std::ifstream file(MULTITAP_AMF_SOURCE, std::ios::binary); const std::string source((std::istreambuf_iterator<char>(file)), {}); const auto opens = source.find("void openRuntime("), ends = source.find("void openEncoder(");
+  const auto count = [&](const std::string& what) { size_t n = 0; for (size_t at = 0; (at = source.find(what, at)) != std::string::npos; at += what.size()) ++n; return n; };
+  expect(opens != std::string::npos && ends != std::string::npos && source.substr(opens, ends - opens).find("= keptLibrary(L\"amfrt64.dll\", error);") != std::string::npos, "an encoder gets the runtime another way");
+  expect(count("LoadLibrary") == 1 && count("LoadPackagedLibrary") == 0 && count("FreeLibrary") == 0 && count("amfrt64.dll\"") == 1, "a library is loaded in another place, or let go");
+}
 // CardMemory: what a card has answered is not asked again by every stream, and every one of them is told the reason.
 void learnt() {
   group = "a card that does not open"; const gpu::Adapter other{8, 0x1002, 0x1901, "another AMD fixture"};
@@ -550,7 +567,7 @@ void diagnostics() {
 int main() {
   try {
     Runtime runtime; gpu::amftesting::factory = &fakeamf::factory;
-    plainCard(); cardFigures(); everyRefusal(); otherValues(); steps(); headersAndColours(); whileRunning(); largestPicture(); besideNvidia(); textures(); learnt(); silent(); wrongOutput(); pace(); diagnostics();
+    plainCard(); cardFigures(); everyRefusal(); otherValues(); steps(); headersAndColours(); whileRunning(); largestPicture(); besideNvidia(); textures(); runtimeKept(); learnt(); silent(); wrongOutput(); pace(); diagnostics();
     script = {}; seen = {};
     group = "what is left behind"; expect(fakeamf::Object<amf::AMFComponent>::objects == 0 && fakeamf::Object<amf::AMFContext>::objects == 0 && fakeamf::Object<amf::AMFSurface>::objects == 0 && fakeamf::Object<amf::AMFBuffer>::objects == 0 && fakeamf::Object<amf::AMFCaps>::objects == 0, "an object of the runtime was not released");
   } catch (const std::exception& error) { ++failures; std::cerr << "FAIL [" << group << "] ended: " << error.what() << "\n"; }

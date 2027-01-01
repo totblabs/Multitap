@@ -1,10 +1,10 @@
 import { HttpError } from './errors.mjs';
 import { compareReleaseVersions } from './downloads.mjs';
 
-// lock-stream-v1 (docs/remote-session-protocol.md "Lock screen in the stream"): a PC (a desktop without a console of
-// Proxmox's) whose Windows is locked is connected to like any other. The stream shows Windows' own lock screen, the
-// person unlocks it there, and the same stream goes on; a lock during a stream does not end it either. Nothing of
-// Windows' lock is bypassed. A VM keeps its Console.
+// lock-stream-v1 (docs/remote-session-protocol.md "Lock screen in the stream"): a desktop whose Windows is locked, a
+// local PC or a VM, is connected to like any other. The stream shows Windows' own lock screen, the person unlocks it
+// there, and the same stream goes on; a lock during a stream does not end it either. Nothing of Windows' lock is
+// bypassed. A VM has its Console beside it, as ever.
 // A Host that can says so in its power hello (lockStreamProtocol). While its Windows is locked it reports what it
 // always did, so an older broker refuses as ever, and beside it what holds for a stream opened now
 // (lockStream: {protocol, capabilities}). This broker lays those fields over the report as it comes in, here and
@@ -21,17 +21,18 @@ const object = value => !!value && typeof value === 'object' && !Array.isArray(v
 const saysLocked = capabilities => capabilities?.service === true && capabilities.consoleRecoveryReason === 'windows_session_locked';
 
 // The first Host that can. A locked PC with an older one is connected to once somebody unlocked it, or once it has this one: the list
-// says so beside the update it offers (hostUpdate.streamsLocked), and only where that update brings it.
+// says so beside the update it offers (hostUpdate.streamsLocked), and only where that update brings it. A VM with an older Host is
+// unlocked in its Console right away, and the list names that.
 export const lockStreamHostVersion = '1.1.123';
 export const lockStreamUpdate = (kind, host, latest) => kind === 'pc' && !!host && host.lockStream !== true && typeof latest === 'string' && compareReleaseVersions(latest, lockStreamHostVersion) >= 0;
 
 export function lockStreamHello(host, value) { host.lockStream = value.lockStreamProtocol === lockStreamProtocol; }
 
-// The capabilities of one report of the Host: `read` is the relay's own validation, `isPc` is asked only for a report
-// with the field. A `lockStream` this broker cannot read leaves the report as it is: locked, no stream.
-export function lockStreamReport(host, value, read, isPc) {
+// The capabilities of one report of the Host: `read` is the relay's own validation. A `lockStream` this broker cannot
+// read leaves the report as it is: locked, no stream.
+export function lockStreamReport(host, value, read) {
   const own = value?.lockStream;
-  if (!object(own) || own.protocol !== lockStreamProtocol || !isPc()) return read(value);
+  if (!object(own) || own.protocol !== lockStreamProtocol) return read(value);
   host.lockStream = true; // The report may come before the hello.
   const given = own.capabilities;
   if (!saysLocked(value) || !object(given) || !['interactiveSession', 'streaming', 'virtualDisplayReady'].every(key => given[key] === true)) return read(value);
@@ -50,10 +51,17 @@ export function requestedLockStream(mode, value) {
   if (mode !== 'stream' || value !== lockStreamProtocol) throw new HttpError(400, 'invalid_lock_stream_protocol');
   return true;
 }
-// What a session keeps, or null (a VM, a Host from before it): every stream of such a PC carries the marker to the
-// Host, also one of a client that does not know the protocol and only sees the lock screen.
-export const lockStreamSession = (localPc, host, client) => localPc === true && host?.lockStream === true ? { client, state: null, at: 0 } : null;
-export const lockStreamFields = session => session.lock ? { lockStreamProtocol } : {};
+// What a session keeps, or null (a Host from before it): every stream of such a Host carries the marker to it, also one
+// of a client that does not know the protocol and only sees the lock screen.
+export const lockStreamSession = (host, client) => host?.lockStream === true ? { client, state: null, at: 0 } : null;
+// A VM's start says beside it that there is a Console, which the Host names in a notice it has to show instead of a
+// security prompt or the lock screen. Host 1.1.123 does not read that and takes every marked start for a PC's, whose
+// notice names none: two monitors of a VM, whose stream ends at a lock with or without the marker, go without it.
+export const lockStreamFields = session => !session.lock ? {} : session.localPc ? { lockStreamProtocol } : session.trackState ? {} : { lockStreamProtocol, hasConsole: true };
+// A Host takes the name of Proxmox's own display (consoleProfile) only with a Windows that is unlocked, and refuses a
+// locked start that carries it. Without it every display that is not the Host's own goes off after the unlock all the
+// same. Whose VM it is was asked before this.
+export const lockStreamBare = session => session.host.capabilities?.windowsLocked === true;
 
 // Exactly {type:'stream.lock', sessionId, state}; null: not such a word. A state this broker does not know is one of a
 // later Host and is not passed on.

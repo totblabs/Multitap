@@ -434,9 +434,40 @@ int restCountCases(){
   }
   return passed;
 }
+// A stream that was opened while Windows was locked (startAlone). Nothing could set the count before it, so it does: with the two outputs of the
+// last stream its display was given up 27 s after the unlock (GitHub 53132347891).
+int startAloneCases(){
+  int passed=0;
+  // As the worker's (service.hpp displayV2Access): no name of Proxmox's display, and every display that is not the Host's goes off.
+  const auto hiding=[](World& w,Memory& m){auto a=access(w,m,false);a.hidden=[](LUID){return true;};return a;};
+  // The worker's look at its outputs (nativeDisplayStatus): every leased one has to be on.
+  const auto look=[](World& w){return [&w]{const bool on=w.owned().active&&(!w.hasSecond()||w.second().active);if(!on)w.clock+=2500;return on;};};
+  // After a stream of two: beside another display, where both are off, and on a PC without one, where they stay on.
+  for(const bool beside:{true,false}){
+    const auto two=[&](World& w){require(w.setCount(2).has_value(),"Fixture count 2 failed");w.console().active=w.consoleReturns=beside;w.owned().active=!beside;auto& b=w.second();b.active=!beside;if(!beside){w.owned().x=0;b.x=1920;}};
+    {World w;Memory m;two(w);DisplaySessionV2 session(hiding(w,m));const auto result=session.start("s",1600,900,false,deadline(w),look(w));
+      require(!result.ok&&result.stage==displayV2Stage::verify&&w.hasSecond(),"One of two outputs was confirmed alone: startAlone is not needed any more");}
+    World w;Memory m;two(w);const auto counts=w.counts;DisplaySessionV2 session(hiding(w,m));const auto result=session.startAlone("s",1600,900,deadline(w),look(w));
+    require(result.ok&&result.owned.size()==1&&!w.hasSecond()&&w.counts==counts+1&&session.active()&&m.bytes,"One output was not prepared where the last stream left two");
+    requireStreaming(w,1600,900,true,"One output of two is not streaming");
+    require(session.resize(1280,800,deadline(w),look(w)).ok&&w.counts==counts+1,"A new size after it failed, or asked for the count again");
+    require(session.restore().outcome==DisplayV2Outcome::restored&&!m.bytes&&!w.hasSecond()&&w.console().active==beside&&w.owned().active==!beside,"The stop after it failed, or brought the second output back");++passed;
+  }
+  {World w;Memory m;DisplaySessionV2 session(hiding(w,m));require(session.startAlone("s",1600,900,deadline(w),look(w)).ok&&!w.counts,"The one output there was asked the SDK for a count");
+    requireStreaming(w,1600,900,true,"The one output there is not streaming");++passed;}
+  // The SDK refuses, or Windows is locked again: nothing begins, and the next try works.
+  for(const bool locked:{false,true}){
+    World w;Memory m;require(w.setCount(2).has_value(),"Fixture count 2 failed");(locked?w.eligible:w.failCount)=!locked;const auto applies=w.applies;
+    DisplaySessionV2 session(hiding(w,m));const auto failed=session.startAlone("s",1600,900,deadline(w),look(w));
+    require(!failed.ok&&failed.stage==(locked?displayV2Stage::ineligible:displayV2Stage::sdk)&&!session.active()&&w.hasSecond()&&(!locked||w.applies==applies),"A count that could not be set began a stream, or changed the outputs");
+    w.failCount=false;w.eligible=true;require(session.startAlone("s",1600,900,deadline(w),look(w)).ok&&!w.hasSecond(),"The try after it failed");++passed;
+  }
+  return passed;
+}
 int main(){
   try{
     int passed=0;
+    passed+=startAloneCases();
     passed+=countCases();
     passed+=restCountCases();
     passed+=groupAfterCountCases();

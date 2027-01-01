@@ -131,7 +131,7 @@ test('A check of the registered VMs says what it found; the rows older servers w
   assert.deepEqual(read(entry('3:0')), [false, false, ['VM 3대 확인']]);
   assert.deepEqual(read(entry('3:1')), [false, true, ['VM 3대 중 1대를 확인하지 못함']]);
   const refused = entry('3:0:proxmox_unreachable');
-  assert.deepEqual([refused.routine, refused.failure, refused.code, refused.codeLabel], [false, true, 'proxmox_unreachable', '서버에서 Proxmox에 연결하지 못했어요. 주소와 방화벽을 확인하세요.']);
+  assert.deepEqual([refused.routine, refused.failure, refused.code, refused.codeLabel], [false, true, 'proxmox_unreachable', 'Proxmox 서버에 연결하지 못했어요. 켜져 있는지, 주소가 맞는지 확인하세요.']);
   assert.deepEqual(read(entry('3')), [true, false, []]);
 });
 
@@ -163,6 +163,27 @@ test('A report Windows wrote about itself says what it noted, what that usually 
   assert.deepEqual(detail({ cause: 1, win32: 0x1b0, reportAgeSeconds: 5, started: false }).slice(0, -1), ['Windows가 남긴 코드 0x1B0 (WATCHDOG)']);
   assert.deepEqual(detail({ cause: 0, win32: 0x1b0, reportAgeSeconds: 5, started: false }).slice(0, -1), ['Windows가 남긴 코드 0x1B0']);
   assert.deepEqual(detail({ cause: 99, win32: 0x1b0, reportAgeSeconds: 5, started: false }).slice(0, -1), ['Windows가 남긴 코드 0x1B0'], 'a kind of a newer Host');
+});
+
+test('a crash of a Host program says in which file and how it got there, for today and for a crash before the update', () => {
+  const shown = values => hostEntries([{ desktopId: 'pc-1', diagnostics: { version: '1.1.124', events: [{ time: '2027-01-02T02:00:00.000Z', event: 'hostAction', values: { action: 314, ok: false, ...values } }] } }])[0], detail = values => shown(values).detail;
+  const made = date(1798796952000), one = { stage: 1, format: 1, cause: 2, moduleOffset: 0x53f1b, moduleBuild: 2610010248, win32: 0xc0000005, hostVersion: 1001123, runSeconds: 5460, reportUtc: 1798796952, reportAgeSeconds: 600 };
+  const entry = shown(one); assert.equal(entry.title, 'Host 작업 · Host 프로그램이 오류로 끝난 곳'); assert.equal(entry.failure, true); assert.equal(entry.desktopId, 'pc-1');
+  assert.deepEqual(entry.detail, ['MultitapHost.exe 1.1.123', '끝난 곳 ntdll.dll+0x53F1B (0xC0000005)', '그 파일의 빌드 26100.10248', '실행된 지 5,460초 뒤', `${made}에 기록`]);
+  assert.deepEqual([600, 86400, 86401, undefined].map(reportAgeSeconds => shown({ ...one, reportAgeSeconds }).failure), [true, true, false, true]);
+  // Crash after crash in one place: the Host tells three of an hour, and how many it did not.
+  assert.deepEqual(detail({ ...one, dropped: 37 }), [...entry.detail, '그 전에 같은 곳에서 끝난 37번은 적지 않음']);
+  // What the Host does not know is left out, and so is what this server does not know of a newer Host.
+  assert.deepEqual(detail({ stage: 1, format: 2, cause: 0, win32: 0xc0000409 }), ['MultitapHostSettings.exe', '끝난 곳 파일이 아닌 곳 (0xC0000409)']);
+  assert.deepEqual(detail({ stage: 1, format: 1, cause: 999, moduleOffset: 16, missing: 1, win32: 0xc0000005, hostVersion: 2000010 }), ['MultitapHost.exe 2.0.10', '끝난 곳 목록에 없는 파일+0x10 (0xC0000005)', '그 파일은 이미 메모리에서 내려가 있었음']);
+  assert.match(detail({ stage: 1, format: 99, cause: 1, moduleOffset: 16, win32: 0xc0000005 })[0], /99/);
+  // The way: four places in a row, the crash itself first; how it ends stands in the last row, what was left out in the first.
+  const way = { stage: 2, win32: 0xc0000409, items: 6, dropped: 9 };
+  assert.deepEqual(detail({ ...way, cause: 1, frame: 0, module1: 1, offset1: 0x1234, module2: 2, offset2: 0x10, module3: 0, offset3: 0, module4: 100, offset4: 0x20 }), ['끝난 곳에서 거슬러 간 1~4번째, 모두 6곳 (0xC0000409)', 'MultitapHost.exe+0x1234 ← ntdll.dll+0x10 ← 파일이 아닌 곳 ← amd*+0x20', '오류를 나르기만 한 9곳은 뺌']);
+  assert.deepEqual(detail({ ...way, cause: 1, frame: 4, module1: 1, offset1: 1, module2: 4, offset2: 2 }), ['끝난 곳에서 거슬러 간 5~6번째, 모두 6곳 (0xC0000409)', 'MultitapHost.exe+0x1 ← kernel32.dll+0x2', '그 앞에 더 있음']);
+  assert.deepEqual(detail({ stage: 2, win32: 0xc0000005, items: 1, cause: 2, frame: 0, module1: 1, offset1: 1 }).at(-1), '그 앞은 깨져 있어 읽지 못함');
+  assert.equal(detail({ stage: 2, win32: 0xc0000005, items: 1, cause: 0, frame: 0, module1: 1, offset1: 1 }).length, 2); assert.equal(shown({ stage: 2, win32: 0xc0000005, items: 1, cause: 0, frame: 0, module1: 1, offset1: 1 }).failure, true);
+  assert.ok(detail({ stage: 7, win32: 5 }).length > 0, 'a stage of a newer Host keeps its numbers');
 });
 
 test('the lock screen of a PC opened from the app is told in words, and only what went wrong is a problem', () => {
@@ -198,7 +219,10 @@ test('the speaker a Host brings to a desktop without a sound device is told in w
     { stage: 2, runSeconds: 1260, active: true, changed: false, ok: true }, { stage: 2, runSeconds: 65, active: false, changed: true, ok: true },
     { stage: 3, cause: 1, error: 0, readyMs: 10, ok: false }, { stage: 3, cause: 2, error: 4, readyMs: 900, ok: false }, { stage: 3, cause: 2, error: 20, readyMs: 900, ok: false }, { stage: 3, cause: 3, error: 0, readyMs: 120000, ok: false },
     { stage: 3, cause: 4, error: 0, readyMs: 30000, ok: false }, { stage: 3, cause: 5, error: 0, readyMs: 5000, ok: false }, { stage: 4, cause: 1, ok: false }, { stage: 4, cause: 2, ok: false },
-    { stage: 3, cause: 9, error: 99, ok: false }, { stage: 1, cause: 7, ok: true }]
+    { stage: 3, cause: 9, error: 99, ok: false }, { stage: 1, cause: 7, ok: true },
+    // What never played, from Hosts after 1.1.123: nothing lost, some of it the Host's own, and none of it.
+    { stage: 2, runSeconds: 60, active: true, changed: false, items: 0, dropped: 0, stale: 0, ok: true }, { stage: 2, runSeconds: 60, active: true, changed: false, items: 12, dropped: 2400, stale: 400, ok: true },
+    { stage: 2, runSeconds: 60, active: false, changed: false, items: 1, dropped: 200, stale: 0, ok: true }]
     .map(row => ({ action: 313, ...row }));
   // The broker keeps every number of such a row.
   for (const row of values) assert.deepEqual(safeHostEvent({ time: '2027-01-01T06:00:00.000Z', event: 'hostAction', values: row }).values, row);
@@ -213,6 +237,8 @@ test('the speaker a Host brings to a desktop without a sound device is told in w
     [['가상 스피커를 붙일 수 없음', 'USB 드라이버를 쓸 수 없음'], true], [['가상 스피커를 붙일 수 없음', 'Windows 오디오 서비스가 꺼져 있음'], true]]);
   assert.match(rows[12].detail[1], /9/, 'a cause without words stays its number'); assert.match(rows[12].detail[2], /99/); assert.equal(rows[12].failure, true);
   assert.match(rows[13].detail[1], /7/);
+  assert.deepEqual(rows.slice(14).map(row => [row.detail, row.failure]), [[['가상 스피커를 뺌', '60초 동안 붙어 있었음'], false], [['가상 스피커를 뺌', '60초 동안 붙어 있었음', '소리가 12번 끊겨 2,400ms를 잃음', '그중 400ms는 Host가 늦음'], false],
+    [['가상 스피커를 뺌', '60초 동안 붙어 있었음', '소리가 1번 끊겨 200ms를 잃음', 'Windows가 이 스피커를 쓰지 않음'], false]]);
 });
 
 test('the speaker\'s own USB stages (39-41) read as its port and preparation, never as a session reason', () => {

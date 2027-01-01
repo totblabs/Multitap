@@ -21,7 +21,7 @@ const codesOf = (source, name) => {
 };
 
 test('Every Host action that has its own table is named', () => {
-  for (const action of [215, 276, 285, 303]) assert.ok(labels.hostActions[action], `hostAction ${action} has no name`);
+  for (const action of [215, 276, 285, 303, 314]) assert.ok(labels.hostActions[action], `hostAction ${action} has no name`);
   assert.equal(labels.hostActions[215], 'Console 화면 넘김');
   assert.equal(labels.hostActions[276], '설치 마무리');
 });
@@ -170,6 +170,13 @@ test('The reports Windows wrote about itself follow the Host\'s list of kinds, a
   for (const [code, [noted, usually]] of Object.entries(labels.hostLiveReportCodes)) assert.ok(labels.hostLiveReportText[noted] && (!usually || labels.hostLiveReportUsuallyText[usually]), code);
 });
 
+test('The crashes of the Host\'s programs follow the Host\'s own lists of programs and files', () => {
+  const list = (file, name) => [...new RegExp(name + '\\[\\]\\{([^}]*)\\}').exec(read('../../apps/windows_host/src/' + file))[1].matchAll(/L"([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(labels.hostCrashPrograms.slice(1), list('crash_report.hpp', 'crashedPrograms'));
+  assert.deepEqual(labels.hostCrashModules.slice(1), list('crash_modules.hpp', 'crashModules'));
+  assert.deepEqual([labels.hostCrashModules[1], labels.hostCrashModules[2], labels.hostCrashModules[12]], ['MultitapHost.exe', 'ntdll.dll', 'amfrt64.dll']);
+});
+
 test('The broker keeps the fields these records use', () => {
   const report = events => safeDiagnosticReport({ protocol: 'host-diagnostics-v1', source: 'host-service', version: '1.0.53', collectedAt: '2026-11-10T06:50:00.000Z', interactiveSession: true, consoleSession: true, captureAvailable: true,
     display: { observed: false, observationAgeMs: null, installed: true, deviceReady: true, owned: true, activeDisplay: true, configurationPending: false, recoveryRequired: false, rebootRequired: false, remoteSession: false, monitorCount: 1, width: 1920, height: 1080, reason: '' },
@@ -179,7 +186,9 @@ test('The broker keeps the fields these records use', () => {
     { action: 276, stage: 1, ok: true, error: 0, installed: true, started: true, reboot: false, changed: true, restartAttempted: false, running: true, recovery: false },
     { action: 276, stage: 2, ok: true, error: 2, installed: false, reboot: false },
     { action: 285, stage: 1, ok: true, error: 0, items: 1, missing: 0, pending: false, dropped: 1, expected: 0, changed: true, cause: 0, owned: true },
-    { action: 303, stage: 1, ok: false, cause: 1, win32: 0x141, reportUtc: 1798335067, reportAgeSeconds: 600, started: true }]) {
+    { action: 303, stage: 1, ok: false, cause: 1, win32: 0x141, reportUtc: 1798335067, reportAgeSeconds: 600, started: true },
+    { action: 314, stage: 1, ok: false, format: 1, cause: 2, moduleOffset: 343835, moduleBuild: 2610010248, missing: 1, win32: 0xc0000005, hostVersion: 1001123, runSeconds: 91, reportUtc: 1798796952, reportAgeSeconds: 600, dropped: 37 },
+    { action: 314, stage: 2, ok: false, win32: 0xc0000005, cause: 1, items: 12, dropped: 9, frame: 8, module1: 1, offset1: 0xffffffff, module2: 2, offset2: 7, module3: 0, offset3: 0, module4: 106, offset4: 1 }]) {
     assert.deepEqual(report([row(values)]).events[0].values, values);
   }
 });

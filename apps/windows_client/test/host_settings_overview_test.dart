@@ -265,7 +265,8 @@ void main() {
     expect(find.text('저장된 비밀번호는 예전 것이라 자동 로그인이 안 돼요.'), findsOneWidget);
     expect(
       find.text(
-        'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.',
+        'Windows가 잠겨도 연결해서 풀 수 있어요.\n'
+        '로그아웃되면 Console(로컬 PC는 본체 화면)에서 로그인하세요.',
       ),
       findsOneWidget,
     );

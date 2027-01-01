@@ -202,17 +202,59 @@ function formInput(node) {
   if (typeof input.fingerprint === 'string') input.fingerprint = input.fingerprint.trim().toUpperCase();
   return input;
 }
-async function saveProxmox(ctx, input) {
+// Asks once, in the place of a question that is open already. The promise settles with what `run` did, or rejects when the
+// dialog is closed without it; what fails while the dialog is still open is said there and can be tried again.
+function ask(ctx, title, text, label, run) {
+  return new Promise((resolve, reject) => {
+    const dialog = globalThis.document.querySelector('#modal');
+    let running = false;
+    ctx.modal(title, [], async () => {
+      running = true;
+      try { resolve(await run()); }
+      catch (error) { running = false; if (!dialog?.open) reject(error); throw error; }
+    }, { save: label, description: text, danger: true, reload: false });
+    dialog?.addEventListener?.('close', () => { if (!running) reject(Object.assign(new Error(t('system.73')), { code: 'dialog_closed' })); }, { once: true });
+  });
+}
+// (The total decides between one and many in English.)
+export const addressFound = ({ found, total }) => t('system.addressFound', { count: total, found, total });
+const missingReasons = { gone: t('system.missing.gone'), several: t('system.missing.several'), taken: t('system.missing.taken'), unread: t('system.missing.unread') };
+// Saves the connection and names the one the page showed (`seen`), so that a change another administrator made meanwhile is
+// not written over. At another address the server looks for the registered desktops first and saves nothing while some are
+// missing: they are named here, and it is saved without them when the administrator says so. Without `confirm` it cannot be:
+// another machine stands at the place of one of them there (wrongMachine, server/src/proxmox-address.mjs), and what to do
+// first is said.
+async function putProxmox(ctx, input, seen, confirmed = {}) {
+  let result;
+  try { result = await ctx.api('/proxmox', 'PUT', { ...input, ...(seen.revision === undefined ? {} : { revision: seen.revision }), ...confirmed }); }
+  catch (error) {
+    const details = error.details;
+    if (error.code !== 'proxmox_address_some_missing' || !Array.isArray(details?.missing)) throw error;
+    if (!details.confirm) {
+      const names = reason => { const list = details.missing.filter(row => row.reason === reason).map(row => row.name), first = list.slice(0, 5).join(', '); return list.length > 5 ? t('desktops.deleteNamesMore', { names: first, more: list.length - 5 }) : first; };
+      const other = names('other'), off = names('off');
+      throw Object.assign(new Error([...(other ? [t('system.blocked.other', { names: other })] : []), ...(off ? [t('system.blocked.off', { names: off })] : []), t('system.blocked.end')].join('\n')), { code: error.code });
+    }
+    const named = details.missing.slice(0, 10).map(({ name, reason }) => `${name} (${missingReasons[reason] ?? missingReasons.unread})`), more = details.missing.length - named.length;
+    const text = [addressFound(details), ...named, ...(more > 0 ? [t('system.addressMore', { more })] : []), t('system.addressMissingText')].join('\n');
+    return ask(ctx, t('system.addressMissing', { count: details.missing.length }), text, t('system.addressAnyway'), () => putProxmox(ctx, input, seen, { confirmMissing: details.confirm }));
+  }
+  if (result?.proxmox?.revision !== undefined) seen.revision = result.proxmox.revision;
+  return result;
+}
+async function saveProxmox(ctx, input, seen = {}) {
   if (ctx.state.pveBusy) throw new Error(t('system.65'));
   const action = ctx.pageAction('proxmox-save');
   let saved = false;
   try {
-    await ctx.api('/proxmox', 'PUT', input); action.check(); saved = true;
+    const put = await putProxmox(ctx, input, seen); action.check(); saved = true;
     ctx.state.pveLoaded = false; ctx.state.pveError = '';
     const inventory = await ctx.api('/inventory'); action.check(); ctx.state.data = inventory;
     const result = await ctx.syncProxmox(); action.check();
     if (ctx.state.pveError) throw new Error(ctx.state.pveError);
-    const count = result?.unavailableCount ?? ctx.state.data?.proxmox?.unavailableCount;
+    const checked = result ?? ctx.state.data?.proxmox, count = checked?.unavailableCount;
+    if (checked?.state === 'error') throw new Error(messages[checked.errorCode] ?? t('common.37'));
+    if (Number.isSafeInteger(put?.found)) { ctx.notice(t('system.addressDone') + addressFound(put)); return; }
     // The check names the VMs it could not read by itself.
     if (!(Number.isSafeInteger(count) && count > 0)) ctx.notice(count === 0 ? t('system.67') : t('system.68'));
   } catch (error) {
@@ -221,19 +263,28 @@ async function saveProxmox(ctx, input) {
     throw error;
   }
 }
-// Saving over a working connection asks once. The promise settles with the
-// save, or rejects when the dialog is closed without saving.
-const overwriteText = t('system.70');
-function confirmOverwrite(ctx, run) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    ctx.confirmAction(t('system.71'), overwriteText, async () => { await run(); settled = true; resolve(); }, t('system.72'), true);
-    globalThis.document.querySelector('#modal')?.addEventListener?.('close', () => { if (!settled) { settled = true; reject(new Error(t('system.73'))); } }, { once: true });
-  });
+// Saving over a working connection asks once.
+const confirmOverwrite = (ctx, run) => ask(ctx, t('system.71'), t('system.70'), t('system.72'), run);
+// 주소 바꾸기: the same Proxmox under another address (it got another IP address, or another node of its cluster is used). The
+// stored token goes along when the same certificate or CA answers there (tokenMoves); otherwise its secret is typed again.
+function changeAddress(ctx) {
+  if (ctx.state.pveBusy) { ctx.notice(t('system.65'), true); return; }
+  const config = ctx.state.data.proxmox, action = ctx.pageAction('proxmox-address'), seen = { revision: config.revision };
+  ctx.modal(t('system.address'), [
+    { name: 'endpoint', label: t('system.addressNew'), value: config.endpoint, placeholder: 'https://pve.example.com:8006' },
+    ...(config.tokenMoves === false ? [{ name: 'secret', label: t('system.126'), type: 'password', max: 256, hint: t('system.addressSecret') }] : []),
+  ], async input => {
+    action.check();
+    const endpoint = String(input.endpoint ?? '').trim();
+    let same = false; try { same = new URL(endpoint).origin === config.endpoint; } catch { /* the server says what is wrong with it */ }
+    if (same) throw new Error(t('system.addressSame'));
+    try { await saveProxmox(ctx, { endpoint, tokenId: config.tokenId, ...(input.secret ? { secret: input.secret } : {}) }, seen); }
+    catch (error) { throw error.code === 'proxmox_certificate_error' ? new Error(t('system.addressCertificate')) : error; }
+  }, { save: t('system.address'), description: t('system.addressText'), reload: false });
 }
 function renewProxmox(ctx) {
   if (ctx.state.pveBusy) { ctx.notice(t('system.74'), true); return; }
-  const config = ctx.state.data.proxmox;
+  const config = ctx.state.data.proxmox, seen = { revision: config.revision };
   const action = ctx.pageAction('proxmox-renew');
   const command = renewalCommand(globalThis.location.origin, config.tokenId, config.endpoint, { allowInsecureHttp: globalThis.location.protocol === 'http:', sha256: config.setupScriptSha256 });
   ctx.modal(t('system.75'), [
@@ -246,7 +297,7 @@ function renewProxmox(ctx) {
     try {
       if (input.renewal.trim()) {
         const result = decodeRenewalBlock(input.renewal, config.tokenId);
-        await ctx.api('/proxmox', 'PUT', { endpoint: config.endpoint, tokenId: config.tokenId, ca: config.ca || '', expiresAt: result.expiresAt });
+        await putProxmox(ctx, { endpoint: config.endpoint, tokenId: config.tokenId, ca: config.ca || '', expiresAt: result.expiresAt }, seen);
         action.check(); saved = true;
       }
       await ctx.syncProxmox(); action.check();
@@ -306,6 +357,9 @@ export function proxmox(ctx) {
   // saved during the first setup that never connected are still the first connection: the two steps stay open,
   // pasting again replaces them without the "바꾸기" confirmation, and there is no token to renew yet.
   const working = config.configured && !setup;
+  // The connection this page shows: every save below names it (putProxmox).
+  const seen = { revision: config.revision };
+  const address = (label = t('system.address')) => disable(button(label, () => changeAddress(ctx), 'quiet', 'edit'), state.pveBusy ? t('common.149') : null);
   const result = [ctx.pageHeader({ title: t('common.10'), description: setup ? t('system.89') : null, actions: working ? [sync, renew, reconnect()] : config.configured ? [sync] : [] })];
   // The first setup in the order of its bar and of 홈 시작하기: the account, the server's address, Proxmox (this page).
   // The address step is ticked once the server has one (a Docker install made by the install command starts with it).
@@ -319,17 +373,20 @@ export function proxmox(ctx) {
     const expiry = config.expiresAt && Number.isFinite(Date.parse(config.expiresAt)) ? new Date(config.expiresAt) : null;
     const unlimited = unlimitedExpiry(config);
     const days = expiry ? Math.ceil((expiry.getTime() - Date.now()) / 86400000) : null;
-    const status = state.pveBusy ? stateDot(t('common.30'), 'blue') : state.pveError || config.state === 'error' ? stateDot(t('system.95'), 'red') : config.state === 'ok' ? stateDot(t('system.96'), 'green') : stateDot(t('common.17'), 'amber');
+    const status = state.pveBusy ? stateDot(t('common.30'), 'blue') : state.pveError || config.state === 'error' ? stateDot(t('system.95'), 'red') : config.state === 'ok' ? config.vmAccess === 'some' ? stateDot(t('system.partial'), 'amber') : stateDot(t('system.96'), 'green') : stateDot(t('common.17'), 'amber');
     const item = (label, value, detail, tone = '') => el('div', { class: 'pve-detail' + (tone ? ' is-' + tone : '') }, el('span', {}, label), el('strong', {}, value), detail ? el('small', {}, detail) : null);
     // pve-health-v1: a Proxmox call refused on the certificate (power, Console,
     // status, not only this page's check) counts as this page's failure too.
-    const refused = ['changed', 'expired', 'untrusted'].includes(config.certificateFailure?.kind) ? config.certificateFailure.kind : null;
+    const refused = ['changed', 'expired', 'untrusted', 'clock'].includes(config.certificateFailure?.kind) ? config.certificateFailure.kind : null;
     const failure = state.pveError || (config.state === 'error' ? messages[config.errorCode] ?? t('common.37') : '') || (refused ? t('pveHealth.' + refused + 'Fix') : '');
     // A pinned connection (the setup script remembered the node's exact
     // certificate) fails on the certificate once Proxmox replaces it: say that,
     // and give the one command that makes a new connection setting.
-    const failureCode = state.pveError ? state.pveErrorCode : config.state === 'error' ? config.errorCode : refused ? 'proxmox_certificate_error' : null;
-    const tokenRefused = working && failureCode === 'proxmox_permission_denied';
+    const failureCode = state.pveError ? state.pveErrorCode : config.state === 'error' ? config.errorCode : refused ? refused === 'clock' ? 'proxmox_clock_wrong' : 'proxmox_certificate_error' : null;
+    const tokenRefused = working && failureCode === 'proxmox_permission_denied', blind = working && failureCode === 'proxmox_audit_missing';
+    const unanswered = working && ['proxmox_unreachable', 'proxmox_request_failed'].includes(failureCode);
+    // One of two clocks (proxmox-health.mjs `clock`), not a certificate somebody has to renew.
+    const clock = failureCode === 'proxmox_clock_wrong';
     let pinCommand = null;
     if (config.fingerprint && failureCode === 'proxmox_certificate_error') try { pinCommand = enrollmentCommand(globalThis.location.origin, { allowInsecureHttp: globalThis.location.protocol === 'http:', sha256: config.setupScriptSha256 }); } catch { /* the plain line below */ }
     // Past its date: renew it in Proxmox first, then the same command.
@@ -338,10 +395,10 @@ export function proxmox(ctx) {
       ? el('div', { class: 'inline-alert is-error pin-changed-alert', role: 'alert' }, icon('alert'), el('div', {}, el('strong', {}, pinExpired ? t('pveHealth.expired') : t('system.97')),
           el('span', {}, pinExpired ? t('pveHealth.expiredPinned') : t('system.98')),
           pinCommand ? commandBox(el, button, pinCommand) : null), button(t('common.32'), ctx.syncProxmox, 'quiet', 'refresh'))
-      : el('div', { class: 'inline-alert is-error', role: 'alert' }, icon('alert'), el('div', {}, el('strong', {}, refused && failureCode === 'proxmox_certificate_error' && !state.pveError && config.state !== 'error' ? t('pveHealth.' + refused) : t('system.99')), el('span', {}, failure),
+      : el('div', { class: 'inline-alert is-error', role: 'alert' }, icon('alert'), el('div', {}, el('strong', {}, clock ? t('pveHealth.clock') : refused && failureCode === 'proxmox_certificate_error' && !state.pveError && config.state !== 'error' ? t('pveHealth.' + refused) : t('system.99')), el('span', {}, clock ? t('pveHealth.clockFix') : failure),
           // A refused token: renewing keeps the token Proxmox refuses, connecting again replaces it.
           tokenRefused ? el('small', { class: 'pve-reconnect-hint' }, t('system.reconnectHint')) : null),
-        button(t('common.32'), ctx.syncProxmox, 'quiet', 'refresh'), tokenRefused ? reconnect() : null);
+        button(t('common.32'), ctx.syncProxmox, 'quiet', 'refresh'), tokenRefused || blind ? reconnect() : null, unanswered ? address() : null);
     // The pinned certificate's own expiry (pve-health-v1), next to the token's.
     const pinExpiry = config.pinnedCertificate?.expiresAt && Number.isFinite(Date.parse(config.pinnedCertificate.expiresAt)) ? new Date(config.pinnedCertificate.expiresAt) : null;
     const pinDays = pinExpiry ? Math.ceil((pinExpiry.getTime() - Date.now()) / 86400000) : null;
@@ -351,15 +408,18 @@ export function proxmox(ctx) {
     let consoleCommand = null;
     if (consoleMissing && dedicatedIdentity(config.tokenId)) try { consoleCommand = enableConsoleCommand(globalThis.location.origin, config.tokenId, { allowInsecureHttp: globalThis.location.protocol === 'http:', sha256: config.setupScriptSha256 }); } catch { /* no command for this address: the manual line below */ }
     result.push(el('section', { class: 'panel pve-connection-card' },
-      el('div', { class: 'panel-head' }, el('div', { class: 'pve-identity' }, el('span', { class: 'connection-icon' }, icon('cube')), el('div', {}, el('h2', {}, 'Proxmox VE'), el('p', {}, config.endpoint))), status),
+      el('div', { class: 'panel-head' }, el('div', { class: 'pve-identity' }, el('span', { class: 'connection-icon' }, icon('cube')), el('div', {}, el('h2', {}, 'Proxmox VE'), el('p', {}, config.endpoint))), status, working && !unanswered ? address() : null),
       failureAlert,
+      // What the token may not do (proxmox-access.mjs); only an account made by hand lacks it.
+      working && !failure && !state.pveBusy && config.vmAccess === 'some' ? el('div', { class: 'inline-alert is-warn', role: 'status' }, icon('alert'), el('div', {}, el('strong', {}, t('system.someVms')), el('span', {}, t('system.someVmsText'))), reconnect()) : null,
+      working && !failure && !state.pveBusy && config.powerPrivilege === 'missing' ? el('div', { class: 'inline-alert is-warn', role: 'status' }, icon('alert'), el('div', {}, el('strong', {}, t('system.powerMissing')), el('span', {}, t('system.powerMissingText'))), reconnect()) : null,
       config.agentPrivilegeMissing && !state.pveBusy ? el('div', { class: 'inline-alert is-warn', role: 'status' }, icon('alert'), el('div', {}, el('strong', {}, t('system.100')), el('span', {}, t('system.101')), commandBox(el, button, renewalCommand(globalThis.location.origin, config.tokenId, config.endpoint, { allowInsecureHttp: globalThis.location.protocol === 'http:', sha256: config.setupScriptSha256 })))) : null,
       consoleMissing && !state.pveBusy ? el('div', { class: 'inline-alert is-warn console-permission-alert', role: 'status' }, icon('alert'), el('div', {}, el('strong', {}, t('system.102')),
         el('span', {}, consoleCommand ? t('system.103') : t('system.104')),
         consoleCommand ? commandBox(el, button, consoleCommand) : null,
         state.ui?.consoleCheck ? el('small', { class: 'is-error', role: 'alert' }, state.ui.consoleCheck) : null),
         disable(button(consoleChecking ? t('common.86') : t('system.105'), () => checkConsolePermission(ctx), 'secondary', 'refresh'), consoleChecking ? t('system.106') : null)) : null,
-      el('div', { class: 'pve-details' }, item(t('system.107'), config.userId || String(config.tokenId ?? '').split('!')[0] || t('common.17'), config.tokenId), item(t('system.108'), config.checkedAt ? date(config.checkedAt) : t('common.17'), config.vmCount !== null && config.vmCount !== undefined ? t('system.109', { vmCount: config.vmCount }) : null),
+      el('div', { class: 'pve-details' }, item(t('system.107'), config.userId || String(config.tokenId ?? '').split('!')[0] || t('common.17'), config.tokenId), item(t('system.108'), config.checkedAt ? date(config.checkedAt) : t('common.17'), config.state === 'error' ? config.checkedAt ? t('system.lastAnswer') : null : config.vmCount !== null && config.vmCount !== undefined ? t('system.109', { vmCount: config.vmCount }) : null),
         item(t('system.110'), unlimited ? t('system.111') : days === null ? t('common.17') : days <= 0 ? t('common.113') : t('system.112', { days }), expiry ? t('system.113', { date: date(expiry) }) : unlimited ? t('system.114') : t('system.115'), days !== null && days <= 7 ? 'warn' : ''),
         pinExpiry ? item(t('pveHealth.detail'), pinDays <= 0 ? t('common.113') : t('system.112', { days: pinDays }), t('system.113', { date: date(pinExpiry) }), pinDays <= 30 ? 'warn' : '') : null,
         item(t('system.116'), config.consolePrivilege === 'granted' ? t('common.117') : consoleMissing ? t('common.36') : t('common.17'), consoleMissing ? t('system.117') : config.consolePrivilege === 'granted' ? t('system.118') : t('system.119'), consoleMissing ? 'warn' : '')),
@@ -368,13 +428,18 @@ export function proxmox(ctx) {
   const field = (label, name, value, placeholder, type = 'text') => el('label', {}, label, el('input', { name, type, value: value || '', placeholder, required: type !== 'password' || !config.configured, autocomplete: type === 'password' ? 'new-password' : 'off', maxlength: name === 'secret' ? 256 : 200 }));
   const form = el('form', { class: 'pve-raw-form', onsubmit: async event => {
     event.preventDefault(); const action = ctx.pageAction('proxmox-form'), submit = event.target.querySelector('button[type=submit]');
-    if (working) { const node = event.target, input = formInput(node); ctx.confirmAction(t('system.71'), overwriteText, async () => { await saveProxmox(ctx, input); node.reset(); }, t('system.72'), true); return; }
+    if (working) {
+      const node = event.target, input = formInput(node);
+      try { await confirmOverwrite(ctx, () => saveProxmox(ctx, input, seen)); node.reset(); }
+      catch (error) { if (error.code !== 'dialog_closed' && action.current()) ctx.notice(error.message, true); }
+      return;
+    }
     submit.disabled = true;
-    try { await saveProxmox(ctx, formInput(event.target)); action.check(); event.target.reset(); }
+    try { await saveProxmox(ctx, formInput(event.target), seen); action.check(); event.target.reset(); }
     catch (error) { if (action.current() && error.code !== 'admin_session_changed') ctx.notice(error.message, true); }
     finally { if (action.current()) submit.disabled = false; }
   } }, el('div', { class: 'form-grid' }, field(t('system.124'), 'endpoint', config.endpoint, 'https://pve.example.com:8006'), field(t('system.125'), 'tokenId', config.tokenId, 'multitap@pve!broker')), field(t('system.126'), 'secret', '', config.configured ? t('system.127') : t('system.128'), 'password'), el('label', {}, t('system.129'), el('textarea', { name: 'ca', placeholder: '-----BEGIN CERTIFICATE-----', maxlength: 16000 }, config.ca || '')), el('label', {}, t('system.130'), el('input', { name: 'fingerprint', type: 'text', value: config.fingerprint || '', placeholder: t('system.131'), autocomplete: 'off', spellcheck: 'false', maxlength: 95 }), el('small', {}, t('system.132'))), el('button', { type: 'submit', class: 'primary' }, t('system.133')));
-  const shell = createShellSetup(el, button, input => working ? confirmOverwrite(ctx, () => saveProxmox(ctx, input)) : saveProxmox(ctx, input), { sha256: config.setupScriptSha256 });
+  const shell = createShellSetup(el, button, input => working ? confirmOverwrite(ctx, () => saveProxmox(ctx, input, seen)) : saveProxmox(ctx, input, seen), { sha256: config.setupScriptSha256 });
   const raw = el('details', { class: 'pve-disclosure' }, el('summary', {}, t('system.134')), form);
   if (working) result.push(el('details', { class: 'pve-disclosure pve-change', 'data-keep-open': 'pve-change', inert: state.pveBusy }, el('summary', {}, t('system.135')), shell, raw));
   else result.push(shell, raw);

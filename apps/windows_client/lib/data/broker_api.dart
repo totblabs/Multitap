@@ -380,10 +380,13 @@ class BrokerException implements Exception {
 String get signedOutLocalPcMessage =>
     l10n.windowsSignedOutLockedSign;
 
-/// The same where it ended a stream of a PC that opens at its lock screen
-/// (lock-stream-v1; a stream of two monitors ends with the lock): connecting
-/// again is enough, unless Windows is signed out.
+/// The same where it ended a stream of two monitors of a PC that opens at its
+/// lock screen (RemoteSession.nextUnlocks): connecting again is enough, unless
+/// Windows is signed out.
 String get lockedLocalPcMessage => l10n.windowsSignedOutLockedReconnect;
+
+/// That of a VM, whose Console is there for a Windows that is signed out.
+String get lockedVmMessage => l10n.windowsSignedOutLockedEither;
 
 /// The one line shown while a broker update restarts the server.
 String get serverRestartingMessage => l10n.serverIsntRespondingMomentRetrying;
@@ -920,11 +923,11 @@ class BrokerDesktop {
   /// cursor) with cursor-v1 and relative-mouse-v1; the same rule.
   final bool pointerHold;
 
-  /// A PC whose Host streams Windows' lock screen (lock-stream-v1); the same
-  /// rule.
+  /// A desktop whose Host streams Windows' lock screen (lock-stream-v1); the
+  /// same rule.
   final bool lockStream;
 
-  /// Windows is locked on that PC now: a connection shows its lock screen.
+  /// Windows is locked there now: a connection shows its lock screen.
   final bool windowsLocked;
 
   /// The host advertises background-video-v1 (one picture a second while the
@@ -1184,9 +1187,9 @@ class BrokerDesktop {
     ),
     pointerHold: pointerHoldAdvertised((data['host'] as Map?)?['capabilities']),
     lockStream: lockStreamAdvertised((data['host'] as Map?)?['capabilities']),
-    windowsLocked:
-        data['kind'] == 'pc' &&
-        windowsLockedAdvertised((data['host'] as Map?)?['capabilities']),
+    windowsLocked: windowsLockedAdvertised(
+      (data['host'] as Map?)?['capabilities'],
+    ),
     backgroundVideo: backgroundVideoAdvertised(
       (data['host'] as Map?)?['capabilities'],
     ),

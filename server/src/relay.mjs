@@ -21,7 +21,7 @@ import { SessionStop, sessionStopProtocol, clientStopReason } from './session-st
 import { ConsolePreparation, consoleReasons } from './console-preparation.mjs';
 import { QemuConsolePreparation, qemuConsoleProtocol, legacyQemuConsoleProtocol } from './qemu-console-preparation.mjs';
 import { consoleWebViewProtocol } from './console-webviews.mjs';
-import { lockStreamProtocol, lockStreamReport, requestedLockStream, lockStreamSession, lockStreamFields, lockStreamWord, lockStreamTold, lockStreamHolds, lockStreamRetries } from './lock-stream.mjs';
+import { lockStreamProtocol, lockStreamReport, requestedLockStream, lockStreamSession, lockStreamFields, lockStreamBare, lockStreamWord, lockStreamTold, lockStreamHolds, lockStreamRetries } from './lock-stream.mjs';
 import { ConsoleRelay, consoleRelayProtocol } from './console-relay.mjs';
 import { prefetchStreamConsoleIdentity, streamConsoleProof, consoleProofRefusal, streamConsoleProfileProtocol } from './stream-console-profile.mjs';
 import { bitrateProtocol, bitrateTracksProtocol, bitrateTracksCapability, adaptiveMaxBitrate, bitrateCapability, negotiateBitrate, startBitrateFields, validBitrateFeedback, bitrateFeedbackForHost } from './stream-bitrate.mjs';
@@ -354,7 +354,7 @@ export class Relay {
         ...(this.store.qemuAgentOption?.get(desktop.id) === false ? { qemuAgentOff: true } : {}),
         consolePreparation: this.consolePreparation.view(desktop.id, actor),
         sessionCleanup: this.sessionStop.view(desktop.id),
-        host: connected ? { connected: true, hostname: host.identity.hostname, version: host.identity.version, lastSeenAt: new Date(host.lastSeen).toISOString(), capabilitiesPending: host.capabilitiesPending, ...(thumbnailPrivacy ? { thumbnailPrivacy } : {}), ...(host.capabilities ? { capabilities: { ...this.visibleCapabilities(host.capabilities, actor, desktop.id, desktop.kind === 'pc'), ...(desktop.kind === 'pc' && host.lockStream === true ? { lockStreamProtocol } : {}), ...(clipboardPolicy ? { clipboard: host.capabilities.clipboard === true && anyClipboardAllowed(clipboardPolicy), ...(host.capabilities.clipboardSync === undefined ? {} : { clipboardSync: host.capabilities.clipboardSync === true && anyClipboardAllowed(clipboardPolicy) }) } : {}) } } : {}) } : { connected: false } };
+        host: connected ? { connected: true, hostname: host.identity.hostname, version: host.identity.version, lastSeenAt: new Date(host.lastSeen).toISOString(), capabilitiesPending: host.capabilitiesPending, ...(thumbnailPrivacy ? { thumbnailPrivacy } : {}), ...(host.capabilities ? { capabilities: { ...this.visibleCapabilities(host.capabilities, actor, desktop.id, desktop.kind === 'pc'), ...(host.lockStream === true ? { lockStreamProtocol } : {}), ...(clipboardPolicy ? { clipboard: host.capabilities.clipboard === true && anyClipboardAllowed(clipboardPolicy), ...(host.capabilities.clipboardSync === undefined ? {} : { clipboardSync: host.capabilities.clipboardSync === true && anyClipboardAllowed(clipboardPolicy) }) } : {}) } } : {}) } : { connected: false } };
     });
   }
   withSigninAvailability(desktops, hash, expectedUserId) {
@@ -619,7 +619,7 @@ export class Relay {
     // A locked Windows changes no monitor count, and a question it leaves open would hold the desktop.
     if (!this.displaySupported(host) || host.capabilities.windowsLocked === true) throw new HttpError(409, 'display_control_unavailable');
     this.assertDisplayIdle(desktopId);
-    if (this.powerBusy(desktopId)) throw new HttpError(409, 'power_in_progress');
+    if (this.powerBusy(desktopId, 'stream')) throw new HttpError(409, 'power_in_progress');
     const sessions = [...this.sessions.values()].filter(value => value.desktopId === desktopId);
     if (sessions.some(session => session.userId !== user.id || session.mode !== 'stream')) throw new HttpError(409, 'desktop_busy');
     // Negotiated teardown is asynchronous. The caller must retire its session
@@ -647,7 +647,7 @@ export class Relay {
   displayResult(host, value) {
     const operation = this.displayOperations.get(value.operationId);
     if (!operation || operation.host !== host || this.displayBusy.get(operation.desktopId) !== operation || value.nonce !== operation.nonce || this.hosts.get(operation.desktopId) !== host) return;
-    const caps = hostReport(this.store, host, value.capabilities);
+    const caps = hostReport(host, value.capabilities);
     const valid = typeof value.ok === 'boolean' && caps && (value.ok ? value.count === operation.count && caps.virtualDisplayReady && caps.monitors?.length === operation.count : displayFailures.has(value.reason));
     if (!valid) { this.cancelDisplay(operation, 'display_result_invalid'); return; }
     if (!this.authorized(operation)) this.cancelDisplay(operation, 'authorization_revoked');
@@ -960,8 +960,8 @@ export class Relay {
     const relativeMouse = mode === 'stream' && negotiateRelativeMouse(relativeMouseRequested, host, tracks, cursorCompose);
     // Optional held pointer (pointer-hold-v1): the client's own cursor while it holds the mouse. One output only.
     const pointerHold = negotiatePointerHold(pointerHoldRequested, host, { cursor, relativeMouse, tracks });
-    // The lock screen in the stream (lock-stream-v1): a PC's only, one output or two.
-    const lock = lockStreamSession(localPc, host, lockStreamRequested);
+    // The lock screen in the stream (lock-stream-v1), one output or two.
+    const lock = lockStreamSession(host, lockStreamRequested);
     // Optional text-caret reports (caret-v1): same rule.
     const caret = mode === 'stream' && negotiateCaret(caretRequested, host, tracks);
     // Optional stream sizes (stream-size-v1): granted only with the Host's
@@ -1262,7 +1262,8 @@ export class Relay {
     this.sessionStop.tick();
     for (const host of this.hosts.values()) {
       const current = this.store.authenticateHost(host.tokenHash);
-      if (!current || current.id !== host.identity.id) this.dropHost(host, 'host_revoked');
+      // The same Host under another desktop id (desktop-kind.mjs) has to come in anew, as that desktop.
+      if (!current || current.id !== host.identity.id || current.desktop_id !== host.identity.desktop_id) this.dropHost(host, 'host_revoked');
     }
     for (const session of this.sessions.values()) {
       if(session.udpTracks&&this.resume.held(session))this.retireUdpTracks(session);
@@ -1522,7 +1523,7 @@ export class Relay {
         // This is untrusted, self-reported display metadata, never an
         // authorization or binary-integrity claim. Old hosts omit it.
         const version = typeof value.version === 'string' && value.version.length <= 32 && /^\d+\.\d+\.\d+$/.test(value.version) ? value.version : undefined;
-        const capabilities = hostReport(this.store, host, value.capabilities);
+        const capabilities = hostReport(host, value.capabilities);
         if (capabilities && host.signinNegotiated && capabilities.signinServiceProtocol !== signinServiceProtocol) { host.signinNegotiated = false; this.signinWithdraw(host); }
         observeThumbnailPrivacy(host, capabilities);
         if (capabilities) { observeDisplayReady(host, capabilities); host.capabilities = capabilities; host.capabilitiesPending = !this.qemuConsole.capabilities(host); host.capabilitiesAt = host.capabilitiesPending ? 0 : Date.now(); this.sessionStop.capabilities(host); this.qemuConsole.resume(host); this.hostEvent(identity.desktop_id, 'ready'); }
@@ -1531,7 +1532,7 @@ export class Relay {
         seen(version); this.send(ws, { type: 'host.heartbeat.ack' }); return;
       }
       if (value.type === 'host.capabilities') {
-        const capabilities = hostReport(this.store, host, value.capabilities);
+        const capabilities = hostReport(host, value.capabilities);
         observeThumbnailPrivacy(host, capabilities);
         if (capabilities) { observeDisplayReady(host, capabilities); host.capabilities = capabilities; host.capabilitiesPending = !this.qemuConsole.capabilities(host); host.capabilitiesAt = host.capabilitiesPending ? 0 : Date.now(); this.sessionStop.capabilities(host); this.qemuConsole.resume(host); this.hostEvent(identity.desktop_id, 'ready'); }
         // host-route-v1: released Hosts read only the fields they know.
@@ -2186,7 +2187,7 @@ export class Relay {
       // consoleProfile, and for all monitors no group marker (its plain v2
       // tracks start). Every display it does not own is off for the stream.
       if (!proof) this.auditConsoleProof(session, 'stream_console_unverified', missing);
-      session.hostDispatched=this.send(session.host.ws, proof ? { ...command, consoleProfile: proof, ...(session.profileTracks?{streamProfileTracksProtocol:profileTracksProtocol}:{}) } : command);
+      session.hostDispatched=this.send(session.host.ws, proof && !lockStreamBare(session) ? { ...command, consoleProfile: proof, ...(session.profileTracks?{streamProfileTracksProtocol:profileTracksProtocol}:{}) } : command);
       if (!session.hostDispatched) this.dropHost(session.host, 'host_backpressure');
     } finally { session.profilePreparing = false; }
   }
@@ -2199,9 +2200,9 @@ export class Relay {
       this.send(session.ws, { type: 'stream.resize.failed', requestId: input.requestId, reason, unchanged: true });
       if (session.streamReady && !session.resize && !session.awaitingKeyFrame && session.host.capabilities?.keyFrameProtocol === keyFrameProtocol) this.requestKeyFrame(session);
     };
-    const profile = !session.localPc && (session.profileDispatched || session.profilePreparing || session.host.capabilities?.streamProfileProtocol === streamConsoleProfileProtocol);
-    if (profile && (!session.profileViewport || !session.profileDispatched || session.profilePreparing || !profileViewportSupported(session.host,Date.now(),this.heartbeatMs))) return reject('dynamic_resolution_unavailable');
     const retries = lockStreamRetries(session);
+    const profile = !retries && !session.localPc && (session.profileDispatched || session.profilePreparing || session.host.capabilities?.streamProfileProtocol === streamConsoleProfileProtocol);
+    if (profile && (!session.profileViewport || !session.profileDispatched || session.profilePreparing || !profileViewportSupported(session.host,Date.now(),this.heartbeatMs))) return reject('dynamic_resolution_unavailable');
     if (!retries && session.viewportEncoderLimits && session.host.capabilities?.viewportEncoderLimitsProtocol !== viewportEncoderLimitsProtocol) return reject('dynamic_resolution_unavailable');
     if (session.initialViewport && (!session.streamReady || session.awaitingKeyFrame)) return reject('resize_in_progress');
     if (!session.epochMedia || (!retries && (session.host.capabilities?.dynamicResolution !== true || session.host.capabilities.resizeProtocol !== 'epoch-v1'))) return reject('dynamic_resolution_unavailable');
@@ -2371,8 +2372,8 @@ export class Relay {
 }
 
 const horizontalWheelProtocol = 'horizontal-wheel-v1';
-// What a Host reports, read in one place. A locked PC that can be streamed reads like one in use (lock-stream.mjs).
-const hostReport = (store, host, value) => lockStreamReport(host, value, validCapabilities, () => !!store.db.prepare("SELECT 1 FROM desktops WHERE id=? AND kind='pc'").get(host.identity.desktop_id));
+// What a Host reports, read in one place. A locked Windows that can be streamed reads like one in use (lock-stream.mjs).
+const hostReport = (host, value) => lockStreamReport(host, value, validCapabilities);
 function validCapabilities(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   // A released Host also sends rdpSupported and rdpEnabled; they are not read.

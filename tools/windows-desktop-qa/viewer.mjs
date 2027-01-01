@@ -5,14 +5,15 @@ import { appendFileSync, readFileSync, rmSync, writeFileSync, existsSync } from 
 import { execFile, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { AppSide } from './udp-view.mjs';
 
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 const [origin, control] = process.argv.slice(2);
 export const out = process.argv[4];
 export const sleep = ms => new Promise(done => setTimeout(done, ms)), now = () => performance.now();
 let token = null;
-export const api = async (path, body) => {
-  const answer = await fetch(origin + path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) } });
+export const api = async (path, body, method = body ? 'POST' : 'GET') => {
+  const answer = await fetch(origin + path, { method, body: body && JSON.stringify(body), headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) } });
   const value = await answer.json().catch(() => null); if (!answer.ok) throw Error(`${path} ${answer.status} ${JSON.stringify(value)}`); return value;
 };
 export const state = async () => (await fetch(control + '/state')).json();
@@ -56,11 +57,12 @@ class Stream {
     return new Promise((done, fail) => {
       const ws = this.ws = new WebSocket(this.answer.webSocketUrl, { headers: { Authorization: 'Bearer ' + token, ...(this.resume ? { 'X-Multitap-Resume': this.resume } : {}) }, perMessageDeflate: false });
       ws.once('open', () => done(Math.round(now() - began))); ws.on('error', error => { this.error = String(error.message ?? error); fail(error); });
-      ws.on('close', (code, reason) => { if (this.ws === ws) this.closed = { code, reason: String(reason), at: Math.round(now()), ...(this.error ? { error: this.error } : {}) }; });
+      ws.on('close', (code, reason) => { if (this.ws === ws) this.app?.close(); if (this.ws === ws) this.closed = { code, reason: String(reason), at: Math.round(now()), ...(this.error ? { error: this.error } : {}) }; });
       ws.on('message', (data, binary) => binary ? this.media(data) : this.told(JSON.parse(data)));
     });
   }
   told(value) {
+    if (this.app && (value.type === 'udp.grant' || value.type === 'udp.key')) return this.app.told(value);
     if (value.type === 'stream.info') { this.infos.push({ at: now(), ...value }); if (this.infos.length > 50) this.infos.shift(); }
     else if (value.type === 'session.resume.token' || value.type === 'session.resumed') this.resume = value.token ?? this.resume; // no token: the Host came back, not this viewer
     if (value.type === 'session.resuming') this.resumings = (this.resumings ?? 0) + 1;
@@ -76,7 +78,7 @@ class Stream {
   }
   media(data) {
     if (data[0] === 2) { this.sound++; this.heard?.push([now(), data]); return; }
-    if (data[0] !== 1) return;
+    if (data[0] !== 1) return; this.app?.came(data);
     const key = !!(data[1] & 1), epoch = data.readUInt16LE(2); this.frames++; this.bytes += data.length; this.epoch = epoch; this.times.push(now()); if (key) this.keys++;
     if (this.times.length > 20_000) this.times.splice(0, 10_000);
     // The kept pictures are of one size: the next one the desktop is given ends them.
@@ -236,12 +238,13 @@ export async function connectBoth(sizes, { hear } = {}) {
 const mouse = pointer => pointer ? { cursorProtocol: 'cursor-v1', relativeMouseProtocol: 'relative-mouse-v1', cursorComposeProtocol: 'cursor-compose-v1', ...(pointer === 'hold' ? { pointerHoldProtocol: 'pointer-hold-v1' } : {}) } : {};
 // `pen`: a pen sent as a pen (pen-input-v1), as the Android app asks for it; `touch`: a finger as a finger. `text`: characters as they are
 // (text-input-v1), as the phone's keyboard gives them; `lock`: a stream that goes through Windows' lock (lock-stream-v1).
+// `app`: as the apps do it, the media over UDP, lossless tiles and the automatic rate (udp-view.mjs).
 // `count`: how many pictures of `keep`. `opus`: the sound as the apps ask for it (audio-opus-v1); `hear`: every piece of sound is kept with when it came (sound.mjs).
-export async function connect(width, height, { audio = true, keep, count = 120, pointer, pen, touch, text, lock, opus, hear } = {}) {
+export async function connect(width, height, { audio = true, keep, count = 120, pointer, pen, touch, text, lock, opus, hear, app } = {}) {
   const { id, host: { capabilities } } = await desktop(), monitor = capabilities.monitors[0]?.id ?? '0', began = now();
-  const stream = new Stream(await api(`/api/v1/desktops/${id}/connect`, { mode: 'stream', options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: 12_000_000, audio, monitor },
+  const stream = new Stream(await api(`/api/v1/desktops/${id}/connect`, { mode: 'stream', options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: app ? 60_000_000 : 12_000_000, audio, monitor, ...(app && capabilities.bitrateProtocol ? { bitrateMode: 'auto' } : {}) }, ...(app && capabilities.udpMediaProtocol ? { udpMediaProtocol: capabilities.udpMediaProtocol } : {}),
     resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', initialViewport: viewport(width, height), viewportEncoderLimitsProtocol: 'separate-v1', ...mouse(pointer), ...(pen ? { penInputProtocol: 'pen-input-v1' } : {}), ...(touch ? { touchInputProtocol: 'touch-input-v1' } : {}), ...(text ? { textInputProtocol: 'text-input-v1' } : {}), ...(lock ? { lockStreamProtocol: 'lock-stream-v1' } : {}), ...(opus && capabilities.audioCodecProtocol ? { audioCodecProtocol: capabilities.audioCodecProtocol } : {}), ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
-  if (keep) stream.keep(keep, width, height, count); if (hear) stream.heard = [];
+  if (keep) stream.keep(keep, width, height, count); if (hear) stream.heard = []; if (app) stream.app = new AppSide(stream, stream.answer.sessionId);
   await stream.open(); await until('stream.info', 60_000, () => stream.live() && stream.info); await until('the first picture', 20_000, () => stream.live() && stream.frames);
   stream.firstPictureMs = Math.round(now() - began); return stream;
 }

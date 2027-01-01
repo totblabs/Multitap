@@ -1,0 +1,72 @@
+# The Host's capture and encoder on the path of an AMD card, one epoch after another on a kept device, against a made-up AMD runtime (tools/amf-rounds-qa).
+# Not run for every release: put this file into .github/workflows on a branch amf-rounds-* of the public repository.
+name: AMF rounds
+on:
+  push:
+    branches: ['amf-rounds-*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: x264 and NASM as pinned
+        shell: pwsh
+        run: |
+          $want = 'b35605ace3ddf7c1a5d67a2eb553f034aef41d55'
+          foreach ($from in 'https://code.videolan.org/videolan/x264.git', 'https://github.com/mirror/x264.git') { git clone --quiet --branch stable --single-branch $from "$env:RUNNER_TEMP\x264"; if (-not $LASTEXITCODE) { git -C "$env:RUNNER_TEMP\x264" -c advice.detachedHead=false checkout --quiet $want; if (-not $LASTEXITCODE) { "x264 from $from"; break } }; Remove-Item "$env:RUNNER_TEMP\x264" -Recurse -Force -ErrorAction SilentlyContinue }
+          if (-not (Test-Path "$env:RUNNER_TEMP\x264\x264.h")) { throw 'no x264' }
+          curl.exe -fsSL --retry 3 --max-time 120 -o "$env:RUNNER_TEMP\nasm.zip" https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip
+          if (-not $LASTEXITCODE) { Expand-Archive "$env:RUNNER_TEMP\nasm.zip" $env:RUNNER_TEMP; $nasm = "$env:RUNNER_TEMP\nasm-2.16.03\nasm.exe"; (Get-FileHash $nasm).Hash } else { choco install nasm -y --no-progress; $nasm = "$env:ProgramFiles\NASM\nasm.exe" }
+          if (-not (Test-Path $nasm)) { throw 'no nasm' }
+          "NASM=$($nasm.Replace('\', '/'))" >> $env:GITHUB_ENV; "X264=$("$env:RUNNER_TEMP\x264".Replace('\', '/'))" >> $env:GITHUB_ENV; exit 0
+      - name: The program and the made-up runtime
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] } }
+          $src = 'apps/windows_host/src'; git status --short; node tools/amf-rounds-qa/as-amd.mjs $src; if ($LASTEXITCODE) { exit 1 }
+          Add-Content apps/windows_host/CMakeLists.txt "`ninclude(../../tools/amf-rounds-qa/rounds.cmake)"
+          cmake -S apps/windows_host -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DMULTITAP_X264_SRC=$env:X264" "-DMULTITAP_NASM=$env:NASM"; if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --target AmfRounds amfrt64; if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force programs | Out-Null; Get-ChildItem build -File | Where-Object Name -match '^(AmfRounds|amfrt64)\.(exe|dll|pdb)$' | Copy-Item -Destination programs; Get-ChildItem programs | Format-Table Name, Length
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: programs
+          retention-days: 5
+  rounds:
+    name: ${{ matrix.heap && 'heap' || 'plain' }}
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        heap: [false, true]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs
+          path: programs
+      - shell: powershell
+        env:
+          MULTITAP_THROWAWAY_MACHINE: 'yes'
+        run: |
+          Set-Service Audiosrv -StartupType Automatic; Start-Service Audiosrv
+          & tools\amf-rounds-qa\run.ps1 -Programs programs -Out rounds -Heap:$${{ matrix.heap }}
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rounds-${{ matrix.heap && 'heap' || 'plain' }}
+          path: rounds
+          retention-days: 14

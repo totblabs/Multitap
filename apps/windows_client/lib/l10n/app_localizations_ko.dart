@@ -2358,6 +2358,10 @@ class AppLocalizationsKo extends AppLocalizations {
       'Windows가 로그아웃됐거나 잠겨 있어요.\n잠겼으면 다시 연결해 잠금을 해제하세요.';
 
   @override
+  String get windowsSignedOutLockedEither =>
+      'Windows가 로그아웃됐거나 잠겨 있어요.\n다시 연결하거나 Console로 여세요.';
+
+  @override
   String get serverIsntRespondingMomentRetrying =>
       '서버가 잠시 응답하지 않아요. 자동으로 다시 시도해요.';
 
@@ -8233,11 +8237,11 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get ifWindowsSignsOutLocks =>
-      'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.\n다시 시작하면 자동으로 로그인돼요.';
+      'Windows가 잠겨도 연결해서 풀 수 있어요.\n로그아웃되면 Console(로컬 PC는 본체 화면)에서 로그인하세요.\n다시 시작하면 자동으로 로그인돼요.';
 
   @override
   String get ifWindowsSignsOutLocksConsole =>
-      'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.';
+      'Windows가 잠겨도 연결해서 풀 수 있어요.\n로그아웃되면 Console(로컬 PC는 본체 화면)에서 로그인하세요.';
 
   @override
   String get pcLocksConnectSignsOutRestart =>

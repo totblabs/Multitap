@@ -40,7 +40,7 @@ over the private worker pipe:
 |---|---|
 | `worker.v2.display.size` | one output's size |
 | `worker.v2.display.sizes` | both outputs in one SDK reconfiguration |
-| `worker.v2.display.count` | owned output count 1 or 2 (display operations only) |
+| `worker.v2.display.count` | owned output count 1 or 2 (display operations; 1 for a stream that was opened while Windows was locked) |
 | `worker.v2.start`, `worker.v2.tracks.start` | start a single-output or independent-outputs stream |
 | `worker.v2.restore` | the service's background recovery |
 | `worker.v2.state` | the state file, for a worker that is not an administrator (below) |
@@ -324,6 +324,14 @@ The service applies the requested count only while the operation is current
 previous count back after a failure is always allowed. The change gets the
 operation's remaining time minus 15 s; each private call is bounded to 5 s and
 the restore to 10 s, so the whole operation fits in the 30 s result wait.
+
+One stream sets the count itself (`startAlone`): one that was opened while Windows was
+locked ([lock-stream-v1](remote-session-protocol.md#lock-screen-in-the-stream-lock-stream-v1)).
+An app sets one output before it starts such a stream, which Windows refuses while it is
+locked, and with two in the lease a stream of `0` alone is never verified. After the
+unlock the worker changes the count to one and then prepares the display. The service
+grants it that, and only the count 1, while it has told that stream's worker to prepare its
+display and that session's Windows is unlocked.
 
 ## Stop, failure and recovery
 
