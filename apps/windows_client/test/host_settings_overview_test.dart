@@ -471,7 +471,14 @@ void main() {
       '소리 출력 장치를 연결하거나 Windows에서 켜세요.',
     );
     await open(5);
-    expect(find.textContaining('잠기면 본체 화면에서 로그인하세요.'), findsOneWidget);
+    // Locked, it is streamed; only signed out it needs somebody.
+    expect(
+      find.text(
+        'Windows가 잠겨도 연결해서 풀 수 있어요.\n'
+        '로그아웃되면 다시 시작하세요. 자동으로 로그인돼요.',
+      ),
+      findsOneWidget,
+    );
     for (final page in [0, 1, 2, 4, 5, 6]) {
       await open(page);
       for (final word in ['Proxmox', 'Console', 'VM']) {

@@ -3,6 +3,7 @@ import { newToken, tokenHash } from './security.mjs';
 import { channelResumeProtocol } from './channel-resume.mjs';
 import { udpRebindProtocol } from './udp-media.mjs';
 import { neutralGamepadState } from './gamepad.mjs';
+import { lockStreamTold } from './lock-stream.mjs';
 import { clientStopReason } from './session-stop.mjs';
 
 // Transparent resume (tuning backlog #32). A short loss of the client's or the
@@ -222,6 +223,9 @@ export class SessionResume {
     if (state) r.send(session.ws, state.data, true);
     this.ping(session);
     this.record('session_resumed', session, 'client', detached);
+    // lock-stream-v1: how Windows stands now; a change made while the client was away never reached it.
+    const lock = lockStreamTold(session);
+    if (lock) r.send(session.ws, lock);
     if (session.hostHeld || session.trackHeld) { r.send(session.ws, { type: 'session.resuming', sessionId: session.id }); return; }
     // gamepad-v1: each pad's latest rumble (one changed while the client was away never reached it).
     for (const [pad, level] of session.gamepad ? session.gamepadRumble ?? [] : []) r.send(session.ws, { type: 'gamepad.rumble', pad, low: level.low, high: level.high });

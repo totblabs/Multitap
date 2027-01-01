@@ -10,10 +10,8 @@ import 'package:multitap_client/android/android_remote.dart';
 import 'package:multitap_client/android/android_session_keepalive.dart';
 import 'package:multitap_client/android/android_store.dart';
 import 'package:multitap_client/data/broker_api.dart';
-import 'package:multitap_client/models/stream_options.dart' show RemoteMonitor;
-import 'package:multitap_client/models/stream_preparation.dart';
 
-import 'android_launcher_test.dart' show FakeBroker, MemoryStore, mainButton;
+import 'android_launcher_test.dart' show FakeBroker, MemoryStore;
 
 BrokerDesktop desktop({
   String id = 'pve-149',
@@ -42,48 +40,7 @@ BrokerDesktop desktop({
   power: const BrokerPowerSnapshot(state: 'running', stale: false),
 );
 
-const pcId = 'pc-a1234567-89ab-cdef-8123-0123456789ab';
-
-/// A connected local PC, locked unless [state] says otherwise. The broker
-/// names the Console page for it ([offered]) only while it is locked.
-BrokerDesktop localPc({
-  bool offered = true,
-  bool consoleInUse = false,
-  StreamPreparation? state = StreamPreparation.locked,
-}) => BrokerDesktop(
-  id: pcId,
-  name: 'TOWER-PC',
-  kind: 'pc',
-  description: '',
-  os: 'Windows',
-  status: 'ready',
-  canConnect: state == null && !consoleInUse,
-  canStream: state == null && !consoleInUse,
-  hostConnected: true,
-  interactiveSession: state == null,
-  localPcApproved: true,
-  streamPreparation: state,
-  consoleInUse: consoleInUse,
-  consoleWebViewProtocol: offered ? 'console-webview-v1' : null,
-  virtualDisplayReady: state == null,
-  display: VirtualDisplayState(
-    supported: true,
-    activeCount: state == null ? 1 : 0,
-    stale: false,
-    checkedAt: DateTime.utc(2026, 12, 31),
-  ),
-  monitors: [
-    if (state == null) const RemoteMonitor(id: '0', width: 1920, height: 1080),
-  ],
-  pcPower: const PcPowerState(
-    supported: true,
-    actions: {'shutdown', 'reboot'},
-    wake: true,
-  ),
-);
-
-class ConsoleBroker extends FakeBroker
-    implements ConsoleWebViewBrokerApi, ConsoleTakeoverBrokerApi {
+class ConsoleBroker extends FakeBroker implements ConsoleWebViewBrokerApi {
   ConsoleBroker(super.inventory);
   Completer<List<BrokerDesktop>>? nextRead;
   @override
@@ -101,12 +58,6 @@ class ConsoleBroker extends FakeBroker
     String desktopId, {
     String? ownerId,
   }) async {}
-  @override
-  Future<int> endConsoles(String token, String desktopId) async {
-    calls.add('endConsoles:$desktopId');
-    return 1;
-  }
-
   @override
   Future<List<BrokerDesktop>> desktops(String token) {
     final pending = nextRead;
@@ -221,131 +172,6 @@ void main() {
       null,
     );
   });
-
-  testWidgets(
-    'the main button and the menu of a locked PC open its Console after one question',
-    (t) async {
-      final broker = ConsoleBroker([localPc()]);
-      await boot(t, broker);
-      expect(find.text('Windows가 잠겨 있어요'), findsOneWidget);
-      expect(find.text('Console에서 잠금을 해제하세요.'), findsOneWidget);
-      expect(
-        find.descendant(
-          of: mainButton(pcId),
-          matching: find.text('Console로 열기'),
-        ),
-        findsOneWidget,
-      );
-      await t.tap(mainButton(pcId));
-      await bounded(t);
-      expect(
-        find.textContaining(
-          'Windows 잠금 화면을 열어요.\n잠금을 해제하면 연결할 수 있어요.',
-        ),
-        findsOneWidget,
-      );
-      expect(find.textContaining('Proxmox'), findsNothing);
-      await tap(t, 'cancel-console-connect');
-      expect(browserCalls, isEmpty);
-      await request(t, pcId);
-      await tap(t, 'confirm-console-$pcId');
-      expect(browserCalls, [
-        {
-          'origin': 'https://fixture.invalid',
-          'desktopId': pcId,
-          'attachPath': '/console/$pcId/attach',
-          'code': 'c' * 43,
-        },
-      ]);
-      expect(broker.calls.contains('connect'), isFalse);
-      // The ordinary restart, which asks by force once Windows refuses it,
-      // stays where it was.
-      await tap(t, 'desktop-power-$pcId');
-      expect(
-        t
-            .widget<MenuItemButton>(find.byKey(const Key('power-reboot-$pcId')))
-            .onPressed,
-        isNotNull,
-      );
-      await finish(t);
-    },
-  );
-
-  for (final (name, pc) in [
-    ('locked, an older server', localPc(offered: false)),
-    ('signed out', localPc(state: StreamPreparation.login)),
-  ]) {
-    testWidgets('a PC without a Console keeps 새로고침: $name', (t) async {
-      final broker = ConsoleBroker([pc]);
-      await boot(t, broker);
-      expect(
-        find.descendant(of: mainButton(pcId), matching: find.text('새로고침')),
-        findsOneWidget,
-      );
-      expect(find.byKey(const Key('stream-modes-$pcId')), findsNothing);
-      expect(find.textContaining('Console'), findsNothing);
-      final reads = broker.calls.where((call) => call == 'desktops').length;
-      await t.tap(mainButton(pcId));
-      await bounded(t);
-      expect(
-        broker.calls.where((call) => call == 'desktops').length,
-        greaterThan(reads),
-      );
-      expect(browserCalls, isEmpty);
-      await finish(t);
-    });
-  }
-
-  testWidgets(
-    'a PC unlocked while the question is open says so and opens nothing',
-    (t) async {
-      final broker = ConsoleBroker([localPc()]);
-      await boot(t, broker);
-      await request(t, pcId);
-      broker.inventory = [localPc(offered: false, state: null)];
-      await tap(t, 'confirm-console-$pcId');
-      expect(browserCalls, isEmpty);
-      expect(find.textContaining('지금은 Console을 열 수 없어요.'), findsOneWidget);
-      expect(broker.calls.contains('connect'), isFalse);
-      await finish(t);
-    },
-  );
-
-  testWidgets(
-    'Console 끊고 연결 on a PC ends its Console, then connects once Windows takes a stream',
-    (t) async {
-      // The session's screen asks for the pen: answered here, or its limit of
-      // two seconds outlives the test.
-      const pen = MethodChannel('multitap/pen-input');
-      t.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        pen,
-        (call) async => null,
-      );
-      addTearDown(
-        () => t.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          pen,
-          null,
-        ),
-      );
-      final broker = ConsoleBroker([localPc(consoleInUse: true)]);
-      await boot(t, broker);
-      expect(find.text('Console에서 사용 중이에요'), findsOneWidget);
-      await t.tap(mainButton(pcId));
-      await bounded(t);
-      broker.inventory = [localPc(offered: false, state: null)];
-      await tap(t, 'confirm-end-console-$pcId');
-      for (var n = 0; n < 5 && !broker.calls.contains('connect'); n++) {
-        await t.pump(const Duration(seconds: 1));
-        await bounded(t);
-      }
-      expect(broker.calls, contains('endConsoles:$pcId'));
-      expect(
-        broker.calls.indexOf('endConsoles:$pcId'),
-        lessThan(broker.calls.indexOf('connect')),
-      );
-      await finish(t);
-    },
-  );
 
   testWidgets(
     'physical PCs have no console entry even with console capabilities',

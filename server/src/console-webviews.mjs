@@ -17,7 +17,7 @@ export class ConsoleWebviews {
     const user = this.store.authenticate(binding.parentHash);
     if (!user || user.id !== binding.userId || user.must_change_credentials) return null;
     const desktop = this.store.assignedDesktop(user.id, binding.desktopId);
-    return desktop?.kind === 'vm' || desktop?.kind === 'pc' ? user : null;
+    return desktop?.kind === 'vm' ? user : null;
   }
   prune() {
     const now = this.now();

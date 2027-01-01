@@ -14,9 +14,8 @@ enum CheckState { ok, pending, warn, unknown }
 
 /// A step the signed-in user can take from the tile or the checklist.
 /// [console]: Windows is signed out or locked; its Proxmox console opens the
-/// real sign-in screen (the stream never shows it). A 로컬 PC's own Host
-/// serves the lock screen instead.
-/// [releaseConsole]: a console connection holds the desktop; end it and stream.
+/// real sign-in screen (the stream never shows it).
+/// [releaseConsole]: a console connection holds the VM; end it and stream.
 enum ReadinessAction { start, reboot, refresh, console, releaseConsole }
 
 /// How long a state that needs a person has to last before a start that was
@@ -124,7 +123,10 @@ class DesktopReadiness {
     return sizes.isEmpty ? '' : ' · ${sizes.join(', ')}';
   }
 
-  static ({String headline, String detail}) _preparation(StreamPreparation p) =>
+  static ({String headline, String detail}) _preparation(
+    StreamPreparation p,
+    DesktopMachine m,
+  ) =>
       switch (p) {
         StreamPreparation.restart => (
           headline: l10n.windowsNeedsRestart,
@@ -152,7 +154,14 @@ class DesktopReadiness {
         ),
         StreamPreparation.locked => (
           headline: l10n.windowsLocked2,
-          detail: l10n.unlockConnect,
+          // A 로컬 PC with a Host from before lock-stream-v1, and that is on
+          // offer: what can be done from here.
+          detail:
+              m.kind == MachineKind.pc &&
+                  m.hostUpdate.offered &&
+                  m.hostUpdate.streamsLocked
+              ? l10n.updateHostConnectLocked
+              : l10n.unlockConnect,
         ),
         StreamPreparation.administrator => (
           headline: l10n.signWindowsAdministratorAccount,
@@ -412,13 +421,13 @@ class DesktopReadiness {
           return ReadinessCheck(
             label,
             CheckState.unknown,
-            _preparation(p).detail,
+            _preparation(p, m).detail,
           );
         }
         return ReadinessCheck(
           label,
           CheckState.warn,
-          '${p.badge} · ${_preparation(p).detail}',
+          '${p.badge} · ${_preparation(p, m).detail}',
           action: p == StreamPreparation.restart && m.canReboot
               ? ReadinessAction.reboot
               : null,
@@ -540,11 +549,15 @@ class DesktopReadiness {
               l10n.takeOverWindowsScreenConnect,
               l10n.bringsWindowsScreenUsedRdp,
             )
+          // A locked 로컬 PC opens at its lock screen (lock-stream-v1).
           : make(
               TilePhase.ready,
               l10n.running,
-              l10n.readyConnect,
-              failure?.headline ?? l10n.serverSaysYouCanConnect,
+              m.windowsLocked ? l10n.windowsLocked2 : l10n.readyConnect,
+              failure?.headline ??
+                  (m.windowsLocked
+                      ? l10n.connectThenUnlock
+                      : l10n.serverSaysYouCanConnect),
             );
     }
     if (stopped) {
@@ -590,9 +603,9 @@ class DesktopReadiness {
               l10n.youCanConnectWhenDone,
             );
     }
-    // A console connection holds the desktop and its display: say so and
-    // offer to end it, instead of a display-preparation wait.
-    if (m.consoleInUse && hostUp) {
+    // A console connection holds the VM and its display: say so and offer
+    // to end it, instead of a display-preparation wait.
+    if (m.consoleInUse && m.kind == MachineKind.vm && hostUp) {
       return make(
         TilePhase.attention,
         l10n.running,
@@ -711,19 +724,12 @@ class DesktopReadiness {
       // (the stream never shows the sign-in screen). Right after the Host
       // connects this may still be the automatic login, which switches the
       // tile to 스트리밍 연결 by itself.
-      // A 로컬 PC offers its Console only while Windows is locked, also where
-      // its Host names no more than that Windows takes no stream.
-      final pc = m.kind == MachineKind.pc;
-      final prepared = m.streamPreparation;
-      final locked =
-          prepared == StreamPreparation.locked ||
-          (pc && (prepared == null || prepared == StreamPreparation.session));
       final signedOut =
-          locked ||
-          (!pc &&
-              (m.vmStateReason == 'windows_login' ||
-                  prepared == StreamPreparation.login));
-      if (signedOut && m.canOpenConsole) {
+          m.vmStateReason == 'windows_login' ||
+          m.streamPreparation == StreamPreparation.login ||
+          m.streamPreparation == StreamPreparation.locked;
+      if (signedOut && m.kind == MachineKind.vm && hostUp) {
+        final locked = m.streamPreparation == StreamPreparation.locked;
         return make(
           TilePhase.attention,
           l10n.running,
@@ -756,11 +762,11 @@ class DesktopReadiness {
       }
       final p = m.streamPreparation;
       if (p == StreamPreparation.maintenance) {
-        final text = _preparation(p!);
+        final text = _preparation(p!, m);
         return make(TilePhase.waiting, l10n.running, text.headline, text.detail);
       }
       if (p != null) {
-        final text = _preparation(p);
+        final text = _preparation(p, m);
         return make(
           TilePhase.attention,
           l10n.running,

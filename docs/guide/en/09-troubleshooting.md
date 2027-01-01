@@ -20,7 +20,8 @@ If there is an error message, look for the same message below.
 | The desktop card shows Host offline or a screen setup error | See [Host and virtual display](#host-is-offline-or-the-screen-is-not-ready). |
 | The connection window opened but the screen is black | See [Black streaming screen](#the-streaming-screen-is-black). |
 | The screen works, but only file copy or USB does not | Check the allowed features in **Guide** under **Settings** on the toolbar. |
-| Windows is signed out or locked | Sign in with **▾ → Console** on the card, or use **⏻ → Restart**. |
+| A local PC is locked | **Connect** as usual and unlock it on its lock screen. |
+| The Windows of a VM is signed out or locked | Sign in with **▾ → Console** on the card, or use **⏻ → Restart**. |
 | You cannot click a security prompt (UAC) | See [Security prompts](#when-a-security-prompt-uac-appears). |
 | Console does not open or is black | See [Console problems](#console-does-not-open-or-is-black). |
 
@@ -91,7 +92,7 @@ To run over HTTP on the same internal network, read [Security](10-security.md) f
 | **Display not ready** | Ask the administrator to check the Host. | Check the status and the needed action in **Virtual display** in Host settings. |
 | **Host setting up screen** | Connect again when setup is done. | If it stays stuck, check **Diagnostics** in Host settings. |
 | **Check Windows account** | Ask the administrator to check the Windows account. | Check the saved account in **Windows sign-in** in Host settings. |
-| **Windows sign-in needed** or **Windows is locked** | Open it with **Console** on the card and sign in or unlock it. **Restart** signs in automatically. | Check that an account is saved in **Windows sign-in** on the Host. If the Windows password was changed, save the new one. |
+| **Windows sign-in needed** or **Windows is locked** | If a local PC's card shows **Connect**, connect and unlock it on its lock screen. Open a VM with **Console** on the card and sign in or unlock it. **Restart** signs in automatically. | Check that an account is saved in **Windows sign-in** on the Host. If the Windows password was changed, save the new one. |
 | **Restart needed** | Save your open work, then **Restart**. | Check the cause shown, then restart that Windows. |
 | **Cleaning up** | You can connect when it is done. Wait a moment. | If it keeps happening, check the screen recovery status in **Diagnostics** on the Host. |
 
@@ -148,14 +149,12 @@ If it still freezes, check the path and the delay under **Connection quality** i
 
 Console shows the QEMU screen, the default screen of a Proxmox VM.
 While Console is open, only this basic display is on. When you close it, the other displays come back.
-On a local PC, Console opens only while Windows is locked, and shows that PC's lock screen.
+Local PCs have no Console.
 
 | Message in Console | What to do |
 | --- | --- |
 | **There is no picture for the Console** | The VM's Proxmox display is none or a serial terminal, or a passed-through GPU is the primary VGA. The administrator sets **Hardware → Display** of the VM to **Standard VGA** in Proxmox and restarts the VM. |
 | **The sign-in screen may be on a display the Console can't show.** | The VM has a PCI device (such as a GPU) and is signed out or locked. **Restart** the desktop. It signs in automatically. |
-| **It can't be unlocked from here** | This Windows asks for Ctrl+Alt+Del on its lock screen first, and that cannot be sent from a distance. Use **⏻ → Restart** on the card, then **Force restart**. Unsaved work is lost. |
-| **Couldn't get the lock screen** | Check that the desktop is on and try again. If it keeps appearing, update the Host or restart the desktop. |
 | **Another remote connection is in use** | Someone is connected by streaming. **End streaming and connect** ends that connection and connects right away. |
 | **(account) is using it in the Console**, **The Console is open somewhere else** | **End Console and connect** ends that connection and connects right away. |
 | **Cleaning up the previous connection** | It connects by itself when that is done. If **Reconnect** appears, select it. |
@@ -184,8 +183,8 @@ These cases do not work yet or have not been checked:
 | Case | What to do |
 | --- | --- |
 | A prompt that dims the screen (the secure desktop, Windows' default setting) | Not yet checked in a real environment. If you cannot use it, follow the advice below. |
-| The **A security prompt is open on the desktop** screen | Disconnect, open it with **Console** on the card, and respond there. |
-| Windows is signed out or locked | It does not stream. Use **Console** or **Restart**. |
+| The **A security prompt is open on the desktop** screen | On a VM, disconnect, open it with **Console** on the card, and respond there. On a local PC, the picture comes back when the prompt closes. |
+| The Windows of a VM is signed out or locked | It does not stream. Use **Console** or **Restart**. |
 
 ## No sound
 

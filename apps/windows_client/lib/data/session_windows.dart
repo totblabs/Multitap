@@ -363,8 +363,8 @@ class SessionWindows {
         final left = displayModeFrom(call.arguments);
         if (left != null) _displayModes.add(left);
       } else if (call.method == 'consoleRequested') {
-        // A session window asked to open the Console of its desktop (signed
-        // out or locked Windows): the launcher opens it after its own checks.
+        // A session window asked to open the Console of its VM (signed out or
+        // locked Windows): the launcher opens it after its own checks.
         final value = call.arguments;
         final desktop = value is Map ? value['desktopId'] : null;
         if (desktop is String &&
@@ -380,7 +380,7 @@ class SessionWindows {
   static void bindConsoleRequests(Future<void> Function(String)? open) =>
       _console = open;
 
-  /// From a session window: asks the launcher to open this desktop's Console.
+  /// From a session window: asks the launcher to open this VM's Console.
   static Future<bool> openConsoleInLauncher(String desktopId) async {
     try {
       return await channel.invokeMethod<bool>('openConsoleInLauncher', {

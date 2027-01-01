@@ -4,6 +4,7 @@ import { networkInterfaces } from 'node:os';
 import { readFileSync } from 'node:fs';
 import { HttpError } from './errors.mjs';
 import { hostResourcesFreshMs } from './host-resources.mjs';
+import { lockStreamHello } from './lock-stream.mjs';
 
 // Power for approved physical PCs (pc-power-v1).
 // 종료 and 다시 시작 go to the PC's Host over its authenticated
@@ -298,7 +299,7 @@ export class PcPower {
     if (awake === null) return;
     host.awake = awake ?? null;
     host.powerForce = value.force === pcPowerForceProtocol;
-    this.relay.lockConsoles?.hello(host, value);
+    lockStreamHello(host, value);
     host.pcPower = new Set(value.actions);
     host.wakeRelay = relay ? new Set(relay.networks) : null;
     const id = host.identity.desktop_id;

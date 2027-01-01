@@ -150,8 +150,12 @@ Future<DesktopMachine> waitForStreamDisplayControl(
           ? value.status != MachineStatus.poweredOff
           : value.powerState == 'running' && !value.powerStale);
 
+  // A locked Windows offers no second output until it is unlocked: its stream
+  // starts with one (lock-stream-v1).
   bool settled(DesktopMachine value) =>
-      (!independentTracks || value.independentDisplayStreaming) &&
+      (!independentTracks ||
+              value.independentDisplayStreaming ||
+              value.windowsLocked) &&
           !(initialPreparation &&
               (value.streamPreparation == StreamPreparation.maintenance ||
                   value.streamPreparation == StreamPreparation.checking ||

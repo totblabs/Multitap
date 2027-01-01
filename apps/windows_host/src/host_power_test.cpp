@@ -53,15 +53,15 @@ host::Json wake(const std::string& macs, const std::string& networks, const std:
 std::string woke(int sent, const std::string& code) {
   return "{\"type\":\"host.wake.result\",\"requestId\":\"" + id + "\",\"sent\":" + std::to_string(sent) + ",\"code\":\"" + code + "\"}";
 }
-const std::string helloStart = "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"pc-power-force-v1\",\"lockConsole\":\"lock-console-v1\",\"wake\":[{\"mac\":\"D8:BB:C1:12:34:56\",\"wakeEnabled\":true,\"magicPacket\":true}]";
+const std::string helloStart = "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"pc-power-force-v1\",\"lockStreamProtocol\":\"lock-stream-v1\",\"wake\":[{\"mac\":\"D8:BB:C1:12:34:56\",\"wakeEnabled\":true,\"magicPacket\":true}]";
 }  // namespace
 
 int main() {
   {
     Fixture f;
-    require(f.power.hello() == "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"pc-power-force-v1\",\"lockConsole\":\"lock-console-v1\",\"wake\":[{\"mac\":\"D8:BB:C1:12:34:56\",\"wakeEnabled\":true,\"magicPacket\":null},{\"mac\":\"00:11:22:33:44:55\",\"wakeEnabled\":false,\"magicPacket\":false}]}", "hello announces both actions and the wired adapters");
+    require(f.power.hello() == "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"pc-power-force-v1\",\"lockStreamProtocol\":\"lock-stream-v1\",\"wake\":[{\"mac\":\"D8:BB:C1:12:34:56\",\"wakeEnabled\":true,\"magicPacket\":null},{\"mac\":\"00:11:22:33:44:55\",\"wakeEnabled\":false,\"magicPacket\":false}]}", "hello announces both actions and the wired adapters");
     host::HostPower unreadable({[](bool, bool) -> DWORD { return ERROR_SUCCESS; }, []() -> std::vector<host::WakeAdapter> { throw std::runtime_error("fixture"); }}, [](const std::string&) {});
-    require(unreadable.hello() == "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"pc-power-force-v1\",\"lockConsole\":\"lock-console-v1\"}", "unreadable adapters omit the list so the broker keeps the last one");
+    require(unreadable.hello() == "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"pc-power-force-v1\",\"lockStreamProtocol\":\"lock-stream-v1\"}", "unreadable adapters omit the list so the broker keeps the last one");
     require(host::hostPowerHello(std::vector<host::WakeAdapter>{}).ends_with(",\"wake\":[]}"), "no wired adapter is an empty list");
   }
   {

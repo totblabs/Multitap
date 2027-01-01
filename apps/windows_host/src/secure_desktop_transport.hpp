@@ -28,7 +28,8 @@ struct Command {
   HANDLE section = nullptr, event = nullptr, input = nullptr, worker = nullptr;
 };
 
-inline std::optional<Command> parseCommand(int argc, const wchar_t* const* argv) {
+// verb: the first word, which names the helper (this one, or the lock screen's: lock_stream_entry.hpp).
+inline std::optional<Command> parseCommand(int argc, const wchar_t* const* argv, const wchar_t* verb = secureDesktopHelperVerb) {
   Command c;
   bool haveSession = false, haveSid = false, haveAdapter = false, haveRect = false;
   const auto handle = [](const wchar_t* value) -> HANDLE {
@@ -39,7 +40,7 @@ inline std::optional<Command> parseCommand(int argc, const wchar_t* const* argv)
   };
   for (int i = 1; i < argc; ++i) {
     const std::wstring key = argv[i];
-    if (i == 1 && key == L"--secure-desktop-helper-v1") continue;
+    if (i == 1 && key == verb) continue;
     if (i + 1 >= argc) return {};
     const wchar_t* value = argv[++i];
     if (key == L"--session") {

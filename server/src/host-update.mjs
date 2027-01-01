@@ -105,8 +105,6 @@ export class HostUpdates {
     return session.mode === 'stream' && !session.signinPolicy && !session.initialFrameDeadline && !session.profilePreparing &&
       (session.trackState ? session.trackState.shown === true : session.streamReady === true || (!!session.resize && !session.resize.initial));
   }
-  // Somebody uses the desktop: a stream, or a PC's lock screen, which comes from its Host too.
-  inUse(desktopId) { return this.sessionActive(desktopId) || this.relay.lockConsoles?.shown(desktopId) === true; }
   // Its installer has been started and has not said yet how it ended.
   installing(desktopId) { return this.operations.get(desktopId)?.status === 'installing'; }
   // The Host goes away for its installer now: that is how its connections end. While the installer still waits for
@@ -119,7 +117,7 @@ export class HostUpdates {
     if (operation?.status !== 'installing' || operation.code !== 'installer_waiting') return;
     operation.code = ''; operation.checkedAt = this.now(); this.changed();
   }
-  busy(desktopId, watched = false) { const r = this.relay; return r.accessPending?.() === true || (!watched && this.inUse(desktopId)) || r.vmConfigBusy?.(desktopId) === true || r.displayBusy.has(desktopId) || !!r.powerBusy(desktopId) || r.pcPower?.busy(desktopId) === true || r.sessionStop.blocked(desktopId); }
+  busy(desktopId, watched = false) { const r = this.relay; return r.accessPending?.() === true || (!watched && this.sessionActive(desktopId)) || r.vmConfigBusy?.(desktopId) === true || r.displayBusy.has(desktopId) || !!r.powerBusy(desktopId) || r.pcPower?.busy(desktopId) === true || r.sessionStop.blocked(desktopId); }
   // Sessions, display/console changes and power actions wait for a dispatched
   // update; a disconnecting request also holds them while it waits for its
   // connected Host. With the Host gone (the desktop shut down) nothing can be
@@ -143,7 +141,7 @@ export class HostUpdates {
     const newer = !!(version && latestVersion && compareReleaseVersions(latestVersion, version) > 0);
     const supported = connected && this.supported(host);
     return { protocol: hostUpdateProtocol, minimumVersion: hostUpdateMinimumVersion, connected, supported, version, latestVersion, newer,
-      available: supported && newer && !(operation && active.has(operation.status)), sessionActive: this.inUse(desktopId), operation: this.public(operation) };
+      available: supported && newer && !(operation && active.has(operation.status)), sessionActive: this.sessionActive(desktopId), operation: this.public(operation) };
   }
   async views(desktopIds) {
     const { latest } = await this.releases();
@@ -177,7 +175,7 @@ export class HostUpdates {
     const order = compareReleaseVersions(version, running);
     if (order === 0) throw new HttpError(409, 'host_update_current');
     if (order < 0 && !allowDowngrade) throw new HttpError(409, 'host_update_not_newer');
-    if (disconnectSessions && ownSessionsOnly !== undefined && ([...r.sessions.values()].some(session => session.desktopId === desktopId && session.userId !== ownSessionsOnly) || r.lockConsoles?.shown(desktopId, ownSessionsOnly))) throw new HttpError(409, 'desktop_busy', 'desktop_busy', { reason: 'other_user', takeover: false });
+    if (disconnectSessions && ownSessionsOnly !== undefined && [...r.sessions.values()].some(session => session.desktopId === desktopId && session.userId !== ownSessionsOnly)) throw new HttpError(409, 'desktop_busy', 'desktop_busy', { reason: 'other_user', takeover: false });
     const previous = this.operations.get(desktopId);
     if (previous && active.has(previous.status)) throw new HttpError(409, 'host_update_in_progress');
     if (this.operations.size >= 10000 && !previous) throw new HttpError(503, 'host_update_busy');
@@ -188,7 +186,7 @@ export class HostUpdates {
     this.operations.set(desktopId, operation); this.outcomes.delete(desktopId);
     this.audit('host_update_requested', actor, `${desktopId}:${running}>${version}:${source}${disconnectSessions ? ':disconnect' : ''}`);
     if (disconnectSessions) for (const session of [...r.sessions.values()]) if (session.desktopId === desktopId && !this.watched(session)) r.stop(session, 'host_update');
-    if (this.busy(desktopId, disconnectSessions)) { if (!disconnectSessions && this.inUse(desktopId)) operation.code = 'session_active'; }
+    if (this.busy(desktopId, disconnectSessions)) { if (!disconnectSessions && this.sessionActive(desktopId)) operation.code = 'session_active'; }
     else this.dispatch(operation);
     this.changed();
     return this.view(desktopId, latest);

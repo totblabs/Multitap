@@ -63,6 +63,23 @@ final _signedOut = _vm(
 );
 final _ready = _vm(hostOnline: true, vmState: 'ready');
 
+/// A PC that woke to its lock screen: its stream can be opened there
+/// (lock-stream-v1).
+final _lockedPc = DesktopMachine(
+  id: 'qa',
+  name: 'QA',
+  description: '',
+  kind: MachineKind.pc,
+  status: MachineStatus.ready,
+  specification: 'Windows 11 Pro',
+  accent: Colors.blue,
+  hostOnline: true,
+  interactiveSession: true,
+  virtualDisplayReady: true,
+  windowsLocked: true,
+  localPcApproved: true,
+);
+
 DesktopMachine _pc({required bool approved}) => DesktopMachine(
   id: 'qa',
   name: 'QA',
@@ -372,6 +389,31 @@ void main() {
         await launcher.settle(tester);
       }
       expect(launcher.asked, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'A PC that wakes to its lock screen is connected to by itself (lock-stream-v1)',
+    (tester) async {
+      final launcher = _Launcher(_pc(approved: true));
+      await launcher.show(tester);
+      await tester.tap(find.byKey(const Key('desktop-power-qa')));
+      await launcher.settle(tester);
+      await tester.tap(find.byKey(const Key('power-start-qa')));
+      await launcher.settle(tester);
+      await tester.tap(find.byKey(const Key('confirm-power-connect-qa')));
+      await launcher.settle(tester);
+      expect(launcher.asked, ['qa start']);
+      launcher.power.complete();
+      await launcher.settle(tester);
+      await launcher.seconds(tester, 20);
+      expect(launcher.opened, isEmpty);
+      await launcher.show(tester, _lockedPc);
+      expect(launcher.opened, [SessionDisplayMode.windowed]);
+      await launcher.show(tester);
+      await launcher.seconds(tester, 3);
+      expect(launcher.opened, hasLength(1));
+      expect(find.text('Windows가 잠겨 있어요'), findsOneWidget);
     },
   );
 }

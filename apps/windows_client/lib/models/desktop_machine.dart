@@ -36,7 +36,6 @@ class DesktopMachine {
     this.qemuAgentOff = false,
     this.samePc = false,
     this.consoleBrowserProtocol,
-    this.consoleWebView = false,
     this.vmAudio = false,
     this.audioState,
     this.localPcApproved = false,
@@ -44,6 +43,7 @@ class DesktopMachine {
     this.hostOnline,
     this.thumbnailPrivacy,
     this.interactiveSession,
+    this.windowsLocked = false,
     this.virtualDisplayReady,
     this.streamPreparation,
     this.powerState = 'unknown',
@@ -95,15 +95,6 @@ class DesktopMachine {
       kind == MachineKind.vm &&
       RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$').hasMatch(id) &&
       consoleBrowserProtocol == 'console-browser-v1';
-
-  /// The broker offers the Console page for this desktop now
-  /// ([BrokerDesktop.consoleWebViewSupported]).
-  final bool consoleWebView;
-
-  /// Console is offered for this desktop: always for a VM (opening it says
-  /// what is missing), for a 로컬 PC only while the broker offers it, which is
-  /// while Windows is locked there.
-  bool get canOpenConsole => kind == MachineKind.vm || consoleWebView;
   final bool vmAudio;
 
   /// The VM's sound card as the broker last read it: absent, present or
@@ -114,6 +105,11 @@ class DesktopMachine {
   final StreamPreparation? streamPreparation;
   final ThumbnailPrivacy? thumbnailPrivacy;
   final bool? hostOnline, interactiveSession, virtualDisplayReady;
+
+  /// Windows is locked there and a connection shows its lock screen
+  /// (lock-stream-v1, local PCs). It is ready like any other meanwhile, with
+  /// one monitor.
+  final bool windowsLocked;
   final String powerState;
   final DateTime? powerCheckedAt;
   final bool powerStale, powerBusy, powerCanForceStop;
@@ -357,7 +353,6 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
-    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -365,6 +360,7 @@ class DesktopMachine {
     hostOnline: hostOnline,
     thumbnailPrivacy: thumbnailPrivacy,
     interactiveSession: interactiveSession,
+    windowsLocked: windowsLocked,
     virtualDisplayReady: virtualDisplayReady,
     streamPreparation: streamPreparation,
     consolePreparation: consolePreparation,
@@ -418,7 +414,6 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
-    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -426,6 +421,7 @@ class DesktopMachine {
     hostOnline: hostOnline,
     thumbnailPrivacy: thumbnailPrivacy,
     interactiveSession: interactiveSession,
+    windowsLocked: windowsLocked,
     virtualDisplayReady: virtualDisplayReady,
     streamPreparation: streamPreparation,
     consolePreparation: consolePreparation,
@@ -479,7 +475,6 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
-    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -487,6 +482,7 @@ class DesktopMachine {
     hostOnline: hostOnline,
     thumbnailPrivacy: thumbnailPrivacy,
     interactiveSession: interactiveSession,
+    windowsLocked: windowsLocked,
     virtualDisplayReady: virtualDisplayReady,
     streamPreparation: streamPreparation,
     consolePreparation: consolePreparation,
@@ -540,7 +536,6 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
-    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -548,6 +543,7 @@ class DesktopMachine {
     hostOnline: hostOnline,
     thumbnailPrivacy: thumbnailPrivacy,
     interactiveSession: interactiveSession,
+    windowsLocked: windowsLocked,
     virtualDisplayReady: virtualDisplayReady,
     streamPreparation: streamPreparation,
     consolePreparation: consolePreparation,
@@ -602,7 +598,6 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
-    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -610,6 +605,7 @@ class DesktopMachine {
     hostOnline: hostOnline,
     thumbnailPrivacy: thumbnailPrivacy,
     interactiveSession: interactiveSession,
+    windowsLocked: windowsLocked,
     virtualDisplayReady: virtualDisplayReady,
     streamPreparation: streamPreparation,
     consolePreparation: consolePreparation,
@@ -663,7 +659,6 @@ class DesktopMachine {
     samePc: samePc,
     qemuAgentOff: qemuAgentOff,
     consoleBrowserProtocol: consoleBrowserProtocol,
-    consoleWebView: consoleWebView,
     vmAudio: vmAudio,
     audioState: audioState,
     localPcApproved: localPcApproved,
@@ -671,6 +666,7 @@ class DesktopMachine {
     hostOnline: hostOnline,
     thumbnailPrivacy: thumbnailPrivacy,
     interactiveSession: interactiveSession,
+    windowsLocked: windowsLocked,
     virtualDisplayReady: virtualDisplayReady,
     streamPreparation: streamPreparation,
     powerState: powerState,
@@ -710,8 +706,7 @@ class DesktopMachine {
     pcPower: pcPower,
   );
 
-  /// A console connection holds this desktop: the tile offers
-  /// 'Console 끊고 연결'.
+  /// A console connection holds this VM: the tile offers 'Console 끊고 연결'.
   final bool consoleInUse;
 
   /// Whose console that is, for the questions before it is cut off: idle where

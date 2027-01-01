@@ -115,7 +115,9 @@ A running service is not streaming readiness: the worker in the user's
 session must find and validate the owned virtual outputs before `streaming` is
 true. Without an interactive user, an owned output or while in maintenance
 the Host reports `streaming:false` and connects are refused with 409
-`stream_unavailable`.
+`stream_unavailable`. One exception: a local PC whose Windows is locked with
+somebody signed in, on a Host that streams the lock screen
+([lock screen in the stream](#lock-screen-in-the-stream-lock-stream-v1)).
 
 ### Stand-still records (host-held-v1)
 
@@ -387,6 +389,7 @@ request and the grant. Sections below give the details.
 | `pen-input-v1` | `penInputProtocol` | `penInputProtocol` | [a Windows pen](#pen-input-pen-input-v1) |
 | `caret-v1` | `caretProtocol` | `caretProtocol` | [text caret position](#caret-follow-caret-v1) |
 | `start-primary-v1` | `startPrimaryProtocol` | - (broker admission only) | a physical PC's [initial viewport](#initial-viewport-epoch-v1) with `'0'` not primary at rest |
+| `lock-stream-v1` | `lockStreamProtocol` (broker shows it, with `windowsLocked` while locked) | `lockStreamProtocol` | [a local PC's lock screen in the stream](#lock-screen-in-the-stream-lock-stream-v1) |
 | `speaker-mute-v1` | `speakerMuteProtocol` | - (the broker adds `speakerMuteProtocol` to a physical PC's `session.start`) | [a physical PC's speakers are silent](#speaker-mute-speaker-mute-v1) while it is streamed |
 | `display-scale-v1`, `display-scale-outputs-v1` | `displayScaleProtocol`, `displayScaleOutputsProtocol` | `displayScaleProtocol`, `displayScale`, `displayScaleOutputsProtocol` | [Windows display scale](#display-scale-display-scale-v1) of the owned output |
 | `tiles-v1` | in band | `lt1-` ping nonces | [lossless tiles](#lossless-tiles-tiles-v1) |
@@ -1743,6 +1746,89 @@ process name is read or sent.
   key row, 24 dp at the sides) and moves the picture only when it leaves it. A
   move by hand suspends following until the caret jumps out of view or the
   picture is tapped.
+
+## Lock screen in the stream (lock-stream-v1)
+
+A local PC (a desktop without a Proxmox console) whose Windows is locked is
+connected to like any other: the stream shows Windows' own lock screen, the
+person unlocks it there, and the same stream goes on. A Windows that locks during
+a stream of one output does not end it either. Nothing of Windows' lock is bypassed, and only
+the account it is assigned to, or an administrator, gets there. A VM has its Console and is not
+part of this.
+
+**The Host says it can.** `host.power.hello` carries
+`lockStreamProtocol: 'lock-stream-v1'`. The capability report of a locked
+Windows stays what it always was (`interactiveSession` and `streaming` false,
+`consoleRecoveryReason: 'windows_session_locked'`, no monitors), so an older
+broker refuses as before. Beside it stands what holds for a stream opened now:
+
+```json
+"lockStream":{"protocol":"lock-stream-v1","capabilities":{"interactiveSession":true,"streaming":true,"virtualDisplayReady":true,"monitors":[{"id":"0","width":1920,"height":1080,"primary":true}]}}
+```
+
+`capabilities` holds only the fields a lock changes: readiness, the clipboard, the
+resize, initial viewport and profile markers, drives, `maxStreamFps`, and exactly
+one monitor `'0'`. The broker lays these, and no others, over the report of a local
+PC; the result passes the same checks as any report and adds
+`windowsLocked: true` for the client. Where the lock screen cannot be streamed
+there is a `reason` in place of `capabilities` (`needs_sas`: this Windows asks for
+Ctrl+Alt+Del first, which cannot be sent; `display_unavailable`;
+`host_maintenance`), and the PC is refused as a locked one always was. With
+nobody signed in there is no `lockStream`.
+
+**An older Host** is refused the same way. The list says `hostUpdate.streamsLocked:
+true` for a local PC whose connected Host did not say that it can, where the newest
+Host in the catalog can (1.1.123 and later). The card of such a locked PC then says
+that updating its Host is enough, while that update is on offer. Nothing is updated
+by itself for it.
+
+**Connecting.** The client names `lockStreamProtocol` where the list shows it, and
+the response repeats it. `session.start` of a local PC carries it on every Host
+that said so, locked or not, one output or two, also for a client that did not
+ask: that one sees the lock screen and can unlock it. A stream that starts while
+Windows is locked has one output. Two are refused with
+`track_streaming_unavailable`; the apps ask for one, and two can be chosen after
+the unlock.
+
+**During the stream.** On the control channel, only in a session with the marker:
+
+```json
+{"type":"stream.lock","sessionId":"<uuid>","state":"locked"}
+```
+
+`locked` -> (`unlocked` -> (`ready` | `display_failed`))*. `locked` may come before
+the first `stream.info`. `unlocked` means that the person opened it and the Host
+is getting the desktop ready; `ready` that everything works as in an ordinary
+stream; `display_failed` that the desktop is in the picture but not in the size
+asked for. After `host.session.resume` the Host says the present state again. The
+broker takes exactly these three fields of the session's own Host, drops a state
+it does not know, passes a state on once, and only to a client that asked. It
+repeats the last one when that client comes back.
+
+After `display_failed` the Host's report says that its display takes no size. The
+Host tries the display again with the next `stream.resize`, so the broker sends
+that on whatever the report says, always with `resizeAcceptProtocol`, and the
+Host's refusal (`desktop_unavailable`, `unchanged: true`) leaves the stream as it is.
+
+From `locked` until `ready` or `display_failed`:
+
+- `stream.resize` is refused before it is accepted (`desktop_unavailable`,
+  `unchanged: true`), so a session is never closed for it. The apps ask for no
+  size and no display scale meanwhile, and for the size they have then, once,
+  after it.
+- Keys, text, the pointer and the wheel go to the lock screen. The Host makes a
+  mouse of touch and pen contacts. Relative movement and the held pointer are
+  dropped; the apps give the mouse back at `locked` and ask for it again after.
+- The caret, the IME state and the count of outputs are silent or refused.
+- There is no time limit.
+
+A stream of two outputs (`tracks-v1`) still ends at a lock: the Host closes it with
+`no_interactive_session`, marker or not, and sends no `stream.lock` for it. The next
+connection has one output and shows the lock screen, and the apps say so on the
+card of the stream that ended. (The broker would keep such a
+stream through a lock and for 20 s after `ready`; no Host asks that of it.) Signing
+out, or another person signing in at that PC, ends any stream with
+`no_interactive_session` as ever.
 
 ## Speaker mute (speaker-mute-v1)
 

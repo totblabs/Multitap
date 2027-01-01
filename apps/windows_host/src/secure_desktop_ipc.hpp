@@ -22,6 +22,12 @@
 #include <cstring>
 #include <vector>
 
+namespace host::secure {
+// The first word of a helper's command line (secure_desktop_transport.hpp parseCommand). The helper of a UAC prompt, and the
+// one that shows the lock screen of a marked stream (lock_stream_helper.hpp), which has rules of its own.
+inline constexpr wchar_t secureDesktopHelperVerb[] = L"--secure-desktop-helper-v1", lockStreamHelperVerb[] = L"--lock-stream-helper-v1";
+}  // namespace host::secure
+
 namespace host::secure::ipc {
 
 inline constexpr uint32_t frameMagic = 0x53454333u;  // 'SEC3'
@@ -42,7 +48,8 @@ struct FrameHeader {
   // event or a position outside the owned output), how often SendInput itself failed and its last error.
   volatile uint32_t inputReceived, inputDropped, inputInjected, inputRefused, inputSendFailed, inputLastError;
   volatile uint32_t inputOffDesktop;  // system injector only: not injected because the input desktop was not the user's
-  uint32_t reserved[3];
+  volatile uint32_t note;             // lock-stream-v1 only: what the helper sees (lock_stream.hpp Sight)
+  uint32_t reserved[2];
 };
 #pragma pack(pop)
 static_assert(sizeof(FrameHeader) == 64, "FrameHeader is 64 bytes");
@@ -80,6 +87,7 @@ inline void writeAlive(uint8_t* view) {
   auto* header = reinterpret_cast<FrameHeader*>(view);
   header->alive = header->alive + 1u;
 }
+inline void writeNote(uint8_t* view, uint32_t note) { reinterpret_cast<FrameHeader*>(view)->note = note; }
 struct InputCounts {
   uint32_t received = 0, dropped = 0, injected = 0, refused = 0, sendFailed = 0, lastError = 0, offDesktop = 0;
   bool operator==(const InputCounts&) const = default;
@@ -105,6 +113,7 @@ struct Reader {
   bool ready() const { return view && header()->magic == frameMagic && header()->width == width && header()->height == height; }
   uint32_t alive() const { return view ? header()->alive : 0u; }
   uint32_t state() const { return view ? header()->state : stateRunning; }
+  uint32_t note() const { return view ? header()->note : 0u; }
   InputCounts inputCounts() const {
     if (!view) return {};
     const auto* h = header();

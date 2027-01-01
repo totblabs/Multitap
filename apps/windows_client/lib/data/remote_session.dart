@@ -13,6 +13,7 @@ import 'audio_codec.dart';
 import 'client_diagnostic_codes.dart';
 import 'connect_timing.dart';
 import 'input_latency.dart';
+import 'lock_stream.dart';
 import 'remote_cursor.dart';
 import 'background_video.dart';
 import 'gamepad.dart';
@@ -1695,6 +1696,44 @@ class RemoteSession extends ChangeNotifier {
       const {'capture_failed', 'encoder_failed'}.contains(diagnosticCode);
   bool get resizing =>
       _resize != null || _outputChange != null || _capacityPending;
+  /// lock-stream-v1: what the Host said last of its Windows' lock. Null before
+  /// its first word, and always where the broker passes none on.
+  WindowsLock? get windowsLock => _windowsLock;
+  WindowsLock? _windowsLock;
+
+  /// The lock screen is in the picture, or the desktop's screens are still
+  /// coming back after it ([WindowsLock.holds]): no size and no scale is asked
+  /// for, and the mouse lock waits.
+  bool get lockHolds => _windowsLock?.holds == true;
+
+  void _lockSaid(WindowsLock lock) {
+    if (lock == _windowsLock) return;
+    final held = lockHolds;
+    _windowsLock = lock;
+    if (lockHolds) {
+      // A size refused on the way into the lock did not fail: it is asked for
+      // again after it.
+      resizeError = null;
+      // Where the desktop's caret was says nothing about the sign-in field.
+      caretUpdates.value = null;
+    } else if (held) {
+      _afterLock();
+    }
+    notifyListeners();
+  }
+
+  /// What the Host could not take while Windows was locked. The view asks for
+  /// its size.
+  void _afterLock() {
+    final scale = displayScaleWanted;
+    if (displayScaleSupported &&
+        scale != null &&
+        displayScaleApplied?.scale != scale) {
+      _send({'type': 'display.scale', 'scale': scale});
+    }
+    _cursorAfterResume();
+  }
+
   bool get canResizeTracks => connection.profileTracks && _tracks != null;
   bool get canResizeViewport =>
       connection.epochMedia &&
@@ -2030,6 +2069,7 @@ class RemoteSession extends ChangeNotifier {
   /// was away never reached it: once back, each one this session ever
   /// changed goes again as it stands now (a repeat changes nothing there).
   /// A held pointer it lets go of meanwhile, and answers when it has it again.
+  /// The same after a lock of Windows ([_afterLock]).
   bool _cursorComposeUsed = false,
       _cursorEchoUsed = false,
       _pointerHoldUsed = false,
@@ -2327,7 +2367,8 @@ class RemoteSession extends ChangeNotifier {
     }
     displayScaleWanted = percent;
     _displayScaleAsked = true;
-    _send({'type': 'display.scale', 'scale': percent});
+    // A locked Windows takes none: sent once it is unlocked ([_afterLock]).
+    if (!lockHolds) _send({'type': 'display.scale', 'scale': percent});
     notifyListeners();
     return true;
   }
@@ -2340,6 +2381,7 @@ class RemoteSession extends ChangeNotifier {
   void _displayScaleAfterResume() {
     final wanted = displayScaleWanted;
     if (_closed ||
+        lockHolds ||
         !_displayScaleAsked ||
         !displayScaleSupported ||
         wanted == null ||
@@ -2841,7 +2883,10 @@ class RemoteSession extends ChangeNotifier {
                   !_inputReady)) {
             return;
           }
-          if (event['event'] == 'moveRelative' && !relativeMouse) return;
+          if (event['event'] == 'moveRelative' &&
+              (!relativeMouse || lockHolds)) {
+            return;
+          }
           if (event['type'] == 'input.reset') {
             _discardPointerInput?.call();
           } else if (event['type'] == 'input' &&
@@ -3728,8 +3773,10 @@ class RemoteSession extends ChangeNotifier {
         final pending = _resize;
         if (pending == null || event['requestId'] != pending.requestId) return;
         resizeError = event['unchanged'] == true && pending.resizeId == null
-            ? resolutionFailureMessage(event['reason'], unchanged: true) ??
-                  keptSizeMessage
+            ? lockHolds
+                  ? null
+                  : resolutionFailureMessage(event['reason'], unchanged: true) ??
+                        keptSizeMessage
             : keptSizeMessage;
         _resize = null;
         if (!pending.done.isCompleted) pending.done.complete(false);
@@ -3855,6 +3902,15 @@ class RemoteSession extends ChangeNotifier {
         final standing = PointerStanding.parse(event);
         if (standing == null) throw const FormatException();
         if (_pointerHolding) onPointerStanding?.call(standing);
+      // lock-stream-v1 (only relayed for a granted connection). May come before
+      // the stream's first metadata.
+      case 'stream.lock':
+        final lock = WindowsLock.parse(event['state']);
+        if (connection.lockStream &&
+            event['sessionId'] == connection.sessionId &&
+            lock != null) {
+          _lockSaid(lock);
+        }
       // caret-v1 (only relayed for a granted connection).
       case 'caret':
         if (!caretSupported || event['sessionId'] != connection.sessionId) {
@@ -5359,6 +5415,13 @@ class RemoteSession extends ChangeNotifier {
     }
   }
 
+  /// The stream has this size already: nothing to ask for.
+  bool showsViewport(int targetWidth, int targetHeight) =>
+      (connection.initialViewport != null ||
+          (width == targetWidth && height == targetHeight)) &&
+      sourceWidth == targetWidth &&
+      sourceHeight == targetHeight;
+
   Future<bool> resizeViewport(
     int targetWidth,
     int targetHeight, {
@@ -5379,12 +5442,8 @@ class RemoteSession extends ChangeNotifier {
         !ownedOutputSize(targetWidth, targetHeight, portrait: streamSize)) {
       return false;
     }
-    if ((connection.initialViewport != null ||
-            (width == targetWidth && height == targetHeight)) &&
-        sourceWidth == targetWidth &&
-        sourceHeight == targetHeight) {
-      return true;
-    }
+    if (showsViewport(targetWidth, targetHeight)) return true;
+    if (lockHolds) return false;
     final beganUs = _clock.elapsedMicroseconds;
     // [resuming] again after each wait: a change recorded while the connection
     // is resumed never reaches the Host, and 15 s later it would end the
@@ -5394,7 +5453,8 @@ class RemoteSession extends ChangeNotifier {
         _clipboardTransferBlocked ||
         _closed ||
         resizing ||
-        resuming) {
+        resuming ||
+        lockHolds) {
       return false;
     }
     DecoderLimits? limits;
@@ -5419,6 +5479,7 @@ class RemoteSession extends ChangeNotifier {
           _closed ||
           resizing ||
           resuming ||
+          lockHolds ||
           _socket == null) {
         _clipboardAfterResize();
         return false;

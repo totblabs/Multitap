@@ -1,11 +1,17 @@
-# From run.ps1 (-LockScreen): this machine is a PC without a console (server.mjs, PROBE_PC). Its Windows is locked, and the lock screen is opened
-# the way the apps open it: with a password by the places of the keys, by its characters, after a wrong one, without a password, with the real
-# display taken away so that only the Host's own is left, with the screen turned off, and with the Host's service restarted under it. After each
-# unlock the desktop has to stream at once. The password of the account that runs this is changed: never on a machine somebody uses.
+# From run.ps1 (-LockScreen): this machine is a PC of the server's (server.mjs, PROBE_PC). Its Windows is locked, and the lock screen is opened in the
+# stream the way a person does it in the apps (lock-screen.mjs): with a password by the places of the keys, by its characters, after a wrong one,
+# without a password, locked under the stream, with the real display taken away so that only the Host's own is left, with the screen turned off, and
+# after a restart of the Host's service. After each unlock the desktop has to go on in the same stream. The password of the account that runs this is
+# changed: never on a machine somebody uses. A real Windows 11, with its clock and its modern standby, is tools/win11-qa/job-stream.ps1.
 Add-Type -Name Lock -Namespace Probe -MemberDefinition '[DllImport("user32", SetLastError=true)] public static extern bool LockWorkStation(); [DllImport("user32")] public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr first, IntPtr second, uint flags, uint ms, out IntPtr answer);'
 Get-Process MultitapHostSettings -ErrorAction SilentlyContinue | Stop-Process -Force
+# The pictures are looked at here, each of them; without ffmpeg this has proven nothing.
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+  $zip = Join-Path $env:TEMP 'ffmpeg.zip'; $to = Join-Path $env:TEMP 'probe-ffmpeg'; Invoke-WebRequest -UseBasicParsing 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip' -OutFile $zip; Expand-Archive $zip $to -Force
+  $env:FFMPEG = (Get-ChildItem $to -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName; if (-not $env:FFMPEG) { throw 'no ffmpeg: the pictures cannot be looked at' }
+}
 # The helper of the lock screen, by its command line; none may be left when nobody looks.
-function Get-Helpers { @(Get-CimInstance Win32_Process -Filter "Name='MultitapHost.exe'" | Where-Object CommandLine -like '*--lock-console-v1*' | ForEach-Object { "$($_.ProcessId) session $($_.SessionId)" }) }
+function Get-Helpers { @(Get-CimInstance Win32_Process -Filter "Name='MultitapHost.exe'" | Where-Object CommandLine -like '*--lock-stream-helper-v1*' | ForEach-Object { "$($_.ProcessId) session $($_.SessionId)" }) }
 function Get-Reason { (Invoke-RestMethod "$control/state").host.capabilities.consoleRecoveryReason }
 # Another process each time: this one keeps the screens it saw first. Encoded, or its quotes are lost on the way.
 $askScreens = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Screen]::AllScreens | ForEach-Object { "$($_.DeviceName) $($_.Bounds.Width)x$($_.Bounds.Height)$(if ($_.Primary) { '' primary'' })" }'))
@@ -14,48 +20,46 @@ function Set-OwnPassword([string]$word) {
   if ($word) { Set-LocalUser -Name $env:USERNAME -Password (ConvertTo-SecureString $word -AsPlainText -Force) }
   else { & net.exe user $env:USERNAME '""' | Out-Null; if ($LASTEXITCODE) { throw "no empty password here: $LASTEXITCODE" } }
 }
-# The server opens at most six Consoles a minute for one account (console-relay.mjs): this waits for its turn.
-$script:turns = @()
-function Wait-Turn { while (@($script:turns | Where-Object { $_ -gt (Get-Date).AddSeconds(-62) }).Count -ge 5) { Start-Sleep 1 }; $script:turns += Get-Date }
 # The lock screen of GitHub's Windows Server 2022 names nobody to sign in as, with or without Multitap: there is nowhere to type a password. What can be
-# looked at there is the picture, a key, a click, the restart and the refusal; it stays locked from the first step on.
+# looked at there is the picture, a key, the restart and the refusal; it stays locked from the first lock on.
 $unlocks = [Environment]::OSVersion.Version.Build -ge 26000
-# Locks, looks with lock-screen.mjs, and says what the list said meanwhile.
-function Test-Lock([string]$name, [string]$how, [string]$word, [scriptblock]$between) {
-  $was = Get-Reason; if ($unlocks -and $was -eq 'windows_session_locked') { throw 'still locked from before' }
-  $null = Invoke-RestMethod -Method Post "$control/lock"; if (-not [Probe.Lock]::LockWorkStation()) { throw 'Windows did not take the lock' }
-  $null = Wait-For 'the Host to say it is locked' 30 { (Get-Reason) -eq 'windows_session_locked' }
-  if ($between) { & $between }
-  Wait-Turn; $env:LOCK_PASSWORD = $word; & node (Join-Path $here 'lock-screen.mjs') $origin $control $Out $how $name | Write-Host; $code = $LASTEXITCODE; $env:LOCK_PASSWORD = ''
+# The app's part, and what it wrote down. No helper may be left afterwards.
+function Look-At([string]$name, [string]$how, [string]$word) {
+  $env:LOCK_PASSWORD = $word; try { & node (Join-Path $here 'lock-screen.mjs') $origin $control $Out $how $name | Write-Host; $code = $LASTEXITCODE } finally { $env:LOCK_PASSWORD = '' }
   $left = $null; for ($i = 0; $i -lt 20; $i++) { $left = Get-Helpers; if (-not $left) { break }; Start-Sleep -Milliseconds 500 }
   $told = Get-Content -LiteralPath (Join-Path $Out "lock-$name.json") -Raw -Encoding UTF8 | ConvertFrom-Json
   if ($code) { throw "$name`: exit $code $($told.steps[-1] | ConvertTo-Json -Compress -Depth 6)" }; if ($left) { throw "$name`: helpers left: $($left -join ', ')" }
-  [ordered]@{ steps = @($told.steps | ForEach-Object { "$($_.ms) $($_.what) $($_.value | ConvertTo-Json -Compress -Depth 6)" }); list = @(Invoke-RestMethod "$control/lock" | ForEach-Object { $_ } | ForEach-Object { "$($_.ms) $($_.reason) offered $($_.offered) open $($_.open)" }) }
+  @($told.steps | ForEach-Object { "$($_.ms) $($_.what) $($_.value | ConvertTo-Json -Compress -Depth 6)" })
 }
+function Lock-It { if (-not [Probe.Lock]::LockWorkStation()) { throw 'Windows did not take the lock' }; $null = Wait-For 'the Host to say it is locked' 30 { (Get-Reason) -eq 'windows_session_locked' } }
+function Test-Lock([string]$name, [string]$how, [string]$word, [scriptblock]$between) {
+  if ($unlocks -and (Get-Reason) -eq 'windows_session_locked') { throw 'still locked from before' }; Lock-It; if ($between) { & $between }; Look-At $name $how $word }
 # Windows 10 and 11 lock without Ctrl+Alt+Del and a server asks for it, so this machine is made like the PCs this is for.
 function Set-AskForKeys([bool]$ask) { Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' DisableCAD ([int](-not $ask)) -Type DWord }
 $asks = @('SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' | ForEach-Object { "$((Get-ItemProperty "HKLM:\$_").DisableCAD)" }) -join ' / '
 $lockWord = 'Pv-lock7'
-$null = Step 'lockSetup' { Set-OwnPassword $lockWord; Set-AskForKeys $false; [ordered]@{ user = $env:USERNAME; disableCADWas = $asks; reason = Get-Reason; screens = Get-Screens; helpers = @(Get-Helpers).Count } }
-$null = Step 'lockUnlocked' { $env:LOCK_PASSWORD = ''; $v = Invoke-RestMethod "$control/state"; if ($v.host.capabilities.consoleRecoveryReason -eq 'windows_session_locked') { throw 'locked before anything' }; $v.host.capabilities.consoleRecoveryReason }
-if (-not $unlocks) { $null = Step 'lockLook' { Test-Lock 'look' 'key,watch' $lockWord } }
+$null = Step 'lockSetup' { Set-OwnPassword $lockWord; Set-AskForKeys $false; $ready = Look-At 'ready' 'ready' ''; [ordered]@{ user = $env:USERNAME; disableCADWas = $asks; screens = Get-Screens; ready = $ready } }
+if (-not $unlocks) { $null = Step 'lockUnder' { Look-At 'under' 'under,watch,key' $lockWord } }
 if ($unlocks) {
-$null = Step 'lockPlaces' { Test-Lock 'places' 'key,places,stream' $lockWord }
-$null = Step 'lockWrong' { Test-Lock 'wrong' 'click,wrong,letters,stream' $lockWord }
+$null = Step 'lockPlaces' { Test-Lock 'places' 'key,places' $lockWord }
+$null = Step 'lockWrong' { Test-Lock 'wrong' 'click,wrong,letters' $lockWord }
+$null = Step 'lockUnder' { Look-At 'under' 'under,tap,places' $lockWord }
 # Only looked at and left: it stays locked, and is opened a second time.
-$null = Step 'lockTwice' { Test-Lock 'watch' 'watch' $lockWord; Wait-Turn; $env:LOCK_PASSWORD = $lockWord; & node (Join-Path $here 'lock-screen.mjs') $origin $control $Out 'key,letters,stream' 'again' | Write-Host; if ($LASTEXITCODE) { throw "the second time: exit $LASTEXITCODE" } }
+$null = Step 'lockTwice' { Test-Lock 'watch' 'watch' $lockWord; Look-At 'again' 'key,letters' $lockWord }
 }
-# The service stops under an open lock screen: the page's connection ends, no helper stays, and after the start it opens again.
+# The service stops under an open lock screen. No helper of it stays, and the PC is not shut afterwards: it is offered again, and opened.
 $null = Step 'lockRestart' {
-  $null = [Probe.Lock]::LockWorkStation(); $null = Wait-For 'the lock' 30 { (Get-Reason) -eq 'windows_session_locked' }; $env:LOCK_PASSWORD = $lockWord
-  Wait-Turn; $looking = Start-Process node -ArgumentList "`"$here\lock-screen.mjs`"", $origin, $control, "`"$Out`"", 'watch', 'restart' -PassThru -WindowStyle Hidden; $null = Wait-For 'the helper' 20 { Get-Helpers }
-  Restart-Service MultitapHost -Force; $null = $looking.WaitForExit(30000); $stay = Get-Helpers; if ($stay) { Start-Sleep 5; $stay = Get-Helpers }; if ($stay) { throw "helpers left: $($stay -join ', ')" }
+  Lock-It; $env:LOCK_WATCH_MS = '40000'; $looking = Start-Process node -ArgumentList "`"$here\lock-screen.mjs`"", $origin, $control, "`"$Out`"", 'watch', 'restart' -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $Out 'lock-restart.txt'); $env:LOCK_WATCH_MS = ''
+  $were = Wait-For 'the helper' 60 { Get-Helpers }; Start-Sleep 4; Restart-Service MultitapHost -Force
+  $null = $looking.WaitForExit(120000); if (-not $looking.HasExited) { Stop-Process -Id $looking.Id -Force; throw 'the viewer of before does not end' }
+  for ($i = 0; $i -lt 30 -and (Get-Helpers); $i++) { Start-Sleep 1 }; $stay = Get-Helpers; if ($stay) { throw "helpers left: $($stay -join ', '); before the restart: $($were -join ', ')" }
   $null = Wait-For 'the Host to be back and say it is locked' 90 { $v = Invoke-RestMethod "$control/state"; $v.host.connected -and $v.host.capabilities.consoleRecoveryReason -eq 'windows_session_locked' }
-  Wait-Turn; & node (Join-Path $here 'lock-screen.mjs') $origin $control $Out $(if ($unlocks) { 'click,places,stream' } else { 'watch' }) 'restarted' | Write-Host; if ($LASTEXITCODE) { throw "after the restart: exit $LASTEXITCODE" }; "looking exit $($looking.ExitCode)"
+  # As plain text: a line of Get-Content carries its drive and provider, and ConvertTo-Json follows those for minutes until it fails (run 53084403386).
+  [ordered]@{ before = @(Get-Content (Join-Path $Out 'lock-restart.txt') | Select-Object -Last 2 | ForEach-Object { "$_" }); after = Look-At 'restarted' $(if ($unlocks) { 'click,places' } else { 'watch' }) $lockWord }
 }
 # Windows turned the screen off while it was locked: looking at it turns it on again.
 # Where nobody is named, no key and no click changes the picture any more after the first.
-$whole = if ($unlocks) { 'key,places,stream' } else { 'watch' }
+$whole = if ($unlocks) { 'key,places' } else { 'watch' }
 $null = Step 'lockDark' { Test-Lock 'dark' $whole $lockWord { $answer = [IntPtr]::Zero; $null = [Probe.Lock]::SendMessageTimeout([IntPtr]0xffff, 0x112, [IntPtr]0xF170, [IntPtr]2, 2, 3000, [ref]$answer); Start-Sleep 8 } }
 # No monitor at all but the Host's own, as with the PCs this is made for.
 $real = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -notlike 'ROOT\DISPLAY\*' -and $_.Status -eq 'OK' })
@@ -70,19 +74,17 @@ if ($unlocks) { $null = Step 'lockNoPassword' {
   $rules = Join-Path $env:TEMP 'rules.inf'; & secedit.exe /export /cfg $rules /areas SECURITYPOLICY /quiet | Out-Null
   $text = (Get-Content -LiteralPath $rules -Raw) -replace 'PasswordComplexity\s*=\s*1', 'PasswordComplexity = 0' -replace 'MinimumPasswordLength\s*=\s*\d+', 'MinimumPasswordLength = 0'; Set-Content -LiteralPath $rules $text -Encoding Unicode
   & secedit.exe /configure /db (Join-Path $env:TEMP 'rules.sdb') /cfg $rules /areas SECURITYPOLICY /quiet | Out-Null; Set-OwnPassword ''
-  $null = Invoke-RestMethod -Method Post "$control/lock"; if (-not [Probe.Lock]::LockWorkStation()) { throw 'Windows did not take the lock' }
-  $null = Wait-For 'the Host to say it was locked' 30 { $l = @(Invoke-RestMethod "$control/lock" | ForEach-Object { $_ }); if (@($l | Where-Object reason -eq 'windows_session_locked').Count) { ,$l } }
-  Start-Sleep 4; $list = @(Invoke-RestMethod "$control/lock" | ForEach-Object { $_ } | ForEach-Object { "$($_.ms) $($_.reason) offered $($_.offered)" })
-  if ((Get-Reason) -ne 'windows_session_locked') { return [ordered]@{ byItself = $true; list = $list } }
-  Wait-Turn; $env:LOCK_PASSWORD = ''; & node (Join-Path $here 'lock-screen.mjs') $origin $control $Out 'key,none,stream' 'none' | Write-Host; if ($LASTEXITCODE) { throw "exit $LASTEXITCODE" }; [ordered]@{ byItself = $false; list = $list }
+  if (-not [Probe.Lock]::LockWorkStation()) { throw 'Windows did not take the lock' }; $seen = $false; $until = (Get-Date).AddSeconds(8); while ((Get-Date) -lt $until) { if ((Get-Reason) -eq 'windows_session_locked') { $seen = $true }; Start-Sleep -Milliseconds 50 }
+  if ((Get-Reason) -ne 'windows_session_locked') { return [ordered]@{ byItself = $true; saidLockedBefore = $seen } }
+  [ordered]@{ byItself = $false; result = Look-At 'none' 'key,none' '' }
 } }
-# With Ctrl+Alt+Del asked for: refused and said so, and no helper is started. The last of them: Windows reads that setting again while it is locked,
-# and then nothing that a program sends unlocks this machine any more.
-$null = Step 'lockSas' { if ($unlocks) { Set-OwnPassword $lockWord }; Test-Lock 'sas' 'refused' '' { Set-AskForKeys $true } }
-# What the Host wrote down of it: action 310, opened (1), refused (2), ended (3).
+# With Ctrl+Alt+Del asked for nothing can be opened from afar: no stream is offered, and no helper is started. The last of them: Windows reads that
+# setting again while it is locked, and then nothing that a program sends unlocks this machine any more.
+# The Host looks at it with each of its reports, one in ten seconds.
+$null = Step 'lockSas' { if ($unlocks) { Set-OwnPassword $lockWord }; Test-Lock 'sas' 'refused' '' { Set-AskForKeys $true; $null = Wait-For 'the Host to say that nothing can be opened here' 30 { $c = (Invoke-RestMethod "$control/state").host.capabilities; $c -and $c.windowsLocked -ne $true } } }
+# What the Host wrote down of it: action 200 stage 266. 1, the lock screen came into the picture; 16 to 19, what it told the app; 20, a stream that began there.
 $null = Step 'lockRows' {
-  # The last of them is the refusal; the Host tells its record a little later.
-  $null = Wait-For 'the Host to have told its record' 60 { @((Invoke-RestMethod "$control/state").hostRows | Where-Object { $_.values.action -eq 310 -and $_.values.stage -eq 2 }).Count }
-  $rows = @((Invoke-RestMethod "$control/state").hostRows | Where-Object { $_.values.action -eq 310 } | ForEach-Object { "stage $($_.values.stage) error $($_.values.error) cause $($_.values.cause) $($_.values.kib) KiB opened $($_.values.readyMs) ms open $($_.values.runSeconds) s" })
-  if (-not @($rows -match '^stage 1').Count -or -not @($rows -match $(if ($unlocks) { '^stage 3 error 1 ' } else { '^stage 3 error 0 ' })).Count) { throw "rows: $($rows -join ' | ')" }; if (-not @($rows -match '^stage 2 error 4').Count) { throw "no refusal: $($rows -join ' | ')" }; $rows
+  $rows = Wait-For 'the Host to have told its record' 60 { ,@((Invoke-RestMethod "$control/state").hostRows | Where-Object { $_.values.action -eq 200 -and $_.values.stage -eq 266 }) }
+  $told = @($rows | ForEach-Object { "$($_.time.ToString().Substring(11)) $($_.values | ConvertTo-Json -Compress)" }); $kinds = @($rows | ForEach-Object { [int]$_.values.error } | Sort-Object -Unique)
+  foreach ($one in @(1, 16, 20) + @(if ($unlocks) { 17, 18 })) { if ($kinds -notcontains $one) { throw "no row of $one`: $($told -join ' | ')" } }; if ($kinds -contains 19) { throw "a display that did not come: $($told -join ' | ')" }; $told
 }

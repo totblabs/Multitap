@@ -1,0 +1,17 @@
+# minutes: 60
+# modern standby
+# "Don't lock automatically" in short, with the Host of the run as it is installed (no program laid over it): a Windows that locks when its display goes off
+# (DelayLockInterval 0, by hand), then the switch on, off, on, and the Host removed while it is on. The long waits are in job-keep.ps1 and job-own.ps1.
+. "$here\keep.ps1"; $script:ok = 0; $inner = ${function:Check}; function Check([bool]$good, [string]$what) { if ($good) { $script:ok++ }; . $inner $good $what }
+Say "a fresh Windows: DelayLockInterval $(Read-Value $desk DelayLockInterval)"; Install-TheHost -Only -AsItIs; Say "MultitapHost.exe sha256 $((Get-FileHash "$env:ProgramFiles\Multitap\Host\bin\MultitapHost.exe").Hash)"
+Start-Audit; Say "keep awake: $(Ask-Host @{ action = 'setKeepAwake'; enabled = $true })"; & powercfg.exe /change monitor-timeout-ac 1; & powercfg.exe /change monitor-timeout-dc 1
+New-ItemProperty $desk DelayLockInterval -Value 0 -PropertyType DWord -Force | Out-Null; $start = Get-Keep; Save-Keep start $start; Say-Keep 'at the start:' $start; $since = Get-Date; $plan = $start['plan in use']
+Wake-Desk; $before = Wait-Lock 'before' 200; Check ($before -gt 0) "without the switch Windows locks by itself, $before s after the last key, the display off after 60"; Wake-Desk
+Set-Switch $true 'on'; $now = Get-Keep; Say-Keep 'with the switch on:' $now; Check ($now['user DelayLockInterval'] -match ' (-1|4294967295)$' -and $now["plan $plan sign in on waking AC"] -eq '0x00000000' -and $now["plan $plan sign in on waking DC"] -eq '0x00000000') 'the values are written'
+Wake-Desk; Look 'with' 'u600,win,g,d,move,w4,win,g,d'; $clock = @((Get-Content C:\out\with-steps.log) -match 'front LockApp').Count; Check (-not (Get-Locked) -and -not $clock) "with the switch Windows does not lock in 600 s, and the clock does not come ($clock times)"; Wake-Desk
+Set-Switch $false 'off'; Check-Same start 'switched off, every value is as before'; Wake-Desk; $after = Wait-Lock 'after' 200; Check ($after -gt 0) "switched off, Windows locks by itself again, after $after s"; Wake-Desk
+Set-Switch $true 'on'; Start-Sleep 20; Get-PnpDevice -Class Display | Where-Object { $_.InstanceId -notlike 'ROOT\DISPLAY\*' } | Enable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue; Start-Sleep 5
+$entry = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -like 'Multitap*Host*')
+$gone = Start-Process msiexec.exe -ArgumentList '/x', $entry[0].PSChildName, '/passive', '/norestart', '/l*v', 'C:\out\removal.log' -PassThru; if (-not $gone.WaitForExit(600000)) { $gone.Kill() }; Check ($gone.ExitCode -in 0, 3010 -and -not (Get-Service MultitapHost -ErrorAction SilentlyContinue)) "the Host is removed with the switch on (exit $($gone.ExitCode))"
+Check-Same start 'removed, every value is as before'; Say "the Host's own files after the removal: [$(Read-Choice)]"; Wake-Desk; $last = Wait-Lock 'removed' 200; Check ($last -gt 0) "without the Host Windows locks by itself again, after $last s"; Wake-Desk; Say-Rows 'short'; Say-Events $since
+$failed = @(Get-Content C:\out\failed.txt -ErrorAction SilentlyContinue); Say $(if ($failed.Count) { "FAILED short: $($failed.Count) of $($failed.Count + $script:ok) checks`n  $($failed -join "`n  ")" } else { "PASSED short: $script:ok of $script:ok checks; locked after $before s without, not in 600 s with, after $after s switched off, after $last s without the Host" }); [int]($failed.Count -gt 0)

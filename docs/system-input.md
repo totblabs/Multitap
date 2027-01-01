@@ -2,7 +2,9 @@
 
 Two SYSTEM children of the Host service exist so that a stream can be operated
 like the physical console. Both are the service's own image, started by the
-service in the stream's console session, and both end with the stream.
+service in the stream's console session, and both end with the stream. A third
+one shows Windows' lock screen in a stream that may go through it
+([the lock screen](#the-lock-screen-lock-stream-v1)).
 
 | | Secure-desktop helper | System injector |
 |---|---|---|
@@ -189,6 +191,73 @@ client -> tunnel -> service: keeps the client's event, numbers it
   under the prompt (each helper releases only what it pressed). An output
   whose helper does not show the prompt takes no input.
 
+## The lock screen (lock-stream-v1)
+
+A local PC is streamed through its lock: see "Lock screen in the stream" in
+`docs/remote-session-protocol.md` for what the broker and the client hear. This is
+how the Host does it. Everything here needs the broker's marker in
+`session.start`; without it, and for independent outputs, a lock ends the stream
+as it always did.
+
+* **Two worlds, one rule each.** The secure-desktop helper shows a prompt of an
+  *unlocked* session and keeps that rule. The lock screen has a helper of its own
+  (`MultitapHost.exe --lock-stream-helper-v1`, `lock_stream_helper.hpp`): SYSTEM on
+  `winsta0\Winlogon`, and only while Windows itself says that the console session
+  is *locked*, with the stream's own user signed in. It asks that before every
+  picture and before every single input.
+* **The desktop of a locked session is never shown or touched.** Windows' clock
+  (`LockApp.exe`) is a window on the user's own desktop, and that desktop has the
+  input while the clock lies over the lock screen. Then the helper takes no picture
+  and passes no input on. It brings the lock screen out as a person does, with a
+  Ctrl for the clock (a Space would do it too, but one that came a moment late would
+  sign in an account without a password). That the session is locked and the user's
+  desktop has the input is enough for it: the clock need not be the window in front. A
+  PC with modern standby locks some minutes after its display went off, and then the
+  clock lies suspended under a hidden window of the lock's own; the first Ctrl only
+  wakes the display and brings the clock, the second takes it away. So it looks again
+  700 ms after each one, ten times, and then every 5 s while somebody watches. Only
+  where a window of the user's seems to be in front, the mouse is moved by nothing
+  first, which wakes the display; the Ctrl follows with the next try.
+* **The clock can lie over a desktop that is not locked.** Such a PC lays it down as its
+  display goes off and locks only minutes later. A marked stream that begins in between
+  wakes the display and presses Ctrl before its first picture, once in a session: the
+  desktop is there again 0.9 s later. Once more every second, and after 4 s the stream
+  begins as it is. Here the rule is the other way round: a key only while the clock
+  itself is in front. A program of the user's gets none, and an unmarked stream does
+  nothing of this. Neither does a marked one where no clock lies and the display is on:
+  it looks once and begins. On a PC with "Don't lock automatically" on Windows brings no
+  clock at all.
+* **The display can be off at an open desktop.** Windows gives no picture then, and an
+  ordinary start does not turn it on: the stream stood still, and Windows locked itself
+  under it. So a marked stream turns it on first, with a mouse movement of one pixel
+  there and back. A clock that could not come in the dark comes 35 ms after the display
+  and is taken away as above. An unmarked stream stays as it was: the first movement of
+  the client's mouse turns the display on.
+* **The worker** cannot see `winsta0\Winlogon`. Its capture ends and its lock loop
+  takes that place (`agent.hpp`, `LockFeed`): the same encoder settings, epoch and
+  time base, the helper's picture, a plain notice when none comes for 1.5 s. A
+  helper that is lost is asked for again, twelve a minute at most. There is no
+  time limit.
+* **The picture** is the primary display, drawn with GDI into the size the stream has,
+  its proportions kept. While the display is off Windows draws nothing but black: such
+  a picture is not shown, and the display is woken. Places are counted back
+  accordingly; a finger or a pen is a mouse there.
+* **Input** goes from the service to the helper, never through the worker. Nothing
+  held stays down over the change. The system injector ends at the lock by its own
+  rule and is started again with the desktop.
+* **A stream that is opened while Windows is locked** has not touched a display:
+  Windows refuses that from a locked session. The lock screen is drawn into the
+  size that was asked for. After the unlock the service does what it does for a PC
+  that somebody unlocked (outputs that were taken away come back and are verified),
+  then the worker prepares the display as before any start, while the last picture
+  stays. Sound and the clipboard's content begin with the desktop. Where Windows
+  does not give the display, the desktop is drawn as it is into the same picture
+  (`display_failed`), and a later size from the client tries again.
+* **Signing out, another person at the PC, the console going to RDP**, and whatever
+  cannot be read end the stream as ever.
+* A Windows that asks for Ctrl+Alt+Del first cannot be opened from afar: the report
+  says `needs_sas`, and the way out is a forced restart.
+
 ## Boundary
 
 * Input comes only from the service's control path, which carries the
@@ -225,8 +294,9 @@ client -> tunnel -> service: keeps the client's event, numbers it
   or clicks.
 * The remote user gains what a person at the console has: they can type into
   elevated windows and answer UAC prompts of their own session. That is the
-  decision. They gain nothing while the session is locked, signed out or not the
-  console session, and nothing in another session.
+  decision. They gain nothing while the session is signed out or not the console
+  session, and nothing in another session. While it is locked they have Windows' own
+  lock screen, in a marked stream only, and nothing of the desktop behind it.
 * The secure desktop is not weakened: with `PromptOnSecureDesktop = 1` prompts
   stay on the secure desktop, where only the secure-desktop helper acts, under
   its own rules.
@@ -260,7 +330,7 @@ client -> tunnel -> service: keeps the client's event, numbers it
 | 15 | 〃 | `SendInput` failures |
 | 16 | 〃 | last `SendInput` error |
 | 17 | 〃 | not injected because the input desktop was not the user's |
-| 18 | service, at the stream's start or after 10 | the injector was started: worker level \| reason << 4 (1 worker not elevated, 2 elevated worker with prompts on the user's desktop, 3 the worker met a window it cannot reach, 4 the client holds the mouse) |
+| 18 | service, at the stream's start or after 10 | the injector was started: worker level \| reason << 4 (1 worker not elevated, 2 elevated worker with prompts on the user's desktop, 3 the worker met a window it cannot reach, 4 the client holds the mouse, 5 Windows was unlocked under the stream) |
 | 19 | 〃 | the injector could not be started (same value); the worker injects as before |
 | 20 | service, when the injector ends | inputs written to the injector (written even when 0) |
 | 21 | 〃 | failed writes |
@@ -303,6 +373,26 @@ prompt, 6 launch failed, 7 helper lost, 8 no frame in 2 s). A stream of
 independent outputs writes 5 to 8 once per output (two helpers), and 2, 3 and 4
 once.
 
+The lock of a stream with the marker is `{action: 200, stage: 266, error, ok}`.
+Times are `readyMs`, details `items`. A change of Windows' session under the stream
+is action 201 as ever, with `ok: true` where the stream goes on.
+
+| `error` | written when | |
+|---|---|---|
+| `1` | the lock screen came into the picture | ms since the worker was told |
+| `2` | a plain notice stood in for it | ms since the worker was told |
+| `3` | its helper was lost | its last state |
+| `4` | no helper could be started | 1: it gave no answer; 0: refused. Just after `17` that is no fault: the one before had ended, and Windows was open already |
+| `5` | the user's desktop had the input of the locked session | what was in front there. 0: a window of the user's, or not readable; 1: Windows' clock; 2: no window; 3: the lock's own hidden one |
+| `6` | the lock screen came out from under it | keys \| movements << 8 |
+| `7` | unlocked, and the desktop has the input | ms since the worker was told |
+| `8` | the capture of the desktop could not begin yet | which attempt |
+| `9` | the clock lay over the unlocked desktop as the stream began | keys pressed; 256 more and `ok: false` where it stayed |
+| `10` | the stream began at the open desktop with the display off: turned on, and no clock came | 0 |
+| `16`, `17`, `18`, `19` | `locked`, `unlocked`, `ready`, `display_failed` was said to the client | ms since the one before |
+| `20` | the stream was opened while Windows was locked | `changed`: the outputs had been verified before |
+| `21` | its display may be prepared | ms since the unlock; `ok: false`: with what there was after 30 s. Action 210 says what came of it |
+
 ## Not verified
 
 Touch injection from SYSTEM, a pen on a layout whose virtual screen does not
@@ -310,4 +400,6 @@ start at the primary output's corner, the administrator case with prompts on the
 desktop, and the cost of the session observations on a real VM. On independent
 outputs under a secure desktop: two helpers at once, their duplications of two
 outputs, and input to them. The tests use
-fakes for Windows and the real pipe and reader for the transport.
+fakes for Windows and the real pipe and reader for the transport. The lock screen in
+the stream: everything Windows itself does (`tools/win11-qa/job-stream.ps1` is the
+test on a real one).

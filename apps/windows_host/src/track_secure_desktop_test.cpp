@@ -65,6 +65,13 @@ struct Fixture {
   bool keyed(){return peer.wait([&]{return peer.keys[0]>=1&&peer.keys[1]>=1;});}
   bool quiet(){std::lock_guard lock(peer.mutex);return peer.ended.empty();}
 };
+// The start of a PC without a console of Proxmox's says so, and the notice follows it.
+void noticeOfPc(){
+  auto request=command("12345678-1234-4234-8234-00000000e000");
+  require(!host::bindOwnedTrackSources(request,display(),observed()).pc,"A VM was taken for a PC");
+  host::streamField(request,"lockStreamProtocol",std::string("lock-stream-v1"));
+  require(host::bindOwnedTrackSources(request,display(),observed()).pc,"The start of a PC was not known as one");
+}
 // A prompt appears, closes, appears again (as a capture error this time), and the session is locked under it.
 void survivesAndResumes(){
   Fixture f;f.start("12345678-1234-4234-8234-00000000e001");
@@ -199,7 +206,7 @@ void ownerToldAtEnd(){
 int main(){
   try{
     CpuEncoders cpu;
-    survivesAndResumes();resumeGrace();lockedEnds();ownerPictures();ownerToldAtEnd();
+    noticeOfPc();survivesAndResumes();resumeGrace();lockedEnds();ownerPictures();ownerToldAtEnd();
     std::cout<<"track secure desktop: ok ("<<checks<<" checks)\n";return 0;
   }catch(const std::exception& error){std::cerr<<"track secure desktop: FAILED: "<<error.what()<<'\n';return 1;}
 }

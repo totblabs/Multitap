@@ -14,6 +14,7 @@
 #include "cursor_channel.hpp"
 #include "media.hpp"
 #include "secure_desktop_notice.hpp"
+#include "lock_stream.hpp"
 #include "../../../native/windows_video/track_media.hpp"
 #include <memory>
 #include <array>
@@ -42,6 +43,7 @@ struct TrackSourcePlan {
   // audio-opus-tracks-v1 granted (trackAudioOpusGranted); the agent clears it
   // when its Opus encoder does not start, and the stream then sends PCM.
   bool audioOpus=false;
+  bool pc=false;  // no console of Proxmox's (the start's lock-stream-v1 marker): what the notice says
   std::vector<OwnedTrackSource> outputs;
   RECT inputArea{};
   multitap::tracks::Configuration media(bool available)const{
@@ -73,6 +75,7 @@ inline TrackSourcePlan bindOwnedTrackSources(const Json& request,const DisplaySt
   // brokers never send more than 20 Mbps. Independent outputs stay fixed-rate.
   plan.bitrate=int(trackInteger(request.get("bitrate"),4000000,uint32_t(encoderMaximumBitrate)));
   if(!std::holds_alternative<bool>(request.get("audio").value))throw std::runtime_error("invalid_track_request");plan.audio=request.get("audio").boolean();plan.audioOpus=trackAudioOpusGranted(request);
+  plan.pc=request.get("lockStreamProtocol").string()==lockstream::protocol;
   const bool sizesV2=streamSizeV2(request);
   const auto declared=streamSizeRequest(request);
   const auto decoder=sizesV2?declared:std::optional<DecoderLimits>{};
@@ -675,7 +678,7 @@ class TrackSourcePipeline {
   }
   const std::vector<uint8_t>& noticeOf(State& state){
     const int width=int(state.output.media.width),height=int(state.output.media.height);const size_t bytes=size_t(width)*size_t(height)*3/2;
-    if(state.noticeNv12.size()!=bytes){const auto bgra=secureDesktopNoticePicture(width,height);state.noticeNv12.assign(bytes,0);bgraToNv12(bgra.data(),state.noticeNv12.data(),width,height);}
+    if(state.noticeNv12.size()!=bytes){const auto bgra=secureDesktopNoticePicture(width,height,ui_text::Id::SecureNoticeTitle,secureNoticeLines(plan_.pc));state.noticeNv12.assign(bytes,0);bgraToNv12(bgra.data(),state.noticeNv12.data(),width,height);}
     return state.noticeNv12;
   }
   static bool announcedSize(const RECT& rect,const multitap::tracks::Track& t){return uint32_t(rect.right-rect.left)==t.sourceWidth&&uint32_t(rect.bottom-rect.top)==t.sourceHeight;}

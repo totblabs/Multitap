@@ -216,8 +216,9 @@ class HostAwake {
 // told to close the programs only when it says again that it is locked: a PC that somebody unlocked meanwhile
 // is never forced, and another refusal stays what it is.
 inline constexpr char hostPowerForceProtocol[] = "pc-power-force-v1";
-// lock-console-v1 (lock_console_host.hpp): told here because this is the first message a broker reads field by field.
-inline constexpr char lockConsoleProtocol[] = "lock-console-v1";
+// lock-stream-v1 (lock_stream.hpp), told here because this is the first message a broker reads field by field: this Host
+// streams the lock screen of a session that the broker marks with the same name.
+inline constexpr char lockStreamProtocol[] = "lock-stream-v1";
 
 struct HostPowerEnvironment {
   // Asks Windows to restart (true) or shut down (false); returns its Win32 answer. force: close the programs of
@@ -235,8 +236,8 @@ struct HostPowerEnvironment {
 
 inline std::string hostPowerHello(const std::optional<std::vector<WakeAdapter>>& adapters, const std::optional<WakeRelay>& relay = std::nullopt, const std::optional<bool>& awake = std::nullopt) {
   const auto flag = [](const std::optional<bool>& value) { return value ? (*value ? "true" : "false") : "null"; };
-  // The force and lockConsole fields are ones a released broker does not read.
-  std::string message = std::string("{\"type\":\"host.power.hello\",\"protocol\":\"") + hostPowerProtocol + "\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"" + hostPowerForceProtocol + "\",\"lockConsole\":\"" + lockConsoleProtocol + '"';
+  // The force and lockStreamProtocol fields are ones a released broker does not read.
+  std::string message = std::string("{\"type\":\"host.power.hello\",\"protocol\":\"") + hostPowerProtocol + "\",\"actions\":[\"shutdown\",\"reboot\"],\"force\":\"" + hostPowerForceProtocol + "\",\"lockStreamProtocol\":\"" + lockStreamProtocol + '"';
   // No list when the adapters could not be read: the broker keeps the last one.
   if (adapters) {
     message += ",\"wake\":[";

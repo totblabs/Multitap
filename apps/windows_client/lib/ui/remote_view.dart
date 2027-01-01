@@ -55,7 +55,6 @@ import '../data/initial_viewport_entry.dart';
 import '../data/network_return.dart';
 import '../data/product_log.dart';
 import '../data/launcher_memory.dart';
-import '../data/locked_pc_console.dart';
 import '../data/session_bar_memory.dart';
 import '../data/session_guide_memory.dart';
 import '../data/relative_mouse.dart';
@@ -285,8 +284,8 @@ class RemoteView extends StatefulWidget {
   final Future<bool?> Function()? onWaitHostReady;
   final Future<DesktopMachine> Function()? onPrepareConsole;
 
-  /// Asks the launcher to open this desktop's Console WebView (never an
-  /// in-window console): offered on the end card where it helps.
+  /// Asks the launcher to open this VM's Console WebView (never an in-window
+  /// console): offered on the end card where it helps.
   final Future<void> Function()? onOpenConsole;
   final StreamOptions initialOptions;
   final SessionDisplayMode initialDisplayMode;
@@ -466,6 +465,67 @@ class _RemoteViewState extends State<RemoteView>
   InitialViewportEntry? _initialViewportEntry;
   Timer? _initialViewportDeadline;
   bool _initialViewportMetricsPending = false;
+
+  /// The picture is Windows' lock screen (lock-stream-v1), or its screens are
+  /// still coming back after it: no size is asked for meanwhile, and a window
+  /// that waited for one goes on in the size the stream has. The person has to
+  /// reach the sign-in field, and the Host refuses every size there.
+  bool _lockHeld = false;
+  Timer? _unlockRead;
+
+  void _watchLock() {
+    final session = _session;
+    final held = session != null && !session.closed && session.lockHolds;
+    if (held &&
+        _initialViewportEntry != null &&
+        session.frameReady &&
+        !session.resizing) {
+      _clearInitialViewportEntry();
+    }
+    if (held == _lockHeld) return;
+    _lockHeld = held;
+    _unlockRead?.cancel();
+    if (held || session == null || session.closed) return;
+    // A size refused on the way into the lock counts for nothing: the next
+    // layout asks for the window's size again.
+    _viewportAttempts = 0;
+    _viewportAttemptTarget = null;
+    _readAfterUnlock(0);
+  }
+
+  /// A desktop that was locked when this window connected named one monitor.
+  /// What it offers now (모든 모니터) comes from the list once its Host has
+  /// reported again.
+  void _readAfterUnlock(int read) {
+    const pauses = [1, 3, 10];
+    final refresh = widget.onRefreshDesktop;
+    if (refresh == null || !_machine.windowsLocked || read >= pauses.length) {
+      return;
+    }
+    final session = _session;
+    _unlockRead = Timer(Duration(seconds: pauses[read]), () async {
+      bool current() =>
+          mounted &&
+          !_closingWindow &&
+          !_lockHeld &&
+          session != null &&
+          identical(session, _session) &&
+          !session.closed;
+      if (!current()) return;
+      try {
+        final fresh = await refresh().timeout(const Duration(seconds: 8));
+        if (!current()) return;
+        if (fresh.id == _machine.id && !fresh.windowsLocked) {
+          setState(() => _machine = fresh);
+          unawaited(_probeLocalDisplays());
+          return;
+        }
+      } catch (_) {
+        // The stream is not touched by a list that did not answer.
+      }
+      if (current()) _readAfterUnlock(read + 1);
+    });
+  }
 
   void _clearInitialViewportEntry() {
     _initialViewportEntry = null;
@@ -720,6 +780,12 @@ class _RemoteViewState extends State<RemoteView>
     if (mounted) setState(() {});
   }
 
+  /// 마우스 잠금 can have the mouse now: on and offered, and not while Windows'
+  /// lock screen is in the picture, which takes places only. The option stays as
+  /// it is, and a click into the picture takes the mouse again after it.
+  bool get _mouseLockFree =>
+      _gameMouse && _relativeMouseOffered && !_session!.lockHolds;
+
   void _syncRelativeMouse() {
     // The picture may have moved in this frame (마우스 잠금 follows it).
     if (_relativeMouse?.engaged == true) {
@@ -728,8 +794,8 @@ class _RemoteViewState extends State<RemoteView>
       });
     }
     final session = _session;
-    final available = _gameMouse && _relativeMouseOffered;
-    _syncGameMouseUsb(available);
+    final available = _mouseLockFree;
+    _syncGameMouseUsb(_gameMouse && _relativeMouseOffered);
     _relativeMouse?.update(
       available: available,
       hidden: available && session!.remoteCursorHidden,
@@ -1295,6 +1361,7 @@ class _RemoteViewState extends State<RemoteView>
         entry.observe((pixels.width.toInt(), pixels.height.toInt()));
         if (entry.changed &&
             _session?.frameReady == true &&
+            _session?.lockHolds != true &&
             _initialViewportDeadline == null) {
           // Start only after the old source actually decodes: the initial
           // Host hardware preparation keeps its own longer watchdog.
@@ -1334,6 +1401,13 @@ class _RemoteViewState extends State<RemoteView>
     final target = (pixels.width.toInt(), pixels.height.toInt());
     final sameDesired = target == _desiredViewport;
     _desiredViewport = target;
+    if (session.lockHolds) {
+      _viewportDebounce?.cancel();
+      if (session.showsViewport(target.$1, target.$2)) {
+        _attemptedViewport = target;
+      }
+      return;
+    }
     if (target == _attemptedViewport) {
       _viewportDebounce?.cancel();
       return;
@@ -1378,6 +1452,8 @@ class _RemoteViewState extends State<RemoteView>
         // until it is back. Its return notifies, and the size is asked for
         // then; a refusal now would spend both attempts and release input.
         session.resuming ||
+        // So does a locked Windows; after it the layout asks ([_watchLock]).
+        session.lockHolds ||
         _viewportChanging ||
         target == null ||
         target == _attemptedViewport) {
@@ -3841,6 +3917,8 @@ class _RemoteViewState extends State<RemoteView>
       _localLayoutVerified = false;
       _localLayoutObservation++;
       _viewportAttempts = 0;
+      _lockHeld = false;
+      _unlockRead?.cancel();
       if (options != null) _lastOptions = options;
     });
     var abandoned = false;
@@ -4113,6 +4191,24 @@ class _RemoteViewState extends State<RemoteView>
       }
       stage('refreshMs');
       preparationStage = 3;
+      if (_displayMode == SessionDisplayMode.allMonitors &&
+          _machine.windowsLocked) {
+        // A locked Windows has one output, its lock screen: one monitor in
+        // full screen, and 모든 모니터 can be chosen again after the unlock.
+        // What is remembered of this window stays as it was.
+        _displayMode = SessionDisplayMode.fullscreen;
+        _localLayout = null;
+        _localLayoutVerified = false;
+        _lastOptions = _lastOptions.forSingleDisplay().withCodecCeiling();
+        if (_presentationReady) {
+          await _presentation
+              .set(true, allMonitors: false)
+              .timeout(const Duration(seconds: 5));
+          if (!current()) return;
+          await drawnFrame();
+          if (!current()) return;
+        }
+      }
       if (_displayMode == SessionDisplayMode.allMonitors &&
           (widget.onConnectTracks == null ||
               !_machine.independentDisplayStreaming)) {
@@ -4673,6 +4769,7 @@ class _RemoteViewState extends State<RemoteView>
     _watchDrive();
     _watchUsb();
     _watchEnd();
+    _watchLock();
     // Say once why there is no sound instead of a silent "waiting" status.
     final session = _session;
     final entry = _initialViewportEntry;
@@ -5445,10 +5542,10 @@ class _RemoteViewState extends State<RemoteView>
     _unbindPointerOrdering?.call();
     _unbindPointerOrdering = null;
     _viewportDebounce?.cancel();
+    _unlockRead?.cancel();
     _groupLayoutDebounce?.cancel();
     _serverRestartRetry?.cancel();
     _networkReturn.renew();
-    _lockedPc.dispose();
     _hostUpdateTimer?.cancel();
     _toastTimer?.cancel();
     _injectedNoticeTimer?.cancel();
@@ -5535,8 +5632,7 @@ class _RemoteViewState extends State<RemoteView>
               final usbOnly =
                   mouse &&
                   !_relativeCapturing &&
-                  _gameMouse &&
-                  _relativeMouseOffered &&
+                  _mouseLockFree &&
                   _gameMouseUsb?.active == true;
               if (revision == _pointerRevision && !usbOnly) {
                 _point(event, width, height, force: true, track: track?.id);
@@ -5789,46 +5885,21 @@ class _RemoteViewState extends State<RemoteView>
     });
   }
 
-  /// Whether a locked 로컬 PC offers its Console, while the card that says its
-  /// Windows takes no stream is on the screen.
-  late final _lockedPc = LockedPcConsole(() {
-    if (mounted) setState(() {});
-  });
-
-  Future<bool> _pcConsoleOffered() async {
-    final fresh = await widget.onRefreshDesktop!();
-    return fresh.id == _machine.id && fresh.canOpenConsole;
-  }
-
-  /// Only where the Console helps: Windows signed out or locked, or the Host
-  /// away while the VM runs. (A 로컬 PC's Console is served by its Host.)
-  bool _consoleHelps(String? code) =>
-      widget.onOpenConsole != null &&
-      (_machine.kind == MachineKind.pc
-          ? _lockedPc.offered
-          : const {'no_interactive_session', 'host_offline'}.contains(code));
-
   @override
   Widget build(BuildContext context) {
     _tellOver();
     final session = _session;
     final rawFailure = _error ?? session?.error;
-    final lockedPc =
+    // A 로컬 PC has no Console: the signed-out text names the machine itself,
+    // or the way back where its lock screen can be streamed.
+    final failure =
         rawFailure != null &&
-        _machine.kind == MachineKind.pc &&
-        (_requestErrorCode ?? session?.diagnosticCode) ==
-            'no_interactive_session';
-    _lockedPc.watch(
-      lockedPc &&
-              widget.onOpenConsole != null &&
-              widget.onRefreshDesktop != null
-          ? _connectionAttempt
-          : null,
-      _pcConsoleOffered,
-    );
-    // Without a Console the signed-out text names the 로컬 PC itself.
-    final failure = lockedPc && !_lockedPc.offered
-        ? signedOutLocalPcMessage
+            _machine.kind == MachineKind.pc &&
+            (_requestErrorCode ?? session?.diagnosticCode) ==
+                'no_interactive_session'
+        ? _requestErrorCode == null && session?.connection.lockStream == true
+              ? lockedLocalPcMessage
+              : signedOutLocalPcMessage
         : rawFailure;
     // A dialog or menu route above this one takes the mouse back.
     _routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
@@ -5978,12 +6049,18 @@ class _RemoteViewState extends State<RemoteView>
                         settingsLabel: _recovery == ConnectionRecovery.display
                             ? l10n.screenSettings
                             : l10n.pictureQuality,
+                        // Only where the Console helps: Windows signed out or
+                        // locked, or the Host away while the VM runs.
                         onAlternative:
-                            _consoleHelps(
-                              _requestErrorCode ?? session?.diagnosticCode,
-                            )
-                            ? () => unawaited(widget.onOpenConsole!())
-                            : null,
+                            widget.onOpenConsole == null ||
+                                !const {
+                                  'no_interactive_session',
+                                  'host_offline',
+                                }.contains(
+                                  _requestErrorCode ?? session?.diagnosticCode,
+                                )
+                            ? null
+                            : () => unawaited(widget.onOpenConsole!()),
                         alternativeLabel: l10n.openConsole2,
                         onBack: _back,
                         // Connecting to both monitors again fails for as long

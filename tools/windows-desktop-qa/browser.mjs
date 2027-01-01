@@ -30,9 +30,10 @@ const link = 230, html = name => `<!doctype html><meta charset="utf-8"><title>${
   Array.from({ length: 200 }, (_, n) => `<p>line ${n} the quick brown fox jumps over the lazy dog and runs away over the hills and far away again and again</p>`).join('')}<script>
 const seen = []; for (const n of ['pointerdown', 'pointerup', 'pointercancel', 'contextmenu', 'dblclick']) addEventListener(n, e => seen.push(n + ' ' + (e.pointerType || '') + ' ' + e.button), true);
 // All it heard of the last drag, in ms, moves of one kind counted together: what a failed one lacks.
-let log = []; const put = (n, e) => { const last = log.at(-1), t = Math.round(performance.now()), at = 'clientX' in e ? ' ' + Math.round(e.clientX) + ',' + Math.round(e.clientY) : ''; if (last && last.n === n && n.endsWith('move')) { last.count++; last.to = t + at; } else log.push({ n, t: t + at, count: 1 }); log = log.slice(-24); };
+// slow: what it got more than 0.1 s after Windows gave it: [page time, how late].
+const slow = []; let log = []; const put = (n, e) => { const now = Math.round(performance.now()), late = Math.round(now - e.timeStamp); if (e.timeStamp > 0 && late > 100) { slow.push([now, late]); if (slow.length > 40) slow.shift(); } const last = log.at(-1), t = Math.round(performance.now()), at = 'clientX' in e ? ' ' + Math.round(e.clientX) + ',' + Math.round(e.clientY) : ''; if (last && last.n === n && n.endsWith('move')) { last.count++; last.to = t + at; } else log.push({ n, t: t + at, count: 1 }); log = log.slice(-24); };
 for (const n of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousedown', 'mousemove', 'mouseup', 'selectstart', 'dragstart', 'blur', 'focus']) addEventListener(n, e => put(n.startsWith('pointer') ? e.pointerType + ' ' + n.slice(7) : n, e), true);
-setInterval(() => fetch('/state', { method: 'POST', body: JSON.stringify({ page: '${name}', selected: String(getSelection()).length, y: Math.round(scrollY), inner: [innerWidth, innerHeight], screen: [screen.width, screen.height], ratio: devicePixelRatio, focus: document.hasFocus(), agent: navigator.userAgent, log, seen: seen.slice(-12), events: seen.length }) }).catch(() => {}), 60);
+setInterval(() => fetch('/state', { method: 'POST', body: JSON.stringify({ page: '${name}', selected: String(getSelection()).length, y: Math.round(scrollY), inner: [innerWidth, innerHeight], screen: [screen.width, screen.height], ratio: devicePixelRatio, focus: document.hasFocus(), now: Math.round(performance.now()), slow, agent: navigator.userAgent, log, seen: seen.slice(-12), events: seen.length }) }).catch(() => {}), 60);
 </script></body>`;
 const server = createServer((q, r) => {
   if (q.method === 'POST') { let text = ''; q.on('data', d => { text += d; }); q.on('end', () => { try { const said = JSON.parse(text); if (!mine || said.agent.includes(mine) && !(program === 'chrome' && /Edg\/|Whale\//.test(said.agent))) { page = said; heard++; } } catch { /* cut off by a page that went away */ } r.end(); }); return; }
@@ -115,16 +116,21 @@ async function strokes(name) {
   });
 }
 // The same drags again and again, one of each way in turn: one that is lost now and then is one too many for a hand.
+// Firefox stands still for 0.25 to 1 s about 53 s after it opened a page, and this test comes to the same drag at that time in every run. A tap it has
+// not clicked yet when the drag begins then clicks into the drag (Hosts 1.1.119, 1.1.121 and 1.1.122 alike, 53087096507). Only when the page itself says that
+// it got events late and the tap's click after the drag's press, that one is told as "behind" and made once more; a second one, or anything else, is lost.
+const tapCameLate = (v, was) => { const press = v.log.filter(e => e.n === 'mousedown').map(e => Number(e.t.split(' ')[1].split(',')[0])); return v.slow.some(s => s[0] > was.now) && press.includes(200) && press.lastIndexOf(900) > press.indexOf(200); };
 async function often(name) {
   await step(`${name}: ${rounds * 3} more drags with the side button`, async () => {
-    const y = Math.round(H * 0.5), lost = []; let count = 0;
-    for (let n = 0; n < rounds; n++) for (const way of ['right', 'down', 'after a tap']) {
-      const was = await begin(); count++;
+    const y = Math.round(H * 0.5), lost = [], behind = [], ways = Array.from({ length: rounds }, () => ['right', 'down', 'after a tap']).flat(); let count = 0;
+    for (let k = 0; k < ways.length; k++) {
+      const way = ways[k], n = Math.floor(k / 3), was = await begin(); count++;
       if (way === 'right') await stroke(200, y, 620, y, { barrel: true }); else if (way === 'down') await stroke(200, y - 100, 300, y + 160, { barrel: true });
       else { pen('hover', 900, y); await sleep(30); pen('down', 900, y, { pressure: 0.5 }); await sleep(40); pen('up', 900, y); await sleep(20); await stroke(200, y, 330, y, { barrel: true }, 8); }
-      const v = await now(), heard = since(v, was); if (v.page !== 'b' || v.selected <= 4 || v.y || !quiet(heard)) lost.push({ n, way, page: v.page, selected: v.selected, y: v.y, heard, log: v.log.map(e => `${e.n}${e.count > 1 ? ' x' + e.count : ''} ${e.t}${e.to ? '..' + e.to : ''}`).join('; ') });
+      const v = await now(), heard = since(v, was); if (v.page === 'b' && !v.selected && !v.y && quiet(heard) && program === 'firefox' && way === 'after a tap' && !behind.length && tapCameLate(v, was)) { behind.push({ n, at: v.now, late: Math.max(...v.slow.filter(s => s[0] > was.now).map(s => s[1])) }); ways.push(way); }
+      else if (v.page !== 'b' || v.selected <= 4 || v.y || !quiet(heard)) lost.push({ n, way, page: v.page, selected: v.selected, y: v.y, heard, log: v.log.map(e => `${e.n}${e.count > 1 ? ' x' + e.count : ''} ${e.t}${e.to ? '..' + e.to : ''}`).join('; ') });
     }
-    if (lost.length) throw Error(`${lost.length} of ${count}: ${JSON.stringify(lost)}`); return { count };
+    if (lost.length) throw Error(`${lost.length} of ${count}: ${JSON.stringify(lost)}`); return { count, ...(behind.length ? { behind } : {}) };
   });
 }
 async function open(name, options) {

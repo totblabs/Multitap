@@ -17,20 +17,12 @@ class ConsoleBrowser {
   static final _operations = <String, Future<void>>{};
   static bool _windowsListening = false;
 
-  /// A VM without the page has a server too old for it. A 로컬 PC ([pc]) has
-  /// it only while Windows is locked there.
-  static void requireSupport(
-    Uri origin, {
-    required bool supported,
-    bool pc = false,
-  }) {
+  static void requireSupport(Uri origin, {required bool supported}) {
     if (origin.scheme != 'https') {
       throw const BrokerException('console_browser_https_required');
     }
     if (!supported) {
-      throw pc
-          ? const BrokerException('console_pc_unavailable', 409)
-          : const BrokerException('console_webview_update_required');
+      throw const BrokerException('console_webview_update_required');
     }
   }
 

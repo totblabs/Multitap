@@ -129,7 +129,7 @@ class _Media extends CursorMedia {
   };
 }
 
-BrokerConnection _connection({bool hold = true, bool compose = true}) =>
+BrokerConnection _connection({bool hold = true, bool compose = true, bool lock = false}) =>
     BrokerConnection(
       sessionId: 'hold-session',
       webSocketUrl: Uri.parse('wss://fixture.invalid/api/v1/sessions/hold-session'),
@@ -138,6 +138,7 @@ BrokerConnection _connection({bool hold = true, bool compose = true}) =>
       cursorEcho: true,
       cursorCompose: compose,
       pointerHold: hold,
+      lockStream: lock,
     );
 
 Map<String, dynamic> _held({
@@ -225,14 +226,16 @@ Future<(List<Map>, BrokerConnection)> _connect(
 /// The remote view of one session, its picture 1280 x 720 in a window of the
 /// same size (one logical pixel is one pixel of it).
 class _ViewRig {
-  _ViewRig({this.hold = true});
-  final bool hold;
+  _ViewRig({this.hold = true, this.windowsLock = false});
+
+  /// lock-stream-v1 granted: the Host says when its Windows is locked.
+  final bool hold, windowsLock;
   final native = _Native();
   final socket = SessionSocket();
   final media = _Media();
   Duration now = Duration.zero;
   late final session = RemoteSession(
-    connection: _connection(hold: hold),
+    connection: _connection(hold: hold, lock: windowsLock),
     token: 'fixture-only-token',
     media: media,
     dialer: (_, _) async => socket,
@@ -1017,6 +1020,54 @@ void main() {
       expect(find.byType(SessionSettingsPanel), findsNothing);
       await rig.close(tester);
     });
+
+    for (final hold in [true, false]) {
+      testWidgets('While Windows is locked the mouse is free and sends places; the option stays, and a click takes '
+          'the mouse again after it (pointer-hold-v1: $hold)', (tester) async {
+        final rig = _ViewRig(hold: hold, windowsLock: true);
+        SessionToolbar bar() => tester.widget<SessionToolbar>(find.byType(SessionToolbar));
+        Map<String, dynamic> word(String state) => {
+          'type': 'stream.lock',
+          'sessionId': 'hold-session',
+          'state': state,
+        };
+        int takes() => rig.native.calls.where((call) => call == 'hold' || call == 'engage').length;
+        await rig.mount(tester);
+        await rig.lock(tester);
+        if (hold) await rig.say(tester, _held(movement: true));
+        expect(takes(), 1);
+        expect(bar().pointerHeld, isTrue);
+        rig.socket.sent.clear();
+        // Windows locks in the middle of a game.
+        await rig.say(tester, word('locked'));
+        expect(rig.native.calls.last, 'release');
+        expect(bar().pointerHeld, isFalse);
+        expect(bar().gameMouse, isTrue, reason: 'the option of the person');
+        rig.media.events.add({'type': 'input', 'event': 'moveRelative', 'dx': 7, 'dy': -2});
+        await rig.wait(tester, const Duration(milliseconds: 10));
+        expect(rig.inputs.where((event) => event['event'] == 'moveRelative'), isEmpty);
+        // The sign-in field is clicked with the PC's own pointer.
+        rig.socket.sent.clear();
+        await rig.click(tester, const Offset(0, 0));
+        expect(takes(), 1);
+        expect(
+          [
+            for (final event in rig.inputs)
+              if (event['event'] == 'button') (event['down'], event['x'], event['y']),
+          ],
+          [(true, 0.0, 0.0), (false, 0.0, 0.0)],
+        );
+        // Until its screens are back.
+        await rig.say(tester, word('unlocked'));
+        await rig.click(tester);
+        expect(takes(), 1);
+        await rig.say(tester, word('ready'));
+        await rig.click(tester);
+        expect(takes(), 2);
+        expect(bar().pointerHeld, isTrue);
+        await rig.close(tester);
+      });
+    }
 
     testWidgets('A Host without it: the lock of before', (tester) async {
       final rig = _ViewRig(hold: false);

@@ -82,6 +82,8 @@ class LoopWakeFlag {
   LoopWakeFlag& operator=(bool value) noexcept { value_ = value; if (value) if (const HANDLE event = wake_.load()) SetEvent(event); return *this; }
   bool exchange(bool value) noexcept { return value_.exchange(value); }
   void wake(HANDLE event) noexcept { wake_ = event; }
+  // A pass now, with nothing to announce.
+  void pass() noexcept { if (const HANDLE event = wake_.load()) SetEvent(event); }
  private:
   std::atomic<bool> value_{false}; std::atomic<HANDLE> wake_{nullptr};
 };

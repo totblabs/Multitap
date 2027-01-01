@@ -343,7 +343,11 @@ Unplug that device from your PC and plug it in again.
 
 ## Console — when signed out or locked
 
-If Windows is signed out or locked, you cannot connect by streaming. The sign-in screen is not streamed.
+For a locked **local PC**, click **Connect** as usual. You see that PC's lock screen, and once you unlock it you go on in the same connection.
+If Windows locks while you stream, the connection stays. If it locks while you use two monitors, the connection ends; connect again.
+A PC whose lock screen asks for Ctrl+Alt+Del first cannot be connected to.
+
+If the Windows of a **VM** is signed out or locked, you cannot connect by streaming. The sign-in screen is not streamed.
 In that case, use Console or restart.
 
 - **Console:** opens the Proxmox VM's built-in screen inside the app. Sign in to Windows or unlock it there.
@@ -354,8 +358,7 @@ In that case, use Console or restart.
 3. In the confirmation window, click **Open in Console**.
 
 It connects with your current sign-in, so you do not enter your username and password again.
-Console opens even when the Host is off.
-On a local PC it opens only while Windows is locked, and shows that PC's lock screen. Once you unlock it, Console ends and you can connect right away.
+Console opens even when the Host is off. It is not available for local PCs.
 If Windows asks you to install WebView2, install it as shown, then open Console again.
 
 The Console tools hang from the small grip at the top center of the screen.

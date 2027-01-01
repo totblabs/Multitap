@@ -267,9 +267,9 @@ inline void endSpawned(Spawned& spawned) {
 
 // image: the service's own executable. workerProcess: the handle CreateProcess
 // returned for this stream's user worker. nullopt on any failure (the caller
-// answers worker.secure.failed and the notice stands in).
+// answers worker.secure.failed and the notice stands in). verb: which helper.
 inline std::optional<HelperGrant> launchSecureDesktopHelper(const std::wstring& image, DWORD consoleSession, HANDLE workerProcess,
-                                                             const std::string& userSid, const HelperArgs& args) {
+                                                             const std::string& userSid, const HelperArgs& args, const wchar_t* verb = secureDesktopHelperVerb) {
   if (image.empty() || !consoleSession || consoleSession == 0xffffffffu || !workerProcess ||
       userSid.rfind("S-1-", 0) != 0 || !ipc::sizeValid(args.width, args.height))
     return {};
@@ -290,7 +290,7 @@ inline std::optional<HelperGrant> launchSecureDesktopHelper(const std::wstring& 
     WinHandle workerWait(workerWaitRaw);
 
     const std::wstring userSidW(userSid.begin(), userSid.end());
-    const std::wstring arguments = L"--secure-desktop-helper-v1 --session " + std::to_wstring(consoleSession) +
+    const std::wstring arguments = std::wstring(verb) + L" --session " + std::to_wstring(consoleSession) +
                                    L" --sid " + userSidW + L" --adapter " + std::to_wstring(args.adapterLow) + L":" + std::to_wstring(args.adapterHigh) +
                                    L" --rect " + std::to_wstring(args.left) + L"," + std::to_wstring(args.top) + L"," +
                                    std::to_wstring(args.width) + L"," + std::to_wstring(args.height) +

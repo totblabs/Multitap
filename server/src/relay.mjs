@@ -21,7 +21,7 @@ import { SessionStop, sessionStopProtocol, clientStopReason } from './session-st
 import { ConsolePreparation, consoleReasons } from './console-preparation.mjs';
 import { QemuConsolePreparation, qemuConsoleProtocol, legacyQemuConsoleProtocol } from './qemu-console-preparation.mjs';
 import { consoleWebViewProtocol } from './console-webviews.mjs';
-import { LockConsoles } from './lock-console.mjs';
+import { lockStreamProtocol, lockStreamReport, requestedLockStream, lockStreamSession, lockStreamFields, lockStreamWord, lockStreamTold, lockStreamHolds, lockStreamRetries } from './lock-stream.mjs';
 import { ConsoleRelay, consoleRelayProtocol } from './console-relay.mjs';
 import { prefetchStreamConsoleIdentity, streamConsoleProof, consoleProofRefusal, streamConsoleProfileProtocol } from './stream-console-profile.mjs';
 import { bitrateProtocol, bitrateTracksProtocol, bitrateTracksCapability, adaptiveMaxBitrate, bitrateCapability, negotiateBitrate, startBitrateFields, validBitrateFeedback, bitrateFeedbackForHost } from './stream-bitrate.mjs';
@@ -148,7 +148,7 @@ function signinInput(value, sessionId, textAllowed) {
 // Only a silent peer is pinged, so released Hosts are protected as well.
 
 export class Relay {
-  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, carried = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, lockConsoleOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, displaySettleOptions = {}, signinOptions = null, takeoverContextOptions = {}, hostRedialMs = 700 }) {
+  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, carried = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, displaySettleOptions = {}, signinOptions = null, takeoverContextOptions = {}, hostRedialMs = 700 }) {
     Object.assign(this, { store, vault, proxmox, publicOrigin, heartbeatMs, resizeReadyMs, viewportReadyMs, trackMediaMs, displayReadyMs, hostRoute, consoleProofReadMs, hostRedialMs });
     // Explicit constructor-injected qualification seam only. No environment,
     // version inference or ordinary readiness relaxation enables this feature.
@@ -179,8 +179,6 @@ export class Relay {
     this.consolePreparation = new ConsolePreparation(this, consoleReadyMs);
     this.qemuConsole = new QemuConsolePreparation(this, qemuConsoleOptions);
     this.console = new ConsoleRelay(this, consoleOptions);
-    // lock-console-v1: the lock screen of a PC, which has no console of Proxmox's (lock-console.mjs).
-    this.lockConsoles = new LockConsoles(this, lockConsoleOptions);
     this.consoleLast = new Map(); // desktopId -> { userId, at }: whose Console was the last one there (console-relay.mjs, otherAccountLast)
     // ime-state-v1: the VM's 한/영 mode for the browser Console, asked of the Host per read (ime-state.mjs).
     this.ime = new ImeState(this, imeOptions);
@@ -343,8 +341,6 @@ export class Relay {
       const activeSession = actor ? this.activeSession(desktop.id, actor) : null;
       return { ...desktop, status: connected ? 'ready' : 'host_offline', canConnect: connectionModes.stream, connectionModes, display: this.displayView(desktop.id, actor), hostReadyProtocol,
         ...(desktop.kind === 'vm' ? { consoleRelayProtocol, ...(typeof origin === 'string' && origin.startsWith('https:') ? { consoleBrowserProtocol: 'console-browser-v1', consoleWebViewProtocol } : {}) } : {}),
-        // A PC's own lock screen, only while it can be opened (or is open): clients before it ignore this for a PC.
-        ...(desktop.kind === 'pc' && typeof origin === 'string' && origin.startsWith('https:') && this.lockConsoles.offered(desktop.id) ? { consoleWebViewProtocol } : {}),
         ...(activeSession ? { activeSession } : {}),
         ...((desktop.kind === 'vm' || desktop.kind === 'pc') && this.previews?.offered(host, connected) ? { previewProtocol: desktopPreviewProtocol } : {}),
         ...(clipboardPolicy ? { clipboardPolicy } : {}),
@@ -357,7 +353,7 @@ export class Relay {
         ...(this.store.qemuAgentOption?.get(desktop.id) === false ? { qemuAgentOff: true } : {}),
         consolePreparation: this.consolePreparation.view(desktop.id, actor),
         sessionCleanup: this.sessionStop.view(desktop.id),
-        host: connected ? { connected: true, hostname: host.identity.hostname, version: host.identity.version, lastSeenAt: new Date(host.lastSeen).toISOString(), capabilitiesPending: host.capabilitiesPending, ...(thumbnailPrivacy ? { thumbnailPrivacy } : {}), ...(host.capabilities ? { capabilities: { ...this.visibleCapabilities(host.capabilities, actor, desktop.id, desktop.kind === 'pc'), ...(clipboardPolicy ? { clipboard: host.capabilities.clipboard === true && anyClipboardAllowed(clipboardPolicy), ...(host.capabilities.clipboardSync === undefined ? {} : { clipboardSync: host.capabilities.clipboardSync === true && anyClipboardAllowed(clipboardPolicy) }) } : {}) } } : {}) } : { connected: false } };
+        host: connected ? { connected: true, hostname: host.identity.hostname, version: host.identity.version, lastSeenAt: new Date(host.lastSeen).toISOString(), capabilitiesPending: host.capabilitiesPending, ...(thumbnailPrivacy ? { thumbnailPrivacy } : {}), ...(host.capabilities ? { capabilities: { ...this.visibleCapabilities(host.capabilities, actor, desktop.id, desktop.kind === 'pc'), ...(desktop.kind === 'pc' && host.lockStream === true ? { lockStreamProtocol } : {}), ...(clipboardPolicy ? { clipboard: host.capabilities.clipboard === true && anyClipboardAllowed(clipboardPolicy), ...(host.capabilities.clipboardSync === undefined ? {} : { clipboardSync: host.capabilities.clipboardSync === true && anyClipboardAllowed(clipboardPolicy) }) } : {}) } } : {}) } : { connected: false } };
     });
   }
   withSigninAvailability(desktops, hash, expectedUserId) {
@@ -429,6 +425,19 @@ export class Relay {
       const { printUnavailableReason: _hiddenPrint, ...rest } = visible; visible = rest;
     }
     return visible;
+  }
+  // lock-stream-v1: what the Host says of the lock of the stream that shows it. False: not its word. The state is kept:
+  // a client that was away hears it when it is back (SessionResume.attached).
+  streamLock(session, value) {
+    const word = lockStreamWord(value);
+    if (!word) return false;
+    if (word.sessionId !== session.id) return true; // One of a retired session.
+    if (!session.lock) return false;
+    if (!word.known || word.state === session.lock.state) return true;
+    session.lock.state = word.state; session.lock.at = Date.now();
+    const told = lockStreamTold(session);
+    if (told && session.ws && !this.send(session.ws, told)) this.stop(session, 'client_backpressure');
+    return true;
   }
   modes(host) {
     // Legacy stream-only hosts have no capability advertisement.
@@ -606,7 +615,8 @@ export class Relay {
     if (!this.authorized(binding)) throw new HttpError(404, 'desktop_not_found');
     this.sessionStop.guard(desktopId);
     const host = this.hosts.get(desktopId);
-    if (!this.displaySupported(host)) throw new HttpError(409, 'display_control_unavailable');
+    // A locked Windows changes no monitor count, and a question it leaves open would hold the desktop.
+    if (!this.displaySupported(host) || host.capabilities.windowsLocked === true) throw new HttpError(409, 'display_control_unavailable');
     this.assertDisplayIdle(desktopId);
     if (this.powerBusy(desktopId)) throw new HttpError(409, 'power_in_progress');
     const sessions = [...this.sessions.values()].filter(value => value.desktopId === desktopId);
@@ -636,7 +646,7 @@ export class Relay {
   displayResult(host, value) {
     const operation = this.displayOperations.get(value.operationId);
     if (!operation || operation.host !== host || this.displayBusy.get(operation.desktopId) !== operation || value.nonce !== operation.nonce || this.hosts.get(operation.desktopId) !== host) return;
-    const caps = validCapabilities(value.capabilities);
+    const caps = hostReport(this.store, host, value.capabilities);
     const valid = typeof value.ok === 'boolean' && caps && (value.ok ? value.count === operation.count && caps.virtualDisplayReady && caps.monitors?.length === operation.count : displayFailures.has(value.reason));
     if (!valid) { this.cancelDisplay(operation, 'display_result_invalid'); return; }
     if (!this.authorized(operation)) this.cancelDisplay(operation, 'authorization_revoked');
@@ -876,6 +886,7 @@ export class Relay {
     const backgroundVideoRequested = requestedBackgroundVideo(mode, trackRequest.backgroundVideoProtocol);
     const gamepadRequested = requestedGamepad(mode, trackRequest.gamepadProtocol);
     const pointerHoldRequested = requestedPointerHold(mode, trackRequest.pointerHoldProtocol);
+    const lockStreamRequested = requestedLockStream(mode, trackRequest.lockStreamProtocol);
     const textInputRequested = requestedTextInput(mode, trackRequest.textInputProtocol);
     const displayScaleRequested = requestedDisplayScale(mode, trackRequest.displayScaleProtocol, trackRequest.displayScale);
     const displayScaleOutputsRequested = requestedDisplayScaleOutputs(mode, trackRequest.displayScaleProtocol, trackRequest.displayScaleOutputsProtocol, tracks);
@@ -948,6 +959,8 @@ export class Relay {
     const relativeMouse = mode === 'stream' && negotiateRelativeMouse(relativeMouseRequested, host, tracks, cursorCompose);
     // Optional held pointer (pointer-hold-v1): the client's own cursor while it holds the mouse. One output only.
     const pointerHold = negotiatePointerHold(pointerHoldRequested, host, { cursor, relativeMouse, tracks });
+    // The lock screen in the stream (lock-stream-v1): a PC's only, one output or two.
+    const lock = lockStreamSession(localPc, host, lockStreamRequested);
     // Optional text-caret reports (caret-v1): same rule.
     const caret = mode === 'stream' && negotiateCaret(caretRequested, host, tracks);
     // Optional stream sizes (stream-size-v1): granted only with the Host's
@@ -988,14 +1001,14 @@ export class Relay {
     const deviceReach = mode === 'stream' ? { usb: negotiateUsb(usbRequested, host, fullDeviceGrant), print: negotiatePrint(printRequested, host, fullDeviceGrant), drive: negotiateDrive(driveRequested, host, fullDeviceGrant) } : null;
     const trackState = tracks ? new TrackStream(id,tracks,options,{prepareMs:this.viewportReadyMs,readyMs:this.resizeReadyMs,mediaMs:this.trackMediaMs,allowRestored:profileTracks,sizeProtocol:streamSizeVersion,decoderLimits:streamSize,audioOpus,adaptive:bitrateAdaptive}) : null;
     this.activityAt = Date.now();
-    this.sessions.set(id, { id, desktopId, localPc, userId: user.id, tokenHash: tokenHashValue, createdAt: Date.now(), host, mode, observability, stopProtocol: host.capabilities?.sessionStopProtocol, options, maxStreamFps: Math.max(60, options.fps), epochMedia, initialViewport, profileViewport, profileTracks, viewportEncoderLimits, clipboardEnabled, clipboardPolicy, clipboardProtocol, clipboardSync, bitrateAdaptive, inputLatency: inputLatency ? inputLatencyState() : null, cursor: cursor ? cursorState() : null, cursorTracks, cursorEcho, cursorCompose, backgroundVideo, gamepad, pointerHold, textInput, displayScaleControl, displayScale, displayScaleOutputs, touchInput, penInput, horizontalWheel, relativeMouse, caret, streamSize, streamSizeVersion, print, driveEnabled, driveFs: driveEnabled && driveFsRequested && driveFsCapability(host.capabilities), deviceReach, source: null, usb, udpMedia, udpDirect, udpTracks, audioOpus, resume, epoch: 0, nextEpoch: 0, ws: null, trackState, trackTunnel:null, expiresAt: Date.now() + 30000, streamReady: false });
+    this.sessions.set(id, { id, desktopId, localPc, userId: user.id, tokenHash: tokenHashValue, createdAt: Date.now(), host, mode, observability, stopProtocol: host.capabilities?.sessionStopProtocol, options, maxStreamFps: Math.max(60, options.fps), epochMedia, initialViewport, profileViewport, profileTracks, viewportEncoderLimits, clipboardEnabled, clipboardPolicy, clipboardProtocol, clipboardSync, bitrateAdaptive, inputLatency: inputLatency ? inputLatencyState() : null, cursor: cursor ? cursorState() : null, cursorTracks, cursorEcho, cursorCompose, backgroundVideo, gamepad, pointerHold, lock, textInput, displayScaleControl, displayScale, displayScaleOutputs, touchInput, penInput, horizontalWheel, relativeMouse, caret, streamSize, streamSizeVersion, print, driveEnabled, driveFs: driveEnabled && driveFsRequested && driveFsCapability(host.capabilities), deviceReach, source: null, usb, udpMedia, udpDirect, udpTracks, audioOpus, resume, epoch: 0, nextEpoch: 0, ws: null, trackState, trackTunnel:null, expiresAt: Date.now() + 30000, streamReady: false });
     // The session grant exists now: remember the use (a convenience that never
     // blocks a connection).
     try { this.store.markUsed(user.id, desktopId); } catch { /* optional */ }
     this.hostAutoUpdate?.used(desktopId);
     this.sessions.get(id).clientOrigin = clientOrigin;
     prefetchStreamConsoleIdentity(this, this.sessions.get(id));
-    return { ...(udpTracks ? {udpTracksProtocol} : {}), sessionCancellationProtocol: 'session-cancel-v1', ...(resume ? { sessionResumeProtocol, resumeGraceMs: this.resume.clientWindowMs } : {}), ...(audioOpus ? { audioCodecProtocol: audioOpusProtocol } : {}), ...(observability ? { observabilityProtocol, observabilityPath: { clientTls: safeObservabilityTls(clientTls), hostTls: safeObservabilityTls(host.tls) }, observabilityVersions: { broker: this.brokerVersion, host: safeObservabilityVersion(host.identity.version) } } : {}), ...(bitrateAdaptive ? { bitrateProtocol, ...(tracks ? { bitrateTracksProtocol } : {}) } : {}), ...(inputLatency ? { inputLatencyProtocol } : {}), ...(cursor ? { cursorProtocol, ...(cursorTracks ? { cursorTracksProtocol } : {}), ...(cursorEcho ? { cursorEchoProtocol } : {}), ...(cursorCompose ? { cursorComposeProtocol } : {}) } : {}), ...(backgroundVideo ? { backgroundVideoProtocol } : {}), ...(gamepad ? { gamepadProtocol } : {}), ...(pointerHold ? { pointerHoldProtocol } : {}), ...(textInput ? { textInputProtocol } : {}), ...(displayScaleControl ? { displayScaleProtocol, ...(displayScaleOutputs ? { displayScaleOutputsProtocol } : {}), ...(displayScale !== null ? { displayScale } : {}) } : {}), ...(touchInput ? { touchInputProtocol } : {}), ...(penInput ? { penInputProtocol } : {}), ...(horizontalWheel ? { horizontalWheelProtocol } : {}), ...(relativeMouse ? { relativeMouseProtocol } : {}), ...(caret ? { caretProtocol } : {}), ...(usb ? { usbProtocol, ...(tracks ? { usbTracksProtocol } : {}), usbWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/usb' } : {}), ...(streamSize ? { streamSizeProtocol:streamSizeVersion } : {}), ...(print ? { printProtocol, printWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/print' } : {}), ...(profileTracks?{streamProfileTracksProtocol:profileTracksProtocol}:{}), ...(viewportEncoderLimits ? { viewportEncoderLimitsProtocol } : {}), ...(initialViewport ? { initialViewportProtocol, initialViewport } : {}), sessionId: id, webSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id, mode, transport: tracks ? trackTransport : epochMedia ? 'media-epoch-v1' : 'media-v1', ...(tracks ? {mediaProtocol:trackProtocol,tracks,trackViewportProvisioning:true} : {}), ...(mode === 'stream' ? { clipboardPolicy } : {}), ...(clipboardProtocol ? { clipboardProtocol, clipboardSync } : {}), ...(options ? { options } : {}), ...(epochMedia ? { resizeProtocol: 'epoch-v1', viewportProvisioning: host.capabilities.viewportProvisioning === true } : {}), ...(clipboardEnabled ? { clipboardWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/clipboard' } : {}), ...(driveEnabled ? { driveProtocol, ...(driveFsRequested && driveFsCapability(host.capabilities) ? { driveFs: true } : {}), ...(this.otherAccountLast(user.id, desktopId) ? { otherAccountLast: true } : {}), driveWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/drive' } : {}) };
+    return { ...(udpTracks ? {udpTracksProtocol} : {}), sessionCancellationProtocol: 'session-cancel-v1', ...(resume ? { sessionResumeProtocol, resumeGraceMs: this.resume.clientWindowMs } : {}), ...(audioOpus ? { audioCodecProtocol: audioOpusProtocol } : {}), ...(observability ? { observabilityProtocol, observabilityPath: { clientTls: safeObservabilityTls(clientTls), hostTls: safeObservabilityTls(host.tls) }, observabilityVersions: { broker: this.brokerVersion, host: safeObservabilityVersion(host.identity.version) } } : {}), ...(bitrateAdaptive ? { bitrateProtocol, ...(tracks ? { bitrateTracksProtocol } : {}) } : {}), ...(inputLatency ? { inputLatencyProtocol } : {}), ...(cursor ? { cursorProtocol, ...(cursorTracks ? { cursorTracksProtocol } : {}), ...(cursorEcho ? { cursorEchoProtocol } : {}), ...(cursorCompose ? { cursorComposeProtocol } : {}) } : {}), ...(backgroundVideo ? { backgroundVideoProtocol } : {}), ...(gamepad ? { gamepadProtocol } : {}), ...(pointerHold ? { pointerHoldProtocol } : {}), ...(lock?.client ? { lockStreamProtocol } : {}), ...(textInput ? { textInputProtocol } : {}), ...(displayScaleControl ? { displayScaleProtocol, ...(displayScaleOutputs ? { displayScaleOutputsProtocol } : {}), ...(displayScale !== null ? { displayScale } : {}) } : {}), ...(touchInput ? { touchInputProtocol } : {}), ...(penInput ? { penInputProtocol } : {}), ...(horizontalWheel ? { horizontalWheelProtocol } : {}), ...(relativeMouse ? { relativeMouseProtocol } : {}), ...(caret ? { caretProtocol } : {}), ...(usb ? { usbProtocol, ...(tracks ? { usbTracksProtocol } : {}), usbWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/usb' } : {}), ...(streamSize ? { streamSizeProtocol:streamSizeVersion } : {}), ...(print ? { printProtocol, printWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/print' } : {}), ...(profileTracks?{streamProfileTracksProtocol:profileTracksProtocol}:{}), ...(viewportEncoderLimits ? { viewportEncoderLimitsProtocol } : {}), ...(initialViewport ? { initialViewportProtocol, initialViewport } : {}), sessionId: id, webSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id, mode, transport: tracks ? trackTransport : epochMedia ? 'media-epoch-v1' : 'media-v1', ...(tracks ? {mediaProtocol:trackProtocol,tracks,trackViewportProvisioning:true} : {}), ...(mode === 'stream' ? { clipboardPolicy } : {}), ...(clipboardProtocol ? { clipboardProtocol, clipboardSync } : {}), ...(options ? { options } : {}), ...(epochMedia ? { resizeProtocol: 'epoch-v1', viewportProvisioning: host.capabilities.viewportProvisioning === true } : {}), ...(clipboardEnabled ? { clipboardWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/clipboard' } : {}), ...(driveEnabled ? { driveProtocol, ...(driveFsRequested && driveFsCapability(host.capabilities) ? { driveFs: true } : {}), ...(this.otherAccountLast(user.id, desktopId) ? { otherAccountLast: true } : {}), driveWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/drive' } : {}) };
   }
   driveStartFields(session) {
     return session.driveEnabled ? { driveProtocol, ...(session.driveFs === true ? { driveFs: true } : {}), driveUrl: brokerWebSocketOrigin(session.host.origin ?? this.publicOrigin) + '/api/v1/hosts/sessions/' + session.id + '/drive' } : {};
@@ -1273,7 +1286,7 @@ export class Relay {
       // media/decoder epochs. Generic Host readiness can change during SDK work
       // and arrive after completion on the other socket. Its capabilities gate
       // later operations; current source deadlines and authorization stay active.
-      else if (session.trackState?.ready && !session.profileTracks && !tracksSupported(session.host,Date.now(),this.heartbeatMs)) this.unavailable(session,'track_streaming_unavailable');
+      else if (session.trackState?.ready && !session.profileTracks && !lockStreamHolds(session) && !tracksSupported(session.host,Date.now(),this.heartbeatMs)) this.unavailable(session,'track_streaming_unavailable');
       if (this.sessions.get(session.id) !== session) continue;
       if (session.udpTracks) this.tickUdpTracks(session); else this.repeatUdpMedia(session);
     }
@@ -1348,7 +1361,6 @@ export class Relay {
           if (current && origin !== (scoped[1] ? current.host.origin ?? this.publicOrigin : current.clientOrigin ?? this.publicOrigin)) return reject(403, 'Forbidden');
         }
         if (this.console.upgrade(req, socket, head, url, reject)) return;
-        if (this.lockConsoles.upgrade(req, socket, head, url, reject)) return;
         if (url.pathname === '/api/v1/hosts/channel') {
           const token = /^Host ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? '')?.[1];
           const identity = token ? this.store.authenticateHost(tokenHash(token)) : null;
@@ -1509,7 +1521,7 @@ export class Relay {
         // This is untrusted, self-reported display metadata, never an
         // authorization or binary-integrity claim. Old hosts omit it.
         const version = typeof value.version === 'string' && value.version.length <= 32 && /^\d+\.\d+\.\d+$/.test(value.version) ? value.version : undefined;
-        const capabilities = validCapabilities(value.capabilities);
+        const capabilities = hostReport(this.store, host, value.capabilities);
         if (capabilities && host.signinNegotiated && capabilities.signinServiceProtocol !== signinServiceProtocol) { host.signinNegotiated = false; this.signinWithdraw(host); }
         observeThumbnailPrivacy(host, capabilities);
         if (capabilities) { observeDisplayReady(host, capabilities); host.capabilities = capabilities; host.capabilitiesPending = !this.qemuConsole.capabilities(host); host.capabilitiesAt = host.capabilitiesPending ? 0 : Date.now(); this.sessionStop.capabilities(host); this.qemuConsole.resume(host); this.hostEvent(identity.desktop_id, 'ready'); }
@@ -1518,7 +1530,7 @@ export class Relay {
         seen(version); this.send(ws, { type: 'host.heartbeat.ack' }); return;
       }
       if (value.type === 'host.capabilities') {
-        const capabilities = validCapabilities(value.capabilities);
+        const capabilities = hostReport(this.store, host, value.capabilities);
         observeThumbnailPrivacy(host, capabilities);
         if (capabilities) { observeDisplayReady(host, capabilities); host.capabilities = capabilities; host.capabilitiesPending = !this.qemuConsole.capabilities(host); host.capabilitiesAt = host.capabilitiesPending ? 0 : Date.now(); this.sessionStop.capabilities(host); this.qemuConsole.resume(host); this.hostEvent(identity.desktop_id, 'ready'); }
         // host-route-v1: released Hosts read only the fields they know.
@@ -1546,7 +1558,6 @@ export class Relay {
       if (value.type === 'host.update.hello' || value.type === 'host.update.status') { this.hostUpdate?.message(host, value); return; }
       // PC power (pc-power-v1); see pc-power.mjs.
       if (value.type === 'host.power.hello' || value.type === 'host.power.result' || value.type === 'host.wake.result' || value.type === 'host.awake.result') { this.pcPower?.message(host, value); return; }
-      if (value.type === 'host.lock-console.refused') { this.lockConsoles.refused(host, value); return; }
       // host-resume-v1: the sessions a returning Host kept (session-resume.mjs).
       if (value.type === 'host.session.resume') { this.resume.hostResume(host, value); return; }
       if (!session) return;
@@ -1607,6 +1618,7 @@ export class Relay {
         if (session.ws && !this.send(session.ws, word.held)) this.stop(session, 'client_backpressure');
         return;
       }
+      if (value.type === 'stream.lock') { if (!this.streamLock(session, value)) this.dropHost(host, 'invalid_control'); return; }
       // caret-v1 report of the negotiated session only; one of a retired
       // session is ignored.
       if (value.type === 'caret') {
@@ -1934,7 +1946,7 @@ export class Relay {
       const { bitrateMode: _trackRate, ...trackOptions } = session.options;
       void this.dispatchSessionStart(session,{type:'session.start',sessionId:session.id,mode:'stream',...trackOptions,...(session.bitrateAdaptive?startBitrateFields(session.options,true,true):{}),...(session.audioOpus?{audioCodec:audioOpusCodec}:{}),...(session.resume?{trackResumeProtocol}:{}),...(session.channelResume?{channelResumeProtocol}:{}),...(session.observability?{observabilityProtocol}:{}),...(session.cursorTracks?{cursorProtocol,cursorTracksProtocol,...(session.cursorCompose?{cursorComposeProtocol}:{})}:{}),...(session.relativeMouse?{relativeMouseProtocol,relativeMouseTracksProtocol}:{}),...(session.displayScaleOutputs?{displayScaleProtocol,displayScaleOutputsProtocol,...(session.displayScale!==null?{displayScale:session.displayScale}:{})}:{}),
         ...session.trackState.start(),...(session.udpTracks?{udpTracksProtocol}:{}),...(session.streamSize?{streamSizeProtocol:session.streamSizeVersion,decoderLimits:session.streamSize}:{}),tunnelUrl:brokerWebSocketOrigin(session.host.origin ?? this.publicOrigin)+'/api/v1/hosts/sessions/'+session.id+'/tracks',
-        clipboardPolicy:session.clipboardPolicy,...speakerMuteStartFields(session),...(session.clipboardProtocol?{clipboardProtocol:session.clipboardProtocol}:{}),
+        clipboardPolicy:session.clipboardPolicy,...speakerMuteStartFields(session),...lockStreamFields(session),...(session.clipboardProtocol?{clipboardProtocol:session.clipboardProtocol}:{}),
         ...(session.clipboardEnabled?{clipboardUrl:brokerWebSocketOrigin(session.host.origin ?? this.publicOrigin)+'/api/v1/hosts/sessions/'+session.id+'/clipboard'}:{}),
         ...this.printStartFields(session),...this.driveStartFields(session),...this.usbStartFields(session)});
       return;
@@ -1943,7 +1955,7 @@ export class Relay {
       if(!initialViewportSessionSupported(session,Date.now(),this.heartbeatMs))return this.unavailable(session,'virtual_display_required');
       session.resize={...session.initialViewport,initial:true,deadline:Date.now()+initialViewportPrepareMs};session.nextEpoch=1;
     }
-    void this.dispatchSessionStart(session, { type: 'session.start', sessionId: session.id, mode: 'stream', ...(session.observability ? { observabilityProtocol } : {}), width: session.options.maxWidth, height: session.options.maxHeight, fps: session.options.fps, ...startBitrateFields(session.options, session.bitrateAdaptive), audio: session.options.audio, ...(session.audioOpus ? { audioCodec: audioOpusCodec } : {}), ...speakerMuteStartFields(session), monitor: session.options.monitor, clipboardPolicy: session.clipboardPolicy, ...(session.inputLatency ? { inputLatencyProtocol, inputFrameTimingProtocol } : {}), ...(session.cursor ? { cursorProtocol, ...(session.cursorEcho ? { cursorEchoProtocol } : {}), ...(session.cursorCompose ? { cursorComposeProtocol } : {}) } : {}), ...(session.backgroundVideo ? { backgroundVideoProtocol } : {}), ...(session.gamepad ? { gamepadProtocol } : {}), ...(session.pointerHold ? { pointerHoldProtocol } : {}), ...(session.textInput ? { textInputProtocol } : {}), ...(session.displayScaleControl ? { displayScaleProtocol, ...(session.displayScale !== null ? { displayScale: session.displayScale } : {}) } : {}), ...(session.touchInput ? { touchInputProtocol } : {}), ...(session.penInput ? { penInputProtocol } : {}), ...(session.relativeMouse ? { relativeMouseProtocol } : {}), ...(session.caret ? { caretProtocol } : {}), ...this.usbStartFields(session), ...(session.channelResume ? { channelResumeProtocol } : {}), ...(session.streamSize ? { streamSizeProtocol:session.streamSizeVersion, decoderLimits: session.streamSize } : {}), ...(session.viewportEncoderLimits ? {viewportEncoderLimitsProtocol} : {}), ...(session.initialViewport ? {initialViewportProtocol,initialViewport:session.initialViewport} : {}), ...(session.clipboardProtocol ? { clipboardProtocol: session.clipboardProtocol } : {}), ...(session.epochMedia ? { resizeProtocol: 'epoch-v1', epoch: 0 } : {}), ...(session.clipboardEnabled ? { clipboardUrl: brokerWebSocketOrigin(session.host.origin ?? this.publicOrigin) + '/api/v1/hosts/sessions/' + session.id + '/clipboard' } : {}) , ...this.printStartFields(session), ...this.driveStartFields(session) });
+    void this.dispatchSessionStart(session, { type: 'session.start', sessionId: session.id, mode: 'stream', ...(session.observability ? { observabilityProtocol } : {}), width: session.options.maxWidth, height: session.options.maxHeight, fps: session.options.fps, ...startBitrateFields(session.options, session.bitrateAdaptive), audio: session.options.audio, ...(session.audioOpus ? { audioCodec: audioOpusCodec } : {}), ...speakerMuteStartFields(session), ...lockStreamFields(session), monitor: session.options.monitor, clipboardPolicy: session.clipboardPolicy, ...(session.inputLatency ? { inputLatencyProtocol, inputFrameTimingProtocol } : {}), ...(session.cursor ? { cursorProtocol, ...(session.cursorEcho ? { cursorEchoProtocol } : {}), ...(session.cursorCompose ? { cursorComposeProtocol } : {}) } : {}), ...(session.backgroundVideo ? { backgroundVideoProtocol } : {}), ...(session.gamepad ? { gamepadProtocol } : {}), ...(session.pointerHold ? { pointerHoldProtocol } : {}), ...(session.textInput ? { textInputProtocol } : {}), ...(session.displayScaleControl ? { displayScaleProtocol, ...(session.displayScale !== null ? { displayScale: session.displayScale } : {}) } : {}), ...(session.touchInput ? { touchInputProtocol } : {}), ...(session.penInput ? { penInputProtocol } : {}), ...(session.relativeMouse ? { relativeMouseProtocol } : {}), ...(session.caret ? { caretProtocol } : {}), ...this.usbStartFields(session), ...(session.channelResume ? { channelResumeProtocol } : {}), ...(session.streamSize ? { streamSizeProtocol:session.streamSizeVersion, decoderLimits: session.streamSize } : {}), ...(session.viewportEncoderLimits ? {viewportEncoderLimitsProtocol} : {}), ...(session.initialViewport ? {initialViewportProtocol,initialViewport:session.initialViewport} : {}), ...(session.clipboardProtocol ? { clipboardProtocol: session.clipboardProtocol } : {}), ...(session.epochMedia ? { resizeProtocol: 'epoch-v1', epoch: 0 } : {}), ...(session.clipboardEnabled ? { clipboardUrl: brokerWebSocketOrigin(session.host.origin ?? this.publicOrigin) + '/api/v1/hosts/sessions/' + session.id + '/clipboard' } : {}) , ...this.printStartFields(session), ...this.driveStartFields(session) });
   }
   // udp-media-v1: with the first picture, and again while no key has passed
   // (repeatUdpMedia), each leg's own ticket and relay list over its own
@@ -2187,13 +2199,14 @@ export class Relay {
     };
     const profile = !session.localPc && (session.profileDispatched || session.profilePreparing || session.host.capabilities?.streamProfileProtocol === streamConsoleProfileProtocol);
     if (profile && (!session.profileViewport || !session.profileDispatched || session.profilePreparing || !profileViewportSupported(session.host,Date.now(),this.heartbeatMs))) return reject('dynamic_resolution_unavailable');
-    if (session.viewportEncoderLimits && session.host.capabilities?.viewportEncoderLimitsProtocol !== viewportEncoderLimitsProtocol) return reject('dynamic_resolution_unavailable');
+    const retries = lockStreamRetries(session);
+    if (!retries && session.viewportEncoderLimits && session.host.capabilities?.viewportEncoderLimitsProtocol !== viewportEncoderLimitsProtocol) return reject('dynamic_resolution_unavailable');
     if (session.initialViewport && (!session.streamReady || session.awaitingKeyFrame)) return reject('resize_in_progress');
-    if (!session.epochMedia || session.host.capabilities?.dynamicResolution !== true || session.host.capabilities.resizeProtocol !== 'epoch-v1') return reject('dynamic_resolution_unavailable');
+    if (!session.epochMedia || (!retries && (session.host.capabilities?.dynamicResolution !== true || session.host.capabilities.resizeProtocol !== 'epoch-v1'))) return reject('dynamic_resolution_unavailable');
     if (input.monitor === 'all' || input.monitor !== session.options.monitor) return reject('monitor_not_available');
-    const monitor = session.host.capabilities.monitors?.find(value => value.id === input.monitor);
-    const provisioning = session.host.capabilities.viewportProvisioning === true;
-    if (!monitor || (!provisioning && !monitor.modes?.some(mode => mode.width === input.width && mode.height === input.height && mode.refreshRate >= input.fps))) return reject('unsupported_display_mode');
+    const monitor = session.host.capabilities?.monitors?.find(value => value.id === input.monitor);
+    const provisioning = retries || session.host.capabilities.viewportProvisioning === true;
+    if (!retries && (!monitor || (!provisioning && !monitor.modes?.some(mode => mode.width === input.width && mode.height === input.height && mode.refreshRate >= input.fps)))) return reject('unsupported_display_mode');
     // Provisioning can involve a real device restart; never supersede an
     // already dispatched hardware transaction with a second change.
     if (provisioning && session.resize) return reject('resize_in_progress');
@@ -2204,7 +2217,7 @@ export class Relay {
     const resize = { requestId: input.requestId, resizeId: randomUUID(), epoch: ++session.nextEpoch, width: input.width, height: input.height, fps: input.fps, monitor: input.monitor };
     const timeoutMs = provisioning ? this.viewportReadyMs : this.resizeReadyMs;
     // resize-accept-v1: the old picture goes on until the Host accepts.
-    const accepting = session.host.capabilities?.resizeAcceptProtocol === resizeAcceptProtocol;
+    const accepting = retries || session.host.capabilities?.resizeAcceptProtocol === resizeAcceptProtocol;
     session.resize = { ...resize, ...(input.decoderLimits ? {decoderLimits:{...input.decoderLimits}} : {}), deadline: now + timeoutMs, ...(accepting ? { accepting: true } : {}) };
     if (!accepting) session.streamReady = false;
     this.send(session.host.ws, { type: 'input.reset' });
@@ -2350,12 +2363,14 @@ export class Relay {
     this.print.close();
     this.drive.close();
     this.usb.close();
-    this.console.close(); this.lockConsoles.close();
+    this.console.close();
     this.ime?.close();
   }
 }
 
 const horizontalWheelProtocol = 'horizontal-wheel-v1';
+// What a Host reports, read in one place. A locked PC that can be streamed reads like one in use (lock-stream.mjs).
+const hostReport = (store, host, value) => lockStreamReport(host, value, validCapabilities, () => !!store.db.prepare("SELECT 1 FROM desktops WHERE id=? AND kind='pc'").get(host.identity.desktop_id));
 function validCapabilities(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   // A released Host also sends rdpSupported and rdpEnabled; they are not read.

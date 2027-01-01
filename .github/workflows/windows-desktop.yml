@@ -86,7 +86,7 @@ on:
         type: boolean
         default: false
       lock:
-        description: Instead of the stream test, this machine is approved as a local PC, its Windows is locked, and the lock screen is opened as the apps open it (a password, a wrong one, none, no monitor, the screen off)
+        description: Instead of the stream test, this machine is approved as a local PC, its Windows is locked, and the lock screen is opened in the stream (a password, a wrong one, none, no monitor, the screen off, the service started anew)
         type: boolean
         default: false
       windows:
@@ -227,7 +227,7 @@ jobs:
     # The shared folder and the printer are looked at through the app; nobody keeps the stream's own pictures then.
     if: ${{ !cancelled() && !inputs.devices && !inputs.lock && needs.host.result != 'skipped' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -240,7 +240,9 @@ jobs:
           path: desktop
       - name: Decode them and look
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          # (A package server that did not answer once held this for the job's whole ten minutes, 53076540115.)
+          for n in 1 2 3; do sudo timeout 60 apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update -qq && sudo timeout 150 apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 install -y -qq ffmpeg > /dev/null && break; echo "the packages did not come, try $n"; done
+          command -v ffmpeg
           node tools/windows-desktop-qa/frames.mjs desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()

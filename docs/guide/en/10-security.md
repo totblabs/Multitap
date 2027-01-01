@@ -159,6 +159,7 @@ Security fixes target the latest public version, and no response time is guarant
 - The virtual display driver is the original signed by Sunshine, used as is. When the install is finished in Host settings, it asks for your consent and adds that one signing certificate (code signing only) to the Windows trust stores. It adds no other certificate.
 - It does not change Windows security settings such as test mode or Defender exclusions. It does not change UAC settings either.
 - Input to security prompts and administrator windows is passed by the Host service only in your own stream of your own session that is not locked.
+- On a locked local PC, the Host service shows Windows' lock screen and passes input to it only in a stream of the account it is assigned to, or of an administrator. Windows itself checks the password or PIN; the lock is not bypassed.
 - The Windows password saved on the Host stays in that Windows and is not sent to the Multitap server.
 
 [Next: Guide index](README.md)

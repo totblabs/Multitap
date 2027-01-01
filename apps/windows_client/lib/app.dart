@@ -468,6 +468,9 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     final machine = _desktops.where((m) => m.id == desktopId).firstOrNull;
     if (!mounted || _previewOpen || machine == null) return;
     try {
+      if (machine.kind != MachineKind.vm) {
+        throw const BrokerException('desktop_not_found', 404);
+      }
       await _openNegotiatedConsole(machine);
     } catch (error) {
       final text = error is BrokerException
@@ -505,13 +508,12 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         throw const BrokerException('session_expired', 401);
       }
       final matches = assigned.where((item) => item.id == machine.id).toList();
-      if (matches.length != 1) {
+      if (matches.length != 1 || matches.single.kind != 'vm') {
         throw const BrokerException('desktop_not_found', 404);
       }
       ConsoleBrowser.requireSupport(
         origin,
         supported: matches.single.consoleWebViewSupported,
-        pc: matches.single.kind == 'pc',
       );
       if (api is! ConsoleWebViewBrokerApi) {
         throw const BrokerException('console_webview_update_required');

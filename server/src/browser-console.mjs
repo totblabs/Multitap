@@ -122,8 +122,7 @@ export class BrowserConsole {
     try { desktopId(id); } catch { throw new HttpError(400, 'invalid_desktop_id'); }
     if (principal.derived && principal.desktopId !== id) throw new HttpError(404, 'desktop_not_found');
     const desktop = this.store.assignedDesktop(principal.user.id, id);
-    // A PC's is its lock screen, shown by its own Host (lock-console.mjs); whether it can be opened now is the relay's to say.
-    if (!desktop || !['vm', 'pc'].includes(desktop.kind)) throw new HttpError(404, 'desktop_not_found');
+    if (!desktop || desktop.kind !== 'vm') throw new HttpError(404, 'desktop_not_found');
     return desktop;
   }
   sessionBody(principal, origin) { return { user: { username: principal.user.username }, csrfToken: this.vault.csrf(csrfScope(origin, principal.token)), ...(principal.derived ? { consoleWebView: { protocol: consoleWebViewProtocol, desktopId: principal.desktopId, expiresAt: new Date(principal.expiresAt).toISOString() } } : {}) }; }
@@ -265,7 +264,7 @@ export class BrowserConsole {
         }
         try { const fresh = this.current(req, origin, current, true); this.desktop(fresh, id); if (abort.signal.aborted || res.destroyed) throw new HttpError(409, 'console_cancelled'); }
         catch (error) { try { this.relay.console.cancel(current.user, current.hash, id, grant.id); } catch {} throw error; }
-        send(200, { id: grant.id, wsPath: '/console/ws/' + grant.id, expiresAt: grant.expiresAt, desktop: { id, name: desktop.name }, clipboardPolicy: { textToRemote: grant.clipboardPolicy?.textToRemote === true, textToLocal: grant.clipboardPolicy?.textToLocal === true }, qemuConsolePreparation: grant.qemuConsolePreparation ?? { status: 'unknown' }, ...(grant.screen === 'host' ? { screen: 'host' } : {}), ...(grant.consoleHint === 'signin_other_display' ? { consoleHint: grant.consoleHint } : {}) });
+        send(200, { id: grant.id, wsPath: '/console/ws/' + grant.id, expiresAt: grant.expiresAt, desktop: { id, name: desktop.name }, clipboardPolicy: { textToRemote: grant.clipboardPolicy?.textToRemote === true, textToLocal: grant.clipboardPolicy?.textToLocal === true }, qemuConsolePreparation: grant.qemuConsolePreparation ?? { status: 'unknown' }, ...(grant.consoleHint === 'signin_other_display' ? { consoleHint: grant.consoleHint } : {}) });
       } finally { res.off('close', closed); }
       return true;
     }

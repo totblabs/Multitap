@@ -91,6 +91,7 @@ class HostUpdateState {
     this.operation,
     this.batch = false,
     this.auto = false,
+    this.streamsLocked = false,
   });
   static const absent = HostUpdateState();
 
@@ -108,6 +109,10 @@ class HostUpdateState {
   /// (its automatic Host updates are on).
   final bool auto;
 
+  /// A 로컬 PC whose Host cannot show its lock screen in the stream, and the
+  /// newest Host can (lock-stream-v1).
+  final bool streamsLocked;
+
   factory HostUpdateState.fromJson(dynamic data) {
     if (data is! Map || data['protocol'] != hostUpdateProtocol) return absent;
     String? version(dynamic value) =>
@@ -124,6 +129,7 @@ class HostUpdateState {
       operation: HostUpdateOperation.fromJson(data['operation']),
       batch: data['batchProtocol'] == hostUpdateBatchProtocol,
       auto: data['connected'] != true && data['auto'] == true,
+      streamsLocked: data['streamsLocked'] == true,
     );
   }
 

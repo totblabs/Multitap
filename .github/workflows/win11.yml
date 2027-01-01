@@ -1,0 +1,126 @@
+# A real Windows 11 (Microsoft's own 90-day evaluation) installed in a virtual machine on GitHub's Linux, with an account "user" without a password
+# that signs in by itself, as on the PCs this is for. GitHub's own Windows machines are servers, or draw the lock screen another way. Thrown away after.
+# A push starts what tools/win11-qa/on-push.json names.
+name: Windows 11
+on:
+  workflow_dispatch:
+    inputs:
+      jobs: { description: 'Names of tools/win11-qa/job-*.ps1, as a JSON list', type: string, default: '["front"]' }
+      release: { description: 'Release whose Host is tested (vX.Y.Z)', type: string, default: '' }
+      draft: { description: Tag of a draft whose Host is tested instead, type: string, default: '' }
+      host: { description: 'An unreleased Host of the draft dev-host to lay over it (host-<name>.zip)', type: string, default: '' }
+  push:
+    branches: ['win11-*']
+permissions:
+  contents: read
+jobs:
+  candidate:
+    name: The Host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      jobs: ${{ steps.what.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: what
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.draft || inputs.release }}
+          JOBS: ${{ inputs.jobs }}
+          HOST: ${{ inputs.host }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then JOBS=$(jq -c .jobs tools/win11-qa/on-push.json); HOST=$(jq -r .host tools/win11-qa/on-push.json); TAG=$(jq -r '.draft // ""' tools/win11-qa/on-push.json); fi
+          [[ "$TAG" =~ ^[a-z0-9.-]{0,60}$ ]]; [[ "$HOST" =~ ^(host-[a-z0-9]{1,20}\.zip)?$ ]]; jq -ce 'all(.[]; test("^[a-z0-9-]{1,30}$"))' <<< "$JOBS"; echo "jobs=$(jq -c . <<< "$JOBS")" >> "$GITHUB_OUTPUT"; mkdir installer
+          gh release download ${TAG:+"$TAG"} --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
+          if [ -n "$HOST" ]; then gh release download dev-host --repo "$GITHUB_REPOSITORY" --pattern "$HOST" --dir installer; mv "installer/$HOST" installer/host.zip; fi; ls -l installer; sha256sum installer/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: candidate, path: installer, retention-days: 1 }
+  windows:
+    name: ${{ matrix.job }}
+    needs: candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.candidate.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: candidate, path: serve }
+      - name: Tools and Microsoft's image
+        run: |
+          sudo chmod 666 /dev/kvm; nproc; free -g | sed -n 2p; df -h / /mnt | cat
+          (sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf genisoimage > /dev/null) & a=$!
+          curl -fL --retry 3 -sS -o windows.iso -w '%{size_download} bytes in %{time_total} s\n' "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso"
+          wait $a; qemu-system-x86_64 --version | head -1
+          curl -fL --retry 3 -sS -o serve/node.zip https://nodejs.org/dist/v24.11.1/node-v24.11.1-win-x64.zip
+          git archive --format=zip -o serve/repo.zip HEAD
+      # In parts, each of which gives out what there is so far (now<n>-<job>): a log can be read only when its job is over.
+      - name: Install it
+        env:
+          JOB: ${{ matrix.job }}
+        run: |
+          nohup setsid node tools/win11-qa/machine.mjs "$JOB" results > machine.out 2>&1 < /dev/null &
+          node tools/win11-qa/part.mjs results 25 hello
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with: { name: 'now0-${{ matrix.job }}', path: results-so-far, retention-days: 2, if-no-files-found: ignore }
+      - name: Part 1
+        if: hashFiles('results/code') == ''
+        run: node tools/win11-qa/part.mjs results 4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('results/code') == ''
+        continue-on-error: true
+        with: { name: 'now1-${{ matrix.job }}', path: results-so-far, retention-days: 2, if-no-files-found: ignore }
+      - name: Part 2
+        if: hashFiles('results/code') == ''
+        run: node tools/win11-qa/part.mjs results 8
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('results/code') == ''
+        continue-on-error: true
+        with: { name: 'now2-${{ matrix.job }}', path: results-so-far, retention-days: 2, if-no-files-found: ignore }
+      - name: Part 3
+        if: hashFiles('results/code') == ''
+        run: node tools/win11-qa/part.mjs results 12
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('results/code') == ''
+        continue-on-error: true
+        with: { name: 'now3-${{ matrix.job }}', path: results-so-far, retention-days: 2, if-no-files-found: ignore }
+      - name: Part 4
+        if: hashFiles('results/code') == ''
+        run: node tools/win11-qa/part.mjs results 20
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('results/code') == ''
+        continue-on-error: true
+        with: { name: 'now4-${{ matrix.job }}', path: results-so-far, retention-days: 2, if-no-files-found: ignore }
+      - name: Part 5
+        if: hashFiles('results/code') == ''
+        run: node tools/win11-qa/part.mjs results 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('results/code') == ''
+        continue-on-error: true
+        with: { name: 'now5-${{ matrix.job }}', path: results-so-far, retention-days: 2, if-no-files-found: ignore }
+      - name: Part 6
+        if: hashFiles('results/code') == ''
+        run: node tools/win11-qa/part.mjs results 40
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('results/code') == ''
+        continue-on-error: true
+        with: { name: 'now6-${{ matrix.job }}', path: results-so-far, retention-days: 2, if-no-files-found: ignore }
+      - name: Part 7
+        if: hashFiles('results/code') == ''
+        run: node tools/win11-qa/part.mjs results 60
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('results/code') == ''
+        continue-on-error: true
+        with: { name: 'now7-${{ matrix.job }}', path: results-so-far, retention-days: 2, if-no-files-found: ignore }
+      - name: The end
+        run: node tools/win11-qa/part.mjs results 340 && exit "$(cat results/code)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: 'win11-${{ matrix.job }}', path: results, retention-days: 7, if-no-files-found: ignore }

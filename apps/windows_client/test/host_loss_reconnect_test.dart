@@ -486,8 +486,8 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     });
   }
-  // A 로컬 PC without a Console: its signed-out card does not send the
-  // person to one; a VM's card keeps the Console text.
+  // A 로컬 PC has no Console, so its signed-out card does not send
+  // the person to one; a VM's card keeps the Console text.
   for (final (kind, text) in [
     (MachineKind.vm, 'Windows가 로그아웃됐거나 잠겨 있어요.\nConsole로 열어 로그인하세요.'),
     (MachineKind.pc, signedOutLocalPcMessage),
@@ -526,89 +526,6 @@ void main() {
         find.textContaining('Console로 열어'),
         kind == MachineKind.vm ? findsOneWidget : findsNothing,
       );
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump(const Duration(seconds: 1));
-    });
-  }
-  // A 로컬 PC that Windows locked: its Host serves the lock screen, and the
-  // broker says so a moment after the lock ended the stream.
-  for (final (name, code, offers, offeredAt) in [
-    ('offered at once', 'no_interactive_session', true, 0),
-    ('offered a moment later', 'no_interactive_session', true, 3),
-    ('never offered', 'no_interactive_session', false, 0),
-    ('its Host away', 'host_offline', true, 0),
-  ]) {
-    testWidgets('Console로 열기 on the end card of a PC: $name', (tester) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(800, 600);
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await mockWindow(tester);
-      var consoles = 0, reads = 0;
-      DesktopMachine pc({bool console = false}) => DesktopMachine(
-        id: 'pc-qa',
-        name: '연결 검사',
-        description: '',
-        kind: MachineKind.pc,
-        localPcApproved: true,
-        status: MachineStatus.awaitingHost,
-        specification: 'Windows',
-        accent: Colors.blue,
-        hostOnline: true,
-        consoleWebView: console,
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: RemoteView(
-            machine: pc(),
-            initialOptions: const StreamOptions(),
-            initialDisplayMode: SessionDisplayMode.windowed,
-            load: () async => throw BrokerException(code, 409),
-            onRefreshDesktop: () async {
-              reads++;
-              return pc(console: offers && reads > offeredAt);
-            },
-            onOpenConsole: () async => consoles++,
-          ),
-        ),
-      );
-      for (var n = 0; n < 5; n++) {
-        await tester.pump(const Duration(milliseconds: 20));
-      }
-      final button = find.text('Console로 열기');
-      if (offeredAt > 0) {
-        expect(button, findsNothing);
-        expect(find.text(signedOutLocalPcMessage), findsOneWidget);
-      }
-      for (var n = 0; n < 20; n++) {
-        await tester.pump(const Duration(seconds: 1));
-      }
-      if (offers && code == 'no_interactive_session') {
-        expect(
-          find.text('Windows가 로그아웃됐거나 잠겨 있어요.\nConsole로 열어 로그인하세요.'),
-          findsOneWidget,
-        );
-        await tester.tap(button);
-        await tester.pump();
-        expect(consoles, 1);
-      } else {
-        expect(button, findsNothing);
-        expect(
-          find.text(signedOutLocalPcMessage),
-          code == 'host_offline' ? findsNothing : findsOneWidget,
-        );
-      }
-      // It looks a few times, not for as long as the card is up.
-      // (The first read is the connection's own.)
-      final asked = reads;
-      expect(asked, switch (name) {
-        'offered at once' => 2,
-        'offered a moment later' => 4,
-        'never offered' => 6,
-        _ => 1,
-      });
-      await tester.pump(const Duration(minutes: 1));
-      expect(reads, asked);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 1));
     });

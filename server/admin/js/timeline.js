@@ -319,8 +319,8 @@ function liveReportDetail(v) {
   return [noted ? `${hostLiveReportText[noted]} (${code})` : t('timeline.283', { code: kind ? `${code} (${kind})` : code }), usually ? hostLiveReportUsuallyText[usually] : null,
     Number.isInteger(v.reportUtc) ? t(v.started === true ? 'timeline.280' : v.started === false ? 'timeline.281' : 'timeline.282', { date: date(v.reportUtc * 1000) }) : null];
 }
-// hostAction 310 (apps/windows_host/src/lock_console_host.hpp): the lock screen of a PC opened from the app: 1 it opened, 2 it did not
-// (LockConsoleRefusal), 3 it ended (lock_console.hpp End). Whoever closes it, or finds Windows unlocked, had no fault.
+// hostAction 310, of Host 1.1.121 alone: the lock screen of a PC opened from the app as its Console. 1 it opened, 2 it did not, 3 it
+// ended. Whoever closes it, or finds Windows unlocked, had no fault. Read for as long as such records are kept.
 const lockScreenOf = v => {
   if (v?.action !== 310) return null;
   const value = v.stage === 1 ? Number.isFinite(v.readyMs) ? (v.readyMs / 1000).toFixed(1) : '?' : Number.isFinite(v.runSeconds) ? v.runSeconds : '?';

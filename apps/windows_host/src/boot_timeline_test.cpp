@@ -56,6 +56,9 @@ void loopCases() {
   require(WaitForSingleObject(event.value, 0) == WAIT_TIMEOUT && !flag.exchange(false), "Clearing the flag woke the loop");
   flag = true;
   require(WaitForSingleObject(event.value, 0) == WAIT_OBJECT_0 && flag.exchange(false) && !flag.exchange(false), "A readiness change did not wake the loop at once");
+  // A pass that is wanted for something else (lock-stream-v1) announces nothing.
+  flag.pass();
+  require(WaitForSingleObject(event.value, 0) == WAIT_OBJECT_0 && !flag.exchange(false), "A pass without news did not wake the loop, or was taken for news");
 }
 // welcome-wait-v1 (worker_desktop_wait.hpp): the worker watches for its desktop, and what the service and it say.
 void desktopWaitCases() {

@@ -17,7 +17,7 @@
 #include "track_bitrate.hpp"
 #include "host_update.hpp"
 #include "host_power.hpp"
-#include "lock_console_host.hpp"
+#include "lock_stream.hpp"
 #include "input_latency.hpp"
 #include "direct_input.hpp"
 #include "direct_input_validation.hpp"
@@ -100,7 +100,7 @@ static_assert([] {
   constexpr uint32_t stages[]{streamStartCheckStage, workerLoopExceptionStage, 41, 42, gpucapture::gpuPathStage, secureDesktopNoticeStage, 45,
                               secure::inputRecordStage, audioCaptureRecordStage, cursor::cursorRecordStage, speakerMuteRecordStage,
                               captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage, arrivalRateRecordStage, displayScaleSlowStage, slowCommandStage,
-                              trackCaptureStartStage, trackCaptureRunStage, trackSettledStage, layoutKeepRecordStage, captureDeviceLostStage, displayCallStage, displayArrivedStage, personTokenStage, encodePaceRecordStage};
+                              trackCaptureStartStage, trackCaptureRunStage, trackSettledStage, layoutKeepRecordStage, captureDeviceLostStage, displayCallStage, displayArrivedStage, personTokenStage, encodePaceRecordStage, lockstream::recordStage};
   for (size_t i = 0; i < std::size(stages); ++i) for (size_t j = i + 1; j < std::size(stages); ++j) if (stages[i] == stages[j]) return false;
   return true;
 }(), "two worker records share a stage");
@@ -614,21 +614,19 @@ class Agent {
   // layout-keep-v1 (layout_keep.hpp), the session worker only; set before its first stream. Called on a capture thread, which
   // every start, resize and stop of a stream joins first.
   void keepLayout(LayoutKeeper keeper){layoutKeeper_=std::move(keeper);}
-  void start(Credentials credentials) { stop(true); credentials_ = std::move(credentials); updater_.reset(); if (hostUpdateEnvironment_) updater_ = std::make_unique<HostUpdater>(hostUpdateEnvironment_(credentials_.origin), [this](const std::string& message) { text(message); }); power_.reset(); if (hostPowerEnvironment_) power_ = std::make_unique<HostPower>(hostPowerEnvironment_(), [this](const std::string& message) { text(message); }); lockConsole_.reset(); if (lockConsoleEnvironment_) lockConsole_ = std::make_unique<LockConsole>(lockConsoleEnvironment_(credentials_), [this](const std::string& message) { text(message); }); closing_ = false; stopped_ = false; worker_ = std::thread([this] { run(); }); }
+  void start(Credentials credentials) { stop(true); credentials_ = std::move(credentials); updater_.reset(); if (hostUpdateEnvironment_) updater_ = std::make_unique<HostUpdater>(hostUpdateEnvironment_(credentials_.origin), [this](const std::string& message) { text(message); }); power_.reset(); if (hostPowerEnvironment_) power_ = std::make_unique<HostPower>(hostPowerEnvironment_(), [this](const std::string& message) { text(message); }); closing_ = false; stopped_ = false; worker_ = std::thread([this] { run(); }); }
   // reload: the service connects again right after (a new registration or
   // server), so the status says the connection is being prepared, not
   // stopped. Only the call that stops a running agent changes the status:
   // the destructor after a reload stop leaves the next connection's alone.
   // closing_: this stop ends the channel on purpose (the relay drops a Host that sent host.closing without a close frame, and
   // WinHTTP reports that as 12152): it is not recorded as a lost channel (hostAction 241), which every clean stop did before.
-  void stop(bool reload = false) { closing_ = true; closingNotice("service_stopping");if(bridge_)bridge_->stopMainAdapters(); caretEnd(); cursorEchoEnd(); const bool running = !stopped_.exchange(true); if(brokerStatus_&&running){if(reload)brokerStatus_->preparing();else brokerStatus_->stop();}streamStop_ = true; input_.reset(); closeTransport(); if (worker_.joinable()) worker_.join(); joinDiagnostics(); stopStream(); if (updater_) updater_->stop(); if (power_) power_->stop(); if (lockConsole_) lockConsole_->stop(); for (int i = 0; i < 10 && input_.pending(); i++) { input_.retry(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); } }
+  void stop(bool reload = false) { closing_ = true; closingNotice("service_stopping");if(bridge_)bridge_->stopMainAdapters(); caretEnd(); cursorEchoEnd(); const bool running = !stopped_.exchange(true); if(brokerStatus_&&running){if(reload)brokerStatus_->preparing();else brokerStatus_->stop();}streamStop_ = true; input_.reset(); closeTransport(); if (worker_.joinable()) worker_.join(); joinDiagnostics(); stopStream(); if (updater_) updater_->stop(); if (power_) power_->stop(); for (int i = 0; i < 10 && input_.pending(); i++) { input_.retry(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); } }
   // Service mode only (set before start): remote Host program update over
   // this authenticated channel, downloading from the configured origin.
   void enableHostUpdate(std::function<HostUpdateEnvironment(const std::wstring& origin)> environment) { hostUpdateEnvironment_ = std::move(environment); }
   // Service mode only (set before start): PC power over this channel (pc-power-v1).
   void enableHostPower(std::function<HostPowerEnvironment()> environment) { hostPowerEnvironment_ = std::move(environment); }
-  // Service mode only (set before start): the lock screen for the broker's Console page (lock-console-v1).
-  void enableLockConsole(std::function<LockConsoleEnvironment(const Credentials&)> environment) { lockConsoleEnvironment_ = std::move(environment); }
   // host-machine-v1: called once from the channel thread when the server refuses this machine.
   void onMachineChanged(std::function<void()> changed) { machineChanged_ = std::move(changed); }
   bool connected() const { return socket_.load() != nullptr; }
@@ -868,6 +866,18 @@ class Agent {
     });
   }
   void suspendStreaming() { stopStream(); }
+  // lock-stream-v1 (lock_stream.hpp): the lock screen instead of the capture of `command`, the stream's own start. Nothing
+  // where it shows already, or where the stream is not one that may.
+  void lockScreen(const Json& command) { if (!bridge_ && local_ && lockstream::requested(command) && !(lockShown_ && !streamStop_ && sessionId_ == command.get("sessionId").string())) stream(command, lockstream::Show::lockScreen); }
+  // The same for a desktop whose display could not be prepared after the unlock: its primary display as it is, in the picture that
+  // the stream has.
+  void desktopAsItIs(const Json& command) { if (!bridge_ && local_ && lockstream::requested(command)) stream(command, lockstream::Show::asItIs); }
+  bool lockShown() const { return lockShown_; }
+  // What a marked stream asks Windows: this session is unlocked; its own desktop has the input; the primary display, drawn into a
+  // picture of that size, and where it lies; and for Windows' clock (takeClockAway) what is in front, whether the display is
+  // off, and how it is woken and the clock taken away. Tests have a Windows of their own.
+  struct LockLook { std::function<bool()> unlocked = ownSessionUnlocked, desktop = interactiveDesktopAvailable; std::function<bool(std::vector<uint8_t>&, int, int, RECT&)> picture; std::function<lockstream::Front()> front; std::function<bool()> dark; std::function<void()> wake, press; };
+  void lockLook(LockLook look) { lockLook_ = std::move(look); }
   // media_warmup.hpp: the session worker calls this before it prepares the
   // display of a single-output start; the stream's capture takes the device.
   void warmMedia(bool audio) { captureService_.begin(openCaptureService); captureDevices_.warm(audio); }
@@ -977,7 +987,7 @@ class Agent {
   void bootReady(const std::string& capabilities) noexcept { if(!boot_->reached(BootStage::ready))try{if(JsonParser::parse(capabilities).get("streaming").boolean())boot_->mark(BootStage::ready);}catch(...){ } }
   HostDiagnosticSchedule diagnosticSchedule_;
   std::function<HostUpdateEnvironment(const std::wstring&)> hostUpdateEnvironment_; std::unique_ptr<HostUpdater> updater_;
-  std::function<HostPowerEnvironment()> hostPowerEnvironment_; std::unique_ptr<HostPower> power_; std::function<LockConsoleEnvironment(const Credentials&)> lockConsoleEnvironment_; std::unique_ptr<LockConsole> lockConsole_; std::function<void()> machineChanged_;
+  std::function<HostPowerEnvironment()> hostPowerEnvironment_; std::unique_ptr<HostPower> power_; std::function<void()> machineChanged_;
   std::function<void(uint32_t,uint32_t)> captureDiagnostic_;
   LayoutKeeper layoutKeeper_;
   // The capture thread's way out when the stream is stopped before it has captured anything.
@@ -1047,6 +1057,36 @@ class Agent {
   }
   std::optional<secure::worker::Grant> trackSecureTakeGrant(size_t output) { std::lock_guard<std::mutex> lock(secureGrantMutex_); return output < secure::trackOutputs ? std::exchange(trackSecureGrant_[output], std::nullopt) : std::nullopt; }
   std::optional<secure::worker::Grant> secureTakeGrant() { std::lock_guard<std::mutex> lock(secureGrantMutex_); return std::exchange(secureGrant_, std::nullopt); }
+  // hostAction 200 stage 246 (secure_desktop_scope.hpp): what a helper that ended counted of its input. Counts only.
+  // "received" is written even when it is 0: no input reached the helper.
+  void secureInputRecord(const secure::ipc::InputCounts& counts) noexcept {
+    if (!captureDiagnostic_) return;
+    const auto put = [&](uint32_t kind, uint32_t value, bool always = false) { if (value || always) try { captureDiagnostic_(secure::inputRecordStage, secure::input246(kind, value)); } catch (...) { } };
+    put(secure::input246Received, counts.received, true); put(secure::input246Injected, counts.injected); put(secure::input246Dropped, counts.dropped);
+    put(secure::input246Refused, counts.refused); put(secure::input246SendFailed, counts.sendFailed); if (counts.sendFailed) put(secure::input246LastError, counts.lastError);
+  }
+  // lock-stream-v1 (lock_stream.hpp), a marked stream only. lockBase_: the time base of this session's epoch, kept while
+  // the stream goes from the desktop to the lock screen and back in it (its pictures go on counting from there), whether the epoch
+  // was announced, and whether this session has shown the desktop: until then a stream that was opened while Windows is
+  // locked sends no sound. lockShown_: this stream was started as its lock screen. lockReturning_: the capture of
+  // the desktop has shown nothing since the last lock; it may begin again lockTries times. lockClock_: the session whose first
+  // capture has looked for Windows' clock. All but lockShown_ (the worker's command loop) belong
+  // to the capture thread; a new one starts after the last is joined.
+  struct LockBase { std::string session; uint16_t epoch = 0; Clock::time_point began{}; bool announced = false, entered = false; };
+  static constexpr unsigned lockTries = 6;
+  LockLook lockLook_; LockBase lockBase_; std::string lockClock_; std::atomic<bool> lockShown_{false}, lockReturning_{false}; std::atomic<unsigned> lockRetries_{0};
+  // A marked stream's capture that cannot go on: true where the lock screen takes its place instead of the stream's end.
+  bool lockGivesWay(const std::string& session, uint32_t stage, const std::string& what) {
+    const bool locked = !lockLook_.unlocked();
+    if (!locked && (!lockReturning_ || lockRetries_ >= lockTries)) return false;
+    if (!locked) {
+      const unsigned tries = ++lockRetries_;
+      if (captureDiagnostic_) try { captureDiagnostic_(stage, streamCaptureFailureCode(what)); captureDiagnostic_(lockstream::recordStage, lockstream::record(lockstream::Record::retried, tries)); } catch (...) { }
+    }
+    streamStop_ = true; active_ = false; input_.reset();
+    text(lockstream::workerMessage(lockstream::workerAway, session));
+    return true;
+  }
   // System input (system_input.hpp): for a stream whose worker cannot reach elevated windows the service writes
   // the client's input to its SYSTEM injector and marks the copy it hands this worker, which then injects nothing
   // itself and only keeps its bookkeeping (cursor mark, capture wake, latency sample). The marker comes from the
@@ -1352,7 +1392,7 @@ class Agent {
   }
   void backgroundEnd(){streamBackground_=false;backgroundGranted_=false;backgroundSession_.clear();}
   void stopStream(bool stopBridge=true) {
-    resume_.clear();udpProbeEnd();active_ = false; streamStop_ = true;reachWatch_.stop();endRest();if(auto input=trackInput_.exchange({}))input->close();input_.reset();adaptive_.stop();inputLatency_.stop();observability_.reset();observedWriteKnown_=false;cursorSeparated_=false;cursorInput_.reset();
+    resume_.clear();udpProbeEnd();active_ = false; streamStop_ = true;lockShown_=false;reachWatch_.stop();endRest();if(auto input=trackInput_.exchange({}))input->close();input_.reset();adaptive_.stop();inputLatency_.stop();observability_.reset();observedWriteKnown_=false;cursorSeparated_=false;cursorInput_.reset();
     if (bridge_&&stopBridge) bridge_->stop();
     if (capture_.joinable()) capture_.join();
     finishHostObservationLog(sessionId_);
@@ -1367,17 +1407,20 @@ class Agent {
   // thread finds a line later: recorded (stage streamStartCheckStage) and told to the client, and the worker goes
   // on to be stopped in order. Left to its caller, the exception ended the worker's command loop with exit code 0,
   // no record and no word to anyone. A session ID that cannot be named in a notice is still the caller's.
-  void stream(const Json& control) {
+  // show: what a marked stream shows in place of its capture (lock-stream-v1).
+  void stream(const Json& control, lockstream::Show show = lockstream::Show::desktop) {
     if (bridge_ || !local_) { startStream(control); return; }
-    try { startStream(control); }
-    catch (const std::exception& error) { if (!startFailed(control, error.what())) throw; }
-    catch (...) { if (!startFailed(control, "")) throw; }
+    try { startStream(control, show); }
+    catch (const std::exception& error) { if (!startFailed(control, error.what(), show)) throw; }
+    catch (...) { if (!startFailed(control, "", show)) throw; }
   }
-  bool startFailed(const Json& control, const std::string& what) noexcept {
+  bool startFailed(const Json& control, const std::string& what, lockstream::Show show = lockstream::Show::desktop) noexcept {
     try {
       const auto session = control.get("sessionId").string();
       if (session.empty() || session.size() > 80 || session.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos) return false;
       streamStop_ = true; active_ = false; input_.reset();
+      // lock-stream-v1: Windows locked before the capture thread ran, or its desktop is not all there after an unlock.
+      if (show != lockstream::Show::lockScreen && lockstream::requested(control) && lockGivesWay(session, streamStartCheckStage, what)) return true;
       try { if (captureDiagnostic_) captureDiagnostic_(streamStartCheckStage, streamCaptureFailureCode(what)); } catch (...) { }
       report(L"화면 전송 시작 실패: " + wide(what));
       const auto epoch = control.get("epoch").number(0);
@@ -1388,7 +1431,145 @@ class Agent {
       return true;
     } catch (...) { return false; }
   }
-  void startStream(const Json& control) {
+  // lock-stream-v1: the stream while Windows is locked. The same picture size, encoder settings, epoch and time base as
+  // the capture of the desktop, whose place it has in the capture thread; no tiles, no statistics, no end in time. What it
+  // shows comes from the service's helper (LockFeed), and the client's input goes there without passing here. It says
+  // when the desktop is back (worker.lock.back) and keeps the last picture until it is stopped for that.
+  // asItIs: the same loop over the desktop (desktopAsItIs), which it draws itself until Windows is locked again.
+  struct LockView { const std::string& session; const std::string& epochFields; const std::string& scale; RECT source; int width, height, fps, bitrate, floorBitrate; const AdaptiveBitrateRequest& rate; bool cursorSeparated, asItIs; Clock::time_point beginning; };
+  void lockLoop(const LockView& view, const std::function<std::string()>& audioInfo, std::atomic<bool>& audioGo, const char*& failureReason, uint32_t& captureStage, bool& announced) {
+    if (view.asItIs) lockBase_.entered = true; else lockReturning_ = true;
+    const auto asked = Clock::now();
+    const int width = view.width, height = view.height;
+    const auto ms = [](Clock::duration value) { return uint64_t(std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(value).count())); };
+    const auto pts = [&view] { return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - view.beginning).count()); };
+    const auto record = [this](uint32_t value) { if (captureDiagnostic_) try { captureDiagnostic_(lockstream::recordStage, value); } catch (...) { } };
+    // media_warmup.hpp: the device of the capture before, and then of the one after.
+    const auto device = captureDevices_.take();
+    struct Keep { CaptureDevices& devices; const std::shared_ptr<ID3D11Device>& device; ~Keep() { try { if (device) devices.keep(device); } catch (...) { } } } keep{captureDevices_, device};
+    captureStage = 4; failureReason = "encoder_failed";
+    captureDevices_.awaitEncoder();
+    int applied = view.bitrate;
+    Encoder encoder(width, height, view.fps, applied, EncoderTuning{}, EncoderBackend::automatic, device ? captureDeviceGpuAdapter(device.get()) : std::nullopt, device.get());
+    try {
+      encoder.setOutputObserver([this, session = view.session](const EncoderOutputObservation& output) { const auto packet = encoderUsagePacket({session, 0, {"0", mediaEpoch_.load(), encoderDiagnostic(output.backend, output.hardware, output.softwareFallbackCode)}}); if (!packet.empty()) text(packet); });
+      encoder.setGpuRetryObserver([this](uint32_t kind, uint32_t attempt, uint32_t code) { try { if (captureDiagnostic_) captureDiagnostic_(45, gpuRetryRecordValue(kind, attempt, code)); } catch (...) { } });
+    } catch (...) { }
+    FrameEncodePolicy policy(size_t(width) * height * 3 / 2, FrameRefinement::forCbr(applied, view.fps));
+    // cursor-v1: the pointer is in these pictures, so the client is told to draw none of its own.
+    std::optional<cursor::SharedChannel> cursorChannel;
+    if (view.cursorSeparated) cursorChannel.emplace(view.source, cursor::Channel::Allocate([this, &view] { return cursorIds_.next(view.session); }));
+    // Said with the first picture: until then the client keeps the one it has.
+    const auto announce = [&] {
+      captureStage = 5;
+      text("{\"type\":\"stream.info\",\"codec\":\"h264\",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) + ",\"sourceWidth\":" + std::to_string(view.source.right - view.source.left) + ",\"sourceHeight\":" + std::to_string(view.source.bottom - view.source.top) +
+        ",\"captureBackend\":\"gdi\",\"fpsTarget\":" + std::to_string(view.fps) + ",\"bitrate\":" + std::to_string(applied) + (view.rate.adaptive ? ",\"bitrateMode\":\"auto\",\"bitrateMax\":" + std::to_string(view.rate.maximum) : std::string()) + ",\"audio\":" + audioInfo() + view.scale + view.epochFields + '}');
+      announced = lockBase_.announced = true; if (lockBase_.entered) audioGo = true;
+    };
+    bool answerLoss = false, said = false;
+    const auto emit = [&](Frame frame) {
+      if (!policy.output(frame.ptsUs, frame.key, pts(), frame.bytes.size())) throw std::runtime_error("Encoder output timestamp did not match a submitted frame");
+      const bool key = frame.key;
+      enqueue({false, mediaPacket(1, frame.ptsUs, frame.bytes, key, std::exchange(answerLoss, false))});
+      if (key && cursorChannel) cursorChannel->keyFrame();
+    };
+    const auto show = [&](const std::vector<uint8_t>& nv12) {
+      if (!std::exchange(said, true)) announce();
+      captureStage = 8;
+      if (view.rate.adaptive) if (const int wanted = requestedBitrate_.exchange(0)) {
+        const int value = std::clamp(wanted, view.floorBitrate, view.rate.maximum);
+        if (value != applied && encoder.setBitrate(value)) { applied = value; autoBitrate_ = value; policy.retarget(FrameRefinement::forCbr(value, view.fps)); }
+      }
+      if (cursorResend_.exchange(false) && cursorChannel) cursorChannel->pictureRestart();
+      const bool keyFrame = keyFrameRequested_.exchange(false); if (keyFrame) encoder.requestKeyFrame();
+      if (const uint64_t lost = recoverRequested_.exchange(0)) { answerLoss = true; if (!keyFrame && !encoder.recover(lost - 1)) encoder.requestKeyFrame(); }
+      const uint64_t at = pts();
+      if (policy.prepare(nv12, at, keyFrame || answerLoss).submit) encoder.encode(EncoderPicture{nv12.data(), nullptr, {}}, at, emit);
+      if (cursorChannel) try { cursorChannel->hide(hostMonotonicUs(), [&](const std::vector<uint8_t>& record) { enqueue({false, mediaPacket(cursor::mediaKind, at, record)}); }); } catch (...) { }
+    };
+    lockstream::LockFeed feed(secureSeq_.load(), asked);
+    // A capture that could not begin after the unlock is given a little longer each time.
+    lockstream::DesktopBack back(asked + std::chrono::milliseconds(500) * lockRetries_.load());
+    std::shared_ptr<secure::worker::Mapping> mapping; std::optional<secure::ipc::InputCounts> counts;
+    // prompt: the helper asked for last is that of a UAC prompt, which came up as Windows was unlocked and stands there
+    // for a second. It is the ordinary one (secure_desktop_switch.hpp), with its own rule at the service.
+    bool held = false, prompt = false;
+    const auto send = [&](std::string packet) { if (!prompt) { packet.pop_back(); packet += std::string(",\"purpose\":\"") + lockstream::purpose + "\"}"; } try { text(packet); } catch (...) { } };
+    const auto drop = [&] { if (counts) { secureInputRecord(*counts); counts.reset(); } mapping.reset(); if (std::exchange(held, false)) send(secure::worker::controlJson(secure::controlStop, view.session)); };
+    const auto finish = [&] { drop(); (void)secureTakeGrant(); secureDenied_ = 0; secureSeq_.store(feed.number()); };
+    struct Finish { const decltype(finish)& run; ~Finish() { try { run(); } catch (...) { } } } finishing{finish};
+    std::vector<uint8_t> lockNv12, noticeNv12, scaled, drawn; int noticeShown = -1;
+    const size_t nvBytes = size_t(width) * height * 3 / 2;
+    bool unlocked = false, desktop = false, returned = false, owned = false; Clock::time_point looked{}, drew{}; RECT placed{}; std::optional<Clock::time_point> away;
+    while (!streamStop_ && !stopped_) {
+      const auto now = Clock::now();
+      if (looked == Clock::time_point{} || now - looked >= std::chrono::milliseconds(50)) {
+        looked = now; unlocked = lockLook_.unlocked(); desktop = lockLook_.desktop();
+        // As it is, until it is locked again: then the lock screen takes this loop's place (failed()).
+        if (view.asItIs && !unlocked) throw std::runtime_error(secureDesktopUnavailable);
+        if (!view.asItIs && back.look(unlocked, desktop, now)) { if (!std::exchange(returned, true)) record(lockstream::record(lockstream::Record::desktop, ms(now - asked))); text(lockstream::workerMessage(lockstream::workerBack, view.session)); }
+        if (!unlocked || desktop) away.reset(); else if (!away) away = now;
+      }
+      captureStage = 6;
+      const bool own = view.asItIs && desktop;
+      if (own != std::exchange(owned, own)) keyFrameRequested_ = true;
+      if (own && now - drew >= std::chrono::milliseconds(33)) {
+        drew = now;
+        RECT display{};
+        if (lockLook_.picture && lockLook_.picture(drawn, width, height, display) && drawn.size() == size_t(width) * height * 4) {
+          lockNv12.resize(nvBytes); bgraToNv12(drawn.data(), lockNv12.data(), width, height);
+          if (!EqualRect(&display, &placed)) {
+            placed = display;
+            const auto area = lockstream::around({display.left, display.top, display.right, display.bottom}, width, height);
+            const RECT whole{area.left, area.top, area.right, area.bottom};
+            input_.area(whole); systemInputArea(view.session, whole);
+          }
+          lockReturning_ = false; lockRetries_ = 0;
+        }
+      }
+      if (auto grant = secureTakeGrant()) {
+        const uint32_t seq = grant->seq;
+        if (auto mapped = secure::worker::mapGrant(std::move(*grant))) { feed.attach(std::shared_ptr<const uint8_t>(mapped, mapped->view), mapped->width, mapped->height, seq, now); if (feed.attached()) mapping = std::move(mapped); }
+        else feed.denied(seq, now);
+      }
+      if (const uint32_t denied = secureDenied_.exchange(0)) feed.denied(denied, now);
+      // Nothing to ask the service for while this loop draws the desktop, except how a prompt's helper ended.
+      const auto tick = own && !feed.attached() ? lockstream::LockFeed::Tick{} : feed.tick(now, !unlocked || (away && now - *away >= std::chrono::seconds(1)));
+      for (unsigned i = 0; i < tick.recordCount; ++i) record(tick.records[i]);
+      if (feed.attached()) counts = feed.inputs();
+      if (tick.drop) drop();
+      if (tick.request) {
+        prompt = unlocked; held = true;
+        if (!prompt) send(secure::worker::requestJson(view.session, tick.request, {0, 0, uint32_t(width), uint32_t(height), 0, 0}));
+        else if (const auto output = secure::worker::ownedOutputForRect(view.asItIs ? placed : view.source)) send(secure::worker::requestJson(view.session, tick.request, *output));
+        else { held = false; feed.denied(tick.request, now); }
+      }
+      if (tick.first) send(secure::worker::controlJson(secure::controlActive, view.session));
+      if (tick.turned) keyFrameRequested_ = true;
+      if (own) { if (!lockNv12.empty()) show(lockNv12); }
+      else if (tick.notice) {
+        // Unlocked, and no prompt: the desktop comes in a moment, and until then there is nothing to tell.
+        if (const int which = !unlocked ? 0 : desktop ? 1 : 2; which != std::exchange(noticeShown, which)) {
+          noticeNv12.assign(nvBytes, 0);
+          if (which == 1) { std::fill_n(noticeNv12.begin(), size_t(width) * height, uint8_t(16)); std::fill(noticeNv12.begin() + size_t(width) * height, noticeNv12.end(), uint8_t(128)); }
+          else { const auto bgra = which == 2 ? secureDesktopNoticePicture(width, height, ui_text::Id::SecureNoticeTitle, secureNoticeLines(true)) : secureDesktopNoticePicture(width, height, ui_text::Id::LockNoticeTitle, ui_text::Id::LockNoticeLines); bgraToNv12(bgra.data(), noticeNv12.data(), width, height); }
+        }
+        show(noticeNv12);
+      } else if (feed.has()) {
+        if (tick.fresh || lockNv12.empty()) {
+          const auto& bgra = feed.frame(); const uint32_t from = feed.width(), rows = feed.height();
+          const uint8_t* picture = bgra.data();
+          if (bgra.size() != size_t(from) * rows * 4) throw std::runtime_error("secure_frame_size");
+          if (from != uint32_t(width) || rows != uint32_t(height)) { scaled.resize(size_t(width) * height * 4); secure::scaleBgra(picture, from, rows, scaled.data(), uint32_t(width), uint32_t(height)); picture = scaled.data(); }
+          lockNv12.resize(nvBytes); bgraToNv12(picture, lockNv12.data(), width, height);
+        }
+        show(lockNv12);
+      }
+      if (mapping && mapping->event.value && !tick.notice) WaitForSingleObject(mapping->event.value, 16);
+      else std::this_thread::sleep_for(std::chrono::milliseconds(tick.notice ? 50 : 10));
+    }
+  }
+  void startStream(const Json& control, lockstream::Show show = lockstream::Show::desktop) {
     const auto startBegan = std::chrono::steady_clock::now();
     stopStream(); sessionId_ = control.get("sessionId").string();
     const bool epochProtocol=control.get("resizeProtocol").string()=="epoch-v1";const auto requestedEpoch=control.get("epoch").number(0);if(requestedEpoch<0||requestedEpoch>65535||std::floor(requestedEpoch)!=requestedEpoch)throw std::runtime_error("Invalid stream epoch");mediaEpoch_=epochProtocol?uint16_t(requestedEpoch):0;
@@ -1431,26 +1612,36 @@ class Agent {
     if(!checkedFrameLayout(uint64_t(sourceWidth),uint64_t(sourceHeight),false)||!displayRectangleFits(sourceLeft,sourceTop,uint64_t(sourceWidth),uint64_t(sourceHeight)))throw std::runtime_error("Validated virtual display geometry required");
     const RECT source{sourceLeft,sourceTop,sourceLeft+sourceWidth,sourceTop+sourceHeight};const auto selectedCapture=parseCaptureSelection(control,source);
     // With a keeper (layout_keep.hpp) the capture thread looks at the monitors first, where the layout can be put back.
-    if(!layoutKeeper_)validateCaptureSelection(selectedCapture,currentCaptureMonitors());
-    input_.area(source);systemInputNow_=false;systemButtons_.clear();systemInputArea(control.get("sessionId").string(),source);watchReach(control.get("sessionId").string());const std::wstring device=wide(control.get("displayDeviceName").string());const bool audioRequested=control.get("audio").boolean(true),audioOpusRequested=opusAudioRequested(control);
+    const bool captured=show==lockstream::Show::desktop;
+    if(!layoutKeeper_&&captured)validateCaptureSelection(selectedCapture,currentCaptureMonitors());
+    input_.area(source);systemInputNow_=false;systemButtons_.clear();systemInputArea(control.get("sessionId").string(),source);if(captured)watchReach(control.get("sessionId").string());const std::wstring device=wide(control.get("displayDeviceName").string());const bool audioRequested=control.get("audio").boolean(true),audioOpusRequested=opusAudioRequested(control);
     // speaker-mute-v1 (speaker_mute.hpp): only the session worker's stream of a command carrying the broker's marker (a physical PC).
-    const bool speakerMute=local_&&speakerMuteSessionRequested(control);
+    // Not at a lock screen that this session has not been past yet.
+    const bool speakerMute=local_&&speakerMuteSessionRequested(control)&&(show!=lockstream::Show::lockScreen||(lockBase_.session==sessionId_&&lockBase_.entered));
     // cursor-v1: only a session.start carrying the granted marker separates it.
     configureCursor(control,source);textInput_=textInputSessionRequested(control);touchInput_=touchInputSessionRequested(control);penInput_=penInputSessionRequested(control);relativeMouse_=relativeMouseSessionRequested(control);configureCaret(control,source);configureCursorEcho(control);configureBackground(control);const bool cursorSeparated=cursorSeparated_,cursorEchoAllowed=cursorSeparated&&cursorEchoGranted_;
+    const bool lockMarked=local_&&!bridge_&&lockstream::requested(control);lockShown_=show==lockstream::Show::lockScreen;
     streamStop_ = false; active_ = true; if (local_) stopped_ = false;
-    capture_ = std::thread([this, maximumWidth, maximumHeight, fps, bitrate,source,sourceWidth,sourceHeight,device,audioRequested,audioOpusRequested,selectedCapture,epochFields,resized,session=sessionId_,rate,resumeBitrate,cursorSeparated,cursorEchoAllowed,viewportLimits,sizesV2,pixelBudget,sizeLimits,pixelCap,resizeStages,startBegan,speakerMute] {
+    capture_ = std::thread([this, lockMarked, show, maximumWidth, maximumHeight, fps, bitrate,source,sourceWidth,sourceHeight,device,audioRequested,audioOpusRequested,selectedCapture,epochFields,resized,session=sessionId_,rate,resumeBitrate,cursorSeparated,cursorEchoAllowed,viewportLimits,sizesV2,pixelBudget,sizeLimits,pixelCap,resizeStages,startBegan,speakerMute] {
       std::thread audio; std::atomic<bool> audioGo{false};
       speakerMuteFlush();
       const char* failureReason="encoder_failed";uint32_t captureStage=1;
       // The first stream.info completes a resize restart (the service then
       // clears it): a later failure ends the stream, it is no resize failure.
-      bool announced=false;
+      // lock-stream-v1: the lock screen and the desktop after it go on in an epoch that was announced before.
+      bool announced=lockMarked&&lockBase_.session==session&&lockBase_.epoch==mediaEpoch_.load()&&lockBase_.announced;
       // Reports a failure once: from the capture loop before its capture,
       // encoder, cursor and watch threads are torn down (any of them may wait
       // on Windows while a display mode changes), else after an early failure.
       bool notified=false;
       const auto failed=[&](const char* what){
         if(notified)return;notified=true;
+        // lock-stream-v1: Windows locked under a marked stream, or the desktop is not all there yet after its unlock. This
+        // capture ends without a word to the client, and the service has the lock screen shown instead.
+        // Told to stop already (the service's word of the same lock came as this capture was failing for it), it has no word
+        // at all: what takes its place goes on in this session, and "stream.unavailable" would end that.
+        if(lockMarked&&(streamStop_||stopped_))return;
+        if(lockMarked&&show!=lockstream::Show::lockScreen&&lockGivesWay(session,captureStage,what))return;
         streamStop_ = true; active_ = false; input_.reset();try{if(captureDiagnostic_)captureDiagnostic_(captureStage,streamCaptureFailureCode(what));}catch(...){ }report(L"화면 전송 중단: " + wide(what));failureReason=streamCapturePublicFailure(what,failureReason,sizesV2);if(!interactiveDesktopAvailable())failureReason="no_interactive_session";
         if (local_) text(captureFailureNotice(resized,announced,epochFields,session,failureReason)); else closeTransport();
       };
@@ -1495,7 +1686,17 @@ class Agent {
         // Audio starts first: its loopback device opens while the capture and
         // the encoder are created instead of after them (stream.info waits
         // for it). Its packets and the video share this time base.
-        const auto beginning = Clock::now();
+        const auto epoch=mediaEpoch_.load();
+        if(!lockMarked)lockBase_={};else if(lockBase_.session!=session||lockBase_.epoch!=epoch)lockBase_={session,epoch,Clock::now(),false};
+        const auto beginning = lockMarked ? lockBase_.began : Clock::now();
+        // Windows' clock may lie over a desktop that is not locked, or its display be off. Once in a session, before its first picture: no later size moves the mouse.
+        if(lockMarked&&show==lockstream::Show::desktop&&lockClock_!=session&&lockLook_.front&&lockLook_.dark&&lockLook_.wake&&lockLook_.press){
+          const auto clock=lockstream::takeClockAway({lockLook_.front,lockLook_.dark,lockLook_.wake,lockLook_.press,[this]{return streamStop_||stopped_||!lockLook_.unlocked();},[]{return uint64_t(GetTickCount64());},[](uint32_t ms){std::this_thread::sleep_for(std::chrono::milliseconds(ms));}});
+          if(!streamStop_&&!stopped_)lockClock_=session;
+          if((clock.there||clock.lit)&&captureDiagnostic_)try{captureDiagnostic_(lockstream::recordStage,clock.there?lockstream::record(lockstream::Record::clock,clock.keys|(clock.gone?0u:256u)):lockstream::record(lockstream::Record::lit,0));}catch(...){ }
+        }
+        // Windows is locked already: no capture, no sound device; the lock screen first (failed()).
+        if(lockMarked&&show!=lockstream::Show::lockScreen&&!lockLook_.unlocked())throw std::runtime_error(secureDesktopUnavailable);
         std::promise<bool> audioReady; auto ready = audioReady.get_future();
         (void)audioCapture_.takeJson();  // an earlier stream's leftovers
         // audio-opus-v1 (opus_audio.hpp): Opus where the broker granted it and
@@ -1514,6 +1715,12 @@ class Agent {
           catch (...) { if (!announced) promise.set_value(false); report(L"소리 캡처를 사용할 수 없습니다. 화면 연결은 유지합니다."); }
           if (SUCCEEDED(com)) CoUninitialize();
         });
+        const auto audioAnswer=[&]{return audioRequested&&ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready && ready.get();};
+        if(show!=lockstream::Show::desktop){
+          const std::string scale=scaler?",\"encodeScale\":"+std::to_string(scaler->scalePermille())+",\"encodeLimit\":\""+encodeLimitName(scaler->reason())+'"':std::string();
+          lockLoop({session,epochFields,scale,source,width,height,fps,applied,floorBitrate,rate,cursorSeparated,show==lockstream::Show::asItIs,beginning},[&]{return streamAudioInfoJson(audioAnswer(),audioOpus);},audioGo,failureReason,captureStage,announced);
+          throw CaptureStopped{};
+        }
         // layout-keep-v1 (layout_keep.hpp): Windows laying its displays out again does not end this stream.
         LayoutKeep layoutKeep(layoutKeeper_,[this](uint32_t value){if(captureDiagnostic_)captureDiagnostic_(layoutKeepRecordStage,value);});
         const auto stopping=[this]{return streamStop_||stopped_;};
@@ -1635,7 +1842,7 @@ class Agent {
             cursorChannel->echo(seen, fresh, hostMonotonicUs(), [&](const std::vector<uint8_t>& record) { enqueue({false, mediaPacket(cursor::mediaKind, pts, record)}); });
           });
         stageBegan=std::chrono::steady_clock::now();mediaStages.setupMs=resizeStageMs(setupBegan,stageBegan);
-        captureStage=5;const bool audioAvailable = audioRequested&&ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready && ready.get();
+        captureStage=5;const bool audioAvailable = audioAnswer();
         stages.audioMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());mediaStages.audioMs=stages.audioMs;
         // Sent before the stream.info, so the service holds it when the first video's record is written. Only the
         // session worker's first start of a session that gets this far: a later one is a resize restart, which reports
@@ -1648,7 +1855,7 @@ class Agent {
         const auto announce = [&] { std::ostringstream info; info << "{\"type\":\"stream.info\",\"codec\":\"h264\",\"width\":" << width << ",\"height\":" << height << ",\"sourceWidth\":" << sourceWidth << ",\"sourceHeight\":" << sourceHeight << ",\"captureBackend\":"<<jsonQuote(capture.backend())<<",\"fpsTarget\":" << fps << (pathRate ? ",\"fpsFloor\":" + std::to_string(pathRate->lowest()) : std::string()) << ",\"bitrate\":" << applied << (rate.adaptive ? ",\"bitrateMode\":\"auto\",\"bitrateMax\":" + std::to_string(rate.maximum) : std::string()) << ",\"audio\":" << streamAudioInfoJson(audioAvailable, audioOpus) << (scaler ? ",\"encodeScale\":" + std::to_string(scaler->scalePermille()) + ",\"encodeLimit\":\"" + encodeLimitName(scaler->reason()) + '"' : std::string()) <<epochFields;
           if(resizeStages&&!announced){stages.startMs=resizeStageMs(startBegan,std::chrono::steady_clock::now());info<<",\"resizeStages\":"<<resizeStagesJson(stages);}
           info<<'}'; text(info.str()); };
-        announce(); announced = true; audioGo = true;
+        announce(); announced = true; if(lockMarked)lockBase_.announced=lockBase_.entered=true; audioGo = true;
         uint64_t captured = 0, encoded = 0, bytes = 0; auto measured = Clock::now(), next = measured;
         StreamMetricsWindow metrics; EncodeHostWindow scaleWindow;
         std::optional<FrameEncodePolicy> policySlot(std::in_place, size_t(width)*height*3/2,FrameRefinement::forCbr(applied,fps)); FrameEncodePolicy& encodePolicy=*policySlot;
@@ -1679,6 +1886,8 @@ class Agent {
           if(const auto tag=inputLatency_.output(frame.ptsUs,mediaEpoch_.load(),bool(local_)))text(*tag);
           const bool key = frame.key;
           enqueue({false, mediaPacket(1, frame.ptsUs, frame.bytes, frame.key, std::exchange(answerLoss, false))});
+          // lock-stream-v1: the desktop is in the picture again.
+          if (lockReturning_.load(std::memory_order_relaxed)) { lockReturning_ = false; lockRetries_ = 0; }
           if (key && cursorChannel) cursorChannel->keyFrame(); };
         // Lossless tiles start only after this session's client opted in.
         // losslessRetired: the client was told to drop every tile (losslessStreamTick).
@@ -1816,7 +2025,7 @@ class Agent {
         };
         const auto noticeTick=[&]{
           const size_t noticeBytes=size_t(width)*size_t(height)*3/2;
-          if(noticeNv12.size()!=noticeBytes){const auto bgra=secureDesktopNoticePicture(width,height);noticeNv12.assign(noticeBytes,0);bgraToNv12(bgra.data(),noticeNv12.data(),width,height);}
+          if(noticeNv12.size()!=noticeBytes){const auto bgra=secureDesktopNoticePicture(width,height,ui_text::Id::SecureNoticeTitle,secureNoticeLines(lockMarked));noticeNv12.assign(noticeBytes,0);bgraToNv12(bgra.data(),noticeNv12.data(),width,height);}
           stillTick(noticeNv12);
         };
         // Role::secure (secure_desktop_switch.hpp): while the secure desktop shows, the service's SYSTEM helper
@@ -1829,13 +2038,8 @@ class Agent {
         const bool secureCapable=bool(local_)&&!bridge_&&followable&&!session.empty();
         const auto secureSend=[&](const std::string& packet){if(secureCapable)try{text(packet);}catch(...){ }};
         // The desktop is back, or this capture loop ends: no helper is wanted any more.
-        // hostAction 200 stage 246 (secure_desktop_scope.hpp): what the helper that just ended counted of its
-        // input. Counts only. "received" is written even when it is 0: no input reached the helper.
         const auto secureInputRecords=[&]{
-          const auto counts=secureSwitch.takeInputCounts();if(!counts||!captureDiagnostic_)return;
-          const auto put=[&](uint32_t kind,uint32_t value,bool always=false){if(value||always)try{captureDiagnostic_(secure::inputRecordStage,secure::input246(kind,value));}catch(...){ }};
-          put(secure::input246Received,counts->received,true);put(secure::input246Injected,counts->injected);put(secure::input246Dropped,counts->dropped);
-          put(secure::input246Refused,counts->refused);put(secure::input246SendFailed,counts->sendFailed);if(counts->sendFailed)put(secure::input246LastError,counts->lastError);
+          if(const auto counts=secureSwitch.takeInputCounts())secureInputRecord(*counts);
         };
         const auto secureTeardown=[&]{secureInputRecords();secureOff=false;secureMapping.reset();(void)secureTakeGrant();secureDenied_=0;helperNv12.clear();secureSeq_.store(secureSwitch.seq());if(secureSwitch.reset())secureSend(secure::worker::controlJson(secure::controlStop,session));};
         struct SecureGuard{std::function<void()> f;~SecureGuard(){try{f();}catch(...){ }}} secureGuard{secureTeardown};
@@ -2244,7 +2448,6 @@ class Agent {
     if(type=="host.update.start"){if(updater_)updater_->start(message);return;}
     if(type=="host.update.hello.ack"||type=="host.update.status.ack"){if(updater_)updater_->acknowledged(message);return;}
     if(type=="host.power.request"){if(power_)power_->request(message);return;}
-    if(type=="host.lock-console.open"){if(lockConsole_)lockConsole_->open(message);return;}
     // wake-relay-v1: only a broker that read this Host's relay networks asks.
     if(type=="host.wake.ready"){if(power_)power_->ready();return;}
     if(type=="host.wake.request"){if(power_)power_->wake(message);return;}

@@ -132,7 +132,7 @@ Replacing disconnects the existing Host.
 
 **Register as local PC** appears on requests for which the server found no matching VM in Proxmox.
 
-Console opens on a local PC only while Windows is locked, and shows that PC's lock screen.
+Local PCs have no Console.
 To start a local PC, the PC needs Wake-on-LAN set up. The server sends the wake signal when it is on the PC's network.
 A server installed with Docker cannot send the wake signal itself. Another desktop that is on and on the PC's network (Host 1.1.99 or later) sends it instead.
 With no such desktop the PC cannot be started, and the app and the admin console say so. The PC's own Host must also have connected once as 1.1.99 or later.
@@ -271,7 +271,8 @@ Even if the admin console shows **Available**, check each ready item on its own.
 - **Sound on a local PC:** While a local PC is streamed, its own speakers (the Windows default output device) are muted and the sound plays only on the client. The volume level is not changed, and the mute is lifted when streaming ends. A device that was already muted before streaming is left alone. If the mute is lifted during streaming it is set again, and if the default output device changes the new device is muted and the previous one gets its sound back. If the PC or Host stops suddenly and the mute stays, Host lifts it after the next Windows sign-in. On Windows older than Windows 10 2004 nothing is muted, so the sound also plays on the PC. VMs are never muted.
 - **The VM's display setting:** Streaming works whatever the VM's Proxmox display is (VirtIO, QXL, none and so on). It also works while Proxmox is briefly unreachable.
 - **Console screen:** While Console is open, only the VM's basic (Proxmox) display is on. When it closes, the other displays come back. A VM whose Proxmox display is none or serial, or whose passed-through GPU is the primary VGA, has no picture for Console. If you need Console, set **Hardware → Display** to **Standard VGA** in Proxmox and restart the VM.
-- **Sign-out and lock:** The Windows sign-in screen is not streamed. Sign in with **Console** in the client, or **Restart**. Windows signs in automatically with the saved account. On a VM with a PCI device such as a GPU, the sign-in screen may be on a display Console cannot show. Then **Restart**.
+- **Locked local PC:** It is connected to as usual, and the stream shows that PC's lock screen. Unlock it there.
+- **Sign-out and lock of a VM:** The Windows sign-in screen is not streamed. Sign in with **Console** in the client, or **Restart**. Windows signs in automatically with the saved account. On a VM with a PCI device such as a GPU, the sign-in screen may be on a display Console cannot show. Then **Restart**.
 - **Moving and restoring VMs:** If you move the VM to another node or restore it to a new VM ID, the desktop follows the VM ([chapter 5](05-users-and-desktops.md#when-you-move-or-restore-a-vm)).
 - **Security prompts (UAC) and administrator windows:** You can see and use prompts that appear on the normal desktop, and windows run as administrator, inside the stream. Windows UAC settings are not changed. Cases that do not work yet are listed in [Troubleshooting](09-troubleshooting.md).
 - **Removal:** Remove Multitap Host from **Apps** in Windows Settings. The virtual display driver and the signing certificate that the setup added are removed with it. WinFsp, the Host registration and settings, and automatic sign-in stay.

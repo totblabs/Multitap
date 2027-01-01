@@ -48,6 +48,8 @@ import 'udp_probe.dart'
         udpTracksAdvertised;
 import 'audio_codec.dart'
     show audioOpusAdvertised, audioOpusProtocol, audioOpusTracksAdvertised;
+import 'lock_stream.dart'
+    show lockStreamAdvertised, lockStreamProtocol, windowsLockedAdvertised;
 import 'session_resume.dart'
     show sessionResumeAdvertised, sessionResumeProtocol, validResumeGraceMs;
 import 'usb_redirection.dart' show usbProtocol, usbTracksProtocol;
@@ -230,7 +232,6 @@ class BrokerException implements Exception {
         'console_webview_update_required' =>
           l10n.consoleCantOpenedServerTell,
         'console_webview_busy' => l10n.anotherDesktopsConsoleOpenClose,
-        'console_pc_unavailable' => l10n.consoleNotOfferedNow,
         'console_browser_https_required' =>
           l10n.consoleOpensOnlyHttpsServer,
         'console_browser_update_required' =>
@@ -372,12 +373,17 @@ class BrokerException implements Exception {
   };
 }
 
-/// 'no_interactive_session' for a 로컬 PC whose Console the broker does not
-/// offer (nobody signed in, an older Host or server): [BrokerException.message]
-/// (which does not know the machine) would send the person to something that
-/// PC does not have. A view that knows the machine shows this instead.
+/// 'no_interactive_session' for a 로컬 PC. The Proxmox console (Console)
+/// exists only for a VM, so [BrokerException.message] (which does not know
+/// the machine) would send the person to something a 로컬 PC does not have.
+/// A view that knows the machine shows this instead.
 String get signedOutLocalPcMessage =>
     l10n.windowsSignedOutLockedSign;
+
+/// The same where it ended a stream of a PC that opens at its lock screen
+/// (lock-stream-v1; a stream of two monitors ends with the lock): connecting
+/// again is enough, unless Windows is signed out.
+String get lockedLocalPcMessage => l10n.windowsSignedOutLockedReconnect;
 
 /// The one line shown while a broker update restarts the server.
 String get serverRestartingMessage => l10n.serverIsntRespondingMomentRetrying;
@@ -753,6 +759,8 @@ class BrokerDesktop {
     this.cursorEcho = false,
     this.cursorCompose = false,
     this.pointerHold = false,
+    this.lockStream = false,
+    this.windowsLocked = false,
     this.backgroundVideo = false,
     this.gamepad = false,
     this.sessionResume = false,
@@ -766,7 +774,7 @@ class BrokerDesktop {
   /// organising).
   final DesktopOrganize organize;
 
-  /// A console connection holds this desktop.
+  /// A console connection holds this VM.
   final bool consoleInUse;
 
   /// Whose it is (broker `activeConsole`, in the words of `activeSession`);
@@ -792,16 +800,8 @@ class BrokerDesktop {
   /// Broker-owned capability, independent of Host/virtual display readiness.
   final String? consoleBrowserProtocol;
   final String? consoleWebViewProtocol;
-
-  /// The Console page can be opened inside the app. A 로컬 PC has no Proxmox:
-  /// its own Host serves the lock screen, and the broker names the protocol
-  /// for one only while Windows is locked there. Never with nobody signed in.
   bool get consoleWebViewSupported =>
-      (kind == 'vm' ||
-          (kind == 'pc' &&
-              localPcApproved &&
-              !samePc &&
-              streamPreparation != StreamPreparation.login)) &&
+      kind == 'vm' &&
       BrokerConsoleWebViewGrant.desktopIdValid(id) &&
       consoleWebViewProtocol == 'console-webview-v1';
   bool get browserConsoleSupported =>
@@ -919,6 +919,13 @@ class BrokerDesktop {
   /// The host advertises pointer-hold-v1 (마우스 잠금 with this PC's own
   /// cursor) with cursor-v1 and relative-mouse-v1; the same rule.
   final bool pointerHold;
+
+  /// A PC whose Host streams Windows' lock screen (lock-stream-v1); the same
+  /// rule.
+  final bool lockStream;
+
+  /// Windows is locked on that PC now: a connection shows its lock screen.
+  final bool windowsLocked;
 
   /// The host advertises background-video-v1 (one picture a second while the
   /// remote view is hidden); a released broker strips it (and rejects the
@@ -1176,6 +1183,10 @@ class BrokerDesktop {
       (data['host'] as Map?)?['capabilities'],
     ),
     pointerHold: pointerHoldAdvertised((data['host'] as Map?)?['capabilities']),
+    lockStream: lockStreamAdvertised((data['host'] as Map?)?['capabilities']),
+    windowsLocked:
+        data['kind'] == 'pc' &&
+        windowsLockedAdvertised((data['host'] as Map?)?['capabilities']),
     backgroundVideo: backgroundVideoAdvertised(
       (data['host'] as Map?)?['capabilities'],
     ),
@@ -1302,6 +1313,7 @@ class BrokerConnection {
     this.cursorEcho = false,
     this.cursorCompose = false,
     this.pointerHold = false,
+    this.lockStream = false,
     this.backgroundVideo = false,
     this.gamepad = false,
     this.sessionResume = false,
@@ -1343,6 +1355,7 @@ class BrokerConnection {
     bool requestedCursorEcho = false,
     bool requestedCursorCompose = false,
     bool requestedPointerHold = false,
+    bool requestedLockStream = false,
     bool requestedBackgroundVideo = false,
     bool requestedGamepad = false,
     bool requestedSessionResume = false,
@@ -1516,6 +1529,11 @@ class BrokerConnection {
                 data['relativeMouseProtocol'] != relativeMouseProtocol ||
                 mode != 'stream' ||
                 trackMedia)) ||
+        // lock-stream-v1: only on request, for any stream session.
+        (data['lockStreamProtocol'] != null &&
+            (data['lockStreamProtocol'] != lockStreamProtocol ||
+                !requestedLockStream ||
+                mode != 'stream')) ||
         // background-video-v1: only on request, for an ordinary stream session.
         (data['backgroundVideoProtocol'] != null &&
             (data['backgroundVideoProtocol'] != backgroundVideoProtocol ||
@@ -1782,6 +1800,7 @@ class BrokerConnection {
       cursorEcho: data['cursorEchoProtocol'] == cursorEchoProtocol,
       cursorCompose: data['cursorComposeProtocol'] == cursorComposeProtocol,
       pointerHold: data['pointerHoldProtocol'] == pointerHoldProtocol,
+      lockStream: data['lockStreamProtocol'] == lockStreamProtocol,
       backgroundVideo:
           data['backgroundVideoProtocol'] == backgroundVideoProtocol,
       gamepad: data['gamepadProtocol'] == gamepadProtocol,
@@ -1924,6 +1943,10 @@ class BrokerConnection {
   /// it is on the Host brings the desktop's pointer to the places sent and
   /// says how it stands.
   final bool pointerHold;
+
+  /// The broker passes on what the Host says of its Windows' lock
+  /// ("stream.lock", lock_stream.dart).
+  final bool lockStream;
 
   /// The broker granted background-video-v1: "stream.background" may be
   /// sent, and while it is on the Host sends one picture a second.
@@ -2263,7 +2286,7 @@ class BrokerConsoleWebViewGrant {
   }
 }
 
-/// 'Console 끊고 연결': ends the desktop's console connections so a
+/// 'Console 끊고 연결': ends the VM's console connections so a
 /// stream can start.
 abstract interface class ConsoleTakeoverBrokerApi {
   Future<int> endConsoles(String token, String desktopId);
@@ -3026,6 +3049,10 @@ class HttpBrokerApi
   Set<String> _cursorComposeDesktops = {};
   // pointer-hold-v1: the same rule.
   Set<String> _pointerHoldDesktops = {};
+  // lock-stream-v1: the same rule.
+  Set<String> _lockStreamDesktops = {};
+  bool _lockStreamAdvertised(String token, String desktopId) =>
+      _inventoryToken == token && _lockStreamDesktops.contains(desktopId);
   // background-video-v1: the same rule.
   Set<String> _backgroundVideoDesktops = {};
   bool _backgroundVideoAdvertised(String token, String desktopId) =>
@@ -3841,6 +3868,8 @@ class HttpBrokerApi
     final scale = scaleOutputs ? displayScale : null;
     final cursor = _cursorTracksAdvertised(token, desktopId);
     final game = _gameMouseTracksRequested(token, desktopId, cursor);
+    // lock-stream-v1 as in an ordinary stream.
+    final lockStream = _lockStreamAdvertised(token, desktopId);
     // usb-v1 as in an ordinary stream (released brokers accept the field here).
     final usb = requestUsb && _usbAdvertised(token, desktopId);
     // audio-opus-tracks-v1 and session-resume-v1 (tracks-resume-v1 on the Host)
@@ -3856,6 +3885,7 @@ class HttpBrokerApi
         if (observe) 'observabilityProtocol': streamObservabilityProtocol,
         'mediaProtocol': 'tracks-v1',
         'tracks': tracks.toJson(),
+        if (lockStream) 'lockStreamProtocol': lockStreamProtocol,
         if (usb) 'usbProtocol': usbProtocol,
         if (cursor) ...{
           'cursorProtocol': cursorProtocol,
@@ -3904,6 +3934,7 @@ class HttpBrokerApi
       requestedStreamSizeV2: v2,
       requestedHardwareDecode: admission?.hardwareDecode,
       requestedRateFacts: admission?.facts ?? const {},
+      requestedLockStream: lockStream,
       requestedDrive: drive,
       requestedUsb: usb,
       requestedUdpMedia: udp,
@@ -4659,6 +4690,10 @@ class HttpBrokerApi
         for (final desktop in desktops)
           if (desktop.pointerHold) desktop.id,
       };
+      _lockStreamDesktops = {
+        for (final desktop in desktops)
+          if (desktop.lockStream) desktop.id,
+      };
       _backgroundVideoDesktops = {
         for (final desktop in desktops)
           if (desktop.backgroundVideo) desktop.id,
@@ -4782,6 +4817,7 @@ class HttpBrokerApi
       _cursorEchoDesktops = {};
       _cursorComposeDesktops = {};
       _pointerHoldDesktops = {};
+      _lockStreamDesktops = {};
       _backgroundVideoDesktops = {};
       _gamepadDesktops = {};
       _previewDesktops = {};
@@ -4981,6 +5017,9 @@ class HttpBrokerApi
         cursorCompose &&
         _inventoryToken == token &&
         _pointerHoldDesktops.contains(desktopId);
+    // lock-stream-v1 likewise.
+    var lockStream =
+        mode == 'stream' && _lockStreamAdvertised(token, desktopId);
     // background-video-v1 likewise (one picture a second while hidden).
     var background =
         mode == 'stream' && _backgroundVideoAdvertised(token, desktopId);
@@ -5017,6 +5056,7 @@ class HttpBrokerApi
       if (cursorEcho) 'cursorEchoProtocol': cursorEchoProtocol,
       if (cursorCompose) 'cursorComposeProtocol': cursorComposeProtocol,
       if (pointerHold) 'pointerHoldProtocol': pointerHoldProtocol,
+      if (lockStream) 'lockStreamProtocol': lockStreamProtocol,
       if (background) 'backgroundVideoProtocol': backgroundVideoProtocol,
       if (gamepad) 'gamepadProtocol': gamepadProtocol,
       if (resume) 'sessionResumeProtocol': sessionResumeProtocol,
@@ -5069,6 +5109,7 @@ class HttpBrokerApi
           requestedCursorEcho: cursorEcho,
           requestedCursorCompose: cursorCompose,
           requestedPointerHold: pointerHold,
+          requestedLockStream: lockStream,
           requestedBackgroundVideo: background,
           requestedGamepad: gamepad,
           requestedSessionResume: resume,
@@ -5122,6 +5163,7 @@ class HttpBrokerApi
           requestedCursorEcho: cursorEcho,
           requestedCursorCompose: cursorCompose,
           requestedPointerHold: pointerHold,
+          requestedLockStream: lockStream,
           requestedBackgroundVideo: background,
           requestedGamepad: gamepad,
           requestedSessionResume: resume,
@@ -5164,6 +5206,7 @@ class HttpBrokerApi
       input.remove('cursorEchoProtocol');
       input.remove('cursorComposeProtocol');
       input.remove('pointerHoldProtocol');
+      input.remove('lockStreamProtocol');
       input.remove('backgroundVideoProtocol');
       background = false;
       input.remove('gamepadProtocol');
@@ -5188,6 +5231,7 @@ class HttpBrokerApi
       cursorEcho = false;
       cursorCompose = false;
       pointerHold = false;
+      lockStream = false;
       print = false;
       drive = false;
       data = await request();
@@ -5326,6 +5370,7 @@ class HttpBrokerApi
     _cursorEchoDesktops = {};
     _cursorComposeDesktops = {};
     _pointerHoldDesktops = {};
+    _lockStreamDesktops = {};
     _backgroundVideoDesktops = {};
     _gamepadDesktops = {};
     _previewDesktops = {};

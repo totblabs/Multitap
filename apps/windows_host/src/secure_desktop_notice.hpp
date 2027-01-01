@@ -93,7 +93,9 @@ inline bool secureDesktopInsteadOfEnd(SecureDesktopNotice& notice, bool desktopA
 // a title and two short lines in the signed-in person's language (host_text.hpp; this runs in the stream's worker,
 // with that person's token). Grayscale antialiasing only: ClearType's colour
 // fringes do not survive NV12 chroma subsampling. A picture too small for text keeps the panel and the mark.
-inline std::vector<uint8_t> secureDesktopNoticePicture(int width, int height) {
+// What it says: a PC without a console of Proxmox's (a start with lock-stream-v1's marker) has nowhere else to answer the prompt from.
+inline ui_text::Id secureNoticeLines(bool pc) noexcept { return pc ? ui_text::Id::SecureNoticeLinesPc : ui_text::Id::SecureNoticeLines; }
+inline std::vector<uint8_t> secureDesktopNoticePicture(int width, int height, ui_text::Id titleText = ui_text::Id::SecureNoticeTitle, ui_text::Id lineText = ui_text::Id::SecureNoticeLines) {
   if (width < 2 || height < 2) throw std::runtime_error("Invalid notice size");
   std::vector<uint8_t> bgra(size_t(width) * size_t(height) * 4);
   BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height;
@@ -108,8 +110,8 @@ inline std::vector<uint8_t> secureDesktopNoticePicture(int width, int height) {
   // Title height in pixels: about 1/22 of the shorter side of a 16:10 box, 9..40.
   const int unit = std::clamp(std::min(width * 10 / 16, height) / 22, 9, 40), body = std::max(8, unit * 62 / 100);
   const int margin = std::max(4, unit), panelWidth = std::min(width - 2 * margin, unit * 30), pad = std::max(4, unit * 9 / 10);
-  const wchar_t* title = ui_text::get(ui_text::Id::SecureNoticeTitle);
-  const wchar_t* lines = ui_text::get(ui_text::Id::SecureNoticeLines);
+  const wchar_t* title = ui_text::get(titleText);
+  const wchar_t* lines = ui_text::get(lineText);
   HFONT titleFont = CreateFontW(-unit, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Malgun Gothic");
   HFONT bodyFont = CreateFontW(-body, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Malgun Gothic");
   HGDIOBJ previousFont = SelectObject(dc, titleFont);

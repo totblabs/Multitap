@@ -63,8 +63,8 @@ if (-not $SkipTests) {
     'MultitapHostGamepadDeviceTest',
     # The UAC helper's scope: SYSTEM on Winlogon of the unlocked session, and a security prompt in front.
     'MultitapHostSecureDesktopScopeTest','MultitapHostSecureDesktopBridgeTest',
-    # lock-console-v1: the lock screen as RFB, when its helper may look and press, the service between it and the broker.
-    'MultitapHostLockConsoleTest',
+    # lock-stream-v1: a stream that goes through Windows' lock: who may look and press when, and the worker's own lock loop.
+    'MultitapHostLockStreamTest',
     # Printing: queue lifecycle with a substituted spooler (a queue that cannot be deleted is quarantined), listener.
     'MultitapHostPrintRedirectionTest',
     'MultitapHostResumeTest','MultitapHostChannelRedialTest','MultitapHostClipboardReconnectTest','MultitapHostHeldRecordTest','MultitapHostDisplayCallWatchTest','MultitapHostWorkerCommandsTest','MultitapHostClipboardFilesTest','MultitapHostClipboardHtmlTest','MultitapHostCursorTest','MultitapHostCursorShownSizeTest','MultitapHostStandardUserAccessTest','MultitapHostQemuConsoleTest',

@@ -2072,10 +2072,6 @@ class AppLocalizationsKo extends AppLocalizations {
       '다른 데스크톱의 Console이 열려 있어요.\n그 Console을 닫고 다시 시도하세요.';
 
   @override
-  String get consoleNotOfferedNow =>
-      '지금은 Console을 열 수 없어요.\n목록에서 데스크톱 상태를 확인하세요.';
-
-  @override
   String get consoleOpensOnlyHttpsServer =>
       'Console은 HTTPS 서버 주소에서만 열 수 있어요.\nHTTPS 주소로 다시 로그인하세요.';
 
@@ -2356,6 +2352,10 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get windowsSignedOutLockedSign =>
       'Windows가 로그아웃됐거나 잠겨 있어요.\n로컬 PC에서 직접 로그인하세요.';
+
+  @override
+  String get windowsSignedOutLockedReconnect =>
+      'Windows가 로그아웃됐거나 잠겨 있어요.\n잠겼으면 다시 연결해 잠금을 해제하세요.';
 
   @override
   String get serverIsntRespondingMomentRetrying =>
@@ -5652,6 +5652,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get unlockConnect => '잠금을 해제하면 연결할 수 있어요.';
 
   @override
+  String get updateHostConnectLocked => 'Host를 업데이트하면 잠겨 있어도 연결돼요.';
+
+  @override
   String get signWindowsAdministratorAccount => '관리자 계정 로그인 필요';
 
   @override
@@ -8232,6 +8235,14 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get ifWindowsSignsOutLocksConsole =>
       'Windows에서 로그아웃되거나 잠기면 Console(로컬 PC는 본체 화면)에서 로그인하세요.';
+
+  @override
+  String get pcLocksConnectSignsOutRestart =>
+      'Windows가 잠겨도 연결해서 풀 수 있어요.\n로그아웃되면 다시 시작하세요. 자동으로 로그인돼요.';
+
+  @override
+  String get pcLocksConnectSignsOutScreen =>
+      'Windows가 잠겨도 연결해서 풀 수 있어요.\n로그아웃되면 본체 화면에서 로그인하세요.';
 
   @override
   String get localUserNameComputerName =>
@@ -11186,10 +11197,6 @@ class AppLocalizationsKo extends AppLocalizations {
       '앱 안에서 이 데스크톱의 원래 화면을 열어요.\nWindows가 로그아웃됐거나 잠겨 있을 때 쓰세요.';
 
   @override
-  String get opensWindowsLockScreen =>
-      '앱 안에서 Windows 잠금 화면을 열어요.\n잠금을 해제하면 연결할 수 있어요.';
-
-  @override
   String get broughtDesktopsOpenWindowFront =>
       '이 데스크톱의 열려 있는 창을 보여 드렸어요. 다른 방식으로 열려면 그 창을 먼저 닫으세요.';
 
@@ -12514,4 +12521,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get forceAskedTooLate => '그사이 상황이 바뀌어 요청하지 않았어요. 다시 눌러 주세요.';
+
+  @override
+  String get connectThenUnlock => '연결한 뒤 잠금을 해제하세요.';
 }

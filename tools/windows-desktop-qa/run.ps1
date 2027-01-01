@@ -101,8 +101,8 @@ if ($From -and $Catalog) {
   $env:PROBE_DOWNLOADS = (New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'multitap-offered')).FullName; Copy-Item -LiteralPath $Installer $env:PROBE_DOWNLOADS
   [IO.File]::WriteAllText((Join-Path $env:PROBE_DOWNLOADS 'releases.json'), (ConvertTo-Json @($offered) -Depth 5))
 }
-# -LockScreen: this machine is approved as a local PC, and the server has an HTTPS address too, where alone it opens a Console (lock-screen.ps1).
-$env:PROBE_PC = if ($LockScreen) { '1' } else { '' }; $env:PROBE_HTTPS_ORIGIN = if ($LockScreen) { 'https://desk.invalid' } else { '' }
+# -LockScreen: this machine is approved as a PC, the only kind whose lock screen is streamed (lock-screen.ps1).
+$env:PROBE_PC = if ($LockScreen) { '1' } else { '' }
 $env:PROBE_DEVICES = $Devices; $env:PROBE_CLIENT_RELAY = if ($Phone) { '10.0.2.2' } else { '' }; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 # A helper that has ended leaves its number to any other program, and then the end of this script would stop that one (2026-12-27: a part of
@@ -383,6 +383,9 @@ try {
     if ($RemoveAfter) { Start-Sleep $RemoveAfter }
     $null = Step 'remove' {
       $v = Remove-Host 'remove.log'
+      # Windows that stays locked (GitHub's Windows Server 2022, lock-screen.ps1): a display is put back at an open desktop only, and before that
+      # nothing of it is taken away (host_removal.hpp, display_restore_pending). Told, with what is left.
+      if ($LockScreen -and -not $unlocks -and $v.exit -eq 0 -and "$($v.cleanup)" -match '"error":7,') { return [ordered]@{ exit = 0; seconds = $v.seconds; lockedDisplay = $v.left } }
       if ($v.exit -ne 0 -or $v.left.Count) { throw ($v | ConvertTo-Json -Compress -Depth 5) }
       [ordered]@{ exit = $v.exit; seconds = $v.seconds; winfsp = [bool](Get-Service WinFsp.Launcher -ErrorAction SilentlyContinue); screens = @([Windows.Forms.Screen]::AllScreens).Count }
     }

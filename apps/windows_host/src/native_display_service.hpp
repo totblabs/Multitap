@@ -125,9 +125,10 @@ class NativeDisplayService {
       // stopped; the cold start applies a fresh one before any output exists.
       // A re-arm that was waiting wanted exactly this stop and cold start.
       renderPreferenceAttempted_=false;renderPreference_=NativeRenderPreference{};renderRearmPending_=false;
+      const auto size=outputs_.empty()?std::nullopt:std::optional<std::pair<uint32_t,uint32_t>>({uint32_t(outputs_.front().width),uint32_t(outputs_.front().height)});
       stopControllerLocked();
       if(viewportRecovery_)return NativeConsolePark::failed;
-      consolePark_=true;consoleParkUntil_=recoveryNow()+holdMs;return NativeConsolePark::parked;
+      parkedSize_=size;consolePark_=true;consoleParkUntil_=recoveryNow()+holdMs;return NativeConsolePark::parked;
     }catch(...){return NativeConsolePark::failed;}
   }
   // False once the park has ended or run out: the outputs are coming back.
@@ -136,6 +137,11 @@ class NativeDisplayService {
   }
   void endConsolePark()noexcept{try{std::lock_guard lock(mutex_);consolePark_=false;consoleParkUntil_=0;}catch(...){ }}
   bool consoleParked()noexcept{try{std::lock_guard lock(mutex_);return consolePark_&&recoveryNow()<consoleParkUntil_;}catch(...){return false;}}
+  // lock-stream-v1: the size of output "0", where this service has outputs for a stream once Windows is unlocked: they run, or were taken
+  // away until somebody is back (parkForConsole). Nothing where there is no driver to give any.
+  std::optional<std::pair<uint32_t,uint32_t>> lockedOutput()noexcept{
+    try{std::lock_guard lock(mutex_);if(consolePark_&&!controller_)return recoveryNow()<consoleParkUntil_?parkedSize_:std::nullopt;if(!controller_||outputs_.empty())return std::nullopt;return std::pair{uint32_t(outputs_.front().width),uint32_t(outputs_.front().height)};}catch(...){return std::nullopt;}
+  }
   // Display manager v2 (docs/display-manager-v2.md). Set once at service start.
   // v2 never reads the v1 stream-profile journals, tolerates a stale v1
   // baseline binding and self-heals a live-lease recovery latch. Windows
@@ -939,7 +945,7 @@ class NativeDisplayService {
   bool renderRearmUsed_=false,renderRearmPending_=false;uint32_t renderRearmSkip_=0;
   std::function<bool()> renderRearmIdle_;
   // Console park: parked until this recoveryNow() value unless renewed or ended.
-  bool consolePark_=false;uint64_t consoleParkUntil_=0;
+  bool consolePark_=false;uint64_t consoleParkUntil_=0;std::optional<std::pair<uint32_t,uint32_t>> parkedSize_;
   struct RenderRearmProbe {bool waiting=false,hasProbe=false,idle=false,hardware=false;};
   // Before the mutex, see tick(). The hardware probe runs only on an idle display.
   RenderRearmProbe probeRenderRearm()noexcept{
@@ -1206,7 +1212,7 @@ namespace host {class NativeDisplayService {
   bool refreshStreamProfileLease()noexcept{return false;}bool refreshOwnedCleanupLease()noexcept{return false;}
   void tick()noexcept{} void shutdown()noexcept{} void activationRecovery(uint32_t,bool=false)noexcept{} bool activationReady(uint32_t)noexcept{return false;}
   bool requestRenderRearm()noexcept{return false;} void setRenderRearmIdle(std::function<bool()>){}
-  NativeConsolePark parkForConsole(uint64_t)noexcept{return NativeConsolePark::refused;} bool renewConsolePark(uint64_t)noexcept{return false;} void endConsolePark()noexcept{} bool consoleParked()noexcept{return false;}
+  NativeConsolePark parkForConsole(uint64_t)noexcept{return NativeConsolePark::refused;} bool renewConsolePark(uint64_t)noexcept{return false;} void endConsolePark()noexcept{} bool consoleParked()noexcept{return false;} std::optional<std::pair<uint32_t,uint32_t>> lockedOutput()noexcept{return std::nullopt;}
   NativeViewportReply prepareViewport(const StreamResize&,const std::string&,int64_t,const std::string& = {},const std::optional<NativeRecoveryScope>& = {}){return {};}
   NativeViewportReply rollbackViewport(const StreamResize&){return {};}
   NativeViewportReply confirmUnchangedViewport(const NativeStreamCancelRequest&,const std::string&,int64_t,const std::string&,const std::optional<NativeRecoveryScope>&){return {};}

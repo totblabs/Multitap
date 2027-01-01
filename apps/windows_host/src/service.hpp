@@ -13,7 +13,8 @@
 #include "stream_console_worker.hpp"
 #include "worker_token.hpp"
 #include "secure_desktop_launch.hpp"
-#include "lock_console_service.hpp"
+#include "lock_stream.hpp"
+#include "lock_stream_windows.hpp"
 #include "secure_desktop_tracks.hpp"
 #include "system_input.hpp"
 #include "worker_exit_fence.hpp"
@@ -516,10 +517,14 @@ class ServiceBridge final : public AgentBridge {
     if(privateDiagnosticBusy())return;
     // v2Rpc_ stays set until the stream thread has finished with its worker, which
     // restores the same state on stop; never run a second restore beside it.
-    if(profileRecoveryClosing_||profileRecoveryRunning_||(!stopped_&&streaming_)||v2Rpc_||consoleRunning_||displayOperationRunning_||!qemuConsoleQuiescent())return;
+    // lock-stream-v1: a stream that was opened while Windows is locked has not taken the displays yet (displayWaits). Until it does, outputs
+    // that were taken away stay away, and come back when somebody has unlocked; the saved state stays with the stream, as at every start.
+    const bool lockStreamWaits=displayWaits();
+    if(profileRecoveryClosing_||profileRecoveryRunning_||(!stopped_&&streaming_&&!lockStreamWaits)||v2Rpc_||consoleRunning_||displayOperationRunning_||!qemuConsoleQuiescent())return;
     if(v2RecoveryRearm_.exchange(false))v2RecoveryNext_=0;
     // Nobody is there to restore for: until then the displays of the machine itself (leftLayout).
     if(const auto left=leftLayout();left!=LeftLayout::none){launch.unlock();lifecycle.unlock();if(left==LeftLayout::park)parkLeftLayout();return;}
+    if(lockStreamWaits)return;
     // Every return below without a recovery attempt ends the probe's wait: it
     // never waits longer than this one look.
     struct Looked{std::atomic<bool>& pending;bool launched=false;~Looked(){if(!launched)pending=false;}}looked{consoleRestorePending_};
@@ -807,6 +812,9 @@ class ServiceBridge final : public AgentBridge {
     }
     const auto refreshFields=maxStreamFps>60?",\"maxStreamFps\":"+std::to_string(maxStreamFps):std::string();
     const auto consoleFields=signinFields+refreshFields+",\"consoleRecoverySupported\":"+std::string(consoleRecovery?"true":"false")+",\"consoleRecoveryAvailable\":"+(!maintenance&&!consoleRunning_&&consolePlan.eligible?"true":"false")+",\"consoleRecoveryReason\":"+jsonQuote(consolePlan.ready?"console_ready":safeStreamConsoleReason(consolePlan.reason))+nativeStreamProfileCapabilityFields(profileViewport)+nativeStreamProfileTracksCapabilityFields(profileTracks,profileViewport)+(v2Mode()&&nativeDisplaySelected()?",\"qemuConsoleProtocol\":"+jsonQuote(qemuConsoleProtocol):std::string())+startPrimaryCapabilityFields(v2Mode()&&nativeDisplaySelected())+(probeNoDesktop&&console?",\"secureDesktop\":true":"");
+    // lock-stream-v1: what a stream that shows the lock screen finds here stands beside the report of a locked Windows, which stays as it was.
+    if(interactive&&captureAvailable)clipboardWorked_=display.clipboardSupported;
+    const auto lockFields=interactive?std::string():lockedStreamFields(session,maintenance,refreshFields);
     std::string monitors="[";for(const auto& monitor:display.monitors){if(monitors.size()>1)monitors+=',';monitors+="{\"id\":"+jsonQuote(monitor.id)+",\"width\":"+std::to_string(monitor.width)+",\"height\":"+std::to_string(monitor.height)+",\"primary\":"+(monitor.primary?"true":"false");if(viewport)monitors+=advertisedOwnedModes(monitor.width,monitor.height);monitors+='}';}monitors+=']';
     // The thumbnail permission uses the same view, taken after the privacy
     // ticket: a WTS change counted before the ticket made the view read afresh,
@@ -816,7 +824,7 @@ class ServiceBridge final : public AgentBridge {
     // rdpSupported and rdpEnabled are always false: the Host has no RDP, and the
     // broker requires both booleans in every capability report.
     // keyframe-v1: stream.keyframe reaches the worker as an IDR request (keyFrame()).
-    const auto original="{\"observabilityProtocol\":\"stream-observability-v1\",\"streamSizeProtocol\":\"stream-size-v1\",\"streamSizeProtocols\":[\"stream-size-v1\",\"stream-size-v2\"],\"sessionStopProtocol\":\"stop-v1\",\"keyFrameProtocol\":\"" + std::string(keyFrameProtocol) + "\",\"hostResumeProtocol\":\"" + std::string(hostResumeProtocol) + "\",\"hostChannelResumeProtocol\":\"" + std::string(channelResumeProtocol) + "\",\"udpMediaProtocol\":\"" + std::string(udpMediaProtocol) + "\",\"udpDirectHostProtocol\":\"udp-direct-v1\",\"udpTracksHostProtocol\":\"udp-tracks-v1\",\"audioCodecProtocol\":\"" + std::string(audioOpusProtocol) + "\",\"audioCodecTracksProtocol\":\"" + std::string(audioOpusTracksProtocol) + "\",\"trackResumeProtocol\":\"" + std::string(trackResumeProtocol) + "\",\"bitrateProtocol\":\"" + std::string(bitrateAdaptiveProtocol) + "\",\"maxBitrate\":" + std::to_string(adaptiveMaximumBitrate) + ",\"bitrateTracksHostProtocol\":\"" + std::string(bitrateTracksProtocol) + "\",\"inputLatencyProtocol\":\"" + std::string(inputLatencyProtocol) + "\",\"cursorProtocol\":\"" + std::string(cursor::protocol) + "\",\"cursorTracksProtocol\":\"" + std::string(cursor::tracksProtocol) + "\",\"cursorEchoProtocol\":\"" + std::string(cursor::echoProtocol) + "\",\"cursorComposeProtocol\":\"" + std::string(cursor::composeProtocol) + "\",\"backgroundVideoProtocol\":\"" + std::string(backgroundVideoProtocol) + "\",\"textInputProtocol\":\"" + std::string(textInputProtocol) + "\",\"displayScaleProtocol\":\"" + std::string(displayScaleProtocolName) + "\",\"displayScaleOutputsProtocol\":\"" + std::string(displayScaleOutputsProtocolName) + "\",\"touchInputProtocol\":\"" + std::string(touchInputProtocol) + "\"" + (penInjectionAvailable() ? ",\"penInputProtocol\":\"" + std::string(penInputProtocol) + "\"" : std::string()) + ",\"horizontalWheelProtocol\":\"" + std::string(horizontalWheelProtocol) + "\",\"relativeMouseProtocol\":\"" + std::string(relativeMouseProtocol) + "\",\"relativeMouseTracksProtocol\":\"" + std::string(relativeMouseTracksProtocol) + "\",\"pointerHoldProtocol\":\"" + std::string(host::held::pointerHoldProtocol) + "\",\"caretProtocol\":\"" + std::string(caretProtocol) + "\",\"speakerMuteProtocol\":\"" + std::string(speakerMuteProtocol) + "\"" + printCapabilityFields() + usbCapabilityFields() + gamepadCapabilityFields() + (interactive && driveCapable() ? ",\"driveProtocol\":\"" + std::string(drive::protocol) + "\"" + (driveFsCapable() ? ",\"driveFs\":true" : "") : std::string()) + (interactive && !driveCapable() ? ",\"driveUnavailableReason\":\"drive_webclient_unavailable\"" : std::string()) + ",\"diagnosticsSupported\":true,\"imeStateProtocol\":\"" + std::string(ime::protocol) + "\",\"service\":true,\"interactiveSession\":" + std::string(interactive ? "true" : "false") + ",\"streaming\":" + (!maintenance&&interactive && display.streamable() && captureAvailable ? "true" : "false") + ",\"rdpSupported\":false,\"rdpEnabled\":false,\"virtualDisplayReady\":" + (!maintenance&&display.streamable() ? "true" : "false") + ",\"clipboard\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"clipboardSync\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"virtualMonitorControl\":" + (!maintenance&&interactive && captureAvailable && console && display.streamable() && display.monitorControlSupported ? "true" : "false") + ",\"dynamicResolution\":"+(viewport?"true":"false")+",\"viewportProvisioning\":"+(viewport?"true":"false")+",\"viewportFailureReason\":"+jsonQuote(viewportReason)+(viewport?std::string(",\"resizeProtocol\":\"epoch-v1\",\"resizeAcceptProtocol\":\"")+resizeAcceptProtocol+'"':std::string())+consoleFields+thumbnailFields+",\"monitors\":"+monitors+'}';
+    const auto original="{\"observabilityProtocol\":\"stream-observability-v1\",\"streamSizeProtocol\":\"stream-size-v1\",\"streamSizeProtocols\":[\"stream-size-v1\",\"stream-size-v2\"],\"sessionStopProtocol\":\"stop-v1\",\"keyFrameProtocol\":\"" + std::string(keyFrameProtocol) + "\",\"hostResumeProtocol\":\"" + std::string(hostResumeProtocol) + "\",\"hostChannelResumeProtocol\":\"" + std::string(channelResumeProtocol) + "\",\"udpMediaProtocol\":\"" + std::string(udpMediaProtocol) + "\",\"udpDirectHostProtocol\":\"udp-direct-v1\",\"udpTracksHostProtocol\":\"udp-tracks-v1\",\"audioCodecProtocol\":\"" + std::string(audioOpusProtocol) + "\",\"audioCodecTracksProtocol\":\"" + std::string(audioOpusTracksProtocol) + "\",\"trackResumeProtocol\":\"" + std::string(trackResumeProtocol) + "\",\"bitrateProtocol\":\"" + std::string(bitrateAdaptiveProtocol) + "\",\"maxBitrate\":" + std::to_string(adaptiveMaximumBitrate) + ",\"bitrateTracksHostProtocol\":\"" + std::string(bitrateTracksProtocol) + "\",\"inputLatencyProtocol\":\"" + std::string(inputLatencyProtocol) + "\",\"cursorProtocol\":\"" + std::string(cursor::protocol) + "\",\"cursorTracksProtocol\":\"" + std::string(cursor::tracksProtocol) + "\",\"cursorEchoProtocol\":\"" + std::string(cursor::echoProtocol) + "\",\"cursorComposeProtocol\":\"" + std::string(cursor::composeProtocol) + "\",\"backgroundVideoProtocol\":\"" + std::string(backgroundVideoProtocol) + "\",\"textInputProtocol\":\"" + std::string(textInputProtocol) + "\",\"displayScaleProtocol\":\"" + std::string(displayScaleProtocolName) + "\",\"displayScaleOutputsProtocol\":\"" + std::string(displayScaleOutputsProtocolName) + "\",\"touchInputProtocol\":\"" + std::string(touchInputProtocol) + "\"" + (penInjectionAvailable() ? ",\"penInputProtocol\":\"" + std::string(penInputProtocol) + "\"" : std::string()) + ",\"horizontalWheelProtocol\":\"" + std::string(horizontalWheelProtocol) + "\",\"relativeMouseProtocol\":\"" + std::string(relativeMouseProtocol) + "\",\"relativeMouseTracksProtocol\":\"" + std::string(relativeMouseTracksProtocol) + "\",\"pointerHoldProtocol\":\"" + std::string(host::held::pointerHoldProtocol) + "\",\"caretProtocol\":\"" + std::string(caretProtocol) + "\",\"speakerMuteProtocol\":\"" + std::string(speakerMuteProtocol) + "\"" + printCapabilityFields() + usbCapabilityFields() + gamepadCapabilityFields() + (interactive && driveCapable() ? ",\"driveProtocol\":\"" + std::string(drive::protocol) + "\"" + (driveFsCapable() ? ",\"driveFs\":true" : "") : std::string()) + (interactive && !driveCapable() ? ",\"driveUnavailableReason\":\"drive_webclient_unavailable\"" : std::string()) + ",\"diagnosticsSupported\":true,\"imeStateProtocol\":\"" + std::string(ime::protocol) + "\",\"service\":true,\"interactiveSession\":" + std::string(interactive ? "true" : "false") + ",\"streaming\":" + (!maintenance&&interactive && display.streamable() && captureAvailable ? "true" : "false") + ",\"rdpSupported\":false,\"rdpEnabled\":false,\"virtualDisplayReady\":" + (!maintenance&&display.streamable() ? "true" : "false") + ",\"clipboard\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"clipboardSync\":" + (!maintenance&&interactive && captureAvailable && display.streamable() && display.clipboardSupported ? "true" : "false") + ",\"virtualMonitorControl\":" + (!maintenance&&interactive && captureAvailable && console && display.streamable() && display.monitorControlSupported ? "true" : "false") + ",\"dynamicResolution\":"+(viewport?"true":"false")+",\"viewportProvisioning\":"+(viewport?"true":"false")+",\"viewportFailureReason\":"+jsonQuote(viewportReason)+(viewport?std::string(",\"resizeProtocol\":\"epoch-v1\",\"resizeAcceptProtocol\":\"")+resizeAcceptProtocol+'"':std::string())+consoleFields+lockFields+thumbnailFields+",\"monitors\":"+monitors+'}';
     return original;
   }
   // thumbnail-capture-v1 (thumbnail_capture.hpp). The privacy ticket is taken
@@ -1244,17 +1252,21 @@ class ServiceBridge final : public AgentBridge {
     if(maintenance_&&!activity){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(5)},{"ok",false}});refuse("host_maintenance");return;}
     stop();
     if(!workerQuiescentNow()){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(3)},{"ok",false}});refuse("host_maintenance");return;}
+    // lock-stream-v1: Windows is locked, and the Broker marked this stream as one that may be opened then. Its display is prepared after
+    // the unlock, so nothing of it has to be ready now but the outputs themselves (lockedOutput).
+    const bool lockedStart=opensLocked(request);
     std::unique_lock<std::mutex> nativeProbeLock(probeMutex_,std::defer_lock);bool nativeReady=true;std::string profileLease;Json profileSnapshot;
     if(nativeDisplaySelected()){
       nativeProbeLock.lock();endProbe(6);
       try{const auto snapshot=nativeDisplayLeaseSnapshot();profileSnapshot=snapshot;profileLease=nativeDisplayLeaseKey(snapshot);nativeReady=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(interactiveSession())+":"+profileLease);}catch(...){nativeReady=false;}
     }
+    const bool lockedVerified=nativeReady;if(lockedStart)nativeReady=nativeDisplay_&&nativeDisplay_->lockedOutput().has_value();
     refreshProbe_.yieldToStream();
-    {std::lock_guard lock(ownEndMutex_);ownEndSession_.clear();ownEnd_.clear();}videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingInjector_=false;pendingKeyFrame_=false;commandRefused_=false;commands_.store(nullptr);pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;pendingTilesHold_=false;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
+    {std::lock_guard lock(ownEndMutex_);ownEndSession_.clear();ownEnd_.clear();}videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingInjector_=false;pendingKeyFrame_=false;commandRefused_=false;commands_.store(nullptr);pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;pendingTilesHold_=false;windowsLock_.begin(false,GetTickCount64());pendingLock_=0;lockDisplay_.begin(false);send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
     sessionActivity_=std::move(activity);
     try{pendingEncoderLimits_.reset();encoderLimits_=viewportEncoderLimits(request);if(encoderLimits_&&!hasInitialViewport(request))throw std::runtime_error("initial_viewport_invalid");}catch(...){unavailable("virtual_display_required");return;}
     if(!nativeReady){unavailable("virtual_display_required");return;}
-    session_ = interactiveSession(); if (!sessionUnlocked(session_)) { unavailable("no_interactive_session"); return; }
+    session_ = interactiveSession(); if (!sessionUnlocked(session_)&&!lockedStart) { unavailable("no_interactive_session"); return; }
     const bool wantsProfile=!std::holds_alternative<std::nullptr_t>(request.get("consoleProfile").value),initial=hasInitialViewport(request),trackSession=request.get("mediaProtocol").string()=="tracks-v1",initialGroup=hasInitialProfileTracks(request);
     // Display manager v2 handles every native stream: single output (initial
     // viewport or current geometry) and independent outputs (tracks-v1, the
@@ -1262,6 +1274,9 @@ class ServiceBridge final : public AgentBridge {
     // displayManager "v1" keeps the old transaction path for both.
     const bool v2=v2Mode()&&nativeDisplaySelected();
     v2Session_=v2;streamLayout_=streamLayout_||v2;sessionHadProfile_=v2&&wantsProfile;
+    // lock-stream-v1 (lock_stream.hpp): only what the Broker marked goes on through a lock of Windows.
+    windowsLock_.begin(v2&&lockstream::requested(request),GetTickCount64());
+    lockstream::StreamLock::Step lockedStep;if(lockedStart){lockedStep=windowsLock_.locked(GetTickCount64());lockDisplay_.begin(true);}
     profileSession_=false;
     try{
       if(wantsProfile){(void)nativeStreamProfileRequest(request,initialGroup);if(!nativeDisplay_||!nativeDisplaySelected())throw std::runtime_error("native_stream_profile_pending");}
@@ -1303,7 +1318,7 @@ class ServiceBridge final : public AgentBridge {
         recordCardGap,[this](const std::string& track){return trackRate_.udpPace(track);}},relativeMouseTrackSessionRequested(request)));}catch(...){ }
     }
     const auto encoderTicket=encoderDiagnostics_.begin();
-    workerQuiescent_=false;worker_ = std::thread([this, request,trackSession,wantsProfile,initial,initialGroup,v2,encoderTicket,startLease=profileLease,startSnapshot=profileSnapshot,received] {
+    workerQuiescent_=false;worker_ = std::thread([this, request,trackSession,wantsProfile,initial,initialGroup,v2,encoderTicket,startLease=profileLease,startSnapshot=profileSnapshot,received,lockedStart,lockedVerified,lockedStep] {
       struct UdpWorkerExit{std::shared_ptr<UdpTracksSession> session;~UdpWorkerExit(){if(session)session->close();}}udpExit{udpTracks_.load()};
       // connect_stages.hpp: where this start's time goes (diagnostics only).
       ConnectStages stages;stages.received=received;stages.admitted=ConnectStages::Clock::now();bool firstVideo=false;std::optional<MediaStartStages> mediaStages;std::optional<DisplayV2RetryDiagnostic> displayStages;
@@ -1323,6 +1338,8 @@ class ServiceBridge final : public AgentBridge {
         if(stage==200+speakerMuteRecordStage){recordSpeakerMuteEvent(error);return;}
         if(stage==200+audioCaptureRecordStage){const auto row=audioCaptureJournal(error);if(!row.valid)return;
           recordHostEvent("hostAction",{{"action",int64_t(audioCaptureAction)},{"ok",row.ok},{"stage",row.stage},{"cause",row.cause},{"error",row.error},{"format",row.format},{"items",row.items},{"expected",row.expected},{"active",row.active}});return;}
+        // Its stage 66 (the lock of Windows under the stream, lock_stream.hpp): what, and its time in ms or its detail.
+        if(stage==200+lockstream::recordStage){const auto row=lockstream::workerRow(error);recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",row.ok},{"stage",stage},{"error",row.what},{row.time?"readyMs":"items",int64_t(row.value)}});return;}
         recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",ok},{"stage",stage},{"error",error}});};
       if(trackSession){
         // Independent outputs: output 0's size and the requested output count.
@@ -1344,7 +1361,11 @@ class ServiceBridge final : public AgentBridge {
         // A v2 tracks start sends the broker's command unchanged (phase two must
         // equal what the worker prepared); the v1 path carries its deadline.
         auto command=request;if(trackSession&&!initialGroup&&!v2)streamField(command,"workerDeadlineMs",double(resizeDeadline_.load()));
-        if(v2){
+        if(lockedStart){
+          // No display is prepared before the unlock (lockDisplayReady): the worker shows the lock screen at the size asked for.
+          prepareStage=3;if(!initial)resizeDeadline_=0;
+          recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",true},{"stage",uint32_t(200)+lockstream::recordStage},{"error",uint32_t(lockstream::Record::startLocked)},{"changed",lockedVerified}});
+        }else if(v2){
           // v2 start in the interactive worker: snapshot -> owned size(s) ->
           // owned primary ("1" at the client's place for tracks) -> identified
           // console off -> verify. Its only service calls are the SDK size RPCs
@@ -1475,7 +1496,7 @@ class ServiceBridge final : public AgentBridge {
           const auto digest=nativeDisplay_->saveStreamProfileLaunch(std::move(launch));if(!digest)throw std::runtime_error("native_stream_launch_save_failed");
           streamField(command,"profileOperation",profileOperation_);streamField(command,"profileLaunchSha256",*digest);
         }
-        const auto commandText = jsonObject(command);prepareStage=7;startDispatched=true;stages.dispatched=ConnectStages::Clock::now();requireWorker(pipePacket(pipe, true, {commandText.begin(), commandText.end()}, stopped_, writeMutex_), "Cannot start worker session");
+        const auto commandText = lockedStart?lockstream::startMessage(jsonObject(command)):jsonObject(command);prepareStage=7;startDispatched=true;stages.dispatched=ConnectStages::Clock::now();requireWorker(pipePacket(pipe, true, {commandText.begin(), commandText.end()}, stopped_, writeMutex_), "Cannot start worker session");
         // worker-commands-v1 (worker_commands.hpp): from here on every command of this stream goes through its queue,
         // behind the start. Only the queue's thread waits for a worker that is busy; the relay and control() never do.
         // It ends before the pipe it writes to (`child`).
@@ -1507,6 +1528,21 @@ class ServiceBridge final : public AgentBridge {
         // hostAction 200 stage 246 (secure_desktop_scope.hpp, system_input.hpp): counts and levels only.
         const auto inputRecord=[](uint32_t kind,uint32_t value){recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",true},{"stage",uint32_t(200)+secure::inputRecordStage},{"error",secure::input246(kind,value)}});};
         secureEnv.counts=[inputRecord](uint32_t routed,uint32_t heldBack,uint32_t writeFailed){inputRecord(secure::input246Routed,routed);if(heldBack)inputRecord(secure::input246HeldBack,heldBack);if(writeFailed)inputRecord(secure::input246WriteFailed,writeFailed);};
+        // lock-stream-v1 (lock_stream_helper.hpp): the same for a marked stream's lock screen. Another helper with a rule of its own,
+        // and only while Windows itself says that this stream's session is locked, with the stream's user signed in.
+        std::shared_ptr<secure::ServiceSecure> lockService;
+        if(windowsLock_.marked())if(const auto sid=secure::processUserSid(child.process.value)){
+          {std::lock_guard lock(lockSidMutex_);lockSid_=*sid;}
+          auto lockEnv=secureEnv;
+          lockEnv.eligible=[&,sid=*sid]{
+            if(stopped_||stopping_||!streaming_||!windowsLock_.held()||!sameInteractiveConsole(session_)||WaitForSingleObject(child.process.value,0)!=WAIT_TIMEOUT)return false;
+            const auto console=signin::native::observeConsole(session_);return console.valid&&console.windows==signin::WindowsState::locked&&console.signedInSid==sid;};
+          lockEnv.launch=[&,sid=*sid](const secure::HelperArgs& args){return secure::launchSecureDesktopHelper(executablePath(),session_,child.process.value,sid,args,secure::lockStreamHelperVerb);};
+          lockService=std::make_shared<secure::ServiceSecure>(id_,std::move(lockEnv));
+        }
+        struct LockServiceEnd{std::atomic<std::shared_ptr<secure::ServiceSecure>>& slot;std::shared_ptr<secure::ServiceSecure> service;~LockServiceEnd(){slot.store({});if(service)service->close();}} lockServiceEnd{lockSecure_,lockService};
+        lockSecure_.store(lockService);
+        if(lockedStart)lockSaid(lockedStep);
         // Independent outputs (secure_desktop_tracks.hpp): one helper per output, the same launch and
         // rules; their input comes from trackControl() through the system input's placement (below), so the
         // slot control() reads stays empty for such a stream.
@@ -1590,6 +1626,8 @@ class ServiceBridge final : public AgentBridge {
         // A worker that met a window it cannot reach (input_reach.hpp): an administrator's, and a window Windows shows.
         const auto systemInputAsked=[&]{const auto ask=systemInput->takeAsk();if(!ask)return;try{inputRecord(secure::input246Unreachable,(ask->worker&15u)|((ask->window&15u)<<4));startSystemInput(ask->worker,3);}catch(...){ }};
         uint32_t workerLevel=secure::integrityUnknown;
+        // lock-stream-v1: the injector went by itself when Windows locked. The stream that had one gets the next with the desktop.
+        const auto lockOver=[&]{if(systemInput->held())try{startSystemInput(workerLevel,5);}catch(...){ }};
         try{
           {HANDLE raw=nullptr;if(OpenProcessToken(child.process.value,TOKEN_QUERY,&raw)){WinHandle token(raw);workerLevel=secure::worker::tokenLevel(token.value);}}
           const auto policy=[](const wchar_t* name,DWORD fallback){DWORD value=fallback,size=sizeof(value);return RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",name,RRF_RT_REG_DWORD,nullptr,&value,&size)==ERROR_SUCCESS?value:fallback;};
@@ -1628,6 +1666,17 @@ class ServiceBridge final : public AgentBridge {
             return true;
           }
           if(prepareStage<10||terminal)return true;
+          // lock-stream-v1: the lock screen, or the desktop again. The latest of the two, once nothing else reads this pipe.
+          // Not while the worker prepares the display of a stream that was opened locked: it answers that first (worker.lock.result).
+          if(pendingLock_.load()&&!lockDisplay_.told()){
+            std::lock_guard lock(resizeMutex_);
+            if(!stopping_&&(!pendingResize_||resizeVerified_)&&!initialCompletion_.pending())if(const int show=pendingLock_.exchange(0)){
+              const auto leave=show==lockLeave?lockDisplay_.leave():std::optional<bool>(false);
+              if(show==lockLeave&&leave)windowsLock_.leaving();
+              if(leave&&!sendCommand(lockstream::workerMessage(show==lockLeave?lockstream::workerLeave:lockstream::workerEnter,id_,{},*leave?std::optional<int64_t>(resizeDeadline_.load()):std::nullopt)))return false;
+            }
+          }
+          if(lockDisplay_.told())return true;
           if(!pendingBitrate_.load()&&!pendingKeyFrame_.load()&&!pendingRecover_.load()&&!pendingTilesHold_.load()&&!pendingDecoder_.load()&&!pendingScale_.load()&&!pendingCaret_.load()&&!pendingCursorEcho_.load()&&!pendingCursorCompose_.load()&&!pendingBackground_.load())return true;
           std::lock_guard lock(resizeMutex_);
           if(stopping_||pendingResize_||pendingTrack_||initialCompletion_.pending())return true;
@@ -1677,7 +1726,10 @@ class ServiceBridge final : public AgentBridge {
               // pointer_device.hpp: no mouse on this PC, so Windows hides the pointer. The Host's own mouse is plugged in off this thread.
               if(value.get("type").string()=="worker.pointer.absent"){if(value.get("sessionId").string()==id_)if(auto* pointer=usb::servicePointerDevice().load())pointer->ask();return ControlAction::handled;}
               // Role::secure: request / active / stop, and anything else under worker.secure.*, end here.
+              // Those of the lock screen's helper name their purpose (lock-stream-v1).
+              if(lockService&&value.get("purpose").string()==lockstream::purpose&&lockService->consume(value))return ControlAction::handled;
               if(secureTracks?secureTracks->consume(value):secureService->consume(value))return ControlAction::handled;
+              if(lockWord(value))return ControlAction::handled;
               // System input: the worker's rectangle for the injector (worker.input.*), consumed whether or not one runs.
               if(systemInput->consume(value,id_)){systemInputAsked();return ControlAction::handled;}
               if(value.get("type").string()=="worker.session.stopped"){if(!stopFence_.acknowledge(value))return ControlAction::invalid;return ControlAction::ended;}if(value.get("type").string()=="clip.diag"){recordClipboardWorkerDiagnostic(value,id_);return ControlAction::handled;}if(value.get("type").string()=="clip.packet"){if(value.get("sessionId").string()==id_)clipboard_.send(jsonObject(value.get("payload")),clipboardGenerationNumber(value.get("generation").number()));return ControlAction::handled;}
@@ -1714,7 +1766,8 @@ class ServiceBridge final : public AgentBridge {
             const auto action=dispatch();if(action==ControlAction::invalid||action==ControlAction::ended){relayFacts.ended(action==ControlAction::ended?WorkerRelayCause::workerStopAck:WorkerRelayCause::controlDispatchFailed);break;}handledControl=action==ControlAction::handled;
           }else if(trackSession){trackRecovery=takeTrackRecovery(bytes);const auto packet=trackWorkerPacket(bytes,trackCursor,trackOpus);if(packet==TrackWorkerPacket::invalid){relayFacts.ended(WorkerRelayCause::trackPacketInvalid);break;}if(packet==TrackWorkerPacket::video){lastVideo=Clock::now();videoRelayed_=true;}}
           else if(initialPending()){relayFacts.ended(WorkerRelayCause::initialMediaPending);break;}
-          else if(bytes.size()>=12&&bytes[0]==1){lastVideo=Clock::now();videoRelayed_=true;if(prepareStage<10){prepareStage=10;firstVideo=true;stages.frame=ConnectStages::Clock::now();}}
+          else if(bytes.size()>=12&&bytes[0]==1){lastVideo=Clock::now();videoRelayed_=true;if(prepareStage<10){prepareStage=10;firstVideo=true;stages.frame=ConnectStages::Clock::now();}
+            if(windowsLock_.returning())if(const auto step=windowsLock_.video(GetTickCount64());step.said!=lockstream::Said::none){lockSaid(step);lockOver();readinessChanged_=true;}}
           if(!streamWorkerVideoAlive(lastVideo,Clock::now(),resizeDeadline_.load(),streamMonotonicMillis())){relayFacts.ended(WorkerRelayCause::videoWatchdog);break;}
           relayDid(text?controlStep:RelayStep::media);
           if(handledControl)continue;
@@ -1768,7 +1821,8 @@ class ServiceBridge final : public AgentBridge {
   // gamepad-v1: while either side is away nothing holds the pads (neutral), and once back each pad's rumble goes again.
   // pointer-hold-v1: nor does anybody hold the mouse; the client says so again once it is back.
   void clipboardAway() override { if(presence_.host(true))channelsAway(); gamepadsNeutral(); pointerAway(); }
-  void clipboardResumed() override { if(presence_.host(false))channelsBack(); gamepadRumbleAgain(); }
+  // lock-stream-v1: what was said of the lock meanwhile never arrived, so the last of it is said again.
+  void clipboardResumed() override { if(presence_.host(false))channelsBack(); gamepadRumbleAgain(); if(const auto said=windowsLock_.last();said!=lockstream::Said::none&&streaming_&&!stopped_){const auto message=lockstream::clientMessage(id_,said);send_(true,{message.begin(),message.end()});} }
   void peerAway() override { if(presence_.peer(true))channelsAway(); gamepadsNeutral(); pointerAway(); }
   void peerBack() override { if(presence_.peer(false))channelsBack(); gamepadRumbleAgain(); }
   void pointerAway(){if(const auto hold=pointerHold_.load())hold->away();}
@@ -1844,6 +1898,122 @@ class ServiceBridge final : public AgentBridge {
   }
   // The closed queue stays until the next start of a session, so nothing is written past it.
   void commandsEnd(){if(const auto commands=commands_.load())commands->close();}
+  // lock-stream-v1 (lock_stream.hpp). lockStep: Windows is locked, or open again; any thread. The client hears it, the worker
+  // is told to show the lock screen, and nobody holds the mouse or the pads meanwhile. lockWord: the worker's own words
+  // (relay thread); true: consumed.
+  void lockSaid(const lockstream::StreamLock::Step& step){
+    if(step.said==lockstream::Said::none)return;
+    recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",step.said!=lockstream::Said::displayFailed},{"stage",uint32_t(200)+lockstream::recordStage},{"error",uint32_t(lockstream::recordOf(step.said))},{"readyMs",int64_t(step.ms)}});
+    const auto message=lockstream::clientMessage(id_,step.said);send_(true,{message.begin(),message.end()});
+  }
+  void lockStep(bool locked){
+    const auto now=GetTickCount64();
+    if(!locked){lockSaid(windowsLock_.unlocked(now));return;}
+    lockSaid(windowsLock_.locked(now));
+    if(!windowsLock_.held())return;
+    lockAgain();readinessChanged_=true;pointerAway();gamepadsNeutral();SetEvent(relayWake_.value);
+  }
+  // The worker shows the lock screen next. A display that could not be prepared after the last unlock, or that the worker was not told to
+  // prepare yet, waits for the next one.
+  void lockAgain(){
+    std::lock_guard lock(resizeMutex_);const auto over=lockDisplay_.lockedAgain();
+    if(over==lockstream::LockedDisplay::State::preparing)resizeDeadline_=0;
+    if(over!=lockstream::LockedDisplay::State::none)v2Rpc_=false;
+    pendingLock_=lockEnter;
+  }
+  bool lockWord(const Json& value){
+    const auto type=value.get("type").string();if(type.rfind(lockstream::workerPrefix,0)!=0)return false;
+    if(!windowsLock_.marked()||value.get("sessionId").string()!=id_)return true;
+    const bool unlocked=sessionUnlocked(session_);
+    if(type==lockstream::workerAway){
+      // Its capture gave way: to a lock, which it may know before this service does, or because the desktop did not come back yet.
+      if(!unlocked||!windowsLock_.held())lockStep(true);else{windowsLock_.again();lockAgain();}
+    }else if(type==lockstream::workerBack){
+      if(!unlocked||!windowsLock_.held())return true;
+      lockStep(false);
+      if(const auto display=lockDisplay_.state();display==lockstream::LockedDisplay::State::preparing||(display==lockstream::LockedDisplay::State::waits&&!lockDisplayReady()))return true;
+      pendingLock_=lockLeave;
+    }else if(type==lockstream::workerResult){
+      if(lockPrepared(value))windowsLock_.returned(value.get("ok").boolean());else windowsLock_.again();
+    }
+    return true;
+  }
+  // The display of a stream that was opened while Windows was locked. Before the worker prepares it, as it would have been before an
+  // ordinary start, this service has to have done what it does for a PC that somebody unlocked: outputs that were taken
+  // away are back (leftLayout), and they are verified once since it began (probeDisplay). Asked again with every word of the worker's that
+  // the desktop is there. True: the worker may begin.
+  bool lockDisplayReady(){
+    // Tried, never waited for: the end of this stream holds the first and waits for this thread.
+    std::unique_lock lifecycle(lifecycleMutex_,std::try_to_lock);std::unique_lock probe(probeMutex_,std::try_to_lock);
+    const bool free=lifecycle&&probe&&!probing_&&!profileRecoveryRunning_;bool verified=false;
+    if(free)try{const auto snapshot=nativeDisplayLeaseSnapshot();verified=!layoutPark_&&nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(session_)+":"+nativeDisplayLeaseKey(snapshot));}catch(...){ }
+    uint64_t waited=0;
+    {
+      std::lock_guard lock(resizeMutex_);
+      if(!lockDisplay_.ready(free,verified,GetTickCount64(),waited)){readinessChanged_.pass();return false;}
+      v2Rpc_=true;streamLayout_=true;resizeDeadline_=streamMonotonicMillis()+streamResizeTimeoutMs;
+    }
+    recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",verified},{"stage",uint32_t(200)+lockstream::recordStage},{"error",uint32_t(lockstream::Record::prepared)},{"readyMs",int64_t(waited)}});
+    return true;
+  }
+  // The worker's answer, with the display's as from an ordinary start. False: Windows was locked again before the worker was done.
+  bool lockPrepared(const Json& value){
+    const bool ok=value.get("ok").boolean();const auto answer=lockDisplay_.answered(ok,value.get("waits").boolean());
+    if(answer==lockstream::LockedDisplay::Answer::other)return true;
+    resizeDeadline_=0;
+    const auto stage=value.get("nativeStage").number(-1),error=value.get("nativeError").number(-1);
+    if(nativeDisplayInteger(stage,0,9)&&nativeDisplayInteger(error,0,UINT32_MAX)){
+      recordHostEvent("hostAction",{{"action",uint32_t(210)},{"ok",ok},{"stage",uint32_t(stage)},{"error",uint32_t(error)},{"monitors",uint32_t(std::clamp(value.get("foreignCount").number(),0.0,64.0))}});
+      recordDisplayV2Retries(value);
+    }
+    if(const auto& display=value.get("display");std::holds_alternative<Json::Object>(display.value)){const auto ticket=displayCache_.begin(session_);displayCache_.complete(ticket,parseDisplayState(display),Clock::now(),value.get("desktopAvailable").boolean());}
+    readinessChanged_=true;
+    if(answer==lockstream::LockedDisplay::Answer::again){v2Rpc_=false;return false;}
+    return true;
+  }
+  // Whether this start opens its stream at the lock screen.
+  bool opensLocked(const Json& request)noexcept{
+    try{
+      if(!v2Mode()||!nativeDisplaySelected()||!lockstream::requested(request)||!std::holds_alternative<std::nullptr_t>(request.get("consoleProfile").value))return false;
+      const DWORD session=interactiveSession();return lockedConsole(session)&&!lockstream::needsSas();
+    }catch(...){return false;}
+  }
+  // Windows is locked at the machine's own console, with somebody signed in.
+  static bool lockedConsole(DWORD session){
+    if(sessionUnlocked(session)||!sameInteractiveConsole(session))return false;
+    const auto console=signin::native::observeConsole(session);return console.valid&&console.windows==signin::WindowsState::locked&&!console.signedInSid.empty();
+  }
+  // The report's word on that, empty where a stream could not be opened there in any way this Host can tell.
+  std::string lockedStreamFields(DWORD session,bool maintenance,const std::string& refreshFields)noexcept{
+    try{
+      if(!v2Mode()||!nativeDisplaySelected()||!nativeDisplay_||!lockedConsole(session))return {};
+      if(lockstream::needsSas())return lockstream::reportRefusal("needs_sas");
+      if(maintenance)return lockstream::reportRefusal("host_maintenance");
+      const auto size=nativeDisplay_->lockedOutput();if(!size)return lockstream::reportRefusal("display_unavailable");
+      // The display as it will be for the stream: output "0" alone. What the configuration allows then is read as for an unlocked Host.
+      DisplayState after;after.installed=after.deviceReady=after.active=after.owned=after.monitorControlSupported=after.clipboardSupported=after.viewportProvisioning=true;after.foreign=0;
+      after.width=size->first;after.height=size->second;after.name=L"\\\\.\\DISPLAY1";after.monitors.push_back({"0",after.name,0,0,after.width,after.height,true});
+      std::string profile;
+#ifdef MULTITAP_NATIVE_DISPLAY
+      profile=nativeStreamProfileCapabilityFields(nativeStreamProfileViewportCapability(after,nativeDisplayConfig(),true,true,false));
+#endif
+      return lockstream::reportField(lockstream::reportCapabilities({clipboardWorked_.load(),driveCapable(),driveFsCapable(),profile+refreshFields,after.width,after.height,advertisedOwnedModes(after.width,after.height)}));
+    }catch(...){return {};}
+  }
+  // A session change of Windows under a marked stream: locked or open now, where the stream goes on; nothing where it ends as
+  // ever. So it does before its first picture and while a change of its display is under way.
+  std::optional<bool> lockGoesOn(const std::vector<SessionEvent>& events){
+    // One that was opened while Windows was locked also before its first picture: nothing of it depends on the lock's state.
+    const bool opened=lockDisplay_.state()!=lockstream::LockedDisplay::State::none;
+    if(!windowsLock_.marked()||(!videoRelayed_&&!opened))return {};
+    {std::lock_guard lock(resizeMutex_);if(!(opened&&initialCompletion_.pending())&&((pendingResize_&&!resizeVerified_)||initialCompletion_.pending()))return {};}
+    std::string sid;{std::lock_guard lock(lockSidMutex_);sid=lockSid_;}
+    lockstream::ConsoleNow now;
+    try{const auto seen=signin::native::observeConsole(session_);now={seen.session,sameInteractiveConsole(session_),seen.valid&&seen.windows!=signin::WindowsState::noUser,seen.windows==signin::WindowsState::locked,seen.signedInSid};}catch(...){return {};}
+    std::vector<lockstream::SessionChange> changes;for(const auto& event:events)changes.push_back({event.type,event.session});
+    if(!lockstream::goesOn(session_,sid,now,changes))return {};
+    return lockstream::lockedAfter(session_,now,changes);
+  }
   void control(const Json& value) override {
     std::lock_guard lifecycle(lifecycleMutex_);
     // host-held-v1 stage 6: the service's loop and the session's stop wait for this lock.
@@ -1867,19 +2037,27 @@ class ServiceBridge final : public AgentBridge {
     // gamepad-v1: the pads are this service's own devices; nothing reaches the worker.
     if(type=="gamepad.state"||type=="gamepad.remove"){gamepadControl(value);return;}
     // pointer-hold-v1: the client holds the mouse, or no longer does (pointer_hold.hpp); nothing reaches the worker.
-    if(type==host::held::clientHold){if(const auto on=host::held::pointerHoldRequest(value);on&&streaming_&&value.get("sessionId").string()==id_)if(const auto hold=pointerHold_.load())hold->want(*on);return;}
+    if(type==host::held::clientHold){if(const auto on=host::held::pointerHoldRequest(value);on&&streaming_&&value.get("sessionId").string()==id_&&!(*on&&windowsLock_.held()))if(const auto hold=pointerHold_.load())hold->want(*on);return;}
     // stream.lossless: the client's tiles-v1 opt-in (see Agent ping), for the worker.
     if(type!="stream.resize"&&type!="input"&&type!="input.reset"&&type!="stream.lossless")return;
+    // lock-stream-v1: no size is changed while the desktop is not in the picture, as under a UAC prompt.
+    const bool lockHeld=windowsLock_.held();
+    if(type=="stream.resize"&&lockHeld){const auto refused=streamResizeUnchanged(streamResizeRequest(value),"desktop_unavailable");send_(true,{refused.begin(),refused.end()});return;}
     if(type=="stream.resize") {
+      // A display that could not be prepared after the unlock says that it takes no size. This one is what the worker tries it again with.
+      const bool retries=lockDisplay_.state()==lockstream::LockedDisplay::State::asItIs;
       const auto request=streamResizeRequest(value);(void)resizeDecoderLimits(value,streamSizesV2_);const bool sizeAllowed=streamSizesV2_||legacyStreamOutputSize(uint64_t(request.width),uint64_t(request.height));bool allowed=false;
-      {std::lock_guard lock(resizeMutex_);bool capture=false;const auto display=displayCache_.snapshot(session_,sessionUnlocked(session_),&capture);allowed=sizeAllowed&&epochMedia_&&request.sessionId==id_&&request.monitor==streamMonitor_&&request.epoch>currentEpoch_&&!pendingResize_&&capture&&display.viewportProvisioning&&sameInteractiveConsole(session_)&&sessionUnlocked(session_);
+      {std::lock_guard lock(resizeMutex_);bool capture=false;const auto display=displayCache_.snapshot(session_,sessionUnlocked(session_),&capture);allowed=sizeAllowed&&epochMedia_&&request.sessionId==id_&&request.monitor==streamMonitor_&&request.epoch>currentEpoch_&&!pendingResize_&&capture&&(display.viewportProvisioning||retries)&&sameInteractiveConsole(session_)&&sessionUnlocked(session_);
         if(allowed){pendingEncoderLimits_=resizeViewportEncoderLimits(encoderLimits_,value,streamSizesV2_);encoderDiagnostics_.invalidate();pendingResize_=request;resizeVerified_=false;resizeTicket_=displayCache_.begin(session_);resizeDeadline_=streamMonotonicMillis()+streamResizeTimeoutMs;streamField(command,"workerDeadlineMs",double(resizeDeadline_.load()));}}
       if(!allowed){const auto response="{\"type\":\"stream.resize.failed\","+streamResizeFields(request)+",\"reason\":\"unsupported_display_mode\",\"unchanged\":true}";send_(true,{response.begin(),response.end()});return;}
     }else if(type=="input") {std::lock_guard lock(resizeMutex_);if(pendingResize_)return;}
     // Role::secure: while the SYSTEM helper this service launched streams a UAC prompt of this live stream, the
     // client's key/mouse/text input goes to the helper's private pipe from here (the worker cannot reach the
     // Winlogon desktop, and never carries input to the helper). input.reset goes to both.
+    // lock-stream-v1: the lock screen's helper first, and nothing of it reaches the user's desktop meanwhile.
+    if(lockHeld&&(type=="input"||type=="input.reset"))if(const auto lock=lockSecure_.load())if(lock->route(command))return;
     if(type=="input"||type=="input.reset")if(const auto secure=secure_.load())if(secure->route(command))return;
+    if(lockHeld&&type=="input")return;
     // System input: an input this service writes to its SYSTEM injector goes on to the worker marked, so the
     // worker does not inject it again; a marker of the client's own never passes.
     if(type=="input"||type=="input.reset"){if(auto* fields=std::get_if<Json::Object>(&command.value)){fields->erase(sysinput::workerMarker);fields->erase(sysinput::workerSeq);}if(const auto system=systemInput_.load())(void)system->route(command);}
@@ -1951,6 +2129,12 @@ class ServiceBridge final : public AgentBridge {
       if(event.session==current){std::lock_guard lock(profileRecoveryMutex_);(void)profileRetry_.rearm(event.session);}
       restartProfileAttempts_=0;v2RecoveryAttempts_=0;v2RecoveryIneligible_=0;v2RecoveryNext_=0;desktopAwaited_=true;
     }
+    // lock-stream-v1: a marked stream goes on through a lock of its own session, and through the unlock.
+    if(activeStream)if(const auto locked=lockGoesOn(events)){
+      for(const auto& event:events)if(event.type&&event.session==session_)recordHostEvent("hostAction",{{"action",uint32_t(201)},{"stage",uint32_t(event.type)},{"ok",true},{"active",true},{"changed",false}});
+      {std::lock_guard lock(displayOperationMutex_);if(displayOperationRunning_&&displayOperation_&&workerSessionMustRestart(displayOperation_->session,current,unlocked,events))displayOperation_->cancelled=true;}
+      lockStep(*locked);return;
+    }
     if(activeStream)for(const auto& event:events)if(event.type&&(event.session==session_||event.session==0xffffffff))recordHostEvent("hostAction",{{"action",uint32_t(201)},{"stage",uint32_t(event.type)},{"ok",!workerSessionMustRestart(session_,current,unlocked,{event})},{"active",true},{"changed",workerSessionMustRestart(session_,current,unlocked,{event})}});
     {std::lock_guard lock(displayOperationMutex_);if(displayOperationRunning_&&displayOperation_&&workerSessionMustRestart(displayOperation_->session,current,unlocked,events))displayOperation_->cancelled=true;}
     if (activeStream && !workerSessionMustRestart(session_, current, unlocked, events)) return;
@@ -1988,6 +2172,8 @@ class ServiceBridge final : public AgentBridge {
   // The same for a minute after an activation was ended before its answer: its recovery waits for the next look.
   void bootProbe(){const DWORD session=interactiveSession();probeDisplay(session,sessionUnlocked(session));}
   bool activationEnded()const{return GetTickCount64()<activationEndedUntil_;}
+  // lock-stream-v1: a stream that was opened while Windows is locked has not taken the displays yet.
+  bool displayWaits()const{return lockDisplay_.state()==lockstream::LockedDisplay::State::waits&&streaming_&&!stopped_;}
   void maintenanceChanged(){invalidateDisplay();}
   // A capabilities request from Host settings (WinFsp installed, spooler started,
   // Windows account saved) publishes fresh facts, not the up-to-60-second cached ones.
@@ -2173,7 +2359,8 @@ class ServiceBridge final : public AgentBridge {
     std::lock_guard lock(resizeMutex_);
     if(initialCompletion_.pending()){
       if(type!="stream.info")return -1;
-      if(!initialCompletion_.acceptMetadata(value,displayCache_.snapshot(session_,sessionUnlocked(session_)),!stopped_&&!stopping_&&sameInteractiveConsole(session_)&&sessionUnlocked(session_)))return -1;
+      if(lockDisplay_.state()!=lockstream::LockedDisplay::State::none){if(!initialCompletion_.acceptLockScreen(value,!stopped_&&!stopping_&&sameInteractiveConsole(session_)))return -1;}
+      else if(!initialCompletion_.acceptMetadata(value,displayCache_.snapshot(session_,sessionUnlocked(session_)),!stopped_&&!stopping_&&sameInteractiveConsole(session_)&&sessionUnlocked(session_)))return -1;
       currentEpoch_=pendingResize_->epoch;pendingResize_.reset();resizeDeadline_=0;lastVideo=Clock::now();return 0;
     }
     if(type=="worker.resize.result") {
@@ -2187,6 +2374,8 @@ class ServiceBridge final : public AgentBridge {
         // v2 resolves a failed resize by restoring its own state file; it never
         // latches the SDK service into viewport recovery.
         const auto display=parseDisplayState(value.get("display"));if(!v2Session_&&nativeDisplay_&&nativeDisplaySelected()&&display.recoveryRequired)nativeDisplay_->cancelViewportSession(id_,true);resizeVerified_=displayCache_.complete(resizeTicket_,display,Clock::now(),value.get("desktopAvailable").boolean())&&std::holds_alternative<bool>(value.get("ok").value)&&value.get("ok").boolean()&&display.ready();readinessChanged_=true;
+        // lock-stream-v1: with this size the stream has the display that it could not have after the unlock.
+        if(resizeVerified_)lockDisplay_.resized();
       }return 1;
     }
     // resize-accept-v1: only the pending change's acceptance reaches the broker.
@@ -2275,6 +2464,12 @@ class ServiceBridge final : public AgentBridge {
   std::atomic<std::shared_ptr<WorkerCommandQueue>> commands_;  // worker-commands-v1: the running stream's
   HeldGate heldControl_;  // under lifecycleMutex_
   std::atomic<bool> pendingCursorResend_{false};  // the worker sends its cursor shapes and state again with that IDR (host-resume-v1)
+  // lock-stream-v1 (lock_stream.hpp): what this stream's client was told of Windows' lock, the helper that shows the lock screen,
+  // what the worker is to show next (0: no change) and the stream's user.
+  static constexpr int lockEnter=1,lockLeave=2;
+  // clipboardWorked_: as the last report of this unlocked Windows had it.
+  lockstream::LockedDisplay lockDisplay_;std::atomic<bool> clipboardWorked_{true};
+  lockstream::StreamLock windowsLock_;std::atomic<std::shared_ptr<secure::ServiceSecure>> lockSecure_;std::atomic<int> pendingLock_{0};std::mutex lockSidMutex_;std::string lockSid_;
   std::atomic<std::shared_ptr<secure::ServiceSecure>> secure_;  // Role::secure of the running relay (none between streams)
   // ime-state-v1: the console session's 한/영 mode, read by the session user's helper only when the Broker asks.
   ime::Service ime_{[]{auto access=ime::nativeWatchAccess([]()->std::optional<DWORD>{const DWORD session=interactiveSession();if(!sameInteractiveConsole(session)||!sessionUnlocked(session))return std::nullopt;return session;});access.record=[](uint32_t stage,uint32_t error,uint32_t format){recordHostEvent("hostAction",{{"action",uint32_t(296)},{"stage",stage},{"error",error},{"format",format},{"ok",stage==4}});};return access;}()};
@@ -2762,7 +2957,9 @@ class ServiceBridge final : public AgentBridge {
     std::lock_guard gate(probeMutex_);
     // Read before the worker looks: a signal during the probe makes it due again.
     const auto key=displayProbeKey();
-    if(privateDiagnosticBusy()||!unlocked||probing_||displayOperationRunning_||consoleRunning_||consoleRestorePending_||profileRecoveryRunning_||(nativeDisplay_&&nativeDisplay_->streamProfilePending())||(maintenance_&&maintenance_->busy())||(!stopped_&&streaming_)||!displayCache_.due(session,key))return;
+    // lock-stream-v1: for a stream that waits for its display after the unlock this look is as on an idle Host (displayWaits).
+    const bool lockStreamWaits=displayWaits();
+    if(privateDiagnosticBusy()||!unlocked||probing_||displayOperationRunning_||consoleRunning_||(consoleRestorePending_&&!lockStreamWaits)||profileRecoveryRunning_||(nativeDisplay_&&nativeDisplay_->streamProfilePending())||(maintenance_&&maintenance_->busy())||(!stopped_&&streaming_&&!lockStreamWaits)||!displayCache_.due(session,key))return;
     if(probe_.joinable())probe_.join();
 #ifdef MULTITAP_SESSION_STOP_TEST
     if(diagnosticProbeInterleave_)diagnosticProbeInterleave_();
@@ -3119,9 +3316,19 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     scaling.settle();  // the outputs start at this scale
     try{std::vector<DisplayScaleOutput> outputs;for(const auto& output:plan.outputs)outputs.push_back({std::to_string(output.media.id),output.capture.monitors.size()==1?output.capture.monitors.front().name:std::wstring()});publishTrackScale(trackScale.stream(start,outputs));}catch(...){ }
   };
+  // lock-stream-v1 (lock_stream.hpp): lockDisplay, a stream that was opened while Windows was locked and does not have its display yet.
+  // Its clipboard begins with the desktop: nothing of a locked Windows is handed out, and what the client offers meanwhile waits in order.
+  bool lockDisplay=false;std::deque<Json> lockClips;
+  {Agent::LockLook look;look.picture=[screen=std::shared_ptr<lockstream::ScreenPicture>(),size=std::pair{0,0}](std::vector<uint8_t>& out,int width,int height,RECT& display)mutable{
+    if(!screen||size!=std::pair{width,height}){screen=std::make_shared<lockstream::ScreenPicture>(width,height);size={width,height};}return screen->picture(out,true,&display);};
+    look.front=lockstream::inFront;look.dark=lockstream::displayOff;look.wake=[]{(void)lockstream::wakeDisplay();};look.press=[]{(void)lockstream::pressCtrl();};worker.lockLook(std::move(look));}
+  const auto clipPacket=[&](const Json& value){
+    if(clipboard){if(value.get("sessionId").string()==clipboardSession)clipboard->message(value.get("payload"),clipboardGenerationNumber(value.get("generation").number()));}
+    else if(lockDisplay&&value.get("sessionId").string()==streamSession&&lockClips.size()<512)lockClips.push_back(value);
+  };
   const auto v2Interleave=[&](const Json& value){
     const auto type=value.get("type").string();
-    if(type=="clip.packet"){if(clipboard&&value.get("sessionId").string()==clipboardSession)clipboard->message(value.get("payload"),clipboardGenerationNumber(value.get("generation").number()));return true;}
+    if(type=="clip.packet"){clipPacket(value);return true;}
     if(type=="input.reset"){worker.localControl(jsonObject(value));return true;}
     if(type=="input")return true;
     if(type=="session.stop"||type=="session.ended"){stopped=true;return true;}
@@ -3358,7 +3565,25 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       access.connect=[](DWORD source,DWORD console){wchar_t password[]=L"";if(!WTSConnectSessionW(source,console,password,FALSE)){const auto code=GetLastError();throw WindowsOperationError("WTSConnectSessionW",code);}return true;};access.cancelled=[&]{return stopped.load();};
       prepareStreamConsoleWorker(command,std::move(access));break;
     }
-    if(command.get("type").string()=="clip.packet"){if(clipboard&&command.get("sessionId").string()==clipboardSession)clipboard->message(command.get("payload"),clipboardGenerationNumber(command.get("generation").number()));continue;}
+    if(command.get("type").string()=="clip.packet"){clipPacket(command);continue;}
+    // lock-stream-v1: a stream that is opened while Windows is locked. No display is touched before the unlock (from here Windows refuses
+    // that); the lock screen is shown at the size the desktop will have, and worker.lock.leave prepares the display for it.
+    if(command.get("type").string()==lockstream::workerStart){
+      if(!streamSession.empty()||streamProfile||initialAttempted||displayV2||cleanupOnly)break;initialAttempted=true;
+      const auto source=command.get("sourceCommand");
+      try{
+        initialSession=source.get("sessionId").string();noteSession(initialSession);
+        if(!lockstream::requested(source)||hasInitialProfileTracks(source))break;
+        const auto request=hasInitialViewport(source)?initialViewportRequest(source,true):std::nullopt;
+        uint32_t width=source.get("width").number()>=16?uint32_t(source.get("width").number()):0,height=source.get("height").number()>=16?uint32_t(source.get("height").number()):0;
+        if(request){width=uint32_t(request->width);height=uint32_t(request->height);}
+        streamCommand=lockstream::openedLocked(source,request,width,height);
+      }catch(...){preparationFailure(17,0);break;}
+      streamSession=initialSession;logicalMonitor=streamCommand.get("monitor").string();lockDisplay=true;displayCalls.phase(DisplayPhase::running);
+      if(personTokenFailure)preparationFailure(personTokenStage,personTokenFailure);worker.speakerMuteRecovered(std::exchange(speakerRecovered,{}));
+      worker.lockScreen(streamCommand);
+      continue;
+    }
     if(command.get("type").string()=="worker.v2.start"){
       if(!streamSession.empty()||streamProfile||initialAttempted||displayV2||cleanupOnly)break;initialAttempted=true;
       const auto source=command.get("sourceCommand");
@@ -3515,6 +3740,50 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       break;
 #endif
     }
+    // lock-stream-v1: the display of a stream that was opened while Windows was locked, prepared once it is open as worker.v2.start does it
+    // before an ordinary one, while the last picture stays. The answer is the capture's command; none: Windows did not give it.
+    const auto openLockedDisplay=[&](const Json& source,DWORD width,DWORD height,int64_t deadline,DisplayV2Result& result,DisplayState& display)->std::optional<Json>{
+      DWORD ownSession=UINT32_MAX;ProcessIdToSessionId(GetCurrentProcessId(),&ownSession);v2RpcTimeout=15000;
+      try{
+        if(!displayV2)displayV2=std::make_unique<DisplaySessionV2>(displayV2Access({}),DWORD(std::clamp(source.get("fps").number(60),60.0,240.0)));
+        for(unsigned attempt=1;;++attempt){
+          Json bound;std::optional<DisplayState> observed;
+          const auto confirm=[&]{bound=source;observed=displayV2Capture(bound,width,height);return observed.has_value();};
+          result=displayV2->start(streamSession,width,height,false,GetTickCount64()+uint64_t(std::max<int64_t>(deadline-streamMonotonicMillis()-5000,1000)),confirm);
+          if(result.ok&&observed){display=*observed;return bound;}
+          if(result.ok){result.ok=false;result.stage=displayV2Stage::verify;result.restore=displayV2->restore();}
+          if(attempt>=3||result.modeUnsupported||stopped||!sessionUnlocked(ownSession)||deadline-streamMonotonicMillis()<20000)break;
+          Sleep(1000);
+        }
+      }catch(...){result.ok=false;if(!result.stage)result.stage=displayV2Stage::internal;if(displayV2&&displayV2->active())result.restore=displayV2->restore();}
+      try{display=withClipboard(nativeDisplayStatus());}catch(...){display={};}display.viewportProvisioning=false;
+      return std::nullopt;
+    };
+    // lock-stream-v1 (lock_stream.hpp): Windows is locked, so this stream shows its lock screen; or it is open again, and the
+    // capture of the desktop starts in the same epoch.
+    if(command.get("type").string()==lockstream::workerEnter){if(command.get("sessionId").string()==streamSession&&!streamSession.empty()){scaling.settle();worker.lockScreen(streamCommand);}continue;}
+    if(command.get("type").string()==lockstream::workerLeave){
+      if(streamSession.empty()||command.get("sessionId").string()!=streamSession)continue;
+      bool ok=true,waits=false;std::string detail;
+      if(lockDisplay){
+        DisplayV2Result result;DisplayState display;
+        int64_t deadline=0;try{deadline=workerResizeDeadline(command,streamMonotonicMillis());}catch(...){deadline=streamMonotonicMillis()+30000;}
+        const auto prepared=openLockedDisplay(streamCommand,DWORD(streamCommand.get("captureWidth").number()),DWORD(streamCommand.get("captureHeight").number()),deadline,result,display);
+        ok=prepared.has_value();
+        // Locked again before that was done: the lock screen stays, and the service asks once more after the next unlock.
+        DWORD ownSession=UINT32_MAX;ProcessIdToSessionId(GetCurrentProcessId(),&ownSession);waits=!ok&&!sessionUnlocked(ownSession);
+        if(ok){streamCommand=*prepared;lockDisplay=false;}
+        detail=",\"waits\":"+std::string(waits?"true":"false")+",\"nativeStage\":"+std::to_string(ok?0u:std::min<uint32_t>(result.stage?result.stage:9u,9u))+",\"nativeError\":"+std::to_string(ok?DWORD(0):result.stage==displayV2Stage::foreign?DWORD(result.foreignDifference):result.error)+
+          ",\"foreignCount\":"+std::to_string(std::min<uint32_t>(result.foreignBefore,64))+",\"desktopAvailable\":"+(interactiveDesktopAvailable()?"true":"false")+displayV2RetryFields(result,0)+",\"display\":"+workerDisplayJson(display);
+      }
+      const bool shown=worker.lockShown();if(shown&&!waits)worker.suspendStreaming();
+      auto result=lockstream::workerMessage(lockstream::workerResult,streamSession,ok);result.pop_back();result+=detail+'}';
+      if(!pipePacket(pipe.value,true,{result.begin(),result.end()},stopped,writeMutex))break;
+      if(waits)continue;
+      if(!clipboard){clipboardSession=streamSession;clipboard=makeClipboard();while(!lockClips.empty()){const auto offer=std::move(lockClips.front());lockClips.pop_front();clipPacket(offer);}}
+      if(shown){if(ok){worker.localControl(jsonObject(streamCommand));applyScale(streamCommand);}else worker.desktopAsItIs(streamCommand);}
+      continue;
+    }
     if(command.get("type").string()=="stream.resize") {
       scaling.settle();
       const auto request=streamResizeRequest(command);
@@ -3523,6 +3792,25 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       // shows from the secure desktop) goes on; the acceptance the broker asked
       // for follows those checks.
       const auto reply=[&](const std::string& packet){return pipePacket(pipe.value,true,{packet.begin(),packet.end()},stopped,writeMutex);};
+      // lock-stream-v1: this stream shows the desktop as it is, because its display could not be prepared after the unlock. A size that is asked
+      // for tries that again, and until it has worked nothing stops and nothing is accepted.
+      if(lockDisplay){
+        DisplayV2Result result;DisplayState display;std::optional<Json> ready;
+        try{
+          if(request.sessionId==streamSession&&request.monitor=="0"&&streamCommand.get("resizeProtocol").string()=="epoch-v1"&&request.epoch>streamCommand.get("epoch").number(0)&&!worker.lockShown()){
+            auto next=resizeDecoderCommand(streamCommand,command);const auto limits=viewportEncoderLimits(next);
+            streamField(next,"type",std::string("session.start"));streamField(next,"requestId",request.requestId);streamField(next,"resizeId",request.resizeId);streamField(next,"epoch",double(request.epoch));
+            streamField(next,"width",double(limits?limits->width:request.width));streamField(next,"height",double(limits?limits->height:request.height));streamField(next,"fps",double(request.fps));streamField(next,"monitor",std::string("0"));
+            ready=openLockedDisplay(next,DWORD(request.width),DWORD(request.height),workerResizeDeadline(command,streamMonotonicMillis()),result,display);
+          }
+        }catch(...){ready.reset();}
+        if(!ready){if(!reply(streamResizeUnchanged(request,result.modeUnsupported?"unsupported_display_mode":"desktop_unavailable")))break;continue;}
+        if(streamResizeAcceptAsked(command)&&!reply(streamResizeAccepted(request)))break;
+        endCapture();lockDisplay=false;streamCommand=std::move(*ready);
+        const auto response="{\"type\":\"worker.resize.result\","+streamResizeFields(request)+",\"ok\":true,\"nativeStage\":0,\"nativeError\":0,\"nativeReason\":0,\"consoleReturned\":false,\"profileStage\":0,\"desktopAvailable\":"+(interactiveDesktopAvailable()?"true":"false")+displayV2RetryFields(result,0)+",\"display\":"+workerDisplayJson(display)+'}';
+        if(!reply(response))break;
+        worker.localControl(jsonObject(streamCommand));applyScale(streamCommand);continue;
+      }
       if(displayV2){
         if(request.sessionId==streamSession)if(const auto refusal=displayV2->resizeRefusal(DWORD(request.width),DWORD(request.height));refusal&&refusal->unchanged){if(!reply(streamResizeUnchanged(request,refusal->modeUnsupported?"unsupported_display_mode":"desktop_unavailable")))break;continue;}
         if(streamResizeAcceptAsked(command)&&!reply(streamResizeAccepted(request)))break;
@@ -4010,7 +4298,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
 #ifdef MULTITAP_NATIVE_DISPLAY
           if(privateDiagnostics)bridge->diagnosticActivity(privateDiagnostics->busyFlag());
 #endif
-        } agent = std::make_unique<Agent>([](const auto&) {}, bridge.get(),AgentBridge::Send{},&brokerStatus); {const auto* active=bridge.get();agent->enableHostUpdate([active](const std::wstring& origin){return serviceHostUpdateEnvironment(origin,[active]{return active->hostUpdateSessionActive();});});agent->enableHostPower([]{auto environment=serviceHostPowerEnvironment();environment.awake=[]{return serviceHostAwake().active();};environment.setAwake=[](bool on){return serviceHostAwake().set(on);};return environment;});agent->enableLockConsole([](const Credentials& value){return serviceLockConsoleEnvironment(value);});} agent->onMachineChanged([held=credentials]{try{(void)holdCopiedCredentials(held);}catch(...){ }serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);}); agent->start(credentials); loaded = true; boot.mark(BootStage::config); }else brokerStatus.waiting(); } catch (...) {try{releaseConnection();}catch(...){ }brokerStatus.waiting("credentials_unavailable");} }
+        } agent = std::make_unique<Agent>([](const auto&) {}, bridge.get(),AgentBridge::Send{},&brokerStatus); {const auto* active=bridge.get();agent->enableHostUpdate([active](const std::wstring& origin){return serviceHostUpdateEnvironment(origin,[active]{return active->hostUpdateSessionActive();});});agent->enableHostPower([]{auto environment=serviceHostPowerEnvironment();environment.awake=[]{return serviceHostAwake().active();};environment.setAwake=[](bool on){return serviceHostAwake().set(on);};return environment;});} agent->onMachineChanged([held=credentials]{try{(void)holdCopiedCredentials(held);}catch(...){ }serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);}); agent->start(credentials); loaded = true; boot.mark(BootStage::config); }else brokerStatus.waiting(); } catch (...) {try{releaseConnection();}catch(...){ }brokerStatus.waiting("credentials_unavailable");} }
       loopPart(ServiceLoopPart::connection);
       loopGuard.run(ServiceLoopStep::maintenance,[&]{if(catalogMaintenance&&catalogMaintenance->changed()&&bridge)bridge->maintenanceChanged();});loopPart(ServiceLoopPart::maintenance);
       loopGuard.run(ServiceLoopStep::profileRecovery,[&]{if(bridge)bridge->recoverPendingStreamProfile();});loopPart(ServiceLoopPart::profileRecovery);
@@ -4020,7 +4308,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
       // host-awake-v1: Host settings wrote the choice and told the service (control 129); read with or without a broker.
       if(serviceConfigurationChanges.takeSettingsRequest()){try{serviceHostAwake().reload();}catch(...){ }try{unlocked::serviceGuard().chosen(GetTickCount64());}catch(...){ }}
       try{unlocked::serviceGuard().tick(GetTickCount64());}catch(...){ }
-      loopGuard.run(ServiceLoopStep::capabilities,[&]{if(agent&&bridge){const bool changed=bridge->readinessChanged(),requested=serviceConfigurationChanges.takeCapabilitiesRequest();if(requested)bridge->refreshDeviceObservations();if(changed||requested)agent->announceCapabilities();if(boot.window(GetTickCount64())||bridge->activationEnded())bridge->bootProbe();}});loopPart(ServiceLoopPart::capabilities);
+      loopGuard.run(ServiceLoopStep::capabilities,[&]{if(agent&&bridge){const bool changed=bridge->readinessChanged(),requested=serviceConfigurationChanges.takeCapabilitiesRequest();if(requested)bridge->refreshDeviceObservations();if(changed||requested)agent->announceCapabilities();if(boot.window(GetTickCount64())||bridge->activationEnded()||bridge->displayWaits())bridge->bootProbe();}});loopPart(ServiceLoopPart::capabilities);
       if(const auto record=boot.take(GetTickCount64()))recordBootTimeline(*record);
       {const auto now=awakeMillis();loopPass.part(ServiceLoopPart::boot,now);if(const auto slow=loopPass.ended(now))if(const auto row=heldPass.held(slow->passMs,now,slow->partMs,uint32_t(slow->part)))recordHeld(HeldStage::loopPass,*row);}
     }

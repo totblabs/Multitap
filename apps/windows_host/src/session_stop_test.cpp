@@ -99,6 +99,15 @@ struct SessionStopTestAccess {
   static void streamRecord(ServiceBridge& bridge,uint32_t stage,uint32_t error){bridge.observeStreamRecord(stage,error);}
   static void invalidateInputs(ServiceBridge& bridge){bridge.capabilityInputs_.invalidate();}
   static SessionPrinter& printer(ServiceBridge& bridge){return bridge.print_;}
+  // lock-stream-v1: a stream that began at the lock screen of this session, open now. The worker was told to prepare its display.
+  static void openedAtLock(ServiceBridge& bridge,DWORD session,AgentBridge::Send send){
+    bridge.session_=session;bridge.send_=std::move(send);bridge.epochMedia_=bridge.streamSizesV2_=true;bridge.streamMonitor_="0";bridge.currentEpoch_=1;
+    bridge.windowsLock_.begin(true,1);(void)bridge.windowsLock_.locked(2);bridge.lockDisplay_.begin(true);uint64_t waited=0;
+    if(!bridge.lockDisplay_.ready(true,true,3,waited)||bridge.lockDisplay_.leave()!=true)throw std::runtime_error("The worker was not told to prepare the display");
+    (void)bridge.windowsLock_.unlocked(4);bridge.windowsLock_.leaving();
+  }
+  // Its answer, and the first picture of the desktop after it.
+  static void preparedAfterLock(ServiceBridge& bridge,const Json& answer){if(!bridge.lockWord(answer))throw std::runtime_error("The worker's answer was not taken");(void)bridge.windowsLock_.video(5);}
 };
 // A printer the client has asked for whose making waits for `user` (the first thing it asks). No channel, printer or spooler of this PC.
 struct PrintEndOrderTestAccess {
@@ -276,6 +285,29 @@ void busyWorkerClipboardCases(){
   DWORD before=0,after=0;stopCheck(PeekNamedPipe(peer.value,nullptr,0,nullptr,&before,nullptr)!=FALSE,"The test pipe cannot be read");
   stopCheck(!SessionStopTestAccess::relayCommand(bridge,pipe.value,"{}")&&!SessionStopTestAccess::clipboardCommand(bridge,pipe.value,"{}"),"A command was taken after the end of the queue");
   stopCheck(PeekNamedPipe(peer.value,nullptr,0,nullptr,&after,nullptr)!=FALSE&&before==after,"Something was written behind what may be half a command");
+}
+// lock-stream-v1: after an unlock whose display could not be prepared, the stream shows the desktop as it is. The size the client asks for then
+// is what the worker tries it again with, so it has to get there, though the display says that it takes none.
+void failedLockDisplayCases(){
+  const DWORD session=interactiveSession();
+  if(!sessionUnlocked(session)||!sameInteractiveConsole(session)){std::cout<<"A size after an unlock without a display needs an unlocked console session; not reached here\n";return;}
+  const auto asked=[&](bool answered,bool prepared){
+    ServiceBridge bridge(Credentials{});std::string refused;
+    const auto name=L"\\\\.\\pipe\\multitap-lock-display-"+std::to_wstring(GetCurrentProcessId());
+    WinHandle pipe(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX|FILE_FLAG_OVERLAPPED,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT,1,workerPipeOutboundBytes,workerPipeInboundBytes,0,nullptr));
+    WinHandle peer(CreateFileW(name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr));
+    stopCheck(pipe.value!=INVALID_HANDLE_VALUE&&peer.value!=INVALID_HANDLE_VALUE,"Own lock display pipe unavailable");
+    SessionStopTestAccess::commandsBegin(bridge,pipe.value,stopSessionId,false);
+    SessionStopTestAccess::openedAtLock(bridge,session,[&](bool,std::vector<uint8_t> bytes){const auto said=JsonParser::parse(std::string(bytes.begin(),bytes.end()));if(said.get("type").string()=="stream.resize.failed")refused=said.get("reason").string();});
+    DisplayState display;display.viewportProvisioning=prepared;
+    if(answered)SessionStopTestAccess::preparedAfterLock(bridge,JsonParser::parse("{\"type\":\"worker.lock.result\",\"sessionId\":"+jsonQuote(stopSessionId)+",\"ok\":"+(prepared?"true":"false")+",\"waits\":false,\"nativeStage\":4,\"nativeError\":31,\"foreignCount\":0,\"desktopAvailable\":true,\"display\":"+workerDisplayJson(display)+'}'));
+    bridge.control(JsonParser::parse("{\"type\":\"stream.resize\",\"sessionId\":"+jsonQuote(stopSessionId)+",\"requestId\":\"size-1\",\"resizeId\":"+jsonQuote(stopRequestId)+",\"epoch\":2,\"width\":1920,\"height\":1080,\"fps\":60,\"monitor\":\"0\"}"));
+    std::string told;DWORD waiting=0;if(PeekNamedPipe(peer.value,nullptr,0,nullptr,&waiting,nullptr)&&waiting){std::atomic<bool> never{false};bool text=false;std::vector<uint8_t> bytes;if(readPipePacket(peer.value,text,bytes,never,std::chrono::seconds(3)))told=JsonParser::parse(std::string(bytes.begin(),bytes.end())).get("type").string();}
+    SessionStopTestAccess::commandsEnd(bridge);return std::pair(told,refused);
+  };
+  stopCheck(asked(false,false)==std::pair<std::string,std::string>("","desktop_unavailable"),"A size was not refused while the desktop was not in the picture yet");
+  stopCheck(asked(true,true)==std::pair<std::string,std::string>("stream.resize",""),"A size after an unlock did not reach the worker");
+  stopCheck(asked(true,false)==std::pair<std::string,std::string>("stream.resize",""),"A size after an unlock without a display was refused before the worker could try that again");
 }
 // The Print Spooler hangs while a stream has its printer. The stream's end tells the worker at once (it gives the
 // original displays back) and lets go of the thread it came on: that one keeps the Host's channel to the Broker.
@@ -699,7 +731,7 @@ void leftLayoutCases(){
 int main(int argc,char** argv){if(argc==2&&std::string(argv[1])=="--qemu-hold-model"){try{qemuHoldModelCases();std::cout<<stopChecks<<" QEMU service hold model checks passed; no worker/device/input operation\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}
  if(argc==2&&std::string(argv[1])=="--linger"){Sleep(120000);return 0;}
  if(argc==2&&std::string(argv[1])=="--capability-cost")return capabilityCost();
- try{protocolCases();agentCases();serviceCases();busyWorkerCases();busyWorkerClipboardCases();hungPrinterCases();unexitedWorkerCases();qemuWorkerCases();capabilityInputCases();
+ try{protocolCases();agentCases();serviceCases();busyWorkerCases();busyWorkerClipboardCases();failedLockDisplayCases();hungPrinterCases();unexitedWorkerCases();qemuWorkerCases();capabilityInputCases();
 #ifdef MULTITAP_NATIVE_DISPLAY
  nativeCases();qemuParkCases();stateRpcBridgeCases();leftLayoutCases();
 #endif

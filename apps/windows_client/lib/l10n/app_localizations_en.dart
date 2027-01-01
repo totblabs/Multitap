@@ -2184,10 +2184,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'Another desktop\'s Console is open.\nClose that Console and try again.';
 
   @override
-  String get consoleNotOfferedNow =>
-      'Console can\'t be opened right now.\nCheck the desktop in the list.';
-
-  @override
   String get consoleOpensOnlyHttpsServer =>
       'Console opens only with an HTTPS server address.\nSign in again with an HTTPS address.';
 
@@ -2485,6 +2481,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get windowsSignedOutLockedSign =>
       'Windows is signed out or locked.\nSign in on the local PC itself.';
+
+  @override
+  String get windowsSignedOutLockedReconnect =>
+      'Windows is signed out or locked.\nIf it\'s locked, reconnect to unlock it.';
 
   @override
   String get serverIsntRespondingMomentRetrying =>
@@ -6048,6 +6048,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get unlockConnect => 'Unlock it to connect.';
 
   @override
+  String get updateHostConnectLocked =>
+      'Update its Host to connect while locked.';
+
+  @override
   String get signWindowsAdministratorAccount => 'Admin sign-in needed';
 
   @override
@@ -8800,6 +8804,14 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get ifWindowsSignsOutLocksConsole =>
       'If Windows signs out or locks, sign in from Console (or the local PC screen).';
+
+  @override
+  String get pcLocksConnectSignsOutRestart =>
+      'If Windows locks, connect and unlock it there.\nIf it signs out, restart it. It signs in automatically.';
+
+  @override
+  String get pcLocksConnectSignsOutScreen =>
+      'If Windows locks, connect and unlock it there.\nIf it signs out, sign in on the local PC screen.';
 
   @override
   String get localUserNameComputerName =>
@@ -12035,10 +12047,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'Opens this desktop\'s own screen in the app.\nUse it when Windows is signed out or locked.';
 
   @override
-  String get opensWindowsLockScreen =>
-      'Opens the Windows lock screen in the app.\nUnlock it there, then connect.';
-
-  @override
   String get broughtDesktopsOpenWindowFront =>
       'Brought this desktop\'s open window to the front. To open it another way, close that window first.';
 
@@ -13437,4 +13445,7 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get forceAskedTooLate =>
       'Things changed meanwhile, so nothing was sent. Press again.';
+
+  @override
+  String get connectThenUnlock => 'Connect, then unlock it.';
 }

@@ -472,7 +472,9 @@ void callSites() {
   require(agent.find("class Agent") != none && service.find("interactiveWorker") != none && media.find("struct Loopback::Impl") != none && native.find("nativeSpeakerMuteAccess") != none, "the sources were read");
   // Both sound threads of the worker give the capture the session's hooks for a granted command only, and no
   // stream capture is made without that choice.
-  require(count(agent, "const bool speakerMute=speakerMuteSessionRequested(command);") == 1 && count(agent, "const bool speakerMute=local_&&speakerMuteSessionRequested(control);") == 1, "a stream no longer reads the broker's marker");
+  require(count(agent, "const bool speakerMute=speakerMuteSessionRequested(command);") == 1 && count(agent, "const bool speakerMute=local_&&speakerMuteSessionRequested(control)&&(show!=lockstream::Show::lockScreen||(lockBase_.session==sessionId_&&lockBase_.entered));") == 1, "a stream no longer reads the broker's marker");
+  // lock-stream-v1: a stream that was opened at the lock screen sends no sound, and leaves the speakers alone, until it has shown the desktop.
+  require(count(agent, "if (lockBase_.entered) audioGo = true;") == 1 && count(agent, "audioGo = true;") == 3 && count(agent, "lockBase_.entered = true;") == 1 && count(agent, "lockBase_.announced=lockBase_.entered=true;") == 1, "a locked Windows could be heard");
   require(count(agent, "Loopback loopback(speakerMute?&speaker:nullptr)") == 1 && count(agent, "Loopback loopback(speakerMute ? &speaker : nullptr)") == 1 && count(agent, "Loopback loopback;") == 0, "a stream's capture is made without the session's hooks");
   // The capture says which loopback started, and only an opened process-loopback client is one.
   require(count(media, "impl.hooks->started(impl.process)") == 1 && count(media, "process = true; ready = true; return true;") == 1 && count(media, "PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE") == 1, "the capture no longer says which loopback runs");
@@ -481,7 +483,7 @@ void callSites() {
   require(count(media, "if (!openEndpoint()) return false;") == 1 && media.find("if (!openEndpoint()) return false;") < media.find("processFailed = true;"), "a PC without a sound device at the start is not muted later");
   // The sound thread of one output looks for a device that comes later as well (audio_capture_control_test.cpp runs the capture,
   // track_agent_test.cpp the stream of two outputs).
-  require(count(agent, "audioCaptureRecord(loopback.failureRecord()); while (!audioGo && !streamStop_)") == 1 && count(agent, "announce(); announced = true; audioGo = true;") == 1, "a stream that began without a sound device stays silent");
+  require(count(agent, "audioCaptureRecord(loopback.failureRecord()); while (!audioGo && !streamStop_)") == 1 && count(agent, "announce(); announced = true; if(lockMarked)lockBase_.announced=lockBase_.entered=true; audioGo = true;") == 1, "a stream that began without a sound device stays silent");
   // The endpoint is only ever muted or unmuted: no volume level call exists.
   require(count(native, "->SetMute(") == 1 && native.find("SetMasterVolume") == none && native.find("SetChannelVolume") == none && native.find("VolumeStep") == none, "the volume level is touched");
   // The Host advertises it; the service journals stage 49 and a probe's restored leftovers.

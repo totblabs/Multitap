@@ -1019,7 +1019,7 @@ class DesktopStatusArea extends StatelessWidget {
           (r.phase == TilePhase.ready && !preview && !r.console
               ? machine.use.labelFor(machine.useAccount) ??
                     r.powerFailure?.headline ??
-                    (mode == null
+                    (mode == null || machine.windowsLocked
                         ? r.detail
                         : l10n.defaultStreaming(streamModeLabel(mode!)))
               : r.detail);
@@ -2290,7 +2290,8 @@ class _DesktopRowState extends State<DesktopRow> {
     final headline = progress != null
         ? '${progress.waiting} · ${progress.clock}'
         : r.phase == TilePhase.ready && !r.console
-        ? m.use.shortFor(m.useAccount) ?? r.chip
+        ? m.use.shortFor(m.useAccount) ??
+              (m.windowsLocked ? r.headline : r.chip)
         : r.headline;
     // Work under way (a power task, Windows starting, the Host connecting or
     // updating, a window this client opens): the dot's place holds a moving

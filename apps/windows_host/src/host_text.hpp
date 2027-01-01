@@ -37,6 +37,11 @@
   /* The picture a stream shows while a security prompt it cannot show is open */ \
   X(SecureNoticeTitle, L"데스크톱에 보안 확인 창이 떠 있어요", L"A security prompt is open on the desktop") \
   X(SecureNoticeLines, L"이 창은 스트리밍 화면에 보여 주지 못했어요.\n연결을 끊고 Console로 열어 응답하세요.", L"It could not be shown in the stream.\nDisconnect, then open Console to answer it.") \
+  /* On a PC without a console of Proxmox's */ \
+  X(SecureNoticeLinesPc, L"이 창은 스트리밍 화면에 보여 주지 못했어요.\n창이 닫히면 화면이 다시 나와요.", L"It could not be shown in the stream.\nThe picture comes back when it closes.") \
+  /* The same for the lock screen of a locked PC, until it is there (lock_stream.hpp) */ \
+  X(LockNoticeTitle, L"Windows가 잠겨 있어요", L"Windows is locked") \
+  X(LockNoticeLines, L"잠금 화면을 불러오고 있어요.\n계속 나오지 않으면 연결을 끊고 강제로 다시 시작하세요.", L"Loading the lock screen.\nIf it doesn't appear, disconnect and force a restart.") \
   /* Windows' shutdown notice for a remote power request */ \
   X(PowerMessage, L"Multitap에서 원격으로 요청했어요.", L"Requested remotely from Multitap.") \
   /* The session printer (Settings > Printers) */ \
@@ -47,7 +52,7 @@
   X(RpcElevationCancelled, L"관리자 승인이 취소됐어요.", L"Administrator approval was cancelled.") \
   X(RpcNeedsAdmin, L"관리자 권한으로 Host 설정을 열어 변경하세요.", L"Open Host settings as administrator to change this.") \
   X(RpcServiceUnsupported, L"지원하지 않는 서비스 동작이에요.", L"This service action is not supported.") \
-  X(RpcRecoverFailed, L"가상 화면 복구를 완료하지 못했습니다. Proxmox 콘솔에서 호스트 설정을 열어 상태를 확인하세요.", L"Could not finish restoring the virtual display. Open Host settings in the Proxmox console and check its state.") \
+  X(RpcRecoverFailed, L"가상 화면 복구를 완료하지 못했습니다. VM이면 Proxmox 콘솔에서 Host 설정을 열어 상태를 확인하세요.", L"Could not finish restoring the virtual display. On a VM, open Host settings in the Proxmox console and check its state.") \
   X(RpcUnsupported, L"지원하지 않는 설정 요청이에요.", L"This settings request is not supported.") \
   X(PendingCancelWait, L"이전 연결 요청을 취소한 뒤 서버가 취소를 확인할 때까지 기다려 주세요.", L"Cancel the previous connection request and wait until the server confirms it.") \
   X(PendingCommitted, L"이미 등록이 완료됐습니다. 연결을 바꾸려면 새 서버에 연결을 요청하세요.", L"Registration is already complete. To change it, request a connection to the new server.") \

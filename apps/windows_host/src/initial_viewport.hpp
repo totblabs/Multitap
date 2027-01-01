@@ -165,11 +165,21 @@ class InitialViewportCompletion {
     }catch(...){return false;}
   }
   bool acceptMetadata(const Json& value,const DisplayState& committed,bool eligible) {
-    if(!pending()||!workerVerified_||!eligible||value.get("type").string()!="stream.info"||!request_->matches(value)||!initialViewportDisplayMatches(committed,*request_)||value.get("codec").string()!="h264"||value.get("sourceWidth").number(-1)!=request_->width||value.get("sourceHeight").number(-1)!=request_->height||value.get("fpsTarget").number(-1)!=request_->fps)return false;
-    for(const auto& [name,maximum]:std::array<std::pair<const char*,int>,2>{{{"width",maximumWidth_},{"height",maximumHeight_}}}){const auto valueNumber=value.get(name).number(-1);if(!std::isfinite(valueNumber)||valueNumber<16||valueNumber>maximum||std::floor(valueNumber)!=valueNumber||int(valueNumber)%2)return false;}
+    if(!pending()||!workerVerified_||!eligible||!initialViewportDisplayMatches(committed,*request_)||!answers(value))return false;
+    complete_=true;return true;
+  }
+  // lock-stream-v1 (lock_stream.hpp): a stream that was opened while Windows is locked. Its worker prepared no display and none is looked at;
+  // the picture of the lock screen still has exactly the size and the identity that were asked for.
+  bool acceptLockScreen(const Json& value,bool eligible) {
+    if(!pending()||workerVerified_||!eligible||!answers(value))return false;
     complete_=true;return true;
   }
  private:
+  bool answers(const Json& value)const {
+    if(value.get("type").string()!="stream.info"||!request_->matches(value)||value.get("codec").string()!="h264"||value.get("sourceWidth").number(-1)!=request_->width||value.get("sourceHeight").number(-1)!=request_->height||value.get("fpsTarget").number(-1)!=request_->fps)return false;
+    for(const auto& [name,maximum]:std::array<std::pair<const char*,int>,2>{{{"width",maximumWidth_},{"height",maximumHeight_}}}){const auto valueNumber=value.get(name).number(-1);if(!std::isfinite(valueNumber)||valueNumber<16||valueNumber>maximum||std::floor(valueNumber)!=valueNumber||int(valueNumber)%2)return false;}
+    return true;
+  }
   std::optional<StreamResize> request_;Json original_;std::optional<Json> prepared_;int maximumWidth_=0,maximumHeight_=0;bool armed_=false,workerVerified_=false,complete_=false;
 };
 }

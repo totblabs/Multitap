@@ -115,6 +115,15 @@ void pictures(const char* directory) {
     std::cout << "{\"size\":\"" << w << 'x' << h << "\",\"amber\":" << c.amber << ",\"ink\":" << c.ink << ",\"other\":" << c.other << "}\n";
     if (directory) writeBmp(std::string(directory) + "\\notice-" + std::to_string(w) + 'x' + std::to_string(h) + ".bmp", bgra, w, h);
   }
+  // A PC has no Console to be sent to: other lines, in both languages, and the picture with them.
+  using host::ui_text::Id; using multitap::ui::Language;
+  expect(host::secureNoticeLines(false) == Id::SecureNoticeLines && host::secureNoticeLines(true) == Id::SecureNoticeLinesPc, "the lines of a PC are its own");
+  for (const auto language : {Language::korean, Language::english}) {
+    const std::wstring vm = host::ui_text::get(Id::SecureNoticeLines, language), pc = host::ui_text::get(Id::SecureNoticeLinesPc, language);
+    expect(vm.find(L"Console") != std::wstring::npos && pc.find(L"Console") == std::wstring::npos && pc.find(L"콘솔") == std::wstring::npos, "no Console for a PC");
+    expect(std::count(pc.begin(), pc.end(), L'\n') == 1, "two lines");
+  }
+  expect(host::secureDesktopNoticePicture(1280, 720, Id::SecureNoticeTitle, host::secureNoticeLines(true)) != host::secureDesktopNoticePicture(1280, 720), "the picture of a PC");
   bool threw = false; try { (void)host::secureDesktopNoticePicture(1, 1); } catch (const std::exception&) { threw = true; }
   expect(threw, "a degenerate size is refused");
 }

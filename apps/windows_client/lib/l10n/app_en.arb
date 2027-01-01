@@ -593,7 +593,6 @@
   "consoleNeedsMicrosoftEdgeWebview2": "Console needs Microsoft Edge WebView2.\nInstall the WebView2 Runtime and try again.",
   "consoleCantOpenedServerTell": "Console can't be opened on this server.\nTell your administrator.",
   "anotherDesktopsConsoleOpenClose": "Another desktop's Console is open.\nClose that Console and try again.",
-  "consoleNotOfferedNow": "Console can't be opened right now.\nCheck the desktop in the list.",
   "consoleOpensOnlyHttpsServer": "Console opens only with an HTTPS server address.\nSign in again with an HTTPS address.",
   "tooManySignInsUse": "Too many sign-ins in use at once. Sign out on a device you don't use, then sign in again.",
   "serverNeedsUpdateBeforeYou": "The server needs an update before you can sign in with this app. Tell your administrator.",
@@ -670,6 +669,7 @@
   "localPcHoldPowerButton": "If it's frozen, hold its power button.",
   "localPcDidntRespondCheck": "The local PC didn't respond. Check its state in the list in a moment.",
   "windowsSignedOutLockedSign": "Windows is signed out or locked.\nSign in on the local PC itself.",
+  "windowsSignedOutLockedReconnect": "Windows is signed out or locked.\nIf it's locked, reconnect to unlock it.",
   "serverIsntRespondingMomentRetrying": "Server not responding · retrying",
   "couldntFindServerAddressCheck2": "Couldn't find the server address. Check the spelling and your internet connection.",
   "serverCouldntProcessRequestTry": "The server couldn't process the request. Try again in a moment, and if it keeps happening, tell your administrator. (HTTP {status})",
@@ -1597,6 +1597,7 @@
   "bringScreenIntoStreamingConnect": "Bring that screen over to connect.",
   "windowsLocked2": "Windows is locked",
   "unlockConnect": "Unlock it to connect.",
+  "updateHostConnectLocked": "Update its Host to connect while locked.",
   "signWindowsAdministratorAccount": "Admin sign-in needed",
   "virtualDisplayNeedsRepair": "Display needs repair",
   "youCanRepairHostSettings": "Tell your administrator: repair the Host",
@@ -2343,6 +2344,8 @@
   "signChecked": "Sign-in checked at",
   "ifWindowsSignsOutLocks": "If Windows signs out or locks, sign in from Console (or the local PC screen).\nA restart signs in automatically.",
   "ifWindowsSignsOutLocksConsole": "If Windows signs out or locks, sign in from Console (or the local PC screen).",
+  "pcLocksConnectSignsOutRestart": "If Windows locks, connect and unlock it there.\nIf it signs out, restart it. It signs in automatically.",
+  "pcLocksConnectSignsOutScreen": "If Windows locks, connect and unlock it there.\nIf it signs out, sign in on the local PC screen.",
   "localUserNameComputerName": "Local user name or computer name\\user name · account password, not PIN",
   "createNewPassword2": "Create a new password",
   "accountWithoutPassword": "Account without a password",
@@ -3196,7 +3199,6 @@
   "quitsMultitapCompletelyInsteadKeeping": "Quits Multitap completely instead of keeping it in the tray.",
   "autoConnectStoppedBecauseConnection": "Auto-connect stopped because the connection wasn't ready within 5 minutes. Check Details for the status.",
   "opensDesktopsOwnScreenApp": "Opens this desktop's own screen in the app.\nUse it when Windows is signed out or locked.",
-  "opensWindowsLockScreen": "Opens the Windows lock screen in the app.\nUnlock it there, then connect.",
   "broughtDesktopsOpenWindowFront": "Brought this desktop's open window to the front. To open it another way, close that window first.",
   "connectionReadinessChangedCheckList": "Connection readiness changed. Check the list again.",
   "connect5": "Connect to {currentName}?",
@@ -3581,5 +3583,6 @@
   "forceShutDown": "Force shut down",
   "lockedPcForceLosesWork": "The local PC is locked.\nUnsaved work will be lost.",
   "offCannotStartFromApp": "Once off, it can't be started from the app.",
-  "forceAskedTooLate": "Things changed meanwhile, so nothing was sent. Press again."
+  "forceAskedTooLate": "Things changed meanwhile, so nothing was sent. Press again.",
+  "connectThenUnlock": "Connect, then unlock it."
 }

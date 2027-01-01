@@ -495,14 +495,17 @@ int consoleParkCases(){
   // Park: one orderly stop, nothing recreated while it is held, then one cold start.
   {Fixture f(true);const auto generation=uint32_t(f.state().get("generation").number());const auto releases=f.transport.releases,creates=f.transport.creates;
     require(!f.service->consoleParked(),"Fixture: parked before any console");
+    const auto before=f.service->lockedOutput();require(before&&before->first>=640&&before->second>=480,"Running outputs were not offered to a stream that opens at the lock screen");
     require(f.service->parkForConsole(35000)==NativeConsolePark::parked,"An idle verified display refused the console park");
     require(f.transport.releases==releases+1&&f.runtime().phase=="stopped"&&!f.state().get("leaseActive").boolean()&&!f.state().get("recoveryRequired").boolean()&&f.service->consoleParked(),"The park did not stop the controller like an orderly service stop");
     for(int i=0;i<4;++i){f.recoveryTick+=5000;f.service->tick();}
     require(f.transport.creates==creates&&f.transport.releases==releases+1&&!f.state().get("leaseActive").boolean()&&!f.state().get("recoveryRequired").boolean()&&f.runtime().phase=="stopped","A held park let the outputs come back, or looked like a recovery");
+    require(f.service->lockedOutput()==before,"Outputs that were taken away until somebody is back were not offered to a stream that opens at the lock screen");
     require(!f.service->setOwnedSizeV2("0",1600,900)&&!f.service->setOwnedCountV2(2)&&!f.service->reservePreparation("00000000-0000-0000-0000-000000000001",""),"A parked display accepted a stream's SDK request");
     // A second request for the same park only extends it.
     require(f.service->parkForConsole(35000)==NativeConsolePark::parked&&f.transport.releases==releases+1,"A repeated park stopped something twice");
     f.service->endConsolePark();require(!f.service->consoleParked()&&!f.service->renewConsolePark(35000),"An ended park could still be renewed");
+    require(!f.service->lockedOutput(),"Outputs that nobody has were offered");
     f.service->tick();
     require(f.transport.creates==creates+1&&f.state().get("leaseActive").boolean()&&f.runtime().phase=="starting"&&f.state().get("generation").number()==generation+1,"The end of the park was not the ordinary cold start");
     require(f.service->activationReady(generation+1)&&f.runtime().phase=="stable"&&nativeActivationPublished(f.state()),"The display could not be verified after a park");
@@ -513,7 +516,7 @@ int consoleParkCases(){
     require(f.service->parkForConsole(35000)==NativeConsolePark::parked,"Fixture park failed");
     f.recoveryTick+=34000;f.service->tick();require(f.transport.creates==creates&&f.service->renewConsolePark(35000),"A park inside its time was lost or could not be renewed");
     f.recoveryTick+=34000;f.service->tick();require(f.transport.creates==creates&&f.service->consoleParked(),"A renewed park ran out at its first deadline");
-    f.recoveryTick+=1000;require(!f.service->consoleParked()&&!f.service->renewConsolePark(35000),"A park past its time was renewed");
+    f.recoveryTick+=1000;require(!f.service->consoleParked()&&!f.service->renewConsolePark(35000)&&!f.service->lockedOutput(),"A park past its time was renewed");
     f.service->tick();require(f.transport.creates==creates+1&&f.state().get("leaseActive").boolean()&&!f.state().get("recoveryRequired").boolean(),"A park nobody renewed kept the outputs away");
     f.transport.checkForeign();++passed;}
   // Fail closed: v1, a reservation, activation recovery or no time leave the display exactly as it is.

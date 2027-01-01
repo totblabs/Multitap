@@ -41,7 +41,6 @@ DesktopMachine machineFromBroker(
     consoleBrowserProtocol: desktop.browserConsoleSupported
         ? desktop.consoleBrowserProtocol
         : null,
-    consoleWebView: desktop.consoleWebViewSupported,
     localPcApproved: desktop.localPcApproved,
     vmAudio: desktop.vmAudio,
     audioState: desktop.audioState,
@@ -49,6 +48,7 @@ DesktopMachine machineFromBroker(
     hostOnline: desktop.hostConnected,
     thumbnailPrivacy: desktop.thumbnailPrivacy,
     interactiveSession: desktop.interactiveSession,
+    windowsLocked: desktop.windowsLocked,
     virtualDisplayReady: desktop.virtualDisplayReady,
     streamPreparation: desktop.streamPreparation,
     powerState: desktop.power.state,

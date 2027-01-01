@@ -33,6 +33,7 @@ void main() {
     _Fit('checkingScreenRestoreFromLast', 12.5, 264),
     _Fit('checkingWindowsSignStateUpdates', 12.5, 264),
     _Fit('cleaningUpConnectionJustEnded', 12.5, 264),
+    _Fit('connectThenUnlock', 12.5, 264),
     _Fit('couldntConfirmUpdateResultConnection', 12.5, 264),
     _Fit('couldntGetResponseFromAfter', 12.5, 264),
     _Fit('couldntGetResponseFromAfter2', 12.5, 264),
@@ -205,9 +206,6 @@ void main() {
     _Fit('consoleOpeningClosingPowerAvailable', 12, 187),
     _Fit('screenBeingSetUpPowerAvailable', 12, 187),
     _Fit('consoleOpeningClosingTryAgain', 13, 296),
-    // A locked local PC's Console: its question, and that it cannot be opened.
-    _Fit('opensWindowsLockScreen', 13.5, 286),
-    _Fit('consoleNotOfferedNow', 13, 296),
     _Fit('screenBeingSetUpTryAgain', 13, 296),
     _Fit('plannedMaintenance', 12, 109, bold: true, sample: 'Documents'),
     _Fit('recommended2', 12, 58, bold: true),
@@ -220,6 +218,7 @@ void main() {
     _Fit('checkServiceStatusLocalPcs', 12.5, 250, bold: true),
     _Fit('virtualDisplayNeedsCheckedHost', 12.5, 250, bold: true),
     _Fit('youCanRepairHostSettings', 12.5, 250, bold: true),
+    _Fit('updateHostConnectLocked', 12.5, 250, bold: true),
     // 모니터링 (app-monitoring-v1) on a phone: the four names above their
     // numbers (two tiles a row: 160 less the edges and the mark), the notes
     // under a list (328 less the mark), the search's hint, an empty list's

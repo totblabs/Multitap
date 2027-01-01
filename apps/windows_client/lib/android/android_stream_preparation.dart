@@ -447,6 +447,11 @@ class AndroidStreamPreparation {
     if (desktop.consoleInUse) {
       throw const BrokerException('console_busy', 409, 'console_connection');
     }
+    // A locked Windows has one output, its lock screen: two are chosen again
+    // after the unlock.
+    if (options.monitor == 'all' && desktop.windowsLocked) {
+      options = options.forSingleDisplay();
+    }
     if (options.monitor == 'all') {
       final broker = api;
       if (!desktop.profileTracks || broker is! ProfileTrackBrokerApi) {

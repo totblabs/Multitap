@@ -13,7 +13,6 @@ import '../data/display_scale.dart'
     show DisplayScaleApplied, nearestDisplayScale;
 import '../data/drive_session.dart';
 import '../data/folder_carry.dart';
-import '../data/locked_pc_console.dart';
 import '../data/network_return.dart';
 import '../data/relative_mouse.dart';
 import '../data/remote_session.dart';
@@ -203,7 +202,6 @@ class AndroidRemoteView extends StatefulWidget {
     this.heldMouseNative,
     this.driveUnavailable,
     this.localPc = false,
-    this.pcConsoleOffered,
     this.onConnectStep,
     this.driveFiles,
     this.share,
@@ -355,12 +353,8 @@ class AndroidRemoteView extends StatefulWidget {
   /// share them (the inventory's fixed code); null where it does not apply.
   final String? driveUnavailable;
 
-  /// An approved local PC, not a VM: no Proxmox console to sign in with.
+  /// An approved local PC, not a VM: it has no Console to sign in with.
   final bool localPc;
-
-  /// Asks the broker whether it offers that PC's Console now (it does while
-  /// Windows is locked there). Null: never asked, never offered.
-  final Future<bool> Function()? pcConsoleOffered;
 
   /// Records one step of this view that makes no request (the launcher's
   /// connection record, HttpBrokerApi.recordConnectStep): 30 closing (reason
@@ -560,6 +554,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   final _hold = AndroidPointerHold();
   final _trackpad = AndroidTrackpad();
   bool _resumeConnect = false, _applying = false, _wasCaptured = false;
+  bool _wasLocked = false;
   bool _hangulHinted = false, _unsupportedHinted = false;
   String? _error;
   ({String message, String code})? _requestFailure;
@@ -1192,6 +1187,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         rethrow;
       }
       if (!mounted || generation != _generation) return;
+      // Two outputs of a Windows that is locked now came back as one.
+      if (connection.trackPlan == null) _dualOutputs = false;
       _serverRestart.reset();
       final media = AndroidRemoteMedia(audioEnabled: connection.options.audio);
       // The engine let input go itself (Ctrl+Alt+Shift+F12, or the window
@@ -1451,6 +1448,11 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
     _wasCaptured = captured;
     _watchResume(session);
+    // lock-stream-v1: a locked Windows refuses every size, which counts for
+    // nothing once it is unlocked.
+    final locked = session?.closed == false && session!.lockHolds;
+    if (_wasLocked && !locked) _attemptedViewport = null;
+    _wasLocked = locked;
     setState(() {});
     // Input released, a resize or the end: the mouse comes back.
     _syncRelativeMouse();
@@ -3101,8 +3103,14 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   void _syncRelativeMouse() {
     final session = _session;
-    final available = _gameMouse && _mousePresent && _gameMouseOffered;
-    _syncGameMouseUsb(available);
+    // Windows' lock screen takes places only: the option stays as it is and
+    // takes the mouse again with a press after it.
+    final available =
+        _gameMouse &&
+        _mousePresent &&
+        _gameMouseOffered &&
+        !_session!.lockHolds;
+    _syncGameMouseUsb(_gameMouse && _mousePresent && _gameMouseOffered);
     _relativeMouse.update(
       available: available,
       // Nothing is drawn for a hidden remote cursor here.
@@ -3193,7 +3201,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         AndroidApplication.touchpad ||
         !_gameMouse ||
         !_mousePresent ||
-        !_gameMouseOffered) {
+        !_gameMouseOffered ||
+        _session!.lockHolds) {
       return false;
     }
     _gameMousePress = event.pointer;
@@ -3281,6 +3290,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         session.captured &&
         !session.resizing &&
         !session.resuming &&
+        !session.lockHolds &&
         session.frameReady &&
         _inFront &&
         !_menuOpen &&
@@ -3291,9 +3301,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   void _syncHeldMouse() {
     final session = _session;
-    // A break: the Host lets go of the pointer and of every button, and says
-    // how the pointer stands once it holds it again. Told once for each.
-    final broken = session != null && !session.closed && session.resuming
+    // A break, or Windows' lock screen: the Host lets go of the pointer and of
+    // every button, and says how the pointer stands once it holds it again.
+    // Told once for each.
+    final broken =
+        session != null &&
+            !session.closed &&
+            (session.resuming || session.lockHolds)
         ? session
         : null;
     if (broken != null && !identical(broken, _heldMouseBreak)) {
@@ -3425,6 +3439,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         _viewportSettling ||
         session == null ||
         !session.canResizeViewport ||
+        session.lockHolds ||
         viewport == null ||
         _resizeTimer != null ||
         _viewportInFlight != null ||
@@ -3463,6 +3478,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           !session.closed &&
           _viewport == viewport &&
           session.canResizeViewport &&
+          !session.lockHolds &&
           !session.resizing &&
           !_menuOpen) {
         final revision = _viewportRevision;
@@ -4529,7 +4545,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                 key: const Key('android-dual-output'),
                 label: l10n.n2Screens,
                 selected: _dualOutputs,
-                onPressed: () => _changeOutputCount(true),
+                // A locked Windows has one output, its lock screen.
+                onPressed: session.lockHolds
+                    ? null
+                    : () => _changeOutputCount(true),
               ),
             ],
           ),
@@ -5784,7 +5803,6 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _resumeViewportTimer?.cancel();
     _serverRestartRetry?.cancel();
     _networkReturn.renew();
-    _lockedPc.dispose();
     _stopReconnecting();
     _endPlannedRestart();
     _endHostUpdate();
@@ -6069,13 +6087,6 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     );
   }
 
-  /// Whether a locked 로컬 PC offers its Console, while the card that says its
-  /// Windows takes no stream is on the screen: the card then names the
-  /// Console, which the list opens, as for a VM.
-  late final _lockedPc = LockedPcConsole(() {
-    if (mounted) setState(() {});
-  });
-
   @override
   Widget build(BuildContext context) {
     final session = _session;
@@ -6084,16 +6095,14 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         (session?.closed == true && !_reconnecting
             ? session?.error ?? session?.status
             : null);
-    // Without a Console the signed-out text names the 로컬 PC itself.
-    final lockedPc =
+    // A 로컬 PC has no Console: the signed-out text names the PC itself, or
+    // the way back where its lock screen can be streamed.
+    final failed =
         widget.localPc &&
-        said == const BrokerException('no_interactive_session').message;
-    _lockedPc.watch(
-      lockedPc && widget.pcConsoleOffered != null ? _generation : null,
-      () => widget.pcConsoleOffered!(),
-    );
-    final failed = lockedPc && !_lockedPc.offered
-        ? signedOutLocalPcMessage
+            said == const BrokerException('no_interactive_session').message
+        ? _error == null && session?.connection.lockStream == true
+              ? lockedLocalPcMessage
+              : signedOutLocalPcMessage
         : said;
     // While the resolution changes, or the connection is made again, the
     // previous picture stays up at its own size until the new texture has a

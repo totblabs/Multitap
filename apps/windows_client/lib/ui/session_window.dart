@@ -320,7 +320,7 @@ class _SessionWindowState extends State<SessionWindow> {
   }
 
   /// 'Console 끊고 연결' on the card of a stream the broker refused: ends
-  /// this desktop's Console connections (anyone's, as the launcher's tile does).
+  /// this VM's Console connections (anyone's, as the launcher's tile does).
   Future<void> _endConsoles() async {
     _check();
     final api = _api;
@@ -813,12 +813,13 @@ class _SessionWindowState extends State<SessionWindow> {
                     : null,
                 onWaitHostReady: _waitHostReady,
                 onPrepareConsole: _resumeConsole,
-                // Windows signed out or locked, or a VM's Host away: the
-                // launcher opens this desktop's Console. The view offers it
-                // where there is one.
-                onOpenConsole: () async {
-                  await SessionWindows.openConsoleInLauncher(machine.id);
-                },
+                // Windows signed out or locked, or the Host away: the
+                // launcher opens this VM's Console.
+                onOpenConsole: machine.kind == MachineKind.vm
+                    ? () async {
+                        await SessionWindows.openConsoleInLauncher(machine.id);
+                      }
+                    : null,
                 onConfirmTakeover: _confirmTakeover,
                 onEndConsoles: _api is ConsoleTakeoverBrokerApi
                     ? _endConsoles
