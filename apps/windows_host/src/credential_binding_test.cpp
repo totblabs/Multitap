@@ -2,6 +2,7 @@
 // Windows it was approved on. Memory only: no credential file, settings file,
 // service, broker or SMBIOS read of this PC is involved.
 #include "credential_binding.hpp"
+#include "desktop_name.hpp"
 #include <iostream>
 
 using namespace host;
@@ -85,11 +86,28 @@ void unreadableIsDistinct() {
   require(request.parent_path() == L"C:\\fixture" && request.filename().wstring().rfind(L"connection-request-copied-", 0) == 0, "Kept-aside request left its folder");
   require(held.rfind(L"credentials-copied-", 0) == 0 && held.size() > 25 && held.substr(held.size() - 6) == L".dpapi" && held != L"credentials.dpapi", "Kept-aside name could replace the live registration");
 }
+// desktop-now-v1: Host settings show what the desktop is now, a VM or a local PC, not what it was when it was approved.
+void desktopChangedItsKind() {
+  const std::string pc = "pc-f1769b29-ced0-40b6-981b-c0ae743ce185", vm = "pve-176";
+  require(presentDesktopId(pc, "") == pc && !desktopNowNote(pc, "", pc), "A desktop that is what it was left a note");
+  const auto note = desktopNowNote(pc, "", vm);
+  require(note && presentDesktopId(pc, *note) == vm, "A local PC that became a VM is still shown as a local PC");
+  require(!desktopNowNote(pc, *note, vm), "The same answer was written again");
+  const auto back = desktopNowNote(pc, *note, pc);
+  require(back && presentDesktopId(pc, *back) == pc, "A desktop that became a local PC again is still shown as a VM");
+  const auto left = desktopNowNote(vm, "", pc);
+  require(left && presentDesktopId(vm, *left) == pc, "A VM that became a local PC is still shown as a VM");
+  // Another registration, a copy that forgot its own, and a file that is not ours.
+  require(presentDesktopId("pve-149", *note) == "pve-149" && presentDesktopId("", *note).empty(), "A note about another registration was used");
+  for (const std::string text : {pc, pc + " ", pc + " pve 176", pc + " pve-176\n", pc + " <b>", " " + vm}) require(presentDesktopId(pc, text) == pc, "A note that cannot be read was used");
+  for (const std::string bad : {"", "pve 176", "-", "pve-176\n"}) require(!desktopNowNote(pc, "", bad), "An answer without an id was kept");
+  require(!desktopNowNote("", "", vm), "A Host without a registration kept a desktop");
+}
 }
 int main() {
   try {
-    sameMachine(); updateRecordsMachine(); copiedMachine(); unreadableMachine(); credentialText(); unreadableIsDistinct();
-    std::cout << "{\"kind\":\"host-credential-machine-binding\",\"cases\":6,\"credentialFileWritten\":false,\"settingsWritten\":false,\"installedServiceChanged\":false}\n";
+    sameMachine(); updateRecordsMachine(); copiedMachine(); unreadableMachine(); credentialText(); unreadableIsDistinct(); desktopChangedItsKind();
+    std::cout << "{\"kind\":\"host-credential-machine-binding\",\"cases\":7,\"credentialFileWritten\":false,\"settingsWritten\":false,\"installedServiceChanged\":false}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

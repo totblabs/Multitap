@@ -154,13 +154,15 @@ App-Step 'folderWatch' {
   try {
     foreach ($kind in 'Created', 'Deleted', 'Renamed') { $null = Register-ObjectEvent $watch $kind -SourceIdentifier "folder$kind" }
     [IO.File]::WriteAllText("$there\Sub\one.txt", 'x'); Start-Sleep -Milliseconds 300; $null = & cmd.exe /c "ren `"$there\Sub\one.txt`" ONE.txt 2>&1"; Start-Sleep -Milliseconds 300; Remove-Item "$there\Sub\one.txt"; Start-Sleep 2
-    $heard = @(Get-Event | Where-Object SourceIdentifier -like 'folder*' | ForEach-Object { "$($_.SourceIdentifier.Substring(6)) $($_.SourceEventArgs.Name)" }) -join ', '
+    $heard = @(Get-Event | Where-Object SourceIdentifier -like 'folder*' | Sort-Object EventIdentifier | ForEach-Object { "$($_.SourceIdentifier.Substring(6)) $($_.SourceEventArgs.Name)" }) -join ', '
   } finally { $watch.Dispose(); Get-EventSubscriber | Where-Object SourceIdentifier -like 'folder*' | Unregister-Event; if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force } }
   if ($heard -cnotmatch 'Created one\.txt' -or $heard -cnotmatch 'Renamed ONE\.txt' -or $heard -cnotmatch 'Deleted ONE\.txt') { throw "the window misses changes: $heard" }; $heard
 }
 # An Explorer window of a shared folder stands open: what the PC adds, renames and deletes there appears in it by itself. The names are read
 # from the window; nobody lists the folder again or presses F5. The same in the window of the drive itself. A watcher beside the first window
 # hears every change once, also the desktop's own, which Windows tells by itself.
+# PowerShell keeps each notice by a pool thread of its own, so two that come together may lie in its list the wrong way round (1 pair of 1500
+# without any Multitap; 53170044907): their numbers say the order.
 if ($hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'explorer.ps1'); App-Step 'folderShown' {
   $inner = "$script:drive\shown here"; $null = New-Item -ItemType Directory "$pc\shown here"; [IO.File]::WriteAllText("$pc\shown here\stays.txt", 'x'); $said = [ordered]@{}
   $items = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty), ([Windows.Automation.ControlType]::ListItem)
@@ -187,7 +189,7 @@ if ($hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'explorer.ps1'); A
       } finally { Save-Screen "folder-shown-$($place[0])"; foreach ($w in @($shell.Windows())) { if ([IntPtr][long]$w.HWND -eq $window) { $w.Quit() } } }
     }
     [IO.File]::WriteAllText("$inner\own.txt", 'x'); [IO.File]::Move("$inner\own.txt", "$inner\other.txt"); [IO.File]::Delete("$inner\other.txt"); Start-Sleep 5
-    $said.heard = @(Get-Event | Where-Object SourceIdentifier -like 'shown*' | ForEach-Object { "$($_.SourceIdentifier.Substring(5)) $($_.SourceEventArgs.Name)" }) -join ', '
+    $said.heard = @(Get-Event | Where-Object SourceIdentifier -like 'shown*' | Sort-Object EventIdentifier | ForEach-Object { "$($_.SourceIdentifier.Substring(5)) $($_.SourceEventArgs.Name)" }) -join ', '
   } finally { $watch.Dispose(); Get-EventSubscriber | Where-Object SourceIdentifier -like 'shown*' | Unregister-Event }
   if ($said.heard -cne 'Created added.txt, Deleted added.txt, Created renamed.txt, Deleted renamed.txt, Created own.txt, Renamed other.txt, Deleted other.txt') { throw "the watcher hears something else: $($said | ConvertTo-Json -Compress)" }; $said
 } }

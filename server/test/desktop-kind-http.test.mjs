@@ -58,9 +58,11 @@ test('a second Windows with the same UUID is another PC while the first one is c
   const answer = await f.call(`/admin/hosts/requests/${other.id}/approve`, { node: 'pve-a', vmid: 300, serverMatch: true, acknowledgeCode: true, replaceExisting: true, sameDesktopId: f.id });
   assert.deepEqual([answer.status, answer.body.error.code], [409, 'local_pc_uuid_shared']); assert.equal(f.relay.hostConnected(f.id), true);
 });
-test('a Host whose desktop got a new id comes in anew as that desktop, with the token it has', async t => {
-  const f = await fixture(t), ws = await f.channel(f.token), closed = once(ws, 'close', { signal: AbortSignal.timeout(15000) });
+test('a Host whose desktop got a new id comes in anew as that desktop, with the token it has, and is told which one it is', async t => {
+  const told = async ws => { const answer = once(ws, 'message', { signal: AbortSignal.timeout(15000) }); ws.send(JSON.stringify({ type: 'host.capabilities', capabilities: { service: true, interactiveSession: true, streaming: false, virtualDisplayReady: false, monitors: [], diagnosticsSupported: true } })); return JSON.parse((await answer)[0]); };
+  const f = await fixture(t), ws = await f.channel(f.token); assert.equal((await told(ws)).desktopId, f.id);
+  const closed = once(ws, 'close', { signal: AbortSignal.timeout(15000) });
   const id = f.store.transaction(() => { const to = addVmDesktop(f.store, { name: 'X', vmid: 300, node: 'pve-a', now: Date.now() }); joinDesktop(f, f.id, to, { take: true, actor: f.admin, now: Date.now() }); return to; });
   f.relay.revalidate(); await closed; assert.equal(f.relay.hosts.size, 0);
-  await f.channel(f.token); assert.deepEqual([...f.relay.hosts.keys()], [id]);
+  const again = await f.channel(f.token); assert.deepEqual([...f.relay.hosts.keys()], [id]); assert.equal((await told(again)).desktopId, id);
 });

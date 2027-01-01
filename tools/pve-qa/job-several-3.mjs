@@ -1,6 +1,17 @@
 // node job-several-3.mjs: one Proxmox goes away in five ways and the other one must stay quick; then its certificate becomes another.
 import { Two, a, api, b, check, short, theCase, times } from './two.mjs'; import { say, sleep, until } from './machines.mjs'; import { X509Certificate } from 'node:crypto'; import { tinyReady } from './tiny.mjs';
-const t = await Two.begin('several-3'), { s } = t; await t.first(); const ha = await t.host(a, 104); await t.second(); const hb = await t.host(b, 104, { connection: 2 }); await Promise.all([tinyReady(a, 104), tinyReady(b, 104)]); let on = true; const table = {};
+const t = await Two.begin('several-3'), { s } = t; await t.first(); const ha = await t.host(a, 104); await t.second();
+// Before a desktop of b is registered nothing of it is read: whether it answers is asked all the same while somebody looks.
+await theCase('5a a Proxmox without a desktop goes away', async () => {
+  const look = async () => (await s.admin('/resources')).body?.proxmoxConditions?.find(c => c.connection === 2), since = at => Math.round((performance.now() - at) / 1000);
+  check('no desktop of it, and it is there', (await t.connection(2)).desktopCount === 0 && (await look())?.state === 'ok', await look());
+  for (const [name, down, up] of [['b refuses', 'systemctl stop pveproxy', 'systemctl start pveproxy'], ['b is silent', 'iptables -I INPUT -p tcp --dport 8006 -j DROP', 'iptables -D INPUT -p tcp --dport 8006 -j DROP']]) {
+    let at = performance.now(); await b.ssh(down); await until(name + ': told as away', async () => (await look())?.state === 'error', { limit: 60_000, every: 1000 });
+    const c = await t.connection(2); check(name + ': told as away by itself', c.state === 'error' && c.errorCode === 'proxmox_unreachable', { seconds: since(at), ...(await look()) }); check(name + ': a is told as there', (await t.connection(1)).state === 'ok', await t.told());
+    at = performance.now(); await b.ssh(up); await until(name + ': told as there', async () => (await look())?.state === 'ok', { limit: 60_000, every: 1000 }); check(name + ': told as there again by itself', (await t.connection(2)).state === 'ok', { seconds: since(at) });
+  }
+});
+const hb = await t.host(b, 104, { connection: 2 }); await Promise.all([tinyReady(a, 104), tinyReady(b, 104)]); let on = true; const table = {};
 const second = async () => (await s.admin('/resources')).body?.proxmox?.connections?.find(c => c.connection === 2);
 const round = async name => {
   const seen = {}; say('---- ' + name); for (const [what, ask, options] of [['list in the app', () => s.app('/desktops'), { n: 40, gap: 500, limit: 1000, ...(name === 'both up' ? {} : { once: 3500 }) }], ['administrator list', () => s.admin('/inventory'), { n: 10, limit: 1000 }], ['monitoring', () => s.admin('/resources'), { n: 10, limit: 1500 }], ['power of a', () => s.app(`/desktops/${ha.desktop}/power`), { n: 10, limit: 1500 }], ['power of b', () => s.app(`/desktops/${hb.desktop}/power`), { n: 3 }], ['check of a', () => t.sync(1), { n: 3, limit: 3000 }], ['check of b', () => t.sync(2), { n: 1 }], ['candidates of a', () => s.admin('/desktops/vm-candidates?id=' + ha.desktop), { n: 2 }]]) seen[what] = await times(`${name}: ${what}`, ask, options);

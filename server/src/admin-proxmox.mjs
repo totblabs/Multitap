@@ -51,13 +51,21 @@ export function proxmoxAdmin({ store, vault, proxmox, proxmoxReadMs, relay, powe
     // A check that lies ahead was made before this server's clock was set back: everything read counts as later.
     const written = Date.parse(sync.state === 'error' ? sync.attemptedAt : sync.state === 'ok' ? sync.checkedAt : ''), since = written > Date.now() ? 0 : written;
     const later = Number.isFinite(since) ? store.registeredVmReadings(n).filter(row => row.at > since) : [];
-    if (!later.length) return result;
+    if (!later.length) return store.registeredVmTargets(n).length ? result : quiet(result, n, value, sync, since);
     const read = later.filter(row => row.powerError === undefined), last = rows => at(Math.max(...rows.map(row => row.at)));
     if (sync.state === 'error') return read.length ? { ...result, state: 'ok', errorCode: null, checkedAt: last(read), attemptedAt: null, unavailableCount: later.length - read.length } : result;
     // One round without any answer can be a moment's pause; the next one says whether it is. (Nobody asked about the rights
     // here, so an HTTP error is taken for Proxmox's answer about that VM.)
     const failure = store.silentVmRounds.get(n) >= 2 && later.length === store.registeredVmTargets(n).length ? connectionFailure(later, { answered: true, access: { audit: 'all' } }) : null;
     return failure ? { ...result, state: 'error', errorCode: connectionCode(failure, proxmox, value), attemptedAt: last(later), unavailableCount: later.length } : result;
+  }
+  // The same of one without a registered VM: nothing of it is read, but it is asked whether it answers (power.mjs, proxmox-pulse-v1).
+  // Its answer says nothing about what the token may see, and here too one question without an answer says nothing yet.
+  function quiet(result, n, value, sync, since) {
+    const pulse = power?.pulseOf?.(n); if (!pulse || !(pulse.at > since)) return result;
+    const at = new Date(pulse.at).toISOString();
+    if (sync.state === 'error') return pulse.code === null && sync.errorCode !== 'proxmox_audit_missing' ? { ...result, state: 'ok', errorCode: null, checkedAt: at, attemptedAt: null } : result;
+    return pulse.before > since ? { ...result, state: 'error', errorCode: connectionCode(pulse.code, proxmox, value), attemptedAt: at } : result;
   }
   // Settings that cannot be opened (a backup without its key) put only their own connection out of use, not the page.
   function opened(n) { try { return openConnection(context, n, { evenOff: true }); } catch (error) { if (error?.code !== 'proxmox_settings_unreadable') throw error; return null; } }

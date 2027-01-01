@@ -71,6 +71,11 @@ import { connectionList, connectionOf, connectionStands, desktopConnection, open
 //            somebody looks, and its first answer starts a whole round.
 // With a single connection there is nobody to hold up, and it is never called
 // dead: it is read and waited for as it always was.
+//
+// proxmox-pulse-v1 (2027-01-02). A connection none of whose VMs is registered
+// has nothing to read, so nothing was asked of it at all, and its page went on
+// saying what the last check had found. It is asked the same cheap question
+// every pulseMs while somebody looks, and nobody waits for the answer.
 const actions = new Set(['start', 'shutdown', 'reboot', 'stop']);
 // How a start ended that the graphics card gave no share (a virtual GPU): instead of Proxmox's own words, which only say that QEMU ended.
 // Either Proxmox finds no free share of that kind, or the card's driver refuses the one Proxmox made because its memory is all given out.
@@ -133,12 +138,12 @@ export class PowerControl {
   // without any answer at all a round over one of several is broken off (it asks four VMs at a time, and each of those waits 8 s).
   // configMs: how often a round asks again whether every VM still is the machine that was registered, and what it is called; the
   // rounds in between ask only for its state. An action asks both itself (proxmox.mjs, power).
-  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000, answerMs = 3000, submitMs = 10000, cycleMs = 300000, quietMs = 20000, quietBytes = 1048576, startMs = 3600000, blindMs = 240000, lateMs = 1800000, lateBackMs = 300000, lateAliveMs = 60000, lateEveryMs = 10000, configMs = 45000, askMs = 5000, knownMs = 20000, hushMs = 9000, silentMs = cycleMs, steady = () => performance.now() }) {
+  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000, answerMs = 3000, submitMs = 10000, cycleMs = 300000, quietMs = 20000, quietBytes = 1048576, startMs = 3600000, blindMs = 240000, lateMs = 1800000, lateBackMs = 300000, lateAliveMs = 60000, lateEveryMs = 10000, configMs = 45000, askMs = 5000, knownMs = 20000, hushMs = 9000, pulseMs = 10000, silentMs = cycleMs, steady = () => performance.now() }) {
     this.store = store; this.vault = vault; this.proxmox = proxmox; this.cacheMs = cacheMs; this.settleMs = settleMs; this.now = now; this.mutationGuard = mutationGuard;
     this.relocation = relocation; this.relocationWaitMs = relocationWaitMs; this.answerMs = answerMs; this.submitMs = submitMs; this.cycleMs = cycleMs; this.quietMs = quietMs; this.quietBytes = quietBytes; this.startMs = startMs;
     this.cycles = new Set(); // ids of power tasks whose account agreed to a power cut
     this.lateMs = lateMs; this.lateBackMs = lateBackMs; this.lateAliveMs = lateAliveMs; this.lateEveryMs = lateEveryMs; this.blindMs = blindMs;
-    this.askMs = askMs; this.knownMs = knownMs; this.hushMs = hushMs; this.configMs = configMs;
+    this.askMs = askMs; this.knownMs = knownMs; this.hushMs = hushMs; this.pulseMs = pulseMs; this.configMs = configMs;
     this.reads = new Map(); // number of a connection -> what is known of its Proxmox (reading)
     this.polls = new Map(); this.mutations = new Map(); // id of a task -> { n, work }; number of a connection -> its power actions under way
     this.late = new Map(); this.lateBusy = new Set(); this.restoreLate();
@@ -167,7 +172,7 @@ export class PowerControl {
   reading(n) {
     let read = this.reads.get(n);
     if (!read) this.reads.set(n, read = { round: null, since: 0, took: 0, attemptAt: null, revision: null, targets: null, error: null, failure: null, outdated: 0,
-      configsAt: null, configsRevision: null, resources: new Map(), resourcesRevision: null, asking: null, askedAt: null, askSince: 0, knownAt: null, answers: false });
+      configsAt: null, configsRevision: null, resources: new Map(), resourcesRevision: null, asking: null, askedAt: null, askSince: 0, knownAt: null, answers: false, pulsing: false, pulsedAt: null, pulse: null });
     return read;
   }
   // Other settings, or none any more: what was read with the old ones says nothing. What is under way finds that out by itself (current).
@@ -203,10 +208,36 @@ export class PowerControl {
     try { const config = this.config(n); if (typeof this.proxmox.call === 'function') await this.proxmox.call(config.value, '/version'); }
     catch (error) { code = safeError(error); }
     if (this.reads.get(n) !== read || !this.dead(n)) return;
+    // Its last desktop is gone: no VM says any more how it is, so this answer does (pulse).
+    if (!this.store.registeredVmTargets(n).length) this.heard(n, read, code);
     read.knownAt = this.now(); read.answers = code === null;
     // Nothing new: the VMs are as they were after the last round, and that counts as another one in which none was answered about.
     if (code !== null && code === read.failure) this.store.noteVmRound(n, [{ powerError: code }]);
     else await this.refreshConnection(n, { maxAgeMs: 0 });
+  }
+  // proxmox-pulse-v1, see above.
+  pulse(n, read, revision) {
+    if (revision === undefined || read.pulsing || typeof this.proxmox.call !== 'function' || this.ago(read.pulsedAt) < this.pulseMs) return;
+    read.pulsing = true; read.pulsedAt = this.now();
+    (async () => {
+      let code = null;
+      try { await this.proxmox.call(this.config(n).value, '/version'); } catch (error) { code = safeError(error); }
+      read.pulsing = false;
+      if (this.reads.get(n) !== read || this.sealed(n) !== revision) return; // other settings meanwhile, or none
+      this.heard(n, read, code);
+    })().catch(() => {}); // the server was stopped meanwhile
+  }
+  // A single question without an answer is forgotten when nobody looked for a minute; the next one would not be the second in a row.
+  heard(n, read, code) {
+    const last = this.pulseOf(n), again = code !== null && last && last.code !== null && (last.before !== null || this.ago(last.at) < 60000);
+    read.pulse = { at: this.now(), revision: this.sealed(n), code, before: again ? last.at : null };
+  }
+  // What came of it: { at, code, before }, code null when Proxmox answered, before: when it had not answered the last time either. Null: never asked,
+  // and it was not silent either when its last desktop went.
+  pulseOf(n) {
+    const read = this.reads.get(n);
+    if (read?.pulse && read.pulse.revision === this.sealed(n)) return read.pulse;
+    return this.mute(n) ? { at: read.knownAt, code: read.failure, before: read.knownAt } : null;
   }
   // Why nothing of this connection's VMs can be told, or null: it is not used, or its last round ended without a result.
   roundError(n) { return this.sealed(n) ? this.reads.get(n)?.error ?? null : 'proxmox_not_configured'; }
@@ -232,6 +263,7 @@ export class PowerControl {
   async refreshConnection(n, { maxAgeMs = this.cacheMs } = {}) {
     const read = this.reading(n), revision = this.sealed(n);
     let targets = this.store.registeredVmTargets(n), targetStamp = JSON.stringify(targets);
+    if (!targets.length) this.pulse(n, read, revision);
     // (One that has just found out that nothing there answers is not repeated for everybody who waited for it.)
     if (read.round) { await read.round; return this.dead(n) ? undefined : this.refreshConnection(n, { maxAgeMs }); }
     if (read.revision === revision && read.targets === targetStamp && this.ago(read.attemptAt) < maxAgeMs) return;

@@ -1552,7 +1552,9 @@ export class Relay {
         const wasSigninNegotiated = host.signinNegotiated === true;
         host.signinNegotiated = this.signinEnabled && capabilities?.signinServiceProtocol === signinServiceProtocol;
         if (wasSigninNegotiated && !host.signinNegotiated) this.signinWithdraw(host);
-        this.send(ws, { type: 'host.capabilities.ack', accepted: !!capabilities, ...(host.signinNegotiated ? { signinServiceProtocol } : {}), ...(capabilities?.diagnosticsSupported === true ? { diagnosticsProtocol } : {}), ...(capabilities ? { closingProtocol: hostClosingProtocol, hostResumeProtocol, resourcesProtocol: hostResourcesProtocol } : {}), ...(capabilities && this.hostRoute ? { hostRoute: this.hostRoute } : {}), ...(capabilities && this.store.desktopName?.(host.identity.desktop_id) ? { desktopName: this.store.desktopName(host.identity.desktop_id) } : {}) }); return;
+        this.send(ws, { type: 'host.capabilities.ack', accepted: !!capabilities, ...(host.signinNegotiated ? { signinServiceProtocol } : {}), ...(capabilities?.diagnosticsSupported === true ? { diagnosticsProtocol } : {}), ...(capabilities ? { closingProtocol: hostClosingProtocol, hostResumeProtocol, resourcesProtocol: hostResourcesProtocol } : {}), ...(capabilities && this.hostRoute ? { hostRoute: this.hostRoute } : {}), ...(capabilities && this.store.desktopName?.(host.identity.desktop_id) ? { desktopName: this.store.desktopName(host.identity.desktop_id) } : {}),
+          // desktop-now-v1: not always the id it was approved with (desktop-kind.mjs).
+          ...(capabilities ? { desktopId: host.identity.desktop_id } : {}) }); return;
       }
       if (typeof value.type === 'string' && (value.type.startsWith('host.signin.') || value.type.startsWith('stream.phase.'))) {
         if (!this.receiveSignin(host, value)) this.dropHost(host, 'invalid_control');

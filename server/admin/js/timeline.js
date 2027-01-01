@@ -500,7 +500,7 @@ export function removalDetail(v) {
   if (reason) return [reason];
   const certificate = hostRemovalCertificateText[hostRemovalCertificates[v.cause]] ?? (Number.isInteger(v.cause) ? valueText('cause', v.cause) : null);
   return [v.ok ? t('timeline.191') : t('timeline.192'), t('timeline.193', { value: v.items ?? 0 }), v.missing ? t('timeline.194', { missing: v.missing }) : null, v.pending ? t('timeline.195') : null,
-    t('timeline.196', { value: v.dropped ?? 0 }), v.expected ? t('timeline.197', { expected: v.expected }) : null, certificate, v.owned ? t('timeline.198') : t('timeline.199')];
+    t('timeline.196', { value: v.dropped ?? 0 }), v.expected ? t('timeline.197', { expected: v.expected }) : null, certificate, v.owned ? t('timeline.198') : t('timeline.199'), v.recovery ? t('timeline.371') : null];
 }
 export function hostEntries(hostList) {
   const out = [];

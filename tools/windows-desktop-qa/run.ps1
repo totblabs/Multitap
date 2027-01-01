@@ -1,11 +1,11 @@
 # The Host on a Windows that never had it (a machine made for this, thrown away afterwards): the installer a person
 # downloads, the finishing step of Host settings, the connection request and its approval, a real stream, an update
 # under a running stream (-From, asked for at the server as an administrator does when -Catalog names that release's multitap-release-input.json), the Windows app against this Host (-App), automatic sign-in with a new Windows password (sign-in.ps1), a shared folder, printing and files dragged onto the desktop and from it through both (-Devices; drags opens a second session of this Windows and has to be the last one named) and the removal. -Before: an earlier Host is
-# installed and removed first.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops,drags]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]] [-Speaker hear,off,life,idle,load [-SpeakerPc]]
+# installed and removed first. -RemoveLocked: removals while Windows is locked and one with Windows open instead (remove-locked.ps1).
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops,drags]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]] [-Speaker hear,off,life,idle,load [-SpeakerPc]] [-RemoveLocked [-LockVm]]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [string]$Phone = '', [string]$PhoneGames = '', [string]$PhoneApi = '34', [string]$PhoneGpu = 'swangle_indirect', [string]$KeyEater = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '', [switch]$LockScreen, [switch]$LockVm, [ValidatePattern('^(sizes|(hear|off|life|idle|load)(,(hear|off|life|idle|load))*)?$')][string]$Speaker = '', [switch]$SpeakerPc)
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [string]$Phone = '', [string]$PhoneGames = '', [string]$PhoneApi = '34', [string]$PhoneGpu = 'swangle_indirect', [string]$KeyEater = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '', [switch]$LockScreen, [switch]$LockVm, [switch]$RemoveLocked, [ValidatePattern('^(sizes|(hear|off|life|idle|load)(,(hear|off|life|idle|load))*)?$')][string]$Speaker = '', [switch]$SpeakerPc)
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -13,9 +13,10 @@ if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_M
 if ($Browsers -and ($Devices -or $From)) { throw '-Browsers belongs to the plain run: not with -Devices or -From' }
 # -Phone: the released Android app in Android's emulator, and through it games.json's games and Edge (../whole-chain-qa/chain.mjs), instead of the plain run's other streams.
 if ($Phone) { if ($Browsers -or $Devices -or $From -or $App -or $LockScreen) { throw '-Phone stands alone' }; $Phone = (Resolve-Path $Phone).Path; $PhoneGames = (Resolve-Path $PhoneGames).Path; if ($KeyEater) { $KeyEater = (Resolve-Path $KeyEater).Path } }
-if ($LockVm -and -not $LockScreen) { throw '-LockVm belongs to -LockScreen' }
+if ($LockVm -and -not $LockScreen -and -not $RemoveLocked) { throw '-LockVm belongs to -LockScreen or -RemoveLocked' }
+if ($RemoveLocked -and ($Browsers -or $Devices -or $From -or $App -or $LockScreen -or $Speaker -or $Phone -or $SoakMinutes -or $Stops)) { throw '-RemoveLocked goes with -Before and -LockVm only' }
 # These run other streams than the plain run's.
-$special = $Devices -or $Phone -or $LockScreen -or $Speaker
+$special = $Devices -or $Phone -or $LockScreen -or $Speaker -or $RemoveLocked
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }; if ($Before) { $Before = (Resolve-Path $Before).Path }; $appInstaller = if ($App) { (Resolve-Path $App).Path }
 # A notification of Windows would lie on the test picture. The one about a program that starts with Windows comes from Windows itself and
 # has its own switch; the notification service reads them when it starts.
@@ -56,6 +57,21 @@ function Finish-Host {
   $done = Wait-For 'the driver and WinFsp' 240 { $v = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites; if ($v.display.state -eq 'ready' -and $v.winfsp.installed) { $v } }
   [ordered]@{ seconds = [int]((Get-Date) - $at).TotalSeconds; now = $done }
 }
+# Whether Windows is locked, asked of Windows itself: the Host is gone in the end.
+Add-Type -Namespace Probe -Name Session -MemberDefinition '[DllImport("wtsapi32.dll")] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int what, out IntPtr data, out int length); [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr data);
+  // WTSSessionInfoEx, level 1: the session, its state and its flags, 0 locked and 1 open.
+  public static int Flags(int session) { IntPtr data; int length; if (!WTSQuerySessionInformationW(IntPtr.Zero, session, 25, out data, out length)) throw new System.ComponentModel.Win32Exception(); try { return System.Runtime.InteropServices.Marshal.ReadInt32(data) == 1 ? System.Runtime.InteropServices.Marshal.ReadInt32(data, 16) : -1; } finally { WTSFreeMemory(data); } }'
+function Test-Locked { $flags = [Probe.Session]::Flags((Get-Process -Id $PID).SessionId); if ($flags -notin 0, 1) { throw "Windows does not say whether it is locked: $flags" }; $flags -eq 0 }
+# The displays that are on, as Windows has them now: 'DISPLAY1 1024x768 at 0,0 first'.
+function Get-Displays { @((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'layout.ps1') read | Select-Object -First 1 | ConvertFrom-Json).displays) }
+# The machine's own display in another size than it has, kept by Windows as the choice in its settings is. Gives back that size.
+Add-Type -Namespace Probe -Name Display -MemberDefinition '[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name; public short Spec, Driver, Size, Extra; public int Fields, X, Y, Orientation, Fixed; public short Color, Duplex, YRes, TrueType, Collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Form; public short LogPixels; public int Bits, Width, Height, Flags, Frequency, A, B, C, D, E, F, PanX, PanY; }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int mode, ref Mode value); [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode value, int flags);
+  public static string Other() {
+    var now = new Mode(); now.Size = (short)Marshal.SizeOf(typeof(Mode)); if (!EnumDisplaySettingsW(null, -1, ref now)) return "no mode"; var said = new System.Text.StringBuilder();
+    for (int i = 0; ; i++) { var m = new Mode(); m.Size = now.Size; if (!EnumDisplaySettingsW(null, i, ref m)) return "no other size: " + said; if (m.Bits != now.Bits || m.Width < 1100 || m.Width > 1500 || m.Width == now.Width || m.Height < 700) continue;
+      m.Fields = 0x180000; int code = ChangeDisplaySettingsW(ref m, 1); if (code == 0) return m.Width + "x" + m.Height; said.Append(m.Width + "x" + m.Height + " " + code + ", "); } }'
+function Set-OwnSize { $size = [Probe.Display]::Other(); if ($size -notmatch '^\d+x\d+$') { throw $size }; Start-Sleep 3; $shown = @(Get-Displays); if ($shown.Count -ne 1 -or "$shown" -notlike "* $size at 0,0 first") { throw "asked for $size`: $($shown -join ', ')" }; $size }
 # What "Uninstall" in Windows settings runs, and what it leaves. WinFsp, which other programs may use, stays.
 function Remove-Host([string]$log) {
   $entry = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like 'Multitap*Host*')
@@ -64,12 +80,13 @@ function Remove-Host([string]$log) {
   $private = Join-Path $env:ProgramData 'Multitap\Host\private'
   $look = { [ordered]@{ programs = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '') [$($_.ExecutablePath)]" })
     records = @(Get-ChildItem $private -File -ErrorAction SilentlyContinue | ForEach-Object { $phase = try { (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).phase } catch { 'not read' }; "$($_.Name): $phase" }) } }
-  $before = & $look
+  $before = & $look; $locked = Test-Locked
   $at = Get-Date; $p = Start-Process msiexec.exe -ArgumentList '/x', $entry[0].PSChildName, '/passive', '/norestart', '/l*v', "`"$Out\$log`"" -PassThru; if (-not $p.WaitForExit(300000)) { $p.Kill(); throw 'not within 5 minutes' }
   # How long the removal took, and apart from it what this looking around took.
   $took = [int]((Get-Date) - $at).TotalSeconds
   $left = [ordered]@{}; $service = Get-Service MultitapHost -ErrorAction SilentlyContinue; if ($service) { $left.service = "$($service.Status)" }
-  $files = @(Get-ChildItem (Join-Path $env:ProgramFiles 'Multitap') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike '*\Multitap\Client\*' }); if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }
+  # (Asked for a folder that is not there, PowerShell 5 looks for its name through the whole of Program Files: 28 s, and 150 s while Windows is locked.)
+  $folder = Join-Path $env:ProgramFiles 'Multitap'; $files = if (Test-Path $folder) { @(Get-ChildItem $folder -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike '*\Multitap\Client\*' }) }; if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }
   $nodes = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\DISPLAY\*' }); if ($nodes) { $left.displays = @($nodes.InstanceId) }
   $certificates = @('Root', 'TrustedPublisher' | Where-Object { Test-Path "Cert:\LocalMachine\$_\37E100B2B382866FA7CE04EE33FE53DF53AEDC6D" }); if ($certificates) { $left.certificate = $certificates }
   $packages = @((& pnputil.exe /enum-drivers) -match 'sunshinevirtualdisplaydriver\.inf'); if ($packages) { $left.driver = $packages.Count }
@@ -81,7 +98,7 @@ function Remove-Host([string]$log) {
   # The last rows, and every start and slow display of the hours before them.
   @($events | Select-Object -SkipLast 400 | Where-Object { $_ -match '"action":202\b|"action":200\b.*"stage":10\b|"stage":10\b.*"action":200\b' }) + @($events | Select-Object -Last 400) | Set-Content (Join-Path $Out "$log.events.jsonl") -Encoding UTF8
   $cleanup = "$($events -match '"action":285' | Select-Object -Last 1)"; $after = & $look
-  [ordered]@{ exit = $p.ExitCode; seconds = $took; looked = [int]((Get-Date) - $at).TotalSeconds - $took; left = $left; cleanup = $cleanup; before = $before; after = $after }
+  [ordered]@{ exit = $p.ExitCode; locked = $locked; seconds = $took; looked = [int]((Get-Date) - $at).TotalSeconds - $took; left = $left; cleanup = $cleanup; before = $before; after = $after }
 }
 
 $os = Get-CimInstance Win32_OperatingSystem
@@ -102,8 +119,8 @@ if ($From -and $Catalog) {
   $env:PROBE_DOWNLOADS = (New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'multitap-offered')).FullName; Copy-Item -LiteralPath $Installer $env:PROBE_DOWNLOADS
   [IO.File]::WriteAllText((Join-Path $env:PROBE_DOWNLOADS 'releases.json'), (ConvertTo-Json @($offered) -Depth 5))
 }
-# -LockScreen: this machine is approved as a PC (lock-screen.ps1); with -LockVm it is a VM of a made-up Proxmox that names its own display.
-$env:PROBE_PC = if (($LockScreen -and -not $LockVm) -or $SpeakerPc) { '1' } else { '' }; $env:PROBE_CONSOLE = if ($LockVm) { '1' } else { '' }
+# -LockScreen and -RemoveLocked: this machine is approved as a PC (lock-screen.ps1, remove-locked.ps1); with -LockVm it is a VM of a made-up Proxmox that names its own display.
+$env:PROBE_PC = if ((($LockScreen -or $RemoveLocked) -and -not $LockVm) -or $SpeakerPc) { '1' } else { '' }; $env:PROBE_CONSOLE = if ($LockVm) { '1' } else { '' }
 $env:PROBE_DEVICES = $Devices; $env:PROBE_CLIENT_RELAY = if ($Phone) { '10.0.2.2' } else { '' }; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 # A helper that has ended leaves its number to any other program, and then the end of this script would stop that one (2026-12-27: a part of
@@ -114,13 +131,15 @@ $screen = $null; $sampler = $null; $waiting = $null; $loads = $null
 try {
   $null = Step 'server' { (Wait-For 'the server' 30 { Invoke-RestMethod "$origin/healthz" }).version }
   # What an earlier version left behind when it was removed must not stay either (the last step looks).
-  if ($Before) {
+  if ($Before -and -not $RemoveLocked) {
     $null = Step 'earlierInstall' { Install-Host $Before }; $null = Step 'earlierWindow' { Open-Settings }; $null = Step 'earlierFinish' { Finish-Host }
     Get-Process MultitapHostSettings -ErrorAction SilentlyContinue | Stop-Process -Force
     $null = Step 'earlierRemove' { Remove-Host 'earlier-remove.log' }
   }
+  # The machine's own display in a size nobody would give it by chance, before any Host is here (remove-locked.ps1 looks for it again).
+  if ($RemoveLocked) { $ownSize = ''; $null = Step 'ownSize' { $script:ownSize = Set-OwnSize; [ordered]@{ size = $ownSize; displays = Get-Displays } } }
   $installed = Step 'install' {
-    Install-Host $(if ($From) { $From } else { $Installer })
+    Install-Host $(if ($From) { $From } elseif ($RemoveLocked -and $Before) { $Before } else { $Installer })
   }
   if ($installed) {
     $null = Step 'needs' { (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites }
@@ -158,7 +177,8 @@ try {
     $hostVersion = [version]("$((Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion)" -replace '[^0-9.].*$', '')
     if ($LockScreen) { if ($connected) { $env:HOST_VERSION = "$hostVersion"; . (Join-Path $here 'lock-screen.ps1') } }
     if ($Speaker) { if ($connected) { . (Join-Path $here 'speaker.ps1') } }
-    if ($connected -and -not $From -and -not $LockScreen -and -not $Speaker -and $hostVersion -ge [version]'1.1.99') { $null = Step 'wake' {
+    if ($RemoveLocked) { if ($connected) { $env:HOST_VERSION = "$hostVersion"; . (Join-Path $here 'remove-locked.ps1') } }
+    if ($connected -and -not $From -and -not $LockScreen -and -not $Speaker -and -not $RemoveLocked -and $hostVersion -ge [version]'1.1.99') { $null = Step 'wake' {
       $until = (Get-Date).AddSeconds(60)
       while ($true) {
         $v = Invoke-RestMethod -Method Post "$control/wake"; if ($v.step -eq 'wake') { break }
@@ -323,7 +343,7 @@ try {
     # reason), keeps the choice over a restart of its service without anybody asking again, gives the request back
     # when the switch is turned off, and takes a choice made in Host settings without a restart. The removal below
     # then follows a restarted service in this run; the runs with an update remove the process that streamed.
-    if ($connected -and -not $From -and -not $LockScreen -and -not $Speaker -and $hostVersion -ge [version]'1.1.101') { $null = Step 'awake' {
+    if ($connected -and -not $From -and -not $LockScreen -and -not $Speaker -and -not $RemoveLocked -and $hostVersion -ge [version]'1.1.101') { $null = Step 'awake' {
       $listed = { @(@(& powercfg.exe /requests) -match 'Multitap Host') }
       $file = Join-Path $env:ProgramData 'Multitap\Host\private\host-awake.json'
       # The Host appends to its record and renames a full one while this reads it: opened so that it may.
@@ -365,7 +385,14 @@ try {
       [ordered]@{ held = @($held).Count; afterRestart = @($again).Count; fromSettings = @($local).Count; told = $back.told; asksOn = $asks.on; asksOff = $asks.off; rows = $(try { @(& $rows).Count } catch { -1 }); request = "$($held | Select-Object -First 1)" }
     } }
     # Somebody changes the Windows password after automatic sign-in was turned on (a Host from 1.1.110 on).
-    if ($connected -and -not $From -and -not $LockScreen -and -not $Speaker -and $hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'sign-in.ps1'); $null = Step 'autoSignIn' { Test-SignIn } }
+    if ($connected -and -not $From -and -not $LockScreen -and -not $Speaker -and -not $RemoveLocked -and $hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'sign-in.ps1'); $null = Step 'autoSignIn' { Test-SignIn } }
+    # The desktop goes on as a local PC (or a VM) and back: Host settings say what it is now, not what it was when it was approved (desktop_name.hpp, a Host from 1.1.125 on).
+    if ($connected -and -not $From -and -not $Phone -and -not $RemoveLocked -and $hostVersion -ge [version]'1.1.125') { $null = Step 'kind' {
+      $seen = @("$((Invoke-Host @{ action = 'status' } 120).status.desktopId)")
+      foreach ($n in 1, 2) { $v = Invoke-RestMethod -Method Post "$control/kind"; $seen += Wait-For "Host settings to say $($v.id)" 90 { $now = "$((Invoke-Host @{ action = 'status' } 120).status.desktopId)"; if ($now -eq $v.id) { $now } } }
+      if ((@($seen | ForEach-Object { $_.Substring(0, 3) }) -join ' ') -notin 'pve pc- pve', 'pc- pve pc-') { throw ($seen -join ', ') }
+      [ordered]@{ said = $seen; registered = (Invoke-Host @{ action = 'status' } 120).status.registered }
+    } }
     # Read before the removal takes them away.
     try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" }
     if ($screen -and -not $screen.HasExited) { Stop-Process -Id $screen.Id -Force }
@@ -385,12 +412,10 @@ try {
     if ($RemoveAfter) { Start-Sleep $RemoveAfter }
     $null = Step 'remove' {
       $v = Remove-Host 'remove.log'
-      # Windows that stays locked (GitHub's Windows Server 2022, lock-screen.ps1): a display is put back at an open desktop only, and before that
-      # nothing of it is taken away (host_removal.hpp, display_restore_pending): the display, its driver and its certificate stay, and are told.
-      # Anything else that is left is a fault there too.
-      if ($LockScreen -and -not $unlocks -and $v.exit -eq 0 -and "$($v.cleanup)" -match '"error":7,' -and -not @($v.left.Keys | Where-Object { $_ -notin 'displays', 'driver', 'certificate' })) { return [ordered]@{ exit = 0; seconds = $v.seconds; lockedDisplay = $v.left } }
+      # With Windows open, and after lock-screen.ps1 with Windows locked and a layout that waits ('lockLeft'): the same is asked of both.
+      if ([bool]$LockScreen -ne [bool]$v.locked) { throw "$(if ($v.locked) { 'Windows was locked' } else { 'Windows was not locked' }): $($v | ConvertTo-Json -Compress -Depth 5)" }
       if ($v.exit -ne 0 -or $v.left.Count) { throw ($v | ConvertTo-Json -Compress -Depth 5) }
-      [ordered]@{ exit = $v.exit; seconds = $v.seconds; winfsp = [bool](Get-Service WinFsp.Launcher -ErrorAction SilentlyContinue); screens = @([Windows.Forms.Screen]::AllScreens).Count }
+      [ordered]@{ exit = $v.exit; locked = $v.locked; seconds = $v.seconds; winfsp = [bool](Get-Service WinFsp.Launcher -ErrorAction SilentlyContinue); screens = @([Windows.Forms.Screen]::AllScreens).Count }
     }
     if ($Speaker -and $connected) { $null = Step 'speaker left' { Get-SpeakerLeft } }
     # A program of ours that died instead of ending, at any time of this run: Windows wrote it down even when nothing else showed it (a

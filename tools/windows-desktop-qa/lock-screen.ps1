@@ -3,48 +3,14 @@
 # without a password, locked under the stream, with a display that cannot be prepared, with the real display taken away so that only the Host's own is left, with the screen turned off, and
 # after a restart of the Host's service. After each unlock the desktop has to go on in the same stream. The password of the account that runs this is
 # changed: never on a machine somebody uses. A real Windows 11, with its clock and its modern standby, is tools/win11-qa/job-stream.ps1.
-Add-Type -Name Lock -Namespace Probe -MemberDefinition '[DllImport("user32", SetLastError=true)] public static extern bool LockWorkStation(); [DllImport("user32")] public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr first, IntPtr second, uint flags, uint ms, out IntPtr answer);'
+. (Join-Path $here 'lock-tools.ps1')
 Get-Process MultitapHostSettings -ErrorAction SilentlyContinue | Stop-Process -Force
 # The pictures are looked at here, each of them; without ffmpeg this has proven nothing.
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
   $zip = Join-Path $env:TEMP 'ffmpeg.zip'; $to = Join-Path $env:TEMP 'probe-ffmpeg'; Invoke-WebRequest -UseBasicParsing 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip' -OutFile $zip; Expand-Archive $zip $to -Force
   $env:FFMPEG = (Get-ChildItem $to -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName; if (-not $env:FFMPEG) { throw 'no ffmpeg: the pictures cannot be looked at' }
 }
-# The helper of the lock screen, by its command line; none may be left when nobody looks.
-function Get-Helpers { @(Get-CimInstance Win32_Process -Filter "Name='MultitapHost.exe'" | Where-Object CommandLine -like '*--lock-stream-helper-v1*' | ForEach-Object { "$($_.ProcessId) session $($_.SessionId)" }) }
-function Get-Reason { (Invoke-RestMethod "$control/state").host.capabilities.consoleRecoveryReason }
-# Another process each time: this one keeps the screens it saw first. Encoded, or its quotes are lost on the way.
-$askScreens = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Screen]::AllScreens | ForEach-Object { "$($_.DeviceName) $($_.Bounds.Width)x$($_.Bounds.Height)$(if ($_.Primary) { '' primary'' })" }'))
-function Get-Screens { @(& powershell.exe -NoProfile -EncodedCommand $askScreens 2>$null) }
-function Set-OwnPassword([string]$word) {
-  if ($word) { Set-LocalUser -Name $env:USERNAME -Password (ConvertTo-SecureString $word -AsPlainText -Force) }
-  else { & net.exe user $env:USERNAME '""' | Out-Null; if ($LASTEXITCODE) { throw "no empty password here: $LASTEXITCODE" } }
-}
-# The lock screen of GitHub's Windows Server 2022 names nobody to sign in as, with or without Multitap: there is nowhere to type a password. What can be
-# looked at there is the picture, a key, the restart and the refusal; it stays locked from the first lock on.
-$unlocks = [Environment]::OSVersion.Version.Build -ge 26000
-# The app's part, and what it wrote down. No helper may be left afterwards.
-function Look-At([string]$name, [string]$how, [string]$word) {
-  $env:LOCK_PASSWORD = $word; try { & node (Join-Path $here 'lock-screen.mjs') $origin $control $Out $how $name | Write-Host; $code = $LASTEXITCODE } finally { $env:LOCK_PASSWORD = '' }
-  $left = $null; for ($i = 0; $i -lt 20; $i++) { $left = Get-Helpers; if (-not $left) { break }; Start-Sleep -Milliseconds 500 }
-  $told = Get-Content -LiteralPath (Join-Path $Out "lock-$name.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-  if ($code) { throw "$name`: exit $code $($told.steps[-1] | ConvertTo-Json -Compress -Depth 6)" }; if ($left) { throw "$name`: helpers left: $($left -join ', ')" }
-  @($told.steps | ForEach-Object { "$($_.ms) $($_.what) $($_.value | ConvertTo-Json -Compress -Depth 6)" })
-}
-function Lock-It { if (-not [Probe.Lock]::LockWorkStation()) { throw 'Windows did not take the lock' }; $null = Wait-For 'the Host to say it is locked' 30 { (Get-Reason) -eq 'windows_session_locked' } }
-function Test-Lock([string]$name, [string]$how, [string]$word, [scriptblock]$between) {
-  if ($unlocks -and (Get-Reason) -eq 'windows_session_locked') { throw 'still locked from before' }; Lock-It; if ($between) { & $between }; Look-At $name $how $word }
-# Windows 10 and 11 lock without Ctrl+Alt+Del and a server asks for it, so this machine is made like the PCs this is for.
-function Set-AskForKeys([bool]$ask) { Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' DisableCAD ([int](-not $ask)) -Type DWord }
-# This session is taken from the machine's own screen, and given back to it by SYSTEM, which needs no password for that; a Windows that was locked comes back
-# open (53140329304). What is asked for meanwhile, and what it said, is given back.
-function Away-And-Back([scriptblock]$meanwhile) {
-  $mine = (Get-Process -Id $PID).SessionId; & tsdiscon.exe $mine; if ($LASTEXITCODE) { throw "tsdiscon: $LASTEXITCODE" }
-  try { & $meanwhile } finally { $null = & schtasks.exe /create /f /tn ProbeGiveBack /ru SYSTEM /sc once /st 00:00 /tr "tscon.exe $mine /dest:console"; $null = & schtasks.exe /run /tn ProbeGiveBack }
-  $null = Wait-For 'this session to be back at the screen' 60 { @((& query.exe session 2>$null) -match "console\s+\S+\s+$mine\s+Active") }; $null = & schtasks.exe /delete /f /tn ProbeGiveBack
-}
 $asks = @('SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' | ForEach-Object { "$((Get-ItemProperty "HKLM:\$_").DisableCAD)" }) -join ' / '
-$lockWord = 'Pv-lock7'
 $null = Step 'lockSetup' { Set-OwnPassword $lockWord; Set-AskForKeys $false; $ready = Look-At 'ready' 'ready' ''; [ordered]@{ user = $env:USERNAME; disableCADWas = $asks; screens = Get-Screens; ready = $ready } }
 if (-not $unlocks) { $null = Step 'lockUnder' { Look-At 'under' 'under,watch,key' $lockWord } }
 if ($unlocks) {
@@ -123,11 +89,6 @@ $null = Step 'lockRows' {
   foreach ($one in @(1, 16, 20) + @(if ($unlocks) { 17, 18 })) { if ($kinds -notcontains $one) { throw "no row of $one`: $($told -join ' | ')" } }; $missing = @($rows | Where-Object { $_.values.error -eq 19 }).Count
   if ($missing -ne $(if ($unlocks) { 2 } else { 0 })) { throw "$missing displays that did not come, and only 'lockNoDisplay' has two: $($told -join ' | ')" }; $told
 }
-# Windows is open again before the Host is removed. The lock of 'lockSasUnder' ended a stream, whose displays the Host puts back at an open desktop only, and
-# until then the removal leaves its display, driver and certificate (host_removal.hpp, display_restore_pending; 53137950597). Nothing in a stream opens this
-# one: Windows goes on asking for Ctrl+Alt+Del at a lock that began so, also with the setting taken back. What is left after this is a fault of the removal.
-if ($unlocks) { $null = Step 'lockOver' {
-  $kept = Join-Path $env:ProgramData 'Multitap\Host\private\display-v2.state'; $before = [ordered]@{ reason = Get-Reason; toPutBack = Test-Path $kept }; Away-And-Back { Start-Sleep 3 }
-  $null = Wait-For 'Windows to be open and the Host to offer it' 60 { $c = (Invoke-RestMethod "$control/state").host.capabilities; $c.streaming -and $c.windowsLocked -ne $true -and $c.consoleRecoveryReason -ne 'windows_session_locked' }
-  $null = Wait-For 'the Host to have put the displays back' 60 { -not (Test-Path $kept) }; [ordered]@{ before = $before; now = Get-Reason; screens = Get-Screens }
-} }
+# It stays locked, and the Host is removed like that (run.ps1, 'remove'). The layout of the stream that a lock ended waits: the Host puts it back at an open
+# desktop only. Up to 1.1.124 such a removal left the display, its driver and its certificate (53137950597).
+$null = Step 'lockLeft' { Get-LayoutLeft }

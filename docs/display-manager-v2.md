@@ -445,6 +445,14 @@ after them.
   2 locked; `error` 1 the SDK owner refused, or failed with `changed`), stage 4
   called back.
 
+**Removing the Host.** A state that still waits when the Host is uninstalled
+(Windows locked, its user signed out) keeps nothing back: no service is left to
+restore it. The cleanup (`host_removal.hpp`) takes away the owned outputs' device,
+its driver package, the certificate and then the state file, and Windows shows
+the machine's own displays as it keeps them without ours. hostAction 285 says
+so with `recovery`. Hosts up to 1.1.124 removed nothing in that case (285
+`error` 7).
+
 **Restarts.** Adapter LUIDs are valid for one boot. Before restoring, v2 checks
 that every adapter and console target the state names still exists and that no
 saved target is now an owned output. Displays that are on and that the state

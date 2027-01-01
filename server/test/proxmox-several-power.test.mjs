@@ -256,7 +256,7 @@ test('a second connection that is added and its first Host are read without anyt
   const [fake] = await severalProxmox(t, 1, { vmids: [] }); fake.allowStrangers = true; // (its own numbers are those of the first one)
   const { addConnection } = await import('../src/proxmox-connections.mjs');
   const n = f.store.transaction(() => addConnection(f.store, { name: '지점', sealed: f.vault.seal(fake.settings()) })); assert.equal(n, 2);
-  await f.power.refresh({ maxAgeMs: 0 }); assert.deepEqual(fake.requests, [], 'nothing of it is registered: nothing is asked'); assert.equal(f.power.connectionError(2), null);
+  await f.power.refresh({ maxAgeMs: 0 }); assert.deepEqual(fake.requests.filter(seen => seen.what !== 'version'), [], 'nothing of it is registered: only whether it answers is asked'); assert.equal(f.power.connectionError(2), null);
   fake.vms.set(100, { ...f.fake(1).vms.get(100), uuid: machineUuid(7, 100) }); f.store.syncProxmox([{ vmid: 100, node: 'pve', name: 'VM', status: 'running', machineUuid: machineUuid(7, 100) }], f.actor, Date.now(), 2);
   enroll(f.store, f.ids(2, 100), machineUuid(7, 100)); await f.power.refresh({ maxAgeMs: 0 }); assert.equal(f.view(f.ids(2, 100)).state, 'running');
 });

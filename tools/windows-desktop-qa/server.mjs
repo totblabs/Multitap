@@ -31,6 +31,7 @@ import { join } from 'node:path';
 import { Vault } from '../../server/src/vault.mjs';
 import { Store } from '../../server/src/store.mjs';
 import { buildServer, VERSION } from '../../server/src/http.mjs';
+import { addPcDesktop, addVmDesktop, joinDesktop } from '../../server/src/desktop-kind.mjs';
 import { hashPassword, newToken, tokenHash } from '../../server/src/security.mjs';
 import { saveCarried, takeCarried } from '../../server/src/session-carry.mjs';
 import { Line, seeded } from './line.mjs';
@@ -102,6 +103,15 @@ async function approve() {
   }
   const approved = await call(`/api/v1/admin/hosts/requests/${waiting.requestId}/approve`, { method: 'POST', headers, body: JSON.stringify({ desktopId: waiting.suggestedDesktopId, acknowledgeCode: true }) });
   return { step: 'approve', status: approved.status, body: approved.body, code: waiting.verificationCode, hostname: waiting.hostname, version: waiting.version, matchState: waiting.matchState };
+}
+// desktop-now-v1: the desktop goes on as the other kind, a VM as a local PC or the other way round, as the administrator console makes it; its Host comes in anew.
+function otherKind() {
+  const from = desk, pc = store.db.prepare('SELECT kind FROM desktops WHERE id=?').get(from).kind === 'pc', now = Date.now();
+  desk = store.transaction(() => {
+    const to = pc ? addVmDesktop(store, { name: 'x', vmid: localPc ? 60001 : 60000, node: vm.node, now }) : addPcDesktop(store, 'pc-' + randomUUID(), 'x', now);
+    joinDesktop({ store, vault }, from, to, { take: true, actor: admin, now }); return to;
+  });
+  server.relay.revalidate(); say('the desktop', from, 'goes on as', desk); return { from, id: desk };
 }
 // Every state of a Host update with the time since it was asked for, and whether the desktop was being watched then.
 const update = { since: 0, steps: [] };
@@ -219,6 +229,7 @@ createServer(async (q, r) => {
     if (q.method === 'GET' && q.url === '/state') return answer(200, state());
     if (q.method === 'GET' && q.url === '/events') return answer(200, events());
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
+    if (q.method === 'POST' && q.url === '/kind') return answer(200, otherKind());
     if (q.method === 'POST' && q.url === '/second') { addSecond(); return answer(200, secondSays()); }
     if (q.method === 'POST' && q.url.startsWith('/monitors')) { const asks = new URL(q.url, publicOrigin).searchParams; return answer(200, await monitors(Number(asks.get('n')), Number(asks.get('by') ?? 0))); }
     if (q.method === 'GET' && q.url === '/second') return answer(200, secondSays());

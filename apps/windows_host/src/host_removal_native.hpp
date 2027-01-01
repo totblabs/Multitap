@@ -313,7 +313,7 @@ inline void journal(const Result& result){
     {"items",result.nodesRemoved},{"missing",result.nodesGone},{"pending",result.nodesPending+result.nodesUnknown>0},
     {"dropped",result.packagesRemoved},{"expected",result.packagesKept+result.packagesFailed},
     {"changed",result.certificateEntries>0},{"cause",certificateNumber(result.certificate)},{"owned",std::string(result.state)=="removed"},
-    {"fallback",result.foreignLock}});
+    {"fallback",result.foreignLock},{"recovery",result.layoutLeft}});
   operationalLogEnabled=previous;
 }
 inline int command(int argc,wchar_t** argv){

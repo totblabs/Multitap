@@ -318,7 +318,8 @@ export const hostFinishCodeText = { confirmation_required: t('labels.hostFinishC
 // hostAction 285 (apps/windows_host/src/host_removal.hpp): what removing the Host cleaned up besides its files. error = why
 // nothing was cleaned (reasonNumber); items = device nodes removed, missing = nodes that were already gone, pending = a node
 // is still there; dropped = driver packages removed, expected = packages kept; changed = certificate entries were removed,
-// cause = certificateNumber; owned = the selection and display records were deleted. Both tables are append only.
+// cause = certificateNumber; owned = the selection and display records were deleted; recovery = the layout of a stream still waited to be put back
+// (Windows was locked), and nothing was left behind for it: Hosts up to 1.1.124 cleaned nothing then. Both tables are append only.
 export const hostRemovalReasons = ['', 'arguments', 'not_removal', 'upgrade', 'product', 'installer_running', 'service_running', 'display_restore_pending'];
 export const hostRemovalReasonText = { arguments: t('labels.hostRemovalReasonText.arguments'), not_removal: t('labels.hostRemovalReasonText.not_removal'), upgrade: t('labels.hostRemovalReasonText.upgrade'), product: t('labels.hostRemovalReasonText.product'),
   installer_running: t('labels.hostRemovalReasonText.installer_running'), service_running: t('labels.hostRemovalReasonText.service_running'), display_restore_pending: t('labels.hostRemovalReasonText.display_restore_pending') };

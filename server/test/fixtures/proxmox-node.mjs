@@ -46,7 +46,7 @@ export async function proxmoxNode(t, material, { vms = [], tokens = { [tokenId]:
 
 // A server with `vmids` registered (a Host on each, assigned to alice) and the first administrator signed in.
 // connected: the desktops whose Host is connected, as the relay says it.
-export async function adminServer(t, { vmids = [], proxmox = new Proxmox(), proxmoxReadMs } = {}) {
+export async function adminServer(t, { vmids = [], proxmox = new Proxmox(), proxmoxReadMs, powerOptions } = {}) {
   const origin = 'https://connection-tests.example', password = 'Connection-tests-only-password!';
   const store = new Store(':memory:'), vault = new Vault(randomBytes(32)), passwordHash = await hashPassword(password), errors = [];
   store.addUser({ name: 'admin', passwordHash, role: 'admin' }); store.addUser({ name: 'alice', passwordHash });
@@ -57,7 +57,7 @@ export async function adminServer(t, { vmids = [], proxmox = new Proxmox(), prox
     store.consumeEnrollment(code, uuidOf(vmid), { hostname: 'fixture-host', version: '1.1.123', tokenHash: randomBytes(32).toString('hex') });
     store.assign('alice', 'pve-' + vmid, 'fixture');
   }
-  const server = await buildServer({ store, vault, publicOrigin: origin, proxmox, logger: { error: value => errors.push(value) }, ...(proxmoxReadMs ? { proxmoxReadMs } : {}) });
+  const server = await buildServer({ store, vault, publicOrigin: origin, proxmox, logger: { error: value => errors.push(value) }, ...(proxmoxReadMs ? { proxmoxReadMs } : {}), ...(powerOptions ? { powerOptions } : {}) });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const connected = new Set(); server.relay.hostConnected = id => connected.has(id);
   t.after(async () => { await new Promise(resolve => server.close(resolve)); store.close(); });

@@ -159,6 +159,10 @@ test('The cleanup of a removed Host follows the Host\'s tables', () => {
   assert.equal(cleaned.text, 'Multitap이 설치한 것을 정리함 | 가상 화면 장치 제거 1 | 드라이버 패키지 제거 1 | 드라이버 인증서 제거 | 가상 화면 선택·상태 기록 삭제');
   assert.equal(shown({ action: 285, stage: 1, ok: true, error: 0, items: 1, missing: 0, pending: false, dropped: 0, expected: 1, changed: false, cause: 2, owned: true }).text,
     'Multitap이 설치한 것을 정리함 | 가상 화면 장치 제거 1 | 드라이버 패키지 제거 0 | 남긴 드라이버 패키지 1 | 드라이버 인증서 그대로 · 다른 장치나 드라이버가 사용 | 가상 화면 선택·상태 기록 삭제');
+  // Removed while Windows was locked (a Host from 1.1.125 on); an earlier one gave up.
+  assert.equal(shown({ action: 285, stage: 1, ok: true, error: 0, items: 1, missing: 0, pending: false, dropped: 1, expected: 0, changed: true, cause: 0, owned: true, recovery: true }).text,
+    'Multitap이 설치한 것을 정리함 | 가상 화면 장치 제거 1 | 드라이버 패키지 제거 1 | 드라이버 인증서 제거 | 가상 화면 선택·상태 기록 삭제 | 되돌리지 못한 화면 배치가 있어 Windows에 맡김');
+  assert.equal(shown({ action: 285, stage: 1, ok: false, error: 7, items: 0, missing: 0, pending: false, dropped: 0, expected: 0, changed: false, cause: 1, owned: false }).text, '화면 복원이 끝나지 않아 정리하지 않음');
   const blocked = shown({ action: 285, stage: 1, ok: false, error: 6, items: 0, missing: 0, pending: false, dropped: 0, expected: 0, changed: false, cause: 1, owned: false });
   assert.equal(blocked.text, 'Host 서비스가 멈추지 않아 정리하지 않음'); assert.equal(blocked.entry.failure, true);
   assert.match(shown({ action: 285, stage: 1, ok: false, error: 0, items: 0, missing: 0, pending: true, dropped: 0, expected: 0, changed: false, cause: 3, owned: false }).text, /일부가 남음.*아직 남음.*가상 화면 장치가 남음.*기록 남음/);

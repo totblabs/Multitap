@@ -753,7 +753,9 @@ class ServiceBridge final : public AgentBridge {
   void stopMainAdapters() override {if(ownsSignin_&&signinRuntime_)signinRuntime_->stop(signinOwnedSession_);}
   bool mainControl(HINTERNET actual,const Json& value,uint64_t) override {
     // The VM's name for Host settings' title (desktop_name.hpp).
-    if(value.get("type").string()=="host.capabilities.ack"){const auto name=value.get("desktopName").string();if(!name.empty())try{saveDesktopName(name);}catch(...){}}
+    if(value.get("type").string()=="host.capabilities.ack"){const auto name=value.get("desktopName").string(),now=value.get("desktopId").string();if(!name.empty())try{saveDesktopName(name);}catch(...){}
+      // The desktop may have become a VM or a local PC since this Host was approved (desktop-now-v1).
+      if(!now.empty())try{saveDesktopNow(readPublicConfig().get("desktopId").string(),now);}catch(...){}}
     if(signinRuntime_&&value.get("type").string()=="host.capabilities.ack")signinRuntime_->protocolNegotiated(actual,value.get("accepted").boolean()&&value.get("signinServiceProtocol").string()=="signin-service-v1");
     return false;
   }

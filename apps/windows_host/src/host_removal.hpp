@@ -51,10 +51,15 @@
 // Host settings) end: nothing else does it, and a running one keeps its files in use, so they would
 // stay until the next restart of Windows.
 //
-// The rest runs only when the Host service is stopped and no saved stream
-// display layout waits to be restored; otherwise nothing is removed (the
+// The rest runs only when the Host service is stopped; otherwise nothing is removed (the
 // leftovers stay as they did before this existed). Removing trust or a device is never
 // required for the removal itself: Windows Installer ignores the exit code.
+//
+// A saved stream display layout may still wait to be put back: a stream that ended because Windows was locked or its
+// user signed out leaves one, which the service restores when somebody is back (docs/display-manager-v2.md). After a
+// removal there is no service to do it, so nothing waits for that: with our display gone Windows shows the machine's
+// own displays as it keeps them without ours, locked or not. Up to Host 1.1.124 the cleanup stopped here
+// ("display_restore_pending") and the display, its driver and its certificate stayed for good.
 //
 // This header holds every decision and is tested on fakes
 // (host_removal_test.cpp); host_removal_native.hpp makes the calls.
@@ -127,7 +132,7 @@ class Access {
   virtual bool restoreLock()=0;
   // Removes the Multitap printers and ports, waiting ones too; how many.
   virtual unsigned removePrinters()=0;
-  // No stream display layout waits to be restored (unknown counts as waiting).
+  // No stream display layout waits to be restored (unknown counts as waiting). Only told: nothing could restore it later.
   virtual bool displayAtRest()=0;
   // Nodes Multitap can prove are its own: the protected selection's node, the
   // ledger's nodes and the legacy owner node.
@@ -170,6 +175,7 @@ struct Result {
   unsigned printers=0;             // printers and ports removed
   bool lockRestored=false;         // Windows locks as it did before keep-unlocked-v1 (its own record: hostAction 312 stage 3)
   bool foreignLock=false;          // a lock that is not ours was ignored (hostAction 285 `fallback`)
+  bool layoutLeft=false;           // a saved layout still waited, and Windows chose instead (hostAction 285 `recovery`)
 };
 // A named lock Multitap checks before it removes anything. Only one that
 // exists, can be opened and is owned by SYSTEM or Administrators is an
@@ -195,7 +201,7 @@ inline bool hostProgram(const std::wstring& image, const std::wstring& name, con
 }
 
 // Append only: the index is the number Host diagnostics record (hostAction 285
-// `error`; server/admin/js/labels.js). 99: a code not listed here.
+// `error`; server/admin/js/labels.js). 99: a code not listed here. display_restore_pending: Hosts up to 1.1.124.
 inline unsigned reasonNumber(const std::string& value){
   static const char* const codes[]={"","arguments","not_removal","upgrade","product","installer_running","service_running","display_restore_pending"};
   for(unsigned index=0;index<sizeof(codes)/sizeof(codes[0]);++index)if(value==codes[index])return index;
@@ -223,7 +229,8 @@ inline Result cleanup(Access& access,const Request& request){
   const auto blocked=[&](const char* reason){out.outcome="blocked";out.reason=reason;return out;};
   if(!stopped)return blocked("service_running");
   out.printers=access.removePrinters();
-  if(!access.displayAtRest())return blocked("display_restore_pending");
+  // Read while the record is still there; it goes with the others at the end.
+  out.layoutLeft=!access.displayAtRest();
 
   // 1. Device nodes. One removal request per node; the outcome is what Windows
   //    says afterwards.
@@ -299,6 +306,6 @@ inline std::string resultJson(const Result& value){
   return std::string("{\"kind\":\"host-removal-cleanup\",\"outcome\":\"")+value.outcome+"\",\"reason\":\""+reason+
     "\",\"nodes\":{\"removed\":"+number(value.nodesRemoved)+",\"gone\":"+number(value.nodesGone)+",\"pending\":"+number(value.nodesPending)+",\"unknown\":"+number(value.nodesUnknown)+",\"foreign\":"+number(value.nodesForeign)+
     "},\"packages\":{\"removed\":"+number(value.packagesRemoved)+",\"kept\":"+number(value.packagesKept)+",\"failed\":"+number(value.packagesFailed)+
-    "},\"certificate\":\""+value.certificate+"\",\"certificateEntries\":"+number(value.certificateEntries)+",\"state\":\""+value.state+"\",\"printers\":"+number(value.printers)+",\"lockRestored\":"+(value.lockRestored?"true":"false")+"}";
+    "},\"certificate\":\""+value.certificate+"\",\"certificateEntries\":"+number(value.certificateEntries)+",\"state\":\""+value.state+"\",\"printers\":"+number(value.printers)+",\"lockRestored\":"+(value.lockRestored?"true":"false")+",\"layoutLeft\":"+(value.layoutLeft?"true":"false")+"}";
 }
 }  // namespace host::removal

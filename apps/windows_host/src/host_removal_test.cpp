@@ -148,7 +148,7 @@ void upgrades(){
     check(text(result.outcome)=="skipped"&&m.calls==0&&m.untouched()&&!m.programsClosed&&m.printers==2&&m.lockChanged&&!result.lockRestored&&!result.reason.empty(),"a run that is not a real removal neither asks nor changes anything");
   }
   {Machine m;const auto result=cleanup(m,parseRequest({L"--remove=ALL",L"--upgrading="+Newer,L"--product="+Product},Product));
-   check(result.reason=="upgrade"&&resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"skipped\",\"reason\":\"upgrade\",\"nodes\":{\"removed\":0,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":0,\"kept\":0,\"failed\":0},\"certificate\":\"none\",\"certificateEntries\":0,\"state\":\"kept\",\"printers\":0,\"lockRestored\":false}"&&m.lockChanged,"an update reports that it was skipped as an update");}
+   check(result.reason=="upgrade"&&resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"skipped\",\"reason\":\"upgrade\",\"nodes\":{\"removed\":0,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":0,\"kept\":0,\"failed\":0},\"certificate\":\"none\",\"certificateEntries\":0,\"state\":\"kept\",\"printers\":0,\"lockRestored\":false,\"layoutLeft\":false}"&&m.lockChanged,"an update reports that it was skipped as an update");}
   // A default request is not a removal either.
   {Machine m;const auto result=cleanup(m,Request{});check(text(result.outcome)=="skipped"&&m.calls==0&&m.untouched(),"a request nobody parsed is refused");}
   // The Multitap installer is running (install or update): even a command line
@@ -164,7 +164,20 @@ void removals(){
    check(m.devices.empty()&&m.store.empty()&&m.certificates.empty()&&m.trust.empty()&&!m.stateFiles&&m.ledger.empty(),"nothing of Multitap's is left");
    check(m.programsClosed==1,"the tray and Host settings end with the product");
    check(m.log==list({"node:ROOT\\DISPLAY\\0004","forget:ROOT\\DISPLAY\\0004","package:oem12.inf","certificate:Root","forget-trust:Root","certificate:TrustedPublisher","forget-trust:TrustedPublisher","state"}),"the node first, then its package, then the trust, then the records");
-   check(resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"cleaned\",\"reason\":\"\",\"nodes\":{\"removed\":1,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":1,\"kept\":0,\"failed\":0},\"certificate\":\"removed\",\"certificateEntries\":2,\"state\":\"removed\",\"printers\":2,\"lockRestored\":true}"&&!m.lockChanged,"result shape");}
+   check(resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"cleaned\",\"reason\":\"\",\"nodes\":{\"removed\":1,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":1,\"kept\":0,\"failed\":0},\"certificate\":\"removed\",\"certificateEntries\":2,\"state\":\"removed\",\"printers\":2,\"lockRestored\":true,\"layoutLeft\":false}"&&!m.lockChanged,"result shape");}
+  // A lock or a sign-out ended a stream: its display layout waits for somebody to be back. Nobody would put it back after the removal, so
+  // everything goes as always, and that Windows chose the layout is said. (Hosts up to 1.1.124 left all of it, 53137950597.)
+  {Machine m;m.atRest=false;const auto result=cleanup(m,removal());
+   check(text(result.outcome)=="cleaned"&&result.reason.empty()&&result.nodesRemoved==1&&result.packagesRemoved==1&&text(result.certificate)=="removed"&&result.certificateEntries==2&&text(result.state)=="removed"&&result.layoutLeft,"a display layout that waits to be restored kept something of the Host");
+   check(m.devices.empty()&&m.store.empty()&&m.certificates.empty()&&m.trust.empty()&&!m.stateFiles&&m.ledger.empty()&&!m.printers&&!m.lockChanged,"something is left behind a display layout that waits");
+   check(m.log==list({"node:ROOT\\DISPLAY\\0004","forget:ROOT\\DISPLAY\\0004","package:oem12.inf","certificate:Root","forget-trust:Root","certificate:TrustedPublisher","forget-trust:TrustedPublisher","state"}),"the record of the layout goes last, with the display it was made for");
+   check(resultJson(result).find("\"layoutLeft\":true}")!=std::string::npos,"a layout left to Windows is told");}
+  // ... and when Windows keeps the display until a restart, its record stays with the rest: an install after it puts the layout back.
+  {Machine m;m.atRest=false;m.devices[Ours].staysUntilRestart=true;const auto result=cleanup(m,removal());
+   check(text(result.outcome)=="partial"&&result.nodesPending==1&&text(result.certificate)=="nodes"&&m.stateFiles&&m.certificates.size()==2&&result.layoutLeft,"the records of a display that is still there went");}
+  // What such a removal left: the next removal, after the Host was installed again, takes the node, the package and the certificate with it.
+  {Machine m;m.atRest=false;m.devices[Second]={Package};m.ledger.push_back({Second,false});const auto result=cleanup(m,removal());
+   check(text(result.outcome)=="cleaned"&&result.nodesRemoved==2&&result.packagesRemoved==1&&result.certificateEntries==2&&m.devices.empty()&&m.store.empty()&&m.certificates.empty(),"what an earlier removal left stayed after the next one");}
   // A value Windows did not take back is said; the rest of the removal goes on.
   {Machine m;m.lockRefused=true;const auto result=cleanup(m,removal());check(!result.lockRestored&&m.lockChanged&&text(result.outcome)=="cleaned","a lock setting that stayed stopped the removal, or was called restored");}
   // A second recorded node (an interrupted earlier install) and both driver versions in the store.
@@ -202,9 +215,6 @@ void blocked(){
   // A stream is running: the service has not stopped. Nothing is removed.
   {Machine m;m.stopped=false;const auto result=cleanup(m,removal());
    check(text(result.outcome)=="blocked"&&result.reason=="service_running"&&m.untouched()&&m.printers==2&&m.calls==2,"nothing is removed while the Host service runs");check(!m.lockChanged&&result.lockRestored,"Windows kept locking as the Host had set it because something else was blocked");check(m.programsClosed==1,"the files go even then, so the programs end");}
-  // The service stopped but the stream's display layout was not put back.
-  {Machine m;m.atRest=false;const auto result=cleanup(m,removal());
-   check(text(result.outcome)=="blocked"&&result.reason=="display_restore_pending"&&m.untouched()&&m.calls==3&&!m.printers&&result.printers==2,"only the printer is removed while a display layout waits to be restored");}
   // Windows keeps the node until a restart: its driver, publisher and selection stay with it.
   {Machine m;m.devices[Ours].staysUntilRestart=true;const auto result=cleanup(m,removal());
    check(text(result.outcome)=="partial"&&result.nodesPending==1&&result.nodesRemoved==0&&text(result.certificate)=="nodes"&&text(result.state)=="kept","a node that is still there stops the cleanup");

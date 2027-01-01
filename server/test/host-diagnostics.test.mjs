@@ -166,7 +166,7 @@ async function fixture(t) {
 
 test('Authenticated automatic upload persists latest report for admin only and cannot grant streaming', async t => {
   const f = await fixture(t);
-  assert.deepEqual(await f.send({ type: 'host.capabilities', capabilities: f.caps }), { type: 'host.capabilities.ack', accepted: true, diagnosticsProtocol: 'host-diagnostics-v1', closingProtocol: 'host-closing-v1', hostResumeProtocol: 'host-resume-v1', resourcesProtocol: 'host-resources-v2', desktopName: 'TESTER' });
+  assert.deepEqual(await f.send({ type: 'host.capabilities', capabilities: f.caps }), { type: 'host.capabilities.ack', accepted: true, diagnosticsProtocol: 'host-diagnostics-v1', closingProtocol: 'host-closing-v1', hostResumeProtocol: 'host-resume-v1', resourcesProtocol: 'host-resources-v2', desktopName: 'TESTER', desktopId: 'pve-149' });
   assert.equal((await f.api()).body.report, null);
   const observed=report();observed.display.monitorCount=2;observed.display.monitors=ownedMonitors();
   assert.deepEqual(await f.send({ type: 'host.diagnostics', report: observed }), { type: 'host.diagnostics.ack', accepted: true });
@@ -190,7 +190,7 @@ test('Authenticated automatic upload persists latest report for admin only and c
 test('Missing negotiation, malformed reports and revoked hosts cannot populate diagnostic storage', async t => {
   const f = await fixture(t);
   const old = { ...f.caps };delete old.diagnosticsSupported;
-  assert.deepEqual(await f.send({ type: 'host.capabilities', capabilities: old }), { type: 'host.capabilities.ack', accepted: true, closingProtocol: 'host-closing-v1', hostResumeProtocol: 'host-resume-v1', resourcesProtocol: 'host-resources-v2', desktopName: 'TESTER' });
+  assert.deepEqual(await f.send({ type: 'host.capabilities', capabilities: old }), { type: 'host.capabilities.ack', accepted: true, closingProtocol: 'host-closing-v1', hostResumeProtocol: 'host-resume-v1', resourcesProtocol: 'host-resources-v2', desktopName: 'TESTER', desktopId: 'pve-149' });
   assert.equal((await f.send({ type: 'host.diagnostics', report: report() })).accepted, false);
   assert.equal((await f.api('POST', 'admin', undefined, {})).body.error.code, 'host_diagnostics_update_required');
   await f.send({ type: 'host.capabilities', capabilities: f.caps });
