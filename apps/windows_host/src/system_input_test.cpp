@@ -316,7 +316,9 @@ void serviceRouting() {
       ServiceSystemInput barred; auto injector = std::make_shared<FakeHelper>(); barred.attach(injector);
       const auto area = [&](const char* more) { return barred.consume(JsonParser::parse(std::string(R"({"type":"worker.input.area","sessionId":"s1","left":0,"top":0,"right":1024,"bottom":768)") + more + '}'), "s1"); };
       const auto message = [](const std::string& rest) { return JsonParser::parse(R"({"type":"input","sessionId":"s1",)" + rest + '}'); };
-      const auto sent = [&](const std::string& rest) { auto said = message(rest); barred.onPicture(said); expect(barred.route(said) && marked(said), "routed"); auto got = JsonParser::parse(injector->sent.back()); expect(said.get("x").number(-1) == got.get("x").number(-1), "the worker and the injector hear the same place"); return got; };
+      const auto sent = [&](const std::string& rest) { auto said = message(rest); barred.onPicture(said); expect(barred.route(said) && marked(said), "routed"); auto got = JsonParser::parse(injector->sent.back());
+        // Both get the same text, which has 16 digits of a number: what it says, not the number before it was written.
+        const auto worker = JsonParser::parse(jsonObject(said)); for (const char* place : {"x", "y", "contacts"}) expect(jsonObject(worker.get(place)) == jsonObject(got.get(place)), "the worker and the injector hear the same place"); return got; };
       const auto about = [](double value, double to) { return std::abs(value - to) < 0.002; };
       const char* each[] = {R"("event":"button","button":"left","down":true,"x":0.25,"y":0.75)", R"("event":"move","x":0.01,"y":0.5)", R"("event":"wheel","delta":120,"x":0.1,"y":0.9)", R"("event":"pen","phase":"hover","x":0.99,"y":0.5)",
                             R"("event":"touch","contacts":[{"id":1,"phase":"down","x":0.5,"y":0.5},{"id":2,"phase":"down","x":0.25,"y":0.1}])", R"("event":"key","vk":65,"down":true)", R"("event":"moveRelative","dx":1,"dy":1)", R"("event":"text","text":"a")"};

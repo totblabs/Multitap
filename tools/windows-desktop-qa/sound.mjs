@@ -66,7 +66,7 @@ export const machines = (long, toneAt, stood) => long.map(h => { const to = tone
 // first second is left out, and 0.3 s before one: how long the change takes is another question.
 export function stretches(uses, { toneAt, long = [] }) {
   const out = []; let from = null, name = null, changed = false;
-  for (const u of uses) { if (u.event === 'plays') { from = u.at + (changed ? 1000 : 0); name = u.name; } else if (from !== null) { const last = u.event === 'closed', to = u.at - (last ? 0 : 300); if (to - from >= 500) { const inside = long.filter(h => toneAt + h.at * 1000 >= from && toneAt + h.at * 1000 < to + (last ? 1000 : 0)), its = inside.filter(h => h.machine || h.start).map(h => h.ms); out.push({ name, seconds: round((to - from) / 1000), holes: inside.filter(h => !h.machine && !h.start).map(h => h.ms), ...(its.length ? { told: its } : {}) }); } from = null; changed = true; } }
+  for (const u of uses) { if (u.event === 'plays') { from = u.at + (changed ? 1000 : 0); name = u.name; } else if (from !== null) { const last = u.event === 'closed', to = u.at - (last ? 0 : 300); if (to - from >= 500) { const inside = long.filter(h => toneAt + h.at * 1000 >= from && toneAt + h.at * 1000 < to + (last ? 1000 : 0)), its = inside.filter(h => h.machine || h.start || h.end).map(h => h.ms); out.push({ name, seconds: round((to - from) / 1000), holes: inside.filter(h => !h.machine && !h.start && !h.end).map(h => h.ms), ...(its.length ? { told: its } : {}) }); } from = null; changed = true; } }
   return out;
 }
 // Of one job, at each load: no hole over 20 ms where the speaker played (isOurs). What the machine's own device had (isOwn) is told beside it.
@@ -74,7 +74,7 @@ export function compare(rows, isOurs, isOwn) {
   const sum = (load, is) => rows.filter(r => r.load === load && is(r.name ?? '')).reduce((s, r) => ({ seconds: round(s.seconds + r.seconds), over20: s.over20 + r.holes.length, longest: Math.max(s.longest, ...r.holes), pieces: s.pieces + 1 }), { seconds: 0, over20: 0, longest: 0, pieces: 0 }), wrong = [], loads = {};
   for (const load of new Set(rows.map(r => r.load))) {
     const own = sum(load, isOwn), speaker = sum(load, isOurs), text = s => s.seconds ? `${s.over20} in ${s.seconds} s, the longest ${s.longest} ms` : 'was not heard'; loads[load] = { own, speaker };
-    if (load !== 'full' && speaker.over20) wrong.push(`${load}: holes over 20 ms, the speaker ${text(speaker)}; the machine's own device ${text(own)}`);
+    if (load !== 'full' && load !== 'changes' && speaker.over20) wrong.push(`${load}: holes over 20 ms, the speaker ${text(speaker)}; the machine's own device ${text(own)}`);
   }
   return { loads, wrong };
 }

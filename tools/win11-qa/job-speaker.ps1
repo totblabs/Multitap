@@ -2,11 +2,11 @@
 # modern standby
 # no pictures
 # The sound of a PC whose only output device goes away as the stream begins (virtual-speaker-v1), on a real Windows 11: this machine is an approved local PC of
-# the real server, a program at its desktop plays a tone, and speaker.mjs hears it at the viewer's end. Three ways for the device to go, one after the other:
-# hidden (the output goes and its card stays, as a display cable's does), card (the card switched off) and pulled (a USB headset of this virtual machine,
+# the real server, a program at its desktop plays a tone, and speaker.mjs hears it at the viewer's end. Two ways for the device to go, one after the other:
+# hidden (the output goes and its card stays, as a display cable's does) and pulled (a USB headset of this virtual machine,
 # pulled out from outside: machine.mjs, '!plug' and '!unplug'). Last a Windows without any device: hear and life, as on GitHub's own Windows Server.
 # $onlyField (job-speaker-field): two cases alone. $onlyLoad (job-speaker-load, job-speaker-load-vm): the tone beside a program that works as a game does, which the controller's own driver does not hold
-# without a hole; known and told, so it is a job of its own and no condition of a release. $asVm (job-speaker-vm): the same as a VM of the server's, whose sound is captured another way than a local PC's.
+# without a hole; known and told, so it is a job of its own and no condition of a release. $onlyHidden (job-speaker-hidden): an output that goes, again and again. $asVm (job-speaker-vm): the same as a VM of the server's, whose sound is captured another way than a local PC's.
 # Needs of the same release in this branch server/ and tools/windows-desktop-qa; the run's unreleased Host (host.zip) where there is one.
 Get-Node; $root = 'C:\work\repo'; $qa = "$root\tools\windows-desktop-qa"; $out = (New-Item -ItemType Directory -Force C:\out\speaker).FullName; $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8181'
 Push-Location "$root\server"; & npm.cmd ci --ignore-scripts --no-audit --no-fund 2>&1 | Select-Object -Last 2 | ForEach-Object { Say "$_" }; Pop-Location
@@ -33,14 +33,16 @@ try {
   # released, candidate (the program that is to ship) or trial (one of our own that differs from it): by the name of what the run laid over.
   $laid = (Get-Content "$root\tools\win11-qa\on-push.json" -Raw | ConvertFrom-Json).host; $able = $trial -or [version]($env:HOST_VERSION -replace '[^0-9.].*') -ge [version]'1.1.123'; $env:SPEAKER_HOST = if (-not $trial) { if ($able) { 'installer' } else { 'released' } } elseif ($laid -like 'host-trial*') { 'trial' } else { 'candidate' }; Say "the Host program: $env:SPEAKER_HOST $env:HOST_VERSION $((Get-FileHash "$env:ProgramFiles\Multitap\Host\bin\MultitapHost.exe").Hash)"
   # job-speaker-field: only what the records of a real PC show, on a machine of its own.
-  if ($onlyField) { Hear-It 'field' 'field' ''; Hear-It 'judge' 'judge' '' } else {
+  if ($onlyField) { Hear-It 'field' 'field' ''; Hear-It 'judge' 'judge' '' }
+  elseif ($onlyHidden) { $env:SPEAKER_TIMES = '3'; $env:SPEAKER_UNTIL = '16'; Hear-It 'hidden' 'goes' 'hidden'; $env:SPEAKER_TIMES = ''; Hear-It 'judge' 'judge' '' } else {
   $card = @(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'HDAUDIO\*' } | ForEach-Object InstanceId)
   function Set-Card([int]$on) { foreach ($one in $card) { & $env:SOUND_EXE card $one $on | Out-Null }; Start-Sleep 5 }
   $env:SPEAKER_ROUNDS = '30'; $env:SPEAKER_SCREEN = "$qa\screen.ps1"
   # The machine's own card first, and once more after the speaker: what is told beside it.
   if ($onlyLoad) { $env:SPEAKER_OWN = '1'; Hear-It 'load-card' 'load' ''; $env:SPEAKER_OWN = ''; if ($able) { Set-Card 0; Hear-It 'first' 'first' ''; Hear-It 'load' 'load' ''; Set-Card 1; Hear-It 'own' 'own' ''; Hear-It 'judge' 'judge' '' } } else {
   Hear-It 'own' 'own' ''; if ($able) { Set-Card 0; Hear-It 'first' 'first' ''; Hear-It 'life' 'life' ''; Set-Card 1; Hear-It 'own-again' 'own' '' }
-  Hear-It 'hidden' 'goes' 'hidden'; Hear-It 'card' 'goes' 'card'
+  # Not tried: the card switched off under a running tone. Windows refuses it (CM_Disable_DevNode: 23, vetoed), also where it is forced (53104675222). Hidden and pulled are the two ways it really goes.
+  Hear-It 'hidden' 'goes' 'hidden'
   # From here on without the card. The headset is the only device, and is pulled out.
   Set-Card 0; Press '!plug'; Start-Sleep 10
   Hear-It 'pulled' 'goes' 'pulled'; Press '!unplug'; Start-Sleep 5

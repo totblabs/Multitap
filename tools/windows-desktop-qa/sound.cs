@@ -135,8 +135,24 @@ static class Desk {
     timeBeginPeriod(1); Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; var clock = Stopwatch.StartNew(); double last = 0;
     var t = new Thread(() => { while (!over()) { Thread.Sleep(1); double now = clock.Elapsed.TotalMilliseconds; if (now - last >= 10) lines.Say("stood", "ms", now - last); last = now; } }); t.IsBackground = true; t.Priority = ThreadPriority.Highest; t.Start();
   }
+  // Once a second how busy all processors were, and above a third of them by whom ("name percent", of all processors): a program of Windows' own that takes them for a while makes holes too.
+  [DllImport("ntdll")] static extern int NtQuerySystemInformation(int what, IntPtr data, int size, out int needed);
+  static Dictionary<long, KeyValuePair<string, double>> Times() {
+    var all = new Dictionary<long, KeyValuePair<string, double>>(); int size = 1 << 20, needed; var data = Marshal.AllocHGlobal(size);
+    try {
+      while (NtQuerySystemInformation(5, data, size, out needed) != 0) { if (size > 1 << 25) return all; Marshal.FreeHGlobal(data); size *= 2; data = Marshal.AllocHGlobal(size); }
+      for (var p = data; ; ) { int length = (ushort)Marshal.ReadInt16(p, 56); var text = Marshal.ReadIntPtr(p, 64); long id = Marshal.ReadInt64(p, 80); all[id] = new KeyValuePair<string, double>((text == IntPtr.Zero ? "Idle" : Marshal.PtrToStringUni(text, length / 2)) + ":" + id, (Marshal.ReadInt64(p, 40) + Marshal.ReadInt64(p, 48)) / 1e4); int next = Marshal.ReadInt32(p); if (next == 0) break; p = new IntPtr(p.ToInt64() + next); }
+    } finally { Marshal.FreeHGlobal(data); } return all;
+  }
+  static void Load(Lines lines, Func<bool> over) {
+    var t = new Thread(() => { long i0, k0, u0, i1, k1, u1; GetSystemTimes(out i0, out k0, out u0); var was = Times();
+      while (!over()) { Thread.Sleep(1000); GetSystemTimes(out i1, out k1, out u1); var now = Times(); double whole = (k1 - k0 + u1 - u0) / 1e4, busy = whole - (i1 - i0) / 1e4; if (whole <= 0) continue; var by = new List<KeyValuePair<string, double>>();
+        foreach (var p in now) { KeyValuePair<string, double> before; if (p.Key != 0) by.Add(new KeyValuePair<string, double>(p.Value.Key, (p.Value.Value - (was.TryGetValue(p.Key, out before) && before.Key == p.Value.Key ? before.Value : 0)) / whole * 100)); }
+        by.Sort((a, b) => b.Value.CompareTo(a.Value)); var top = new List<object>(); if (busy / whole > 0.33) for (int n = 0; n < 5 && n < by.Count; n++) top.Add(by[n].Key + " " + Math.Round(by[n].Value));
+        lines.Say("busy", "percent", Math.Round(busy / whole * 100), "top", top); i0 = i1; k0 = k1; u0 = u1; was = now; } }); t.IsBackground = true; t.Priority = ThreadPriority.AboveNormal; t.Start();
+  }
   static int WatchIt(string file, string stop) {
-    bool ends = false; var lines = new Lines(file); Beat(lines, () => ends); var watch = new Watch(lines); var all = (IEnumerator)new Enumerator(); int hr = all.RegisterEndpointNotificationCallback(watch); var d = Default(all); lines.Say("watching", "registered", Hex(hr), "default", Id(d), "name", Name(d));
+    bool ends = false; var lines = new Lines(file); Beat(lines, () => ends); Load(lines, () => ends); var watch = new Watch(lines); var all = (IEnumerator)new Enumerator(); int hr = all.RegisterEndpointNotificationCallback(watch); var d = Default(all); lines.Say("watching", "registered", Hex(hr), "default", Id(d), "name", Name(d));
     string last = Id(d); while (!File.Exists(stop)) { Thread.Sleep(20); d = Default(all); var id = Id(d); if (id != last) { last = id; lines.Say("isDefault", "id", id, "name", Name(d)); } }
     ends = true; all.UnregisterEndpointNotificationCallback(watch); lines.Say("end"); return 0;
   }
