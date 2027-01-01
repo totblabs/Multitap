@@ -59,19 +59,22 @@ export function measure(packets, { from = null } = {}) {
   if (!silent && packets.length > 500) { const span = packets.at(-1).pts - packets[0].pts, sent = packets.slice(0, -1).reduce((sum, p) => sum + p.pcm.length / 2, 0) * 1e6 / RATE; heard.clockPpm = Math.round((sent / span - 1) * 1e6); }
   return heard;
 }
+// The holes in which the machine itself stood still. `stood`: [{ at, ms }] of a clock beside the sound (sound.exe watch), `at` the end of each standstill, in the clock of `toneAt`. A hole is the machine's
+// where such a standstill within the 0.2 s before its end explains all of it but 20 ms; it is told and not judged.
+export const machines = (long, toneAt, stood) => long.map(h => { const to = toneAt + h.at * 1000 + h.ms, still = Math.max(0, ...stood.filter(s => s.at > to - h.ms - 200 && s.at - s.ms < to).map(s => s.ms)); return { ...h, ...(still ? { still: round(still) } : {}), ...(h.ms - still <= 20 ? { machine: true } : {}) }; });
 // Which device the tone went to, for how long, and every hole over 20 ms there. `uses`: what the program wrote down, [{ at, event, name }], in the clock of `toneAt`. After a change of the device the
 // first second is left out, and 0.3 s before one: how long the change takes is another question.
 export function stretches(uses, { toneAt, long = [] }) {
   const out = []; let from = null, name = null, changed = false;
-  for (const u of uses) { if (u.event === 'plays') { from = u.at + (changed ? 1000 : 0); name = u.name; } else if (from !== null) { const last = u.event === 'closed', to = u.at - (last ? 0 : 300); if (to - from >= 500) { const inside = long.filter(h => toneAt + h.at * 1000 >= from && toneAt + h.at * 1000 < to + (last ? 1000 : 0)).map(h => h.ms); out.push({ name, seconds: round((to - from) / 1000), holes: inside }); } from = null; changed = true; } }
+  for (const u of uses) { if (u.event === 'plays') { from = u.at + (changed ? 1000 : 0); name = u.name; } else if (from !== null) { const last = u.event === 'closed', to = u.at - (last ? 0 : 300); if (to - from >= 500) { const inside = long.filter(h => toneAt + h.at * 1000 >= from && toneAt + h.at * 1000 < to + (last ? 1000 : 0)), its = inside.filter(h => h.machine || h.start).map(h => h.ms); out.push({ name, seconds: round((to - from) / 1000), holes: inside.filter(h => !h.machine && !h.start).map(h => h.ms), ...(its.length ? { told: its } : {}) }); } from = null; changed = true; } }
   return out;
 }
-// Of the same job, the speaker (isOurs) beside the machine's own device (isOwn), at each load: no more holes over 20 ms in the same time, and no longer ones.
+// Of one job, at each load: no hole over 20 ms where the speaker played (isOurs). What the machine's own device had (isOwn) is told beside it.
 export function compare(rows, isOurs, isOwn) {
   const sum = (load, is) => rows.filter(r => r.load === load && is(r.name ?? '')).reduce((s, r) => ({ seconds: round(s.seconds + r.seconds), over20: s.over20 + r.holes.length, longest: Math.max(s.longest, ...r.holes), pieces: s.pieces + 1 }), { seconds: 0, over20: 0, longest: 0, pieces: 0 }), wrong = [], loads = {};
   for (const load of new Set(rows.map(r => r.load))) {
-    const own = sum(load, isOwn), speaker = sum(load, isOurs), allowed = own.seconds ? Math.ceil(own.over20 * speaker.seconds / own.seconds) : null; loads[load] = { own, speaker, allowed }; if (load === 'full' || !speaker.seconds) continue;
-    if (allowed === null) wrong.push(`${load}: nothing of the machine's own device to compare with`); else { if (speaker.over20 > allowed) wrong.push(`${load}: ${speaker.over20} holes over 20 ms in ${speaker.seconds} s, its own device ${own.over20} in ${own.seconds} s`); if (speaker.longest > Math.max(20, own.longest)) wrong.push(`${load}: one of ${speaker.longest} ms, its own device's longest is ${own.longest}`); }
+    const own = sum(load, isOwn), speaker = sum(load, isOurs), text = s => s.seconds ? `${s.over20} in ${s.seconds} s, the longest ${s.longest} ms` : 'was not heard'; loads[load] = { own, speaker };
+    if (load !== 'full' && speaker.over20) wrong.push(`${load}: holes over 20 ms, the speaker ${text(speaker)}; the machine's own device ${text(own)}`);
   }
   return { loads, wrong };
 }

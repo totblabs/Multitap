@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { compare, decode, faults, measure, ogg, packet, stretches } from './sound.mjs';
+import { compare, decode, faults, machines, measure, ogg, packet, stretches } from './sound.mjs';
 
 // `seconds` of 440 Hz as the Host sends it: 10 ms a packet, the left side twice as loud. `edit` may change the samples or the times.
 function tone(seconds, { pitch = 440, level = 0.25, start = 3_000_000, silence = 0, sample = (n, v) => v, pts = (n, t) => t, drop = () => false, arrive = (n, t) => t } = {}) {
@@ -37,6 +37,11 @@ test('samples left out or played twice are jumps, times that wander are none', (
 });
 test('packets that come late', () => { const v = measure(decode(tone(5, { arrive: (n, t) => n >= 300 && n < 308 ? 1000 + 308 * 10 : t }), false)); near(v.lateMs.most, 80, 1, 'late'); near(v.longestWaitMs, 90, 1, 'wait'); assert.equal(v.holes, 0); });
 test('noise is told', () => { const v = measure(decode(tone(3, { sample: (n, s) => s + (n % 7 < 3 ? 0.02 : -0.015) }), false)); assert.ok(v.noiseDb > -25 && v.noiseDb < -10, v.noiseDb); });
+test('a machine that stood still itself', () => {
+  const long = [{ at: 2, ms: 45 }, { at: 4, ms: 45 }, { at: 6, ms: 45 }, { at: 8, ms: 300 }], v = machines(long, 1000, [{ at: 3020, ms: 30 }, { at: 5030, ms: 12 }, { at: 9200, ms: 250 }]);
+  assert.deepEqual(v, [{ at: 2, ms: 45, still: 30, machine: true }, { at: 4, ms: 45, still: 12 }, { at: 6, ms: 45 }, { at: 8, ms: 300, still: 250 }]); // all but 15 ms; too short; none there; 50 ms of it are not explained
+  assert.deepEqual(stretches([{ at: 1000, event: 'plays', name: 's' }, { at: 11_000, event: 'closed', name: 's' }], { toneAt: 1000, long: v }), [{ name: 's', seconds: 10, holes: [45, 45, 300], told: [45] }]);
+});
 // The tone went to the card for 5 s and then to the speaker: a hole of each belongs to the device that played, the change itself to neither.
 test('each hole belongs to the device that played', () => {
   const uses = [{ at: 1000, event: 'plays', name: 'Card' }, { at: 6000, event: 'moved', name: 'Card' }, { at: 7000, event: 'plays', name: 'Speaker' }, { at: 17_000, event: 'closed', name: 'Speaker' }];
@@ -46,13 +51,10 @@ test('each hole belongs to the device that played', () => {
 });
 test('the speaker beside the machine\'s own device', () => {
   const row = (name, load, seconds, ...holes) => ({ name, load, seconds, holes }), judge = (...rows) => compare(rows, n => n === 's', n => n === 'c').wrong;
-  assert.deepEqual(judge(row('c', 'rest', 20, 30, 40), row('s', 'rest', 20, 25, 40)), []); // as many, as long
-  assert.equal(judge(row('c', 'rest', 20, 30, 40), row('s', 'rest', 20, 25, 25, 25)).length, 1); // one more
-  assert.equal(judge(row('c', 'rest', 20, 30, 40), row('s', 'rest', 20, 41)).length, 1); // longer
-  assert.deepEqual(judge(row('c', 'rest', 20, 30), row('s', 'rest', 30, 30), row('s', 'rest', 30, 30), row('headset', 'rest', 9, 2058)), []); // three times as long: three are allowed
-  assert.equal(judge(row('c', 'rest', 20), row('s', 'rest', 20, 21)).length, 2); assert.deepEqual(judge(row('c', 'rest', 20), row('s', 'rest', 20)), []);
-  assert.equal(judge(row('c', 'rest', 20, 50), row('c', 'game', 20), row('s', 'game', 20, 21)).length, 2); // each load by itself
-  assert.equal(judge(row('s', 'rest', 20)).length, 1); assert.deepEqual(judge(row('s', 'full', 20, 300), row('c', 'rest', 9), row('s', 'rest', 9)), []); // nothing to compare with; every processor full is told only
+  assert.deepEqual(judge(row('c', 'rest', 20), row('s', 'rest', 20)), []); assert.deepEqual(judge(row('s', 'rest', 20)), []);
+  assert.equal(judge(row('c', 'rest', 20, 30, 40), row('s', 'rest', 20, 21)).length, 1); // the own device's holes excuse none
+  assert.equal(judge(row('s', 'rest', 20, 21), row('s', 'rest', 30), row('s', 'game', 60, 30)).length, 2); // each load by itself
+  assert.deepEqual(judge(row('c', 'rest', 20, 30), row('headset', 'rest', 9, 2058), row('s', 'full', 20, 300)), []); // neither is the speaker; every processor full is told only
 });
 // What the Host sends is Opus where the viewer asks for it. Needs ffmpeg with an Opus encoder.
 const ffmpeg = process.env.FFMPEG || 'ffmpeg', has = spawnSync(ffmpeg, ['-version'], { windowsHide: true }).status === 0;

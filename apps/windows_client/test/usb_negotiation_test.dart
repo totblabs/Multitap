@@ -277,7 +277,7 @@ void main() {
       await flush();
       expect(session.usb, isNull, reason: 'not before both outputs show');
       media.currentStats = track.trackStats();
-      await Future<void>.delayed(const Duration(milliseconds: 1050));
+      await track.until(() => session.usb != null);
       expect(session.independentOutputs, isTrue);
       expect(session.usb, isNotNull);
       expect(created, hasLength(1));

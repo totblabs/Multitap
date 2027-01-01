@@ -130,10 +130,15 @@ static class Desk {
     IDevice first; int asked = all.GetDefaultAudioEndpoint(0, 0, out first);
     Console.WriteLine(Lines.Row("at", Lines.Now(), "audio", Service("Audiosrv"), "builder", Service("AudioEndpointBuilder"), "listed", Hex(hr), "outputs", rows, "default", asked >= 0 ? Id(first) : null, "defaultName", asked >= 0 ? Name(first) : null, "asked", Hex(asked), "nodes", Nodes()).Json); return 0;
   }
+  // A clock of the highest priority that wants its turn every millisecond: where it does not get it for 10 ms or more, the whole machine stood still, not the program that is tested.
+  static void Beat(Lines lines, Func<bool> over) {
+    timeBeginPeriod(1); Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; var clock = Stopwatch.StartNew(); double last = 0;
+    var t = new Thread(() => { while (!over()) { Thread.Sleep(1); double now = clock.Elapsed.TotalMilliseconds; if (now - last >= 10) lines.Say("stood", "ms", now - last); last = now; } }); t.IsBackground = true; t.Priority = ThreadPriority.Highest; t.Start();
+  }
   static int WatchIt(string file, string stop) {
-    var lines = new Lines(file); var watch = new Watch(lines); var all = (IEnumerator)new Enumerator(); int hr = all.RegisterEndpointNotificationCallback(watch); var d = Default(all); lines.Say("watching", "registered", Hex(hr), "default", Id(d), "name", Name(d));
+    bool ends = false; var lines = new Lines(file); Beat(lines, () => ends); var watch = new Watch(lines); var all = (IEnumerator)new Enumerator(); int hr = all.RegisterEndpointNotificationCallback(watch); var d = Default(all); lines.Say("watching", "registered", Hex(hr), "default", Id(d), "name", Name(d));
     string last = Id(d); while (!File.Exists(stop)) { Thread.Sleep(20); d = Default(all); var id = Id(d); if (id != last) { last = id; lines.Say("isDefault", "id", id, "name", Name(d)); } }
-    all.UnregisterEndpointNotificationCallback(watch); lines.Say("end"); return 0;
+    ends = true; all.UnregisterEndpointNotificationCallback(watch); lines.Say("end"); return 0;
   }
 
   [DllImport("winmm")] static extern int timeBeginPeriod(int ms);

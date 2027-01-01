@@ -7,7 +7,8 @@
 // its display cable), field (the two ways the records of a real PC show: no device from the stream's first moment on, and one that comes and goes about ten
 // times within 0.1 s, is there for a second or two and is gone). SPEAKER_GOES says how: hidden (the output goes, its card stays: the nearest to a display cable), card (the card is switched
 // off) or pulled (a USB headset of the virtual machine is pulled out, tools/win11-qa). Never on a machine somebody uses.
-// own (a minute with the machine's own device) and judge (the speaker beside that device, over all parts of a job that share the file SPEAKER_BESIDE).
+// first (the first plugging in on a Windows that never saw the speaker, and the connection after it), own (a minute with the machine's own device) and judge (every stretch of the tone that went to the speaker, over
+// all parts of a job that share the file SPEAKER_BESIDE, with the machine's own device beside it).
 // SPEAKER_HOST says which Host program this is, and stands in every line: released, candidate (the program that is to ship) or trial (one that takes the USB
 // driver on a Windows Server too, which the shipping one does not). A pass of a trial is no pass of the program that ships.
 // SOUND_EXE is sound.cs, compiled; FFMPEG decodes Opus. Each step is a row of speaker-<parts>.json; the sound of a step that failed is kept as .wav.
@@ -16,20 +17,21 @@ import { constants, cpus, setPriority } from 'node:os';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { connect, connectBoth, desktop, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
-import { compare, decode, faults, measure, packet, stretches } from './sound.mjs';
+import { compare, decode, faults, machines, measure, packet, stretches } from './sound.mjs';
 
 setPriority(constants.priority.PRIORITY_ABOVE_NORMAL); // the viewer is another machine in real life; what it starts is of normal priority
 let able = false; const which = process.env.SPEAKER_HOST || 'released', parts = (process.argv[5] ?? 'hear').split(','), exe = process.env.SOUND_EXE, steps = [], unix = at => performance.timeOrigin + at, here = at => at - performance.timeOrigin; let stream = null, n = 0;
-// What is still good of the tone, decided 2027-01-01 before the first run of Host 1.1.123 beside a game's load: no hole over 60 ms anywhere, and of holes over 20 ms no more, and no longer ones, than
-// the machine's own sound device has in the same job (part judge). The reason: a virtual machine's own card, without any speaker of ours, already showed 2 to 3 holes of 24 to 40 ms in 20 s.
-// Before that every hole over 20 ms failed; what was run then keeps its verdict.
+// What is still good of the tone, decided 2027-01-01 before the program that ships was run: no hole over 20 ms, but where a clock of its own says that the machine stood still (machines() in sound.mjs). Two
+// more cases are told and not counted: the change from one device to another has a limit of its own in each step, and in the first second of a stream a hole of up to 60 ms (START): a PC's own card had one of
+// 31 ms there in 3 of 3 streams of Host 1.1.122, which has no speaker.
+// (For an hour the rule was milder, "as many as the machine's own card has": those holes came from the pictures machine.mjs took of the virtual machine.)
 // The very first plugging in on a Windows that never saw the speaker is a case of its own (`fresh`): it happens once per desktop, while Windows installs the device. Its first sound has 8 s, its holes are
 // told, and the next connection is judged like every other.
 // Under load, rest (20 s) and game (60 s), this much of what was played has to arrive as well; the
 // machine is 55 to 92 % busy then, the stream's own work included, or the step shows nothing. full: told only. The controller's own receiving thread is an ordinary one and gets one turn in about 0.3 s while every
 // processor is kept busy, on a Windows Server none, and nobody can raise it from outside. breaks (told): every hole of 2 ms or
 // more and every jump of the tone.
-const HOLE = 60, FRESH = 8000, LIMITS = { rest: 0.995, game: 0.995, full: null }; let load = 'rest', fresh = false;
+const HOLE = 20, START = 60, FRESH = 8000, LIMITS = { rest: 0.995, game: 0.995, full: null }; let load = 'rest', fresh = false;
 const file = name => join(out, name), lines = name => existsSync(file(name)) ? readFileSync(file(name), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 const run = (program, ...args) => new Promise((done, fail) => execFile(program, args, { windowsHide: true, maxBuffer: 1 << 26 }, (error, text, errors) => error && error.code !== 0 ? fail(Error(`${args.slice(0, 2).join(' ')}: ${errors || text || error.message}`.slice(0, 500))) : done(text)));
 let doing = ''; // what a step that stands still was waiting for
@@ -49,7 +51,7 @@ async function step(name, work, most = 180) {
   clearTimeout(clock); for (const tone of tones) tone.kill(); row.ms = Math.round(now() - began); console.log(`${(now() / 1000).toFixed(1).padStart(6)} [${which} Host] ${row.ok ? 'PASS' : 'FAIL'} ${name} ${row.ok ? '' : row.error + ' '}${JSON.stringify(row.value ?? null).slice(0, 3000)}`); save(); return row.ok;
 }
 // Which side still answers: the server, the Host at it, Windows' sound.
-async function who() { const within = async work => { const from = now(); return Promise.race([work().then(v => [Math.round(now() - from), v], error => String(error.message)), sleep(5000).then(() => 'no answer within 5 s')]); }; return { server: await within(async () => { const v = await state(); return [v.host?.connected, v.ends]; }), desktop: await within(async () => { const d = await desktop(); return { busy: d.display?.busy, cleanup: d.sessionCleanup?.pending, count: d.display?.activeCount }; }), sound: await within(async () => JSON.parse(await run(exe, 'list')).audio), host: await within(async () => JSON.parse(await run(exe, 'work', 'MultitapHost')).processes.map(p => `${p.session}:${p.threads}`)), stream: stream ? { closed: stream.closed, frames: stream.frames } : null, rows: hostLog().slice(-12).map(r => `${r.time.slice(11, 23)} ${r.values.action}/${r.values.stage ?? ''}`) }; }
+async function who() { if (process.env.SPEAKER_HEADSET) await fetch('http://10.0.2.2:8000/press', { method: 'POST', body: '!picture' }).catch(() => 0); const within = async work => { const from = now(); return Promise.race([work().then(v => [Math.round(now() - from), v], error => String(error.message)), sleep(5000).then(() => 'no answer within 5 s')]); }; return { server: await within(async () => { const v = await state(); return [v.host?.connected, v.ends]; }), desktop: await within(async () => { const d = await desktop(); return { busy: d.display?.busy, cleanup: d.sessionCleanup?.pending, count: d.display?.activeCount }; }), sound: await within(async () => JSON.parse(await run(exe, 'list')).audio), host: await within(async () => JSON.parse(await run(exe, 'work', 'MultitapHost')).processes.map(p => `${p.session}:${p.threads}`)), stream: stream ? { closed: stream.closed, frames: stream.frames } : null, rows: hostLog().slice(-12).map(r => `${r.time.slice(11, 23)} ${r.values.action}/${r.values.stage ?? ''}`) }; }
 const fail = (text, value) => { throw Object.assign(Error(text), { value }); };
 
 // The speaker by what its USB says of itself; Windows' own name of the output goes with it.
@@ -80,7 +82,11 @@ const format = () => (stream.layout ?? stream.info)?.audio;
 // `joined`: the connection came while the tone may have been playing already; what was played before is not missed.
 async function hear(playing, { from = null, hole = HOLE, off = 100, joined = false } = {}) {
   doing = 'the program that plays'; const program = await playing.end(); doing = 'the measuring'; stream.live(); const since = program.playsAt ?? playing.began, got = stream.heard.filter(([at]) => at >= (from ?? since) - 100).map(([at, data]) => packet(at, data));
-  const pieces = decode(got, format()?.format === 'opus'), sound = measure(pieces, { from: from ?? since }), { toneAt, toneEndAt, long, ...rest } = sound, installs = fresh && program.uses.some(u => isOurs_(u.name)); doing = ''; if (installs) fresh = false;
+  const pieces = decode(got, format()?.format === 'opus'), sound = measure(pieces, { from: from ?? since });
+  // What the machine itself stood still for is not the Host's (machines() in sound.mjs).
+  if (sound.toneAt) { sound.long = machines(sound.long, sound.toneAt, lines('sound-devices.jsonl').filter(r => r.event === 'stood').map(r => ({ at: here(r.at), ms: r.ms }))); for (const h of sound.long) if (!h.machine && h.ms <= START && sound.toneAt + h.at * 1000 < stream.heard[0][0] + 1000) h.start = true;
+    const its = sound.long.filter(h => h.machine || h.start); if (its.length) Object.assign(sound, { told: its, longestHoleMs: Math.max(0, ...sound.long.filter(h => !its.includes(h)).map(h => h.ms), ...sound.holesAt.filter(h => h.ms <= 20).map(h => h.ms)), holesAt: sound.holesAt.filter(h => !its.some(o => o.at === h.at && o.ms === h.ms)) }); }
+  const { toneAt, toneEndAt, long, ...rest } = sound, installs = fresh && program.uses.some(u => isOurs_(u.name)); doing = ''; if (installs) fresh = false;
   // What the speaker itself wrote down beside each hole, and in all while the tone was there.
   if (toneAt) { const zero = unix(toneAt); rest.holesAt = sound.holesAt.map(h => ({ ...h, beside: beside(zero + h.at * 1000 - 400, zero + h.at * 1000 + h.ms + 400, zero + h.at * 1000) })); rest.device = {}; for (const row of beside(zero - 200, unix(toneEndAt) + 100)) { const key = row.split(' ')[1]; if (key.startsWith('250/9')) rest.device[key] = (rest.device[key] ?? 0) + 1; } }
   if (toneAt && process.env.SPEAKER_BESIDE && !installs) for (const s of stretches(program.uses, sound)) appendFileSync(process.env.SPEAKER_BESIDE, JSON.stringify({ part: parts.join(), step: playing.name, load, ...s }) + '\n');
@@ -120,6 +126,11 @@ await step('before', async () => {
   // A server from before the speaker does not pass the capability on: then the program's own name says it.
   able = which !== 'released' || value.speaker !== null; if (v.audio !== 'Running') fail('Windows Audio does not run', value); if (!parts.some(p => p === 'goes' || p === 'field' || p === 'own' || p === 'judge') && !process.env.SPEAKER_OWN && active(v).length) fail('Windows has a sound device: this proves nothing', value); if (ours(v).some(o => o.here)) fail('a speaker is plugged in before the first stream', value); value.fresh = fresh = able && !ours(v).length; return value;
 });
+// Something moves on the desktop while `work` runs. A desktop at rest sends one picture a second, so a step that waits for pictures says nothing there (run 53099149769, "size and cut").
+const moves = async work => {
+  const picture = process.env.SPEAKER_SCREEN ? spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', process.env.SPEAKER_SCREEN, '-Out', out], { stdio: 'ignore', windowsHide: true }) : null;
+  try { if (picture) { const from = stream.frames; await until('a moving picture', 20_000, () => stream.live() && stream.frames > from + 60); } return await work(); } finally { picture?.kill(); }
+};
 if (parts.includes('hear')) {
   await waits('waits', 10, {});
   await step('minute', async () => { const v = await hear(play('minute', 60)); return v; });
@@ -128,16 +139,13 @@ if (parts.includes('hear')) {
   // The desktop that needed it once has it from the beginning.
   await waits('second', 10, {});
   // The same stream goes on over a new size and a line that breaks: the speaker stays. How long the sound is away is told, not judged here.
-  await step('size and cut', async () => {
+  await step('size and cut', () => moves(async () => {
     await there(); const from = now(), playing = play('size-and-cut', 16); await sleep(4000); const sized = await stream.size(1600, 900); await sleep(3000); const cutMs = await stream.cut();
     const v = await hear(playing, { hole: null }), value = { sized, cutMs, ...v, defaults: changes(from) }; if (value.defaults.length) fail('Windows had another default meanwhile', value); return value;
-  });
+  }));
   await leave('second end');
   await waits('pcm', 10, {}, { opus: false });
-  if (process.env.SPEAKER_SCREEN) await step('moving', async () => {
-    const picture = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', process.env.SPEAKER_SCREEN, '-Out', out], { stdio: 'ignore', windowsHide: true });
-    try { await sleep(6000); const from = stream.frames, began = now(), v = await hear(play('moving', 30)); return { fps: +((stream.frames - from) * 1000 / (now() - began)).toFixed(1), ...v }; } finally { picture.kill(); }
-  });
+  if (process.env.SPEAKER_SCREEN) await step('moving', () => moves(async () => { const from = stream.frames, began = now(), v = await hear(play('moving', 30)); return { fps: +((stream.frames - from) * 1000 / (now() - began)).toFixed(1), ...v }; }));
   await leave('last end');
   // A window for each of two monitors: the sound of such a stream takes another way through the Host.
   await step('two monitors', async () => { await end(); await twoDisplays(); const playing = play('two', 10, { limit: 20 }); await sleep(1000); const began = now(); stream = await connectBoth([[1280, 720], [1024, 768]], { hear: true }); const v = await hear(playing, { from: began, joined: true }); soon(v, stream.firstPictureMs); return { firstPictureMs: stream.firstPictureMs, ...v, defaults: changes(began) }; });
@@ -190,9 +198,12 @@ if (parts.includes('idle')) await step('idle', async () => {
   const mean = (kind, what) => { const v = rows.filter(r => r.sound === kind).map(r => r[what]); return Math.round(v.reduce((a, b) => a + b, 0) / v.length * 10) / 10; }, value = { rows, with: {}, without: {} }; for (const what of ['service', 'worker', 'engine', 'machine']) { value.with[what] = mean(true, what); value.without[what] = mean(false, what); }
   if (rows.some(r => r.sound && !r.device)) fail('no speaker was plugged in: this proves nothing of it', value); if (rows.some(r => !r.sound && r.device)) fail('a stream without sound had a device', value); if (value.with.service - value.without.service > 10) fail(`the service uses ${value.with.service} instead of ${value.without.service} thousandths of a processor`, value); return value;
 }, 480);
+// Where Windows never saw the speaker: the one time it installs it, and the connection after that.
+if (parts.includes('first')) {
+  if (!fresh) await step('a Windows that never saw the speaker', () => fail('this one did: nothing is shown', shown(first)));
+  await waits('first ever', 14, {}); await leave('first ever end'); await waits('the next one', 10, {}); await leave('the next one end');
+}
 if (parts.includes('load')) {
-  // Where Windows never saw the speaker: the one time it installs it, and the connection after that.
-  if (fresh && !process.env.SPEAKER_OWN) { await waits('first ever', 14, {}); await leave('first ever end'); await waits('the next one', 10, {}); await leave('the next one end'); }
   await step('load: connect', async () => { const { began, firstPictureMs } = await begin(); await until('a default device', able ? 12_000 : 3000, () => defaults(0).at(-1)?.id, 50).catch(() => 0); await sleep(3000); return { firstPictureMs, kind: process.env.PROBE_PC === '1' ? 'pc' : 'vm', device: defaults(0).at(-1)?.name ?? null, defaults: changes(began) }; });
   for (const name of ['rest', 'game', 'full', 'rest again']) await step(name, async () => {
     const seconds = name === 'game' ? 60 : 20, busy = name === 'game' || name === 'full' ? spawn(exe, ['load', String(seconds + 6), name === 'game' ? '70' : '100'], { stdio: 'ignore', windowsHide: true }) : null; const loaded = now(); if (busy) await sleep(1000); const a = (await program()).v, arrives_ = LIMITS[name.split(' ')[0]]; load = name.split(' ')[0]; const playing = play(name.replace(' ', '-'), seconds), during = playing.over.then(async () => { const d = (await program()).v; busy?.kill(); return d; });
@@ -233,7 +244,7 @@ if (parts.includes('field')) {
 }
 if (parts.includes('own')) await minute('its own card');
 if (parts.includes('judge')) await step('beside its own device', () => {
-  const path = process.env.SPEAKER_BESIDE, rows = path && existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : [], { loads, wrong } = compare(rows, isOurs_, name => /High Definition Audio/.test(name)), value = { loads, holes: rows.filter(r => r.holes.length).map(r => `${r.part} ${r.step} ${r.load} ${r.name}: ${r.holes.join(' ')} in ${r.seconds} s`) };
+  const path = process.env.SPEAKER_BESIDE, rows = path && existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : [], { loads, wrong } = compare(rows, isOurs_, name => /High Definition Audio/.test(name)), value = { loads, holes: rows.filter(r => r.holes.length).map(r => `${r.part} ${r.step} ${r.load} ${r.name}: ${r.holes.join(' ')} in ${r.seconds} s`), told: rows.filter(r => r.told).map(r => `${r.part} ${r.step} ${r.load} ${r.name}: ${r.told.join(' ')}`) };
   if (!rows.some(r => isOurs_(r.name))) fail('no tone went to the speaker', value); if (wrong.length) fail(wrong.join('; '), value); return value;
 });
 if (parts.includes('goes')) {
@@ -244,8 +255,11 @@ if (parts.includes('goes')) {
   // The tone is playing when the connection begins. `most`: the longest it may be gone; but for that one hole it has to be whole.
   const loses = (name, most) => step(name, async () => {
     const playing = play(name, 14, { limit: 20 }); await sleep(1500); const { began, firstPictureMs } = await begin(); await sleep(1700); const went = now(), answer = await away();
-    const v = await hear(playing, { from: began, hole: most, off: Infinity }).catch(error => { if (error.value) Object.assign(error.value, { how, firstPictureMs, wentMs: Math.round(went - began), defaults: changes(began), seen: stream.devices?.map(d => [Math.round(d.at - began), d.there]) }); throw error; });
-    const value = { how, answer, firstPictureMs, wentMs: Math.round(went - began), ...v, defaults: changes(began), seen: stream.devices?.map(d => [Math.round(d.at - began), d.there]) }, rest = v.sound.holesAt.slice(1).filter(h => h.ms > HOLE); if (v.installs && v.sound.longestHoleMs > FRESH) fail(`a hole of ${v.sound.longestHoleMs} ms`, value); if (rest.length && !v.installs && !broken) fail(`${rest.length} more holes`, value); return value;
+    const v = await hear(playing, { from: began, hole: most + (broken ? 4000 : 0), off: Infinity }).catch(error => { if (error.value) Object.assign(error.value, { how, firstPictureMs, wentMs: Math.round(went - began), defaults: changes(began), seen: stream.devices?.map(d => [Math.round(d.at - began), d.there]) }); throw error; });
+    const value = { how, answer, firstPictureMs, wentMs: Math.round(went - began), ...v, defaults: changes(began), seen: stream.devices?.map(d => [Math.round(d.at - began), d.there]) }, rest = v.sound.holesAt.slice(1).filter(h => h.ms > HOLE);
+    // Windows says only some 2 s after the virtual machine's headset was pulled out that it is gone. The Host can know it from then on.
+    if (broken) { const gone = playing.rows().find(r => ['lost', 'moved'].includes(r.event) && here(r.at) > went); value.toldMs = gone ? Math.round(here(gone.at) - went) : null; const own = v.sound.longestHoleMs - (value.toldMs ?? 0); if (own > most && !v.installs) fail(`${Math.round(own)} ms of silence after Windows had said that the device is gone`, value); }
+    if (v.installs && v.sound.longestHoleMs > FRESH) fail(`a hole of ${v.sound.longestHoleMs} ms`, value); if (rest.length && !v.installs && !broken) fail(`${rest.length} more holes`, value); return value;
   });
   const leaves = (name, had) => step(name, async () => { const { none } = await endIt(had), from = now(); await home(); const ownMs = await isBack(), v = await gone(); if (none) throw none; return { ownMs, goneMs: Math.round(now() - from), ...left(v.left), defaults: changes(from) }; });
   const keeps = (name, seconds, never) => step(name, async () => { const playing = play(name, seconds); await sleep(1500); const { began } = await begin(), v = await hear(playing, { from: began, hole: 100, off: Infinity }), value = { ...v, defaults: changes(began), speaker: plugged(began) }, later = v.sound.holesAt.filter(h => h.ms > HOLE && h.at > 1); if (later.length) fail(`${later.length} holes after the first second`, value); if (v.endsEarlyMs > 200) fail(`the sound ended ${v.endsEarlyMs} ms before the program did`, value); if (never && value.speaker) fail('a speaker was plugged in beside a device that stays', value); return value; });
