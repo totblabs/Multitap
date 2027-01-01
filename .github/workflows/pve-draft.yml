@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         job: [1,2,3,4]
-        version: [9]
+        version: [9,8]
     steps:
       - name: The build
         env:
