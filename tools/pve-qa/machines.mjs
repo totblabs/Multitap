@@ -59,8 +59,11 @@ export class Machine {
   // The same, shown in the log with its answer.
   async show(command, options) { const text = (await this.ssh(command, { allow: true, ...options })).trim(); say(`${this.id}$ ${command}\n${text.slice(0, 6000).replace(/^/gm, '        ')}`); return text; }
   async scp(from, to) { await this.ssh(`cat > ${to}`, { input: readFileSync(from) }); }
-  // Proxmox answers a question of its own shell tool: all of its daemons are there.
-  ready(limit = 240_000) { return until(this.id + ' ready', async () => (await this.ssh('pvesh get /nodes/localhost/status --output-format json > /dev/null && echo yes', { timeout: 20_000 })).includes('yes'), { limit, every: 1500 }); }
+  // Proxmox answers a question of its own shell tool, and its web service listens (some seconds later: run 53151267534).
+  async ready(limit = 240_000) {
+    await until(this.id + ' ready', async () => (await this.ssh('pvesh get /nodes/localhost/status --output-format json > /dev/null && echo yes', { timeout: 20_000 })).includes('yes'), { limit, every: 1500 });
+    await until(this.id + ' listens', () => new Promise((resolve, reject) => { const s = connect({ host: this.ip, port: 8006, timeout: 3000 }, () => { s.destroy(); resolve(true); }); s.on('error', reject); s.on('timeout', () => { s.destroy(); reject(Error('silent')); }); }), { limit, every: 200 });
+  }
 }
 export const machines = { a: new Machine('a', 1, 'pve'), b: new Machine('b', 2, 'pve'), c: new Machine('c', 3, 'pve-c') };
 

@@ -1,7 +1,7 @@
 // node facts.mjs [section ...]: what the several-Proxmox design assumes of Proxmox, asked of real ones. A section that stops says so and the next one goes on;
 // the exit code is the number of sections that stopped. Each writes results/<section>.log.
 import { randomUUID } from 'node:crypto'; import { readFileSync, writeFileSync, existsSync } from 'node:fs'; import { join } from 'node:path'; import { X509Certificate } from 'node:crypto'; import { connect as tlsConnect } from 'node:tls';
-import { enroll, hide, logTo, machines, out, rootPassword, say, sleep, until, work } from './machines.mjs'; import { client, proxmox, see, wire } from './ask.mjs';
+import { enroll, hide, logTo, machines, out, rootPassword, say, sleep, until, work } from './machines.mjs'; import { client, proxmox, see, wire } from './ask.mjs'; import { tinyLinux } from './tiny.mjs';
 import { smbiosUuid, tokenMoves, validateProxmox } from '../../server/src/proxmox.mjs'; import { accessOf, readRights } from '../../server/src/proxmox-access.mjs'; import { findRegistered } from '../../server/src/proxmox-address.mjs';
 const { a, b, c } = machines, file = join(work, 'state.json'), state = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { settings: {}, uuid: {} }, keep = () => writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
 const S = state.settings, U = state.uuid, sections = {}, wanted = process.argv.slice(2); hide(rootPassword());
@@ -11,16 +11,6 @@ const compare = (name, was, is) => { const same = k => was[k] === is[k] ? 'SAME'
 const leaf = (host, port = 8006) => new Promise((resolve, reject) => { const s = tlsConnect({ host, port, rejectUnauthorized: false }, () => { const x = s.getPeerX509Certificate(); s.end(); resolve(x); }); s.on('error', reject); });
 const certificate = async (name, host) => { const x = await leaf(host); say(`certificate ${name} (${host}): subject ${x.subject.replaceAll('\n', ', ')}; names ${x.subjectAltName}; issuer ${x.issuer.replaceAll('\n', ', ')}; until ${x.validTo}; ${x.fingerprint256.slice(0, 23)}`); return x; };
 const authority = async m => { const x = new X509Certificate(await m.ssh('cat /etc/pve/pve-root-ca.pem')); say(`CA of ${m.id}: ${x.subject.replaceAll('\n', ', ')} ${x.fingerprint256.slice(0, 23)}`); return x.fingerprint256; };
-// A tiny Linux that powers itself off when its power button is pressed: the node's own kernel, and busybox as everything else.
-const TINY = `set -e; d=$(mktemp -d); mkdir -p $d/bin $d/dev $d/proc $d/sys; cp /bin/busybox $d/bin/; for l in $(ldd /bin/busybox | grep -o '/[^ ]*'); do mkdir -p $d$(dirname $l); cp $l $d$l; done
-cat > $d/init <<'END'
-#!/bin/busybox sh
-/bin/busybox mount -t devtmpfs dev /dev; /bin/busybox mount -t proc proc /proc; /bin/busybox mount -t sysfs sys /sys
-echo "tiny: up $(/bin/busybox cat /sys/class/dmi/id/product_uuid)"
-for e in /dev/input/event*; do (/bin/busybox dd if=$e bs=24 count=1 > /dev/null 2>&1; echo "tiny: button"; /bin/busybox poweroff -f) & done
-while :; do /bin/busybox sleep 60; done
-END
-chmod +x $d/init; (cd $d; find . | cpio -o -H newc --quiet | gzip) > /root/tiny.img; rm -r $d; ls -l /root/tiny.img; ls /boot/vmlinuz-* | tail -1`;
 const create = async (m, vmid, { name = 'tiny-' + vmid, disk = true, more = '' } = {}) => { await m.ssh(`qm create ${vmid} --name ${name} --memory 64 --kvm 0 --cpu qemu64 --vga std --net0 virtio,bridge=vmbr0 ${disk ? '--scsi0 local-lvm:1' : ''} ${more}`); return identity(m, vmid); };
 // A task to its end, looked at as the broker does.
 const follow = async (config, answer, { limit = 300_000, every = 250, log = true } = {}) => { const start = performance.now(); let seen = ''; for (;;) { const t = await proxmox.task(config, answer.node, answer.task); if (t.status !== seen) { say(`   task ${answer.action ?? ''} ${t.status} ${t.exitStatus ?? ''} after ${Math.round(performance.now() - start)} ms`); seen = t.status; } if (t.status === 'stopped') { if (log) say('   its log:', await proxmox.taskLog(config, answer.node, answer.task)); return t; } if (performance.now() - start > limit) { say('   given up after', limit, 'ms'); return t; } await sleep(every); } };
@@ -65,8 +55,8 @@ sections.power = async () => {
   // One that cannot start, and why.
   await a.ssh('qm create 109 --name cannot --memory 64 --kvm 0 --args "-nosuchoption"'); U[109] = (await identity(a, 109)).smbios; await go(109, 'start'); await a.ssh('qm set 109 --delete args && qm set 109 --lock backup'); await go(109, 'start'); await a.ssh('qm unlock 109 && qm set 109 --template 1 || true'); await client('a template', p => p.machineIdentity(C, 109, target(109))); await a.ssh('qm destroy 109', { allow: true });
   // One that hears it.
-  await a.show(TINY); await a.ssh(`qm create 104 --name hears --memory 256 --kvm 0 --vga std --serial0 socket --args "-kernel $(ls /boot/vmlinuz-* | tail -1) -initrd /root/tiny.img -append 'console=ttyS0 quiet'"`); U[104] = (await identity(a, 104)).smbios; keep();
-  await go(104, 'start'); await sleep(45_000); await a.show('timeout 2 qm monitor 104 <<< "info status" | head -5'); await go(104, 'reboot', { limit: 240_000 }); await sleep(45_000); await go(104, 'shutdown', { limit: 240_000 }); await client('consoleIdentity of one with args', p => p.consoleIdentity(C, 104, target(104)));
+  U[104] = (await tinyLinux(a, 104)).uuid; keep();
+  await go(104, 'start'); await sleep(45_000); await a.show('timeout 2 qm monitor 104 <<< "info status" | head -5'); await go(104, 'reboot', { limit: 240_000 }); await sleep(45_000); await go(104, 'shutdown', { limit: 240_000 }); await a.ssh('qm set 104 --kvm 1'); say('the same with the processor\'s own virtualization, two levels down:'); await go(104, 'start'); await sleep(15_000); await go(104, 'shutdown', { limit: 240_000 }); await a.ssh('qm stop 104; qm set 104 --kvm 0', { allow: true }); await client('consoleIdentity of one with args', p => p.consoleIdentity(C, 104, target(104)));
 };
 
 // ---- what Proxmox says of a VM that is not there
