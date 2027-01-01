@@ -397,7 +397,10 @@ struct Worker {
   HANDLE section = nullptr, event = nullptr; uint8_t* view = nullptr; uint32_t width = 0, height = 0;
   std::string id = "s1"; std::atomic<int> desk{-1}; std::atomic<int> drawn{0};  // the desktop's colour (-1: Windows gives no picture of it)
   Agent agent;
-  Worker() : agent([](const std::wstring&) {}, nullptr, [this](bool text, std::vector<uint8_t> bytes) { take(text, std::move(bytes)); }) {
+  Worker() : agent([](const std::wstring&) {}, nullptr, [this](bool text, std::vector<uint8_t> bytes) { take(text, std::move(bytes)); }) { begin(); }
+  // What it injects goes to `inject`, on a desktop of that size.
+  Worker(RemoteInput::Injector inject, RemotePointerBounds bounds) : agent([](const std::wstring&) {}, [this](bool text, std::vector<uint8_t> bytes) { take(text, std::move(bytes)); }, std::move(inject), std::move(bounds)) { begin(); }
+  void begin() {
     agent.captureDiagnostic([this](uint32_t stage, uint32_t value) { std::lock_guard lock(mutex); records.push_back({stage, value}); });
     agent.lockLook(look());
   }
@@ -478,6 +481,27 @@ void asItIs() {
   w.unlocked = w.desktop = false; require(w.wait([&] { return w.has("worker.lock.away", texts); }), "it gives way to the lock"); require(!w.has("stream.unavailable") && !w.has("stream.resize.failed"), "and does not end");
   const int drawn = w.drawn; w.agent.lockScreen(command); require(w.wait([&] { return w.has("worker.secure.request", texts); }), "the lock screen again"); w.grant(); w.frame(51);
   const size_t last = [&] { std::lock_guard lock(w.mutex); return w.videos.size(); }(); w.frame(90); require(w.wait([&] { return w.videos.size() > last; }) && w.drawn == drawn, "alone");
+}
+// The desktop as it is, with bars beside it in the picture: the client's mouse goes where the person sees it. The area with the bars reached
+// beyond the desktop, and there every place is refused: the keys worked and the mouse did not (GitHub 53103701158, Windows Server 2025).
+void bars() {
+  std::mutex mutex; std::vector<MOUSEINPUT> taken;
+  Worker w([&](INPUT& input) { std::lock_guard lock(mutex); if (input.type == INPUT_MOUSE) taken.push_back(input.mi); return 1u; }, [] { return RECT{0, 0, 1920, 1080}; });
+  w.unlocked = w.desktop = true; w.desk = 120; w.agent.desktopAsItIs(parse(start(true)));
+  require(w.wait([&] { return !w.videos.empty() && w.has("worker.input.area"); }), "the desktop, and where it is");
+  sysinput::ServiceSystemInput service;
+  { std::lock_guard lock(w.mutex); for (const auto& text : w.texts) if (text.find("worker.input.area") != std::string::npos) require(service.consume(parse(text), "s1"), "the service hears where"); }
+  // 1920x1080 in 640x400: 640x360, 20 lines down.
+  struct Place { double x, y; int atX, atY; const char* why; };
+  for (const auto& [x, y, atX, atY, why] : {Place{0.5, 0.5, 960, 540, "the middle"}, Place{0.25, 0.725, 480, 810, "a place beside it"}, Place{0, 20 / 399., 0, 0, "the first pixel"}, Place{1, 379 / 399., 1919, 1079, "the last one"}, Place{0.75, 0.01, 1440, 0, "on a bar: the nearest edge"}}) {
+    auto press = parse("{\"type\":\"input\",\"sessionId\":\"s1\",\"event\":\"button\",\"button\":\"left\",\"down\":true,\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) + '}');
+    { std::lock_guard lock(mutex); taken.clear(); }
+    service.onPicture(press); require(!service.route(press), "no injector: the worker's own"); w.agent.localControl(jsonObject(press));
+    std::lock_guard lock(mutex); require(taken.size() == 1 && (taken[0].dwFlags & MOUSEEVENTF_LEFTDOWN), "a press in the picture is taken");
+    const int inX = int(int64_t(taken[0].dx) * 1920 >> 16), inY = int(int64_t(taken[0].dy) * 1080 >> 16); require(std::abs(inX - atX) <= 3 && std::abs(inY - atY) <= 3, why);
+  }
+  // Files put down go by the picture too.
+  const auto drop = w.agent.dropPoint(0.25, 0.725, ""); require(drop && std::abs(drop->x - 480) <= 3 && std::abs(drop->y - 810) <= 3, "and so do files");
 }
 // The service's word of a lock comes while the capture of the desktop is failing for that same lock (GitHub 53090968226, Windows
 // Server 2025: the stream ended 35 ms after "locked"). The lock screen takes its place; nobody's end is told.
@@ -576,7 +600,7 @@ int main() {
     (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     using namespace lock_stream_test;
     std::string silent;
-    marker(); words(); sessions(); shapes(); around(); displays(); sas(); fingers(); clocks(); dark(); scopes(); helper(); feeds(); purposes(); worker(); opened(); asItIs(); crossed(); std::thread([&] { try { silentDesktop(); } catch (const std::exception& error) { silent = error.what(); } }).join(); if (!silent.empty()) throw std::runtime_error(silent);
+    marker(); words(); sessions(); shapes(); around(); displays(); sas(); fingers(); clocks(); dark(); scopes(); helper(); feeds(); purposes(); worker(); opened(); asItIs(); bars(); crossed(); std::thread([&] { try { silentDesktop(); } catch (const std::exception& error) { silent = error.what(); } }).join(); if (!silent.empty()) throw std::runtime_error(silent);
     std::cout << "lock stream: " << checks << " checks passed\n"; return 0;
   } catch (const std::exception& error) { std::cerr << "lock stream FAILED after " << lock_stream_test::checks << " checks: " << error.what() << '\n'; return 1; }
 }

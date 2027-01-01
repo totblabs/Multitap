@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "json_object.hpp"
+#include "picture_fit.hpp"
 #include "secure_desktop_ipc.hpp"
 #include "stream_resize.hpp"  // resizeAcceptProtocol
 
@@ -271,16 +272,6 @@ inline bool lockedAfter(uint32_t stream, const ConsoleNow& now, const std::vecto
   return now.locked;
 }
 
-// How a picture of one shape lies in another: as large as it fits, in the middle, bars beside it. Never stretched.
-struct Fit { int x = 0, y = 0, width = 0, height = 0; };
-inline Fit fit(int sourceWidth, int sourceHeight, int width, int height) {
-  if (sourceWidth < 1 || sourceHeight < 1 || width < 1 || height < 1) return {};
-  Fit to;
-  if (int64_t(sourceWidth) * height >= int64_t(sourceHeight) * width) { to.width = width; to.height = std::clamp(int((int64_t(sourceHeight) * width + sourceWidth / 2) / sourceWidth), 1, height); }
-  else { to.height = height; to.width = std::clamp(int((int64_t(sourceWidth) * height + sourceHeight / 2) / sourceHeight), 1, width); }
-  to.x = (width - to.width) / 2; to.y = (height - to.height) / 2;
-  return to;
-}
 // Where the whole picture, bars and all, would be on the desktop when that display lies in it so: a place in the picture is then the same
 // place in this area, which may reach beyond the display.
 struct Area { int left = 0, top = 0, right = 0, bottom = 0; bool operator==(const Area&) const = default; };
@@ -295,11 +286,6 @@ inline Area around(const Area& display, int width, int height) {
   side(display.left, display.right, width, in.x, in.width, out.left, out.right);
   side(display.top, display.bottom, height, in.y, in.height, out.top, out.bottom);
   return out;
-}
-// A place (0..1) in the whole picture as a place in what lies in it. On a bar: the nearest edge.
-inline double within(double at, int size, int from, int length) {
-  if (size < 2 || length < 2) return 0;
-  return std::clamp((at * (size - 1) - from) / (length - 1), 0.0, 1.0);
 }
 
 // What a stream's capture thread shows: the desktop from its capture, Windows' lock screen, or the desktop as it is: its primary display,

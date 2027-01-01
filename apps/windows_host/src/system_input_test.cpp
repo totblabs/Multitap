@@ -310,6 +310,32 @@ void serviceRouting() {
                              R"({"type":"worker.input.area","sessionId":"s1","left":"0","top":0,"right":10,"bottom":10})", R"({"type":"worker.input.future","sessionId":"s1"})"})
       expect(service.consume(JsonParser::parse(text), "s1"), "worker.input.* is consumed (never forwarded), valid or not");
     expect(helper->sent.size() == 4, "a foreign, empty or malformed rectangle reaches nobody");
+    // lock-stream-v1, the desktop as it is: a display of 1024x768 in a picture of 1600x900 is 1200x900 in the middle of it. The injector's
+    // rectangle is the display's, and the client's places become places on it.
+    {
+      ServiceSystemInput barred; auto injector = std::make_shared<FakeHelper>(); barred.attach(injector);
+      const auto area = [&](const char* more) { return barred.consume(JsonParser::parse(std::string(R"({"type":"worker.input.area","sessionId":"s1","left":0,"top":0,"right":1024,"bottom":768)") + more + '}'), "s1"); };
+      const auto message = [](const std::string& rest) { return JsonParser::parse(R"({"type":"input","sessionId":"s1",)" + rest + '}'); };
+      const auto sent = [&](const std::string& rest) { auto said = message(rest); barred.onPicture(said); expect(barred.route(said) && marked(said), "routed"); auto got = JsonParser::parse(injector->sent.back()); expect(said.get("x").number(-1) == got.get("x").number(-1), "the worker and the injector hear the same place"); return got; };
+      const auto about = [](double value, double to) { return std::abs(value - to) < 0.002; };
+      const char* each[] = {R"("event":"button","button":"left","down":true,"x":0.25,"y":0.75)", R"("event":"move","x":0.01,"y":0.5)", R"("event":"wheel","delta":120,"x":0.1,"y":0.9)", R"("event":"pen","phase":"hover","x":0.99,"y":0.5)",
+                            R"("event":"touch","contacts":[{"id":1,"phase":"down","x":0.5,"y":0.5},{"id":2,"phase":"down","x":0.25,"y":0.1}])", R"("event":"key","vk":65,"down":true)", R"("event":"moveRelative","dx":1,"dy":1)", R"("event":"text","text":"a")"};
+      // Every other stream: what the client sent, to the letter, before any rectangle and with one that names no picture.
+      const auto untouched = [&] { for (const char* text : each) { auto said = message(text); barred.onPicture(said); expect(jsonObject(said) == jsonObject(message(text)), "an input of an ordinary stream was changed"); }
+        host::held::Standing at; at.x = 0.3; at.left = 0.1; const auto same = barred.inPicture(at); expect(same.x == 0.3 && same.left == 0.1 && same.right == 1 && same.bottom == 1, "where the pointer stands in an ordinary stream was changed"); };
+      untouched(); expect(area(""), "an ordinary rectangle"); untouched();
+      expect(area(R"(,"pictureWidth":1600,"pictureHeight":900)") && JsonParser::parse(injector->sent.back()).get("right").number() == 1024, "the display itself");
+      const auto press = sent(each[0]); expect(about(press.get("x").number(-1), 1. / 6) && about(press.get("y").number(-1), 0.75), "a place in the picture is that place on the display");
+      expect(about(sent(each[1]).get("x").number(-1), 0) && about(sent(each[3]).get("x").number(-1), 1), "on a bar: the nearest edge");
+      const auto touch = sent(each[4]); const auto& fingers = std::get<Json::Array>(touch.get("contacts").value);
+      expect(fingers.size() == 2 && about(fingers[0].get("x").number(-1), 0.5) && about(fingers[1].get("x").number(-1), 1. / 6) && about(fingers[1].get("y").number(-1), 0.1), "and each finger's");
+      for (const char* text : {each[5], each[6], each[7]}) { auto said = message(text); barred.onPicture(said); expect(jsonObject(said) == jsonObject(message(text)), "an input without a place has none"); }
+      auto letGo = JsonParser::parse(R"({"type":"input.reset","sessionId":"s1"})"); barred.onPicture(letGo); expect(jsonObject(letGo) == R"({"sessionId":"s1","type":"input.reset"})", "nor has a reset");
+      host::held::Standing at; at.x = 1. / 6; at.y = 0.75; at = barred.inPicture(at);
+      expect(about(at.x, 0.25) && about(at.y, 0.75) && about(at.left, 0.125) && about(at.right, 0.875) && about(at.top, 0) && about(at.bottom, 1), "and where the pointer stands goes back to the picture");
+      // The stream has its display: as every other one again.
+      expect(area(""), "the stream's own rectangle"); untouched();
+    }
     for (const char* text : {R"({"type":"stream.info"})", R"({"type":"worker.secure.request"})", R"({"type":"input","event":"key"})", R"({"type":"worker.inputs"})"})
       expect(!service.consume(JsonParser::parse(text), "s1"), "other worker messages are not this feature's");
     // The injector ended by itself (lock, session change): the worker injects again, unmarked.

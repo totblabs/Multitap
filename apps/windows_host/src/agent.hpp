@@ -252,15 +252,17 @@ class RemoteInput {
   size_t pending() { std::lock_guard lock(mutex_); return keys_.size() + buttons_.size() + size_t(textUnit_.has_value()); }
   // A pointer button this injector pressed is still down (a drag in progress).
   bool buttonHeld() { std::lock_guard lock(mutex_); return !buttons_.empty(); }
-  void area(RECT value) { std::lock_guard lock(mutex_); area_ = value; }
+  void area(RECT value) { area(value, value); }
+  // picture: where the whole picture would be, when it shows that area with bars beside it (lock_stream.hpp around).
+  void area(RECT value, RECT picture) { std::lock_guard lock(mutex_); area_ = value; picture_ = picture; }
   // The desktop pixel of the last position the client named, whether or not Windows took the input there
   // (it drops a movement over a window above this process, and the pointer stays where it was).
   std::optional<POINT> aimed() { std::lock_guard lock(mutex_); return aimed_; }
   // The desktop pixel of a place on the streamed picture; nothing while no picture is streamed.
   std::optional<POINT> place(double x, double y) {
     std::lock_guard lock(mutex_);
-    if (!(x >= 0 && x <= 1) || !(y >= 0 && y <= 1) || area_.right - area_.left < 2 || area_.bottom - area_.top < 2) return std::nullopt;
-    return POINT{LONG(std::lround(area_.left + x * double(area_.right - area_.left - 1))), LONG(std::lround(area_.top + y * double(area_.bottom - area_.top - 1)))};
+    if (!(x >= 0 && x <= 1) || !(y >= 0 && y <= 1) || picture_.right - picture_.left < 2 || picture_.bottom - picture_.top < 2) return std::nullopt;
+    return POINT{LONG(std::lround(picture_.left + x * double(picture_.right - picture_.left - 1))), LONG(std::lround(picture_.top + y * double(picture_.bottom - picture_.top - 1)))};
   }
   // file-drop-v1: this Host holds the pointer for a moment to put files down (file_drop.hpp). The client's movements are passed over
   // meanwhile (the next one says where the pointer is); a button or the wheel waits, so nothing the user presses is lost.
@@ -554,7 +556,7 @@ class RemoteInput {
       lock.unlock(); retry(); lock.lock();
     }
   }
-  Injector inject_;SigninEnterBatch signinEnter_;bool enterTapAwaitingUp_=false;RemotePointerBounds bounds_; RemoteTouch touch_; RemotePen pen_; bool releasePending_ = false; std::mutex mutex_; std::optional<POINT> aimed_; std::map<WORD, Key> keys_; std::set<std::string> buttons_; std::optional<WORD> textUnit_; RECT area_{};
+  Injector inject_;SigninEnterBatch signinEnter_;bool enterTapAwaitingUp_=false;RemotePointerBounds bounds_; RemoteTouch touch_; RemotePen pen_; bool releasePending_ = false; std::mutex mutex_; std::optional<POINT> aimed_; std::map<WORD, Key> keys_; std::set<std::string> buttons_; std::optional<WORD> textUnit_; RECT area_{}, picture_{};
   std::condition_variable releaseWake_; bool releaseClosing_ = false; std::thread releaseWorker_;
   std::function<bool()> numLock_; bool shiftLifted_ = false;
   std::function<PenButtonWay(POINT)> penButton_; std::optional<ButtonStroke> stroke_;
@@ -1130,11 +1132,12 @@ class Agent {
   }
   // The stream whose input the service may hand to its injector, for holdPointer (another thread).
   std::mutex inputSessionMutex_; std::string inputSession_;
-  // The rectangle the stream's picture is on the desktop, for the injector's pointer positions.
-  void systemInputArea(const std::string& session, const RECT& area) {
+  // The rectangle the stream's picture is on the desktop, for the injector's pointer positions. width, height: of a picture that shows it
+  // with bars beside it, so that the service turns the client's places into that rectangle's own (ServiceSystemInput::onPicture).
+  void systemInputArea(const std::string& session, const RECT& area, int width = 0, int height = 0) {
     if (!local_ || bridge_ || session.empty()) return;
     { std::lock_guard lock(inputSessionMutex_); inputSession_ = session; }
-    try { text(std::string("{\"type\":\"") + sysinput::controlArea + "\",\"sessionId\":" + jsonQuote(session) + ",\"left\":" + std::to_string(area.left) + ",\"top\":" + std::to_string(area.top) + ",\"right\":" + std::to_string(area.right) + ",\"bottom\":" + std::to_string(area.bottom) + '}'); } catch (...) {}
+    try { text(std::string("{\"type\":\"") + sysinput::controlArea + "\",\"sessionId\":" + jsonQuote(session) + ",\"left\":" + std::to_string(area.left) + ",\"top\":" + std::to_string(area.top) + ",\"right\":" + std::to_string(area.right) + ",\"bottom\":" + std::to_string(area.bottom) + (width && height ? ",\"pictureWidth\":" + std::to_string(width) + ",\"pictureHeight\":" + std::to_string(height) : std::string()) + '}'); } catch (...) {}
   }
   // Lossless tiles are sent only for the session whose client opted in (ping
   // nonce prefix "lt1-") and did not pause them since ("lt0-": 게임 마우스
@@ -1542,8 +1545,7 @@ class Agent {
           if (!EqualRect(&display, &placed)) {
             placed = display;
             const auto area = lockstream::around({display.left, display.top, display.right, display.bottom}, width, height);
-            const RECT whole{area.left, area.top, area.right, area.bottom};
-            input_.area(whole); systemInputArea(view.session, whole);
+            input_.area(display, RECT{area.left, area.top, area.right, area.bottom}); systemInputArea(view.session, display, width, height);
           }
           lockReturning_ = false; lockRetries_ = 0;
         }

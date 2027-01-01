@@ -1600,7 +1600,7 @@ class ServiceBridge final : public AgentBridge {
           env.release=[]{if(auto* pointer=usb::servicePointerDevice().load())pointer->release();};
           env.start=[this]{pendingInjector_=true;SetEvent(relayWake_.value);};
           env.injector=[systemInput](const std::string& message){systemInput->hold(message);};
-          env.tell=[send=send_,session=id_](const host::held::Standing& standing){const auto message=host::held::pointerHeldJson(session,standing);send(true,{message.begin(),message.end()});};
+          env.tell=[send=send_,session=id_,systemInput](const host::held::Standing& standing){const auto message=host::held::pointerHeldJson(session,systemInput->inPicture(standing));send(true,{message.begin(),message.end()});};
           env.record=inputRecord;
           env.window=[](const host::held::WindowRow& row){recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",true},{"stage",uint32_t(200)+secure::inputRecordStage},{"error",secure::input246(host::held::record246HeldWindow,row.value)},
             {"expected",row.expected},{"items",row.items},{"width",row.width},{"height",row.height},{"missing",row.missing},{"missingOwned",row.missingOwned},{"dropped",row.dropped},{"kib",row.kib},{"fallback",row.fallback},{"cause",row.cause},{"format",row.format},{"stale",row.stale}});};
@@ -2105,7 +2105,7 @@ class ServiceBridge final : public AgentBridge {
     if(lockHeld&&type=="input")return;
     // System input: an input this service writes to its SYSTEM injector goes on to the worker marked, so the
     // worker does not inject it again; a marker of the client's own never passes.
-    if(type=="input"||type=="input.reset"){if(auto* fields=std::get_if<Json::Object>(&command.value)){fields->erase(sysinput::workerMarker);fields->erase(sysinput::workerSeq);}if(const auto system=systemInput_.load())(void)system->route(command);}
+    if(type=="input"||type=="input.reset"){if(auto* fields=std::get_if<Json::Object>(&command.value)){fields->erase(sysinput::workerMarker);fields->erase(sysinput::workerSeq);}if(const auto system=systemInput_.load()){system->onPicture(command);(void)system->route(command);}}
     const auto line=jsonObject(command);(void)pipe_.use([&](HANDLE pipe){(void)workerCommand(pipe,line);});
   }
   void stop() override {

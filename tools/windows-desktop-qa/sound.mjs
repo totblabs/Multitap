@@ -76,9 +76,9 @@ export function compare(rows, isOurs, isOwn) {
   return { loads, wrong };
 }
 // What is wrong with it; nothing: []. `playedMs`: how long the program played, by its own count.
-export function faults(heard, { playedMs, hole = 20, off = 100, level = 0.25 } = {}) {
+export function faults(heard, { playedMs, hole = 20, off = 100, longer = off, level = 0.25 } = {}) {
   if (!heard.tone) return [heard.packets ? `${heard.packets} packets, no tone in them` : 'no sound'];
   const out = []; if (Math.abs(heard.pitch - 440) > 1) out.push(`the pitch is ${heard.pitch} Hz`); if (heard.longestHoleMs > hole) out.push(`a hole of ${heard.longestHoleMs} ms`);
-  if (playedMs !== undefined && Math.abs(heard.lengthMs - playedMs) > off) out.push(`${heard.lengthMs} ms of a tone of ${Math.round(playedMs)} ms`);
+  if (playedMs !== undefined && (heard.lengthMs < playedMs - off || heard.lengthMs > playedMs + longer)) out.push(`${heard.lengthMs} ms of a tone of ${Math.round(playedMs)} ms`);
   if (Math.abs(20 * Math.log10(heard.level / level)) > 1) out.push(`its level is ${heard.level}, not ${level}`); if (Math.abs(20 * Math.log10(heard.right / heard.level * 2)) > 1) out.push(`left ${heard.level}, right ${heard.right}: not two to one`); return out;
 }

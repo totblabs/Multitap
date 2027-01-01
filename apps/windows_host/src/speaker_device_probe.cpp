@@ -1,10 +1,12 @@
 // Explicit probe only, for a Windows that is thrown away (administrator, in a signed-in session): plugs the Host's own speaker
 // (speaker_device.hpp) in through the real controller and loopback server and does what it is told, one step after the other:
-//   plug  unplug  default  play:S  compare:S  pressed:S  slack:MS  idle:S  load:S  quiet:S  volume  rounds:N  crash  sleep:MS  run:COMMAND
+//   plug  prepare  start:S  unplug  default  play:S  compare:S  pressed:S  slack:MS  idle:S  load:S  quiet:S  volume  rounds:N  crash  sleep:MS  run:COMMAND
 // compare plays into whatever is the default output and judges nothing (a real device of the same machine, or this one); pressed does
 // so while another program keeps the whole machine at 70 % of its processor time, half of it in the kernel and on the disk; slack sets how
 // late a transfer may come and still be caught up (speaker_device.hpp), for the next plug; quiet waits up to S seconds
 // until the machine has been under a tenth of its processor time for 20 seconds one after the other.
+// prepare makes only the controller ready, as the first plug of a Windows does (its driver's installation); start plugs in and plays at
+// once, and says which programs were busy meanwhile.
 // It plays a tone as any program does and listens to it in three places: what Windows sends the speaker, the loopback of the
 // speaker as the default device, and process loopback. One JSON line a step; exit code 0 when every step did what it should.
 //   --any-windows  takes the driver on Windows Server too (GitHub's machines have test signing on)
@@ -21,6 +23,7 @@
 #include <wrl/implements.h>
 #include <cmath>
 #include <iostream>
+#include <map>
 #include <numbers>
 #pragma comment(lib, "mmdevapi.lib")
 #pragma comment(lib, "ole32.lib")
@@ -168,6 +171,16 @@ Busy busy() {
   const HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
   if (list != INVALID_HANDLE_VALUE) { for (BOOL ok = Process32FirstW(list, &entry); ok; ok = Process32NextW(list, &entry)) if (!_wcsicmp(entry.szExeFile, L"audiodg.exe")) out.engine += processMs(entry.th32ProcessID); CloseHandle(list); } return out;
 }
+// Processor time of every program so far, by its number.
+std::map<DWORD, std::pair<std::string, double>> programs() {
+  std::map<DWORD, std::pair<std::string, double>> out; const HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
+  if (list != INVALID_HANDLE_VALUE) { for (BOOL ok = Process32FirstW(list, &entry); ok; ok = Process32NextW(list, &entry)) out[entry.th32ProcessID] = {utf8(entry.szExeFile), processMs(entry.th32ProcessID)}; CloseHandle(list); } return out;
+}
+// The eight that took the most between two looks, in milliseconds of one processor. What began and ended in between is not seen.
+std::string busiest(const std::map<DWORD, std::pair<std::string, double>>& from, const std::map<DWORD, std::pair<std::string, double>>& to) {
+  std::vector<std::pair<double, std::string>> all; for (const auto& [id, one] : to) { const auto was = from.find(id); all.push_back({one.second - (was == from.end() || was->second.first != one.first ? 0 : was->second.second), one.first + " " + std::to_string(id)}); }
+  std::sort(all.rbegin(), all.rend()); std::string out = "["; for (size_t i = 0; i < all.size() && i < 8 && all[i].first >= 15; ++i) out += (i ? "," : "") + jsonQuote(all[i].second + " " + std::to_string(int(all[i].first)) + " ms"); return out + "]";
+}
 // In percent of one processor.
 std::string spent(const Busy& from, const Busy& to) {
   const double ms = std::chrono::duration<double, std::milli>(to.at - from.at).count(); std::ostringstream o; o << std::fixed << std::setprecision(2) << "{\"own\":" << (to.own - from.own) * 100 / ms << ",\"audiodg\":" << (to.engine - from.engine) * 100 / ms << ",\"system\":" << (to.kernel - from.kernel) * 100 / ms << ",\"all\":" << (to.all - from.all) * 100 / ms << "}"; return o.str();
@@ -258,6 +271,14 @@ int main(int argc, char** argv) {
       Sleep(1500); const auto now = defaultOutput(); line.text("default", hr(now.result)).text("name", utf8(now.name)).count("outputs", activeOutputs());
       ComPtr<IAudioEndpointVolume> volume; if (now && SUCCEEDED(now.device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(volume.GetAddressOf())))) { DWORD support = 0; float scalar = 0, low = 0, high = 0, by = 0; BOOL mute = FALSE; volume->QueryHardwareSupport(&support); volume->GetMasterVolumeLevelScalar(&scalar); volume->GetVolumeRange(&low, &high, &by); volume->GetMute(&mute); line.count("volumeInDevice", support).number("slider", scalar, 2).number("lowDb", low).number("highDb", high).truth("mute", mute); }
       line.raw("core", counts(speaker.core())).raw("asked", asked()).say(p.heard);
+    }
+    else if (name == "prepare") {
+      std::atomic<bool> stopping{false}; const auto from = Clock::now(); const auto before = programs(); const auto a = busy(); const auto result = usb::prepareController(options.driver, stopping, false); const double ms = msSince(from);
+      Line(step).count("result", int64_t(result)).number("tookMs", ms).raw("cpu", spent(a, busy())).raw("busiest", busiest(before, programs())).say(result == usb::Prepare::ready);
+    }
+    else if (name == "start") {
+      const auto before = programs(); const auto p = plugIn(60); const auto heard = programs(); Line(step + " plugged").truth("heard", p.heard).number("pluggedMs", p.pluggedMs).number("readyMs", p.readyMs).number("defaultMs", p.defaultMs).raw("busiest", busiest(before, heard)).say(p.heard);
+      playing(step.c_str(), number, false); Line(step + " busiest").raw("busiest", busiest(heard, programs())).say(true);
     }
     else if (name == "unplug") { const auto from = Clock::now(); speaker.unplug(); const double ms = msSince(from); const bool gone = until([&] { return !defaultOutput().ours(); }, 15000); const double goneMs = msSince(from); const auto now = defaultOutput(); Line(step).number("unplugMs", ms).truth("gone", gone).number("goneMs", goneMs).text("default", hr(now.result)).text("name", utf8(now.name)).count("outputs", activeOutputs()).count("ports", int64_t(usb::vhciPorts().size())).say(gone && !speaker.plugged()); }
     else if (name == "play") playing(step.c_str(), number, true);

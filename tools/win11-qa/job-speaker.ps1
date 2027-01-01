@@ -14,12 +14,14 @@ $env:SOUND_EXE = 'C:\work\sound.exe'; Add-Type -TypeDefinition ([IO.File]::ReadA
 Say "before the Host: $(& $env:SOUND_EXE list)"
 Install-TheHost -Only; $trial = Use-TrialHost; $since = Get-Date; foreach ($what in 'monitor', 'standby') { & powercfg.exe /change "$what-timeout-ac" 0 }
 $env:PROBE_PC = if ($asVm) { '' } else { '1' }; $env:PROBE_DEVICES = ''; $uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID.ToLowerInvariant()
-$server = Start-Process node -ArgumentList "`"$qa\server.mjs`"", $origin, $uuid, 8181 -RedirectStandardOutput "$out\server.log" -RedirectStandardError "$out\server-errors.log" -PassThru -WindowStyle Hidden; $code = 0
+$server = Start-Process node -ArgumentList "`"$qa\server.mjs`"", $origin, $uuid, 8181 -RedirectStandardOutput "$out\server.log" -RedirectStandardError "$out\server-errors.log" -PassThru -WindowStyle Hidden; $failed = @{} # a table: what a function writes into it stays
 # This job runs as a scheduled task, below normal priority, and so does all it starts: beside a program that uses every processor the server and the viewer stood still for 24 s, and the server cut the
 # viewer off, which had not answered for 10 s (run 53099149769). Both are other machines in real life.
 (Get-Process -Id $PID).PriorityClass = 'Normal'; $server.PriorityClass = 'AboveNormal'
 function Hear-It([string]$name, [string]$parts, [string]$how) {
-  $to = (New-Item -ItemType Directory -Force "$out\$name").FullName; $env:SPEAKER_GOES = $how; & node "$qa\speaker.mjs" $origin $control $to $parts 2>&1 | ForEach-Object { Say "$name $_" }; $x = $LASTEXITCODE; Say "$name`: exit $x"; if ($x) { $script:code = 1 } }
+  $to = (New-Item -ItemType Directory -Force "$out\$name").FullName; $env:SPEAKER_GOES = $how; & node "$qa\speaker.mjs" $origin $control $to $parts 2>&1 | ForEach-Object { Say "$name $_" }; $x = $LASTEXITCODE; Say "$name`: exit $x"; if ($x) { $failed[$name] = $x }
+  # The Host's log turns over within one job, and Windows' own words about the device it installed are in setupapi.dev.log.
+  foreach ($one in 'events.previous.jsonl', 'events.jsonl') { Copy-Item "C:\ProgramData\Multitap\Host\$one" $to -ErrorAction SilentlyContinue }; Copy-Item C:\Windows\INF\setupapi.dev.log $to -ErrorAction SilentlyContinue }
 try {
   for ($i = 0; $i -lt 30; $i++) { try { $v = Invoke-RestMethod "$origin/healthz"; break } catch { Start-Sleep 1 } }; Say "server $($v.version)"
   $asked = Ask-Host @{ action = 'requestConnection'; origin = $origin; httpConsentOrigin = $origin }; Say "asked to connect: $asked"; if ($asked -notmatch '"ok":true') { return 1 }
@@ -46,4 +48,4 @@ try {
   $rows = @('events.previous.jsonl', 'events.jsonl' | ForEach-Object { Get-Content "C:\ProgramData\Multitap\Host\$_" -ErrorAction SilentlyContinue }); $rows | Set-Content "$out\host-events.jsonl" -Encoding UTF8
   Say "the Host's rows of the sound:"; $mine = @($rows | Where-Object { $_ -match '"action":(297|313)\b' }); for ($i = 0; $i -lt $mine.Count; $i += 12) { Say ($mine[$i..([Math]::Min($i + 11, $mine.Count - 1))] -join "`n") }
   Say "after everything: $(& $env:SOUND_EXE list)"; Say-Events $since }
-$code
+if ($failed.Count) { Say "failed: $(($failed.Keys | Sort-Object) -join ', ')"; 1 } else { 0 }

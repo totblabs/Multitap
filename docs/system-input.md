@@ -86,7 +86,11 @@ injector's own). Ctrl+Alt+Del stays refused by the same code
 (`RemoteInput`). The stream's rectangle on the desktop comes from the worker
 (`worker.input.area`, sent at the start and after a mode change); positions are
 fractions of that rectangle and are refused when it is not inside the physical
-desktop (DXGI output rectangles, which are never DPI-virtualized).
+desktop (DXGI output rectangles, which are never DPI-virtualized). A picture that
+shows the rectangle with bars beside it (lock-stream-v1, the desktop as it is)
+names its own size there, `pictureWidth` and `pictureHeight`: the service then
+turns the client's places into places of the rectangle before anyone takes them
+(`onPicture`; on a bar: the nearest edge).
 
 ## The held pointer (pointer-hold-v1)
 

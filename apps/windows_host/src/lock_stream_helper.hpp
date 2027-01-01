@@ -150,20 +150,6 @@ class TouchAsMouse {
   std::optional<uint32_t> finger_;
 };
 
-// An input's place in the stream's picture as one on the display that lies in it (lock_stream.hpp fit).
-inline Json onDisplay(Json event, const Fit& fit, int width, int height) {
-  auto* fields = std::get_if<Json::Object>(&event.value);
-  if (!fields) return event;
-  const auto place = [&](const char* key, int size, int from, int length) {
-    const auto found = fields->find(key);
-    if (found == fields->end()) return;
-    if (const auto* at = std::get_if<double>(&found->second.value); at && *at >= 0 && *at <= 1) found->second = Json{within(*at, size, from, length)};
-  };
-  place("x", width, fit.x, fit.width);
-  place("y", height, fit.y, fit.height);
-  return event;
-}
-
 inline HelperExit runHelper(const HelperConfig& config, const HelperIo& io) {
   if (!config.session || config.session == 0xffffffffu || config.sid.empty() || !config.width || !config.height || !io.look || !io.nowMs || !io.lift ||
       !io.capture || !io.frame || !io.alive || !io.nextInput || !io.inject || !io.release || !io.stopped || !io.wait)

@@ -394,6 +394,7 @@ target_compile_options(MultitapHostSecureDesktopBridgeTest PRIVATE /W4 /WX /perm
 add_executable(MultitapHostLockStreamTest EXCLUDE_FROM_ALL src/lock_stream_test.cpp)
 target_link_libraries(MultitapHostLockStreamTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32 gdi32 user32)
 target_compile_options(MultitapHostLockStreamTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_compile_definitions(MultitapHostLockStreamTest PRIVATE MULTITAP_INPUT_LATENCY_TEST)
 # System input (system_input.hpp): which stream gets the SYSTEM injector, the injector's loop, the service's routing
 # and marker, pointer geometry, the pipe's reach, and the time of one input over the real pipe. Fakes only.
 add_executable(MultitapHostSystemInputTest EXCLUDE_FROM_ALL src/system_input_test.cpp)

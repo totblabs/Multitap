@@ -806,6 +806,59 @@ void main() {
       await view.close();
     });
 
+    testWidgets('the display that failed is tried again for a size: refused '
+        'without a word, asked again once it is ready, and never for ever', (
+      tester,
+    ) async {
+      final view = _View(tester);
+      await view.mount();
+      await view.picture();
+      final status = find.byKey(const Key('viewport-status'));
+      Future<void> later() async {
+        await tester.pump(const Duration(seconds: 2));
+        await view.settle();
+      }
+
+      for (final state in ['locked', 'unlocked', 'display_failed']) {
+        await view.say(_word(state));
+      }
+      await later();
+      expect(view.sizes, isEmpty);
+      // The Host says "unlocked" before it refuses the size, and tries then.
+      await view.sized(const Size(1600, 900));
+      expect(view.sizes, hasLength(1));
+      await view.say(_word('unlocked'));
+      await view.refuse();
+      await later();
+      expect(view.sizes, hasLength(1));
+      expect(view.session.resizeError, isNull);
+      expect(status, findsNothing);
+      // In vain: the window asks by itself, twice, and the Host only refuses.
+      await view.say(_word('display_failed'));
+      for (var asked = 2; asked <= 3; asked++) {
+        await later();
+        expect(view.sizes, hasLength(asked));
+        await view.refuse();
+      }
+      await later();
+      await later();
+      expect(view.sizes, hasLength(3));
+      expect(view.session.resizeError, isNotNull);
+      // Another size, and now it works.
+      await view.sized(const Size(1440, 810));
+      expect(view.sizes, hasLength(4));
+      await view.say(_word('unlocked'));
+      await view.refuse();
+      await later();
+      expect(view.session.resizeError, isNull);
+      await view.say(_word('ready'));
+      await later();
+      expect(view.sizes, hasLength(5));
+      expect([view.sizes.last['width'], view.sizes.last['height']], [1440, 810]);
+      expect(view.session.closed, isFalse);
+      await view.close();
+    });
+
     testWidgets('unlocked in the size the window has: nothing is asked and '
         'the input stays', (tester) async {
       final view = _View(tester);

@@ -44,6 +44,7 @@
 
 #include "held_input.hpp"  // held::injectorHold
 #include "json_object.hpp"
+#include "picture_fit.hpp"
 #include "secure_desktop_ipc.hpp"
 #include "secure_desktop_scope.hpp"
 #include "secure_desktop_service.hpp"  // ServiceHelper
@@ -383,7 +384,11 @@ class ServiceSystemInput {
     if (edge[2] - edge[0] < 2 || edge[3] - edge[1] < 2) return true;
     std::string area = std::string("{\"type\":\"") + injectorArea + "\",\"left\":" + std::to_string(int(edge[0])) + ",\"top\":" + std::to_string(int(edge[1])) +
                        ",\"right\":" + std::to_string(int(edge[2])) + ",\"bottom\":" + std::to_string(int(edge[3])) + '}';
+    double width = 0, height = 0;
+    const bool picture = secure::detail::wholeNumber(value.get("pictureWidth"), 2, 65536, width) && secure::detail::wholeNumber(value.get("pictureHeight"), 2, 65536, height);
     std::lock_guard<std::mutex> lock(mutex_);
+    picture_.reset();
+    if (picture) picture_ = Picture{lockstream::fit(int(edge[2] - edge[0]), int(edge[3] - edge[1]), int(width), int(height)), int(width), int(height)};
     area_ = std::move(area);
     if (helper_ && !broken_ && !helper_->send(area_)) gone();
     return true;
@@ -392,6 +397,23 @@ class ServiceSystemInput {
   // Relay thread, after consume(): the worker met a window it cannot reach and no injector is alive.
   struct Reach { uint32_t worker, window; };
   std::optional<Reach> takeAsk() { std::lock_guard<std::mutex> lock(mutex_); return std::exchange(ask_, std::nullopt); }
+
+  // lock-stream-v1, the desktop as it is: the picture shows the area's display with bars beside it. The client's places are of the
+  // picture, and those of the area are taken (an area that had the bars in it would reach beyond the desktop, and every place in
+  // such a one is refused, remote_pointer.hpp). Control path, before route(): for the injector and the worker alike.
+  void onPicture(Json& command) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (picture_ && command.get("type").string() == "input") command = lockstream::onDisplay(std::move(command), picture_->in, picture_->width, picture_->height);
+  }
+  // And back: where the pointer stands, for the client.
+  held::Standing inPicture(held::Standing at) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!picture_) return at;
+    const auto& [in, width, height] = *picture_;
+    for (double* x : {&at.x, &at.left, &at.right}) *x = (in.x + *x * (in.width - 1)) / (width - 1);
+    for (double* y : {&at.y, &at.top, &at.bottom}) *y = (in.y + *y * (in.height - 1)) / (height - 1);
+    return at;
+  }
 
   // Control path (any thread). `command` is an input or input.reset on its way to
   // the worker. true: it was written to the injector, and `command` now carries
@@ -570,6 +592,8 @@ class ServiceSystemInput {
   std::mutex mutex_;
   std::shared_ptr<secure::ServiceHelper> helper_;
   std::string area_, hold_;
+  struct Picture { lockstream::Fit in; int width, height; };
+  std::optional<Picture> picture_;
   std::deque<Pending> pending_;
   SecureSink secure_;
   ServiceCounts counts_;

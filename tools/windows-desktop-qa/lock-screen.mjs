@@ -16,7 +16,7 @@
 import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { connect, desktop, displays, now, oneDisplay, out, signIn, signOut, sleep, until } from './viewer.mjs';
+import { seen, connect, desktop, displays, now, oneDisplay, out, signIn, signOut, sleep, until } from './viewer.mjs';
 import { click, count, hear, isLocked, lockWindows, look, move, open, report, said, seat, space, tap, words, wrong } from './lock-view.mjs';
 
 const how = process.argv[5].split(','), name = process.argv[6] ?? how.join('-'), word = process.env.LOCK_PASSWORD ?? '', W = 1600, H = 900, does = what => how.includes(what);
@@ -66,7 +66,10 @@ try {
     } else if (does('failed')) {
       const free = await holdFile(), { stream } = seat; let opening = null; stream.onLock = state => { if (state === 'unlocked' && !opening) { opening = true; keep('opening'); } if (state === 'display_failed' && opening === true) { opening = 'over'; keep('asitis'); } if (state === 'ready') keep('desk'); };
       const end = await open(0, first, word, !does('letters')).then(() => 'ready', error => String(error.message)); if (end !== 'display_failed') throw Error(`its display was to fail: ${end} ${JSON.stringify(words())}`);
-      await stream.pictures(20, 20_000); say('as it is', { words: words().map(v => v.state), input: await stream.click().catch(error => String(error.message)), shown: await shown('asitis', true).catch(error => String(error.message)) });
+      await stream.pictures(20, 20_000); const input = await stream.click(), display = seen().findLast(v => v.event === 'size'), wide = Math.min(W, H * display.width / display.height), high = Math.min(H, W * display.height / display.width);
+      // Where the person sees it, with bars beside the display or above it: a quarter from the left and from below in the picture (viewer.mjs click).
+      const place = [(0.25 * W - (W - wide) / 2) / wide * display.width, (0.75 * H - (H - high) / 2) / high * display.height]; if (Math.abs(input.click.x - place[0]) > 4 || Math.abs(input.click.y - place[1]) > 4) throw Error(`the click went elsewhere: ${JSON.stringify({ input, display, place })}`);
+      say('as it is', { words: words().map(v => v.state), input, shown: await shown('asitis', true).catch(error => String(error.message)) });
       // The app asks for its size at once, by itself: refused, and nothing begins. Later one has it tried again, and the pictures go on from the refusal.
       await sleep(11_000); const vain = await refusedSize('in-vain', true); keep('again'); const went = stream.frames, { ms } = await until('a picture to begin with', 3000, () => stream.live() && stream.file.ready), failed = (await said(vain.from, 'display_failed', 60_000)).value;
       say('tried again in vain', { ...vain.told, pictureAfterMs: ms, tookMs: Math.round(failed.at - words(vain.from)[0].at), pictures: failed.frames - went }); say('a size right after it', (await refusedSize('at-once', false)).told); await stream.pictures(20, 20_000);

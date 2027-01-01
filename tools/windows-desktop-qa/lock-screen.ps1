@@ -46,7 +46,8 @@ $null = Step 'lockWrong' { Test-Lock 'wrong' 'click,wrong,letters' $lockWord }
 $null = Step 'lockUnder' { Look-At 'under' 'under,tap,places' $lockWord }
 # Only looked at and left: it stays locked, and is opened a second time.
 $null = Step 'lockTwice' { Test-Lock 'watch' 'watch' $lockWord; Look-At 'again' 'key,letters' $lockWord }
-# Its display cannot be prepared after the unlock, twice, and then it can.
+# Its display cannot be prepared after the unlock, twice, and then it can. It fails at its first step here (the file of the displays of before), at once:
+# a slow attempt while the pictures go on is not seen, only that the client is not kept waiting for any.
 $null = Step 'lockNoDisplay' { Test-Lock 'failed' 'key,places,failed' $lockWord }
 }
 # The service stops under an open lock screen. No helper of it stays, and the PC is not shut afterwards: it is offered again, and opened.
