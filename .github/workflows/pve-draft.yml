@@ -1,0 +1,76 @@
+# The project's own tests against real Proxmox VE servers, installed from Proxmox's own ISO into virtual machines on GitHub's Linux, with a build of the
+# draft dev-pve. Everything is thrown away after. The log tells numbers; the results are encrypted for the one who started the run.
+name: Proxmox, draft build
+on:
+  push:
+    branches: [pve-3]
+permissions: {}
+jobs:
+  two:
+    name: ${{ matrix.job }} (Proxmox VE ${{ matrix.version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # A draft is shown only to those who may write.
+    permissions: { contents: write }
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [1,2,3,4]
+        version: [9]
+    steps:
+      - name: The build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download dev-pve --repo "$GITHUB_REPOSITORY" --pattern server.zip && sha256sum server.zip && unzip -q server.zip && rm server.zip
+      - name: Tools, Proxmox's ISO and the server's packages
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          sudo chmod 666 /dev/kvm; nproc; free -g | sed -n 2p
+          (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils xorriso mtools dosfstools > /dev/null) & a=$!
+          curl -fsSL --retry 3 https://nodejs.org/dist/v24.11.1/SHASUMS256.txt -o node.sums; curl -fsSL --retry 3 https://nodejs.org/dist/v24.11.1/node-v24.11.1-linux-x64.tar.xz -o node-v24.11.1-linux-x64.tar.xz; grep ' node-v24.11.1-linux-x64.tar.xz$' node.sums | sha256sum -c; sudo tar -xJf node-v24.11.1-linux-x64.tar.xz -C /usr/local --strip-components=1; node --version
+          # The newest ISO of that version, with the checksum Proxmox publishes for it.
+          curl -fsSL --retry 3 https://enterprise.proxmox.com/iso/SHA256SUMS -o iso.sums; iso=$(grep -oE "proxmox-ve_$VERSION\.[0-9]+-[0-9]+\.iso$" iso.sums | sort -V | tail -1); echo "$iso"
+          curl -fL --retry 3 -sS -o "$iso" -w '%{size_download} bytes in %{time_total} s\n' "https://enterprise.proxmox.com/iso/$iso"; grep " $iso\$" iso.sums | sha256sum -c; mv "$iso" pve.iso
+          wait $a; (cd server && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+      - name: Install them
+        env: { PVE_QA_MEMORY: '4096' }
+        run: node tools/pve-qa/install.mjs pve.iso a b
+      - name: The job
+        env: { PVE_QA_QUIET: '1', JOB: '${{ matrix.job }}' }
+        run: |
+          case "$JOB" in [1-4]) ;; *) exit 2;; esac; code=0; node "tools/pve-qa/job-several-$JOB.mjs" > work/out.txt 2> results/errors.txt || code=$?
+          grep -E '^case [0-9]+: [0-9]+ passed, [0-9]+ failed$' work/out.txt || true; exit $code
+      - name: The results, for one key
+        if: always()
+        run: |
+          cat > cert.pem <<'END'
+          -----BEGIN CERTIFICATE-----
+          MIIEAzCCAmugAwIBAgIUEh9l8ULGTNSFnqF6AZLgOr7QQ0AwDQYJKoZIhvcNAQEL
+          BQAwETEPMA0GA1UEAwwGcHZlLXFhMB4XDTI3MDEwMTE1MjcxMVoXDTI3MDMwMjE1
+          MjcxMVowETEPMA0GA1UEAwwGcHZlLXFhMIIBojANBgkqhkiG9w0BAQEFAAOCAY8A
+          MIIBigKCAYEAj5H5Ln3GoYGW3/yZ40Q2hCy4HY5GPu835sX9RMtjxC9r7pq2B7bc
+          Uxri9ZtUCQ5UpGIeuSVh5kkYw5cbw4wMno7plNqkky33bchxEmgF2Mqx4gouCIup
+          0v0g/iOozl6PWc68E3y5EpFqrflxaWL/aUCMyh5WsCjzmV+D79oUyv9Lx1KvEjXt
+          5ZukKkp1jl0zn4nQeInquU2QdRzMhRB5NULU2HiQ0GaJPA+L6k5lgrGcXgAd243P
+          2RcLWR886NSGnof3jUoxXqi4e77fyr8wnlY2i5E7a6qFFZUZW0n1noJqi/IvM8N1
+          H032ro4O18K0vlbEo3IJvtoq6oVpFaIEjL6F//Vif6l9XfU2kZdisLS6zRHamomc
+          TYR4iHA4jlOympoapFr0KCbY1yHso6lhanuVHGL7+oKdEVrq30pW0w8ddFE8i2SW
+          brfUlc7Z0JKM9GWG7ZfoHVo266BglFwFuWPwxTx05PVZ2oxiiWW8ALdzqnjYzwtK
+          VraqFIYhAbV3AgMBAAGjUzBRMB0GA1UdDgQWBBT/I4zR7CaJOM8iJ94weHF5WzGc
+          QTAfBgNVHSMEGDAWgBT/I4zR7CaJOM8iJ94weHF5WzGcQTAPBgNVHRMBAf8EBTAD
+          AQH/MA0GCSqGSIb3DQEBCwUAA4IBgQBMZ03qnl1aixzGA2KLWYzzPXAi87tFWsHs
+          2ObGdHvpCdNRIV2pwvqG8RVbNzKXV1I3YQZYdAytNC5fi2WehtMMwIQ5CkJfZSAQ
+          AnG8eiDSAf40AcbqEWVkcKhMMRFnbI+zMLEXHWVeZlPRsqS22+kAbFZAW1n29WTR
+          lAjoIOwhY44zZZdrdny5y0VDRc+AekM0AbxbhP8ziiVvdJeISH26cqohQ2gcOY6Y
+          xXgpPkRyUhEKsCxdIcNF93x2oqhdoOCkIrMlyj1sxw7loumg5oPcLBtMjaZ8zygT
+          NF3xuaqjG0QTQRtBMGvcnkKMs43VzxzOP++aIZqF+X2uSWP4luNqiXSDk0ywbdN+
+          5kna0FFx6S0lkFlITCdjs3Hxk2936vG68kO7+Rir0OkHnMKvCSYyke3UdXdSteFp
+          4A2dwKKlvi302dqhC7VgLVXOwrhlEPQuPzOHdxNQuX/6xwV+pN4J0UzSArn1zb17
+          9VUulAtpa6LALXbOCL50ye2YlTETunI=
+          -----END CERTIFICATE-----
+          END
+          free -m | sed -n 2p; tar -cJf results.tar.xz results && openssl cms -encrypt -aes-256-cbc -binary -outform DER -in results.tar.xz -out results.cms cert.pem
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: 'draft-${{ matrix.job }}-${{ matrix.version }}', path: results.cms, retention-days: 7, if-no-files-found: ignore }
