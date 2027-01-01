@@ -56,7 +56,7 @@ class Stream {
     return new Promise((done, fail) => {
       const ws = this.ws = new WebSocket(this.answer.webSocketUrl, { headers: { Authorization: 'Bearer ' + token, ...(this.resume ? { 'X-Multitap-Resume': this.resume } : {}) }, perMessageDeflate: false });
       ws.once('open', () => done(Math.round(now() - began))); ws.on('error', error => { this.error = String(error.message ?? error); fail(error); });
-      ws.on('close', (code, reason) => { if (this.ws === ws) this.closed = { code, reason: String(reason), at: Math.round(now()) }; });
+      ws.on('close', (code, reason) => { if (this.ws === ws) this.closed = { code, reason: String(reason), at: Math.round(now()), ...(this.error ? { error: this.error } : {}) }; });
       ws.on('message', (data, binary) => binary ? this.media(data) : this.told(JSON.parse(data)));
     });
   }
@@ -66,6 +66,8 @@ class Stream {
     if (value.type === 'session.resuming') this.resumings = (this.resumings ?? 0) + 1;
     if (value.type === 'session.resumed') this.resumed = (this.resumed ?? 0) + 1;
     if (value.type === 'stream.resize.failed') this.refused = { ...value, at: now() };
+    // Whether the Host sees a sound device on the desktop (virtual-speaker-v1), each change once.
+    if (value.type === 'stream.stats' && typeof value.soundDevice === 'boolean' && this.devices?.at(-1)?.there !== value.soundDevice) (this.devices ??= []).push({ there: value.soundDevice, at: now() });
     // How the desktop's pointer stands while the mouse is held (pointer-hold-v1); the time is hold.mjs's.
     if (value.type === 'pointer.held') (this.words ??= []).push({ ...value, at: Number(process.hrtime.bigint()) / 1e6 });
     // What the Host says of Windows' lock (lock-stream-v1), and with which picture of this stream.
@@ -73,7 +75,7 @@ class Stream {
     if (!['pong', 'input.ack', 'stream.host', 'stream.stats'].includes(value.type)) { this.messages.push({ at: Math.round(now()), type: value.type, ...(value.reason ? { reason: value.reason } : {}) }); if (this.messages.length > 500) this.messages.shift(); }
   }
   media(data) {
-    if (data[0] === 2) { this.sound++; return; }
+    if (data[0] === 2) { this.sound++; this.heard?.push([now(), data]); return; }
     if (data[0] !== 1) return;
     const key = !!(data[1] & 1), epoch = data.readUInt16LE(2); this.frames++; this.bytes += data.length; this.epoch = epoch; this.times.push(now()); if (key) this.keys++;
     if (this.times.length > 20_000) this.times.splice(0, 10_000);
@@ -204,7 +206,7 @@ class Tracks extends Stream {
   }
   media(data) {
     if (data.length < 28 || data.toString('latin1', 0, 4) !== 'TVT1' || data.readUInt32LE(24) !== data.length - 28) throw Error('not a TVT1 message: ' + data.subarray(0, 28).toString('hex'));
-    const kind = data[4]; if (kind === 2) { this.sound++; return; } if (kind === 3) { this.cursors++; return; }
+    const kind = data[4]; if (kind === 2) { this.sound++; this.heard?.push([now(), data]); return; } if (kind === 3) { this.cursors++; return; }
     const own = this.tracks[data[6]], epoch = data.readUInt32LE(12); if (!own || !this.layout || data.readUInt32LE(8) !== this.layout.topologyEpoch || epoch !== own.epoch) return;
     own.frames++; this.frames++; this.bytes += data.length; own.times.push(now()); this.times.push(now()); if (data[5] & 1) { own.keys++; own.keyed = true; }
     if (!this.readied && this.layout.tracks.every(t => this.tracks[t.id].keyed)) { this.readied = true; this.send({ type: 'stream.tracks.ready', topologyEpoch: this.layout.topologyEpoch, tracks: this.layout.tracks.map(t => ({ id: t.id, epoch: t.epoch })) }); }
@@ -221,25 +223,25 @@ class Tracks extends Stream {
   }
 }
 const side = sizes => sizes.map(([width, height], n) => ({ id: String(n), width, height, x: sizes.slice(0, n).reduce((sum, [w]) => sum + w, 0), y: 0 }));
-export async function connectBoth(sizes) {
+export async function connectBoth(sizes, { hear } = {}) {
   const { id, host: { capabilities } } = await desktop(), began = now();
   const stream = new Tracks(await api(`/api/v1/desktops/${id}/connect`, { mode: 'stream', mediaProtocol: 'tracks-v1', tracks: side(sizes), options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: 20_000_000, audio: true, monitor: 'all' },
     ...(capabilities.streamProfileTracksProtocol ? { streamProfileTracksProtocol: capabilities.streamProfileTracksProtocol } : {}),
-    ...(capabilities.cursorTracksProtocol ? { cursorProtocol: 'cursor-v1', cursorTracksProtocol: capabilities.cursorTracksProtocol } : {}), ...(capabilities.audioOpusTracksProtocol ? { audioCodecProtocol: 'audio-opus-v1' } : {}),
+    ...(capabilities.cursorTracksProtocol ? { cursorProtocol: 'cursor-v1', cursorTracksProtocol: capabilities.cursorTracksProtocol } : {}), ...(hear && capabilities.audioCodecTracksProtocol ? { audioCodecProtocol: 'audio-opus-v1' } : {}),
     ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
-  await stream.open(); await until('pictures of both monitors', 90_000, () => stream.live() && stream.readied); stream.firstPictureMs = Math.round(now() - began); return stream;
+  if (hear) stream.heard = []; await stream.open(); await until('pictures of both monitors', 90_000, () => stream.live() && stream.readied); stream.firstPictureMs = Math.round(now() - began); return stream;
 }
 // `pointer`: the desktop's mouse as the Windows app asks for it. 'lock': its cursor apart from the picture, movement, and the cursor in the
 // picture while the mouse is locked; 'hold': the held pointer (pointer-hold-v1) as well.
 const mouse = pointer => pointer ? { cursorProtocol: 'cursor-v1', relativeMouseProtocol: 'relative-mouse-v1', cursorComposeProtocol: 'cursor-compose-v1', ...(pointer === 'hold' ? { pointerHoldProtocol: 'pointer-hold-v1' } : {}) } : {};
 // `pen`: a pen sent as a pen (pen-input-v1), as the Android app asks for it; `touch`: a finger as a finger. `text`: characters as they are
 // (text-input-v1), as the phone's keyboard gives them; `lock`: a stream that goes through Windows' lock (lock-stream-v1).
-// `count`: how many pictures of `keep`.
-export async function connect(width, height, { audio = true, keep, count = 120, pointer, pen, touch, text, lock } = {}) {
+// `count`: how many pictures of `keep`. `opus`: the sound as the apps ask for it (audio-opus-v1); `hear`: every piece of sound is kept with when it came (sound.mjs).
+export async function connect(width, height, { audio = true, keep, count = 120, pointer, pen, touch, text, lock, opus, hear } = {}) {
   const { id, host: { capabilities } } = await desktop(), monitor = capabilities.monitors[0]?.id ?? '0', began = now();
   const stream = new Stream(await api(`/api/v1/desktops/${id}/connect`, { mode: 'stream', options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: 12_000_000, audio, monitor },
-    resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', initialViewport: viewport(width, height), viewportEncoderLimitsProtocol: 'separate-v1', ...mouse(pointer), ...(pen ? { penInputProtocol: 'pen-input-v1' } : {}), ...(touch ? { touchInputProtocol: 'touch-input-v1' } : {}), ...(text ? { textInputProtocol: 'text-input-v1' } : {}), ...(lock ? { lockStreamProtocol: 'lock-stream-v1' } : {}), ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
-  if (keep) stream.keep(keep, width, height, count);
+    resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', initialViewport: viewport(width, height), viewportEncoderLimitsProtocol: 'separate-v1', ...mouse(pointer), ...(pen ? { penInputProtocol: 'pen-input-v1' } : {}), ...(touch ? { touchInputProtocol: 'touch-input-v1' } : {}), ...(text ? { textInputProtocol: 'text-input-v1' } : {}), ...(lock ? { lockStreamProtocol: 'lock-stream-v1' } : {}), ...(opus && capabilities.audioCodecProtocol ? { audioCodecProtocol: capabilities.audioCodecProtocol } : {}), ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
+  if (keep) stream.keep(keep, width, height, count); if (hear) stream.heard = [];
   await stream.open(); await until('stream.info', 60_000, () => stream.live() && stream.info); await until('the first picture', 20_000, () => stream.live() && stream.frames);
   stream.firstPictureMs = Math.round(now() - began); return stream;
 }

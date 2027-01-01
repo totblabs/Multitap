@@ -2,10 +2,10 @@
 # downloads, the finishing step of Host settings, the connection request and its approval, a real stream, an update
 # under a running stream (-From, asked for at the server as an administrator does when -Catalog names that release's multitap-release-input.json), the Windows app against this Host (-App), automatic sign-in with a new Windows password (sign-in.ps1), a shared folder, printing and files dragged onto the desktop and from it through both (-Devices; drags opens a second session of this Windows and has to be the last one named) and the removal. -Before: an earlier Host is
 # installed and removed first.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops,drags]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]]
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops,drags]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]] [-Speaker hear,off,life,idle,load [-SpeakerPc]]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [string]$Phone = '', [string]$PhoneGames = '', [string]$PhoneApi = '34', [string]$PhoneGpu = 'swangle_indirect', [string]$KeyEater = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '', [switch]$LockScreen)
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [string]$Browsers = '', [string]$Phone = '', [string]$PhoneGames = '', [string]$PhoneApi = '34', [string]$PhoneGpu = 'swangle_indirect', [string]$KeyEater = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '', [switch]$LockScreen, [ValidatePattern('^((hear|off|life|idle|load)(,(hear|off|life|idle|load))*)?$')][string]$Speaker = '', [switch]$SpeakerPc)
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -14,7 +14,7 @@ if ($Browsers -and ($Devices -or $From)) { throw '-Browsers belongs to the plain
 # -Phone: the released Android app in Android's emulator, and through it games.json's games and Edge (../whole-chain-qa/chain.mjs), instead of the plain run's other streams.
 if ($Phone) { if ($Browsers -or $Devices -or $From -or $App -or $LockScreen) { throw '-Phone stands alone' }; $Phone = (Resolve-Path $Phone).Path; $PhoneGames = (Resolve-Path $PhoneGames).Path; if ($KeyEater) { $KeyEater = (Resolve-Path $KeyEater).Path } }
 # These run other streams than the plain run's.
-$special = $Devices -or $Phone -or $LockScreen
+$special = $Devices -or $Phone -or $LockScreen -or $Speaker
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }; if ($Before) { $Before = (Resolve-Path $Before).Path }; $appInstaller = if ($App) { (Resolve-Path $App).Path }
 # A notification of Windows would lie on the test picture. The one about a program that starts with Windows comes from Windows itself and
 # has its own switch; the notification service reads them when it starts.
@@ -102,7 +102,7 @@ if ($From -and $Catalog) {
   [IO.File]::WriteAllText((Join-Path $env:PROBE_DOWNLOADS 'releases.json'), (ConvertTo-Json @($offered) -Depth 5))
 }
 # -LockScreen: this machine is approved as a PC, the only kind whose lock screen is streamed (lock-screen.ps1).
-$env:PROBE_PC = if ($LockScreen) { '1' } else { '' }
+$env:PROBE_PC = if ($LockScreen -or $SpeakerPc) { '1' } else { '' }
 $env:PROBE_DEVICES = $Devices; $env:PROBE_CLIENT_RELAY = if ($Phone) { '10.0.2.2' } else { '' }; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 # A helper that has ended leaves its number to any other program, and then the end of this script would stop that one (2026-12-27: a part of
@@ -156,7 +156,8 @@ try {
     # a word, then it stopped the whole run on an empty text; 2026-12-25.)
     $hostVersion = [version]("$((Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion)" -replace '[^0-9.].*$', '')
     if ($LockScreen) { if ($connected) { $env:HOST_VERSION = "$hostVersion"; . (Join-Path $here 'lock-screen.ps1') } }
-    if ($connected -and -not $From -and -not $LockScreen -and $hostVersion -ge [version]'1.1.99') { $null = Step 'wake' {
+    if ($Speaker) { if ($connected) { . (Join-Path $here 'speaker.ps1') } }
+    if ($connected -and -not $From -and -not $LockScreen -and -not $Speaker -and $hostVersion -ge [version]'1.1.99') { $null = Step 'wake' {
       $until = (Get-Date).AddSeconds(60)
       while ($true) {
         $v = Invoke-RestMethod -Method Post "$control/wake"; if ($v.step -eq 'wake') { break }
@@ -321,7 +322,7 @@ try {
     # reason), keeps the choice over a restart of its service without anybody asking again, gives the request back
     # when the switch is turned off, and takes a choice made in Host settings without a restart. The removal below
     # then follows a restarted service in this run; the runs with an update remove the process that streamed.
-    if ($connected -and -not $From -and -not $LockScreen -and $hostVersion -ge [version]'1.1.101') { $null = Step 'awake' {
+    if ($connected -and -not $From -and -not $LockScreen -and -not $Speaker -and $hostVersion -ge [version]'1.1.101') { $null = Step 'awake' {
       $listed = { @(@(& powercfg.exe /requests) -match 'Multitap Host') }
       $file = Join-Path $env:ProgramData 'Multitap\Host\private\host-awake.json'
       # The Host appends to its record and renames a full one while this reads it: opened so that it may.
@@ -363,7 +364,7 @@ try {
       [ordered]@{ held = @($held).Count; afterRestart = @($again).Count; fromSettings = @($local).Count; told = $back.told; asksOn = $asks.on; asksOff = $asks.off; rows = $(try { @(& $rows).Count } catch { -1 }); request = "$($held | Select-Object -First 1)" }
     } }
     # Somebody changes the Windows password after automatic sign-in was turned on (a Host from 1.1.110 on).
-    if ($connected -and -not $From -and -not $LockScreen -and $hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'sign-in.ps1'); $null = Step 'autoSignIn' { Test-SignIn } }
+    if ($connected -and -not $From -and -not $LockScreen -and -not $Speaker -and $hostVersion -ge [version]'1.1.110') { . (Join-Path $here 'sign-in.ps1'); $null = Step 'autoSignIn' { Test-SignIn } }
     # Read before the removal takes them away.
     try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" }
     if ($screen -and -not $screen.HasExited) { Stop-Process -Id $screen.Id -Force }
@@ -390,6 +391,7 @@ try {
       if ($v.exit -ne 0 -or $v.left.Count) { throw ($v | ConvertTo-Json -Compress -Depth 5) }
       [ordered]@{ exit = $v.exit; seconds = $v.seconds; winfsp = [bool](Get-Service WinFsp.Launcher -ErrorAction SilentlyContinue); screens = @([Windows.Forms.Screen]::AllScreens).Count }
     }
+    if ($Speaker -and $connected) { $null = Step 'speaker left' { Get-SpeakerLeft } }
     # A program of ours that died instead of ending, at any time of this run: Windows wrote it down even when nothing else showed it (a
     # Host that died behind its last word was found this way only by chance; 2026-12-26). The earlier version that -From or -Before installed is told, not judged.
     $null = Step 'no crash' {

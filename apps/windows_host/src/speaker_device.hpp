@@ -123,16 +123,19 @@ namespace host::usb {
 class SpeakerPace {
  public:
   using Clock = std::chrono::steady_clock;
-  static constexpr std::chrono::milliseconds slack{20};
+  // On a Windows 11 kept at 70 % (four times 60 s each) process loopback had 7 holes with 100 ms and 29 with 20 ms, 26 of them in one play
+  // that took 65.9 s: what comes later than this is time that the sound's clock has lost.
+  static constexpr std::chrono::milliseconds usual{100};
+  explicit SpeakerPace(std::chrono::milliseconds slack = usual) : slack_(slack) {}
   Clock::time_point add(Clock::time_point now, uint32_t packets) {
-    if (!running_ || now > end_ + slack) { if (running_) ++gaps_; end_ = now; running_ = true; }
+    if (!running_ || now > end_ + slack_) { if (running_) ++gaps_; end_ = now; running_ = true; }
     end_ += std::chrono::milliseconds(packets);
     return end_;
   }
   void stop() { running_ = false; }
   uint32_t gaps() const { return gaps_; }
  private:
-  Clock::time_point end_{}; bool running_ = false; uint32_t gaps_ = 0;
+  std::chrono::milliseconds slack_; Clock::time_point end_{}; bool running_ = false; uint32_t gaps_ = 0;
 };
 
 // The kernel's side of the speaker (called from the loopback server's connection thread, and its own clock's thread).
@@ -145,6 +148,7 @@ class SpeakerDeviceCore {
   using Clock = SpeakerPace::Clock;
   // Tests drive the clock; then no thread of its own completes anything, complete() does.
   std::function<Clock::time_point()> clock;
+  std::chrono::milliseconds slack = SpeakerPace::usual;                  // the probe compares others; before it is plugged in
   // What Windows plays and asks, as it comes (the probe and the tests listen; the service does not). Set before it is plugged in.
   std::function<void(const Bytes&)> heard;
   std::function<void(const uint8_t* setup, const Bytes& sent, bool stalled)> asked;
@@ -168,7 +172,7 @@ class SpeakerDeviceCore {
       std::lock_guard lock(mutex_);
       if (bus != busId() || imported_) return std::nullopt;
       imported_ = true; toKernel_ = std::move(toKernel); closeKernel_ = std::move(closeKernel); waiting_.clear();
-      pace_ = {}; setting_ = 0; level_ = {}; counted_ = {}; began_ = now(); configured_ = known_ = false;
+      pace_ = SpeakerPace(slack); setting_ = 0; level_ = {}; counted_ = {}; began_ = now(); configured_ = known_ = false;
     }
     if (!beginClock()) {                                                 // without it no transfer would ever be answered
       std::lock_guard lock(mutex_);

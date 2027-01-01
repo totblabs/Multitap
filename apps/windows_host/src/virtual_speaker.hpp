@@ -289,6 +289,7 @@ class SpeakerPlan {
   }
 
   bool needed() const { return needed_; }
+  bool unwritten() const { return !rows_.empty() || memory_.has_value(); }
   std::vector<SpeakerRow> takeRows() { return std::exchange(rows_, {}); }
   // The memory changed: what the file has to say from now on.
   std::optional<bool> takeMemory() { return std::exchange(memory_, std::nullopt); }
@@ -326,7 +327,7 @@ class SpeakerPlan {
   }
 };
 
-// The service's speaker: the plan above, carried out on a thread of its own, which is made when a stream first needs it. No call
+// The service's speaker: the plan above, carried out on a thread of its own, which is made when there is first something to do or to write. No call
 // waits for the device. Thread-safe.
 class VirtualSpeaker {
  public:
@@ -378,7 +379,7 @@ class VirtualSpeaker {
       std::lock_guard lock(mutex_);
       if (stopped_) return false;
       const auto now = Clock::now(); const bool answer = act(now);
-      if (!thread_.joinable() && plan_.work(now) != SpeakerPlan::Work::none) thread_ = std::thread([this] { run(); });
+      if (!thread_.joinable() && (plan_.work(now) != SpeakerPlan::Work::none || plan_.unwritten())) thread_ = std::thread([this] { run(); });
       changed_ = true; wake_.notify_all();
       return answer;
     } catch (...) { return false; }

@@ -1,0 +1,49 @@
+# minutes: 90
+# modern standby
+# The sound of a PC whose only output device goes away as the stream begins (virtual-speaker-v1), on a real Windows 11: this machine is an approved local PC of
+# the real server, a program at its desktop plays a tone, and speaker.mjs hears it at the viewer's end. Three ways for the device to go, one after the other:
+# hidden (the output goes and its card stays, as a display cable's does), card (the card switched off) and pulled (a USB headset of this virtual machine,
+# pulled out from outside: machine.mjs, '!plug' and '!unplug'). Last a Windows without any device: hear and life, as on GitHub's own Windows Server.
+# $onlyField (job-speaker-field): two cases alone. $asVm (job-speaker-vm): the same as a VM of the server's, whose sound is captured another way than a local PC's.
+# Needs of the same release in this branch server/ and tools/windows-desktop-qa; the run's unreleased Host (host.zip) where there is one.
+Get-Node; $root = 'C:\work\repo'; $qa = "$root\tools\windows-desktop-qa"; $out = (New-Item -ItemType Directory -Force C:\out\speaker).FullName; $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8181'
+Push-Location "$root\server"; & npm.cmd ci --ignore-scripts --no-audit --no-fund 2>&1 | Select-Object -Last 2 | ForEach-Object { Say "$_" }; Pop-Location
+try { Invoke-WebRequest -UseBasicParsing 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip' -OutFile C:\work\ffmpeg.zip; Expand-Archive C:\work\ffmpeg.zip C:\work\ffmpeg -Force } catch { Say "ffmpeg: $_" }
+$env:FFMPEG = (Get-ChildItem C:\work\ffmpeg -Recurse -Filter ffmpeg.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName; if (-not $env:FFMPEG) { Say 'no ffmpeg: the sound cannot be decoded'; return 1 }
+$env:SOUND_EXE = 'C:\work\sound.exe'; Add-Type -TypeDefinition ([IO.File]::ReadAllText("$qa\sound.cs")) -OutputAssembly $env:SOUND_EXE -OutputType ConsoleApplication -ReferencedAssemblies System.dll, System.Core.dll, System.ServiceProcess.dll
+Say "before the Host: $(& $env:SOUND_EXE list)"
+Install-TheHost -Only; $trial = Use-TrialHost; $since = Get-Date; foreach ($what in 'monitor', 'standby') { & powercfg.exe /change "$what-timeout-ac" 0 }
+$env:PROBE_PC = if ($asVm) { '' } else { '1' }; $env:PROBE_DEVICES = ''; $uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID.ToLowerInvariant()
+$server = Start-Process node -ArgumentList "`"$qa\server.mjs`"", $origin, $uuid, 8181 -RedirectStandardOutput "$out\server.log" -RedirectStandardError "$out\server-errors.log" -PassThru -WindowStyle Hidden; $code = 0
+# This job runs as a scheduled task, below normal priority, and so does all it starts: beside a program that uses every processor the server and the viewer stood still for 24 s, and the server cut the
+# viewer off, which had not answered for 10 s (run 53099149769). Both are other machines in real life.
+(Get-Process -Id $PID).PriorityClass = 'Normal'; $server.PriorityClass = 'AboveNormal'
+function Hear-It([string]$name, [string]$parts, [string]$how) {
+  $to = (New-Item -ItemType Directory -Force "$out\$name").FullName; $env:SPEAKER_GOES = $how; & node "$qa\speaker.mjs" $origin $control $to $parts 2>&1 | ForEach-Object { Say "$name $_" }; $x = $LASTEXITCODE; Say "$name`: exit $x"; if ($x) { $script:code = 1 } }
+try {
+  for ($i = 0; $i -lt 30; $i++) { try { $v = Invoke-RestMethod "$origin/healthz"; break } catch { Start-Sleep 1 } }; Say "server $($v.version)"
+  $asked = Ask-Host @{ action = 'requestConnection'; origin = $origin; httpConsentOrigin = $origin }; Say "asked to connect: $asked"; if ($asked -notmatch '"ok":true') { return 1 }
+  for ($i = 0; $i -lt 30; $i++) { $v = Invoke-RestMethod -Method Post "$control/approve"; if ($v.step -eq 'approve' -and $v.status -eq 200) { break }; Start-Sleep 1 }; Say "approved: $($v | ConvertTo-Json -Compress -Depth 6)"
+  for ($i = 0; $i -lt 90; $i++) { $v = Invoke-RestMethod "$control/state"; if ($v.host.connected -and $v.host.capabilities.streaming) { break }; Start-Sleep 1 }; Say "the Host at the server: $($v.host | ConvertTo-Json -Compress -Depth 6)"; if (-not $v.host.capabilities.streaming) { return 1 }
+  $env:HOST_VERSION = (Get-Item "$env:ProgramFiles\Multitap\Host\bin\MultitapHost.exe").VersionInfo.ProductVersion; $env:SPEAKER_HEADSET = '1'; $env:SPEAKER_BESIDE = "$out\beside.jsonl" # each stretch of the tone, by the device it went to, for the part judge
+  # released, candidate (the program that is to ship) or trial (one of our own that differs from it): by the name of what the run laid over.
+  $laid = (Get-Content "$root\tools\win11-qa\on-push.json" -Raw | ConvertFrom-Json).host; $env:SPEAKER_HOST = if (-not $trial) { 'released' } elseif ($laid -like 'host-trial*') { 'trial' } else { 'candidate' }; Say "the Host program: $env:SPEAKER_HOST $env:HOST_VERSION $((Get-FileHash "$env:ProgramFiles\Multitap\Host\bin\MultitapHost.exe").Hash)"
+  # job-speaker-field: only what the records of a real PC show, on a machine of its own.
+  if ($onlyField) { Hear-It 'field' 'field' ''; Hear-It 'judge' 'judge' '' } else {
+  # The machine's own card at rest and under load: what the speaker is compared with.
+  $card = @(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'HDAUDIO\*' } | ForEach-Object InstanceId)
+  function Set-Card([int]$on) { foreach ($one in $card) { & $env:SOUND_EXE card $one $on | Out-Null }; Start-Sleep 5 }
+  # And once more after the speaker's own parts: whether the order makes the difference.
+  $env:SPEAKER_ROUNDS = '30'; $env:SPEAKER_SCREEN = "$qa\screen.ps1"
+  $env:SPEAKER_OWN = '1'; Hear-It 'load-card' 'load' ''; $env:SPEAKER_OWN = ''; if ($trial) { Set-Card 0; Hear-It 'load' 'load' ''; Hear-It 'life' 'life' ''; Set-Card 1; Hear-It 'own' 'own' ''; Hear-It 'judge-load' 'judge' '' }
+  Hear-It 'hidden' 'goes' 'hidden'; Hear-It 'card' 'goes' 'card'
+  # From here on without the card. The headset is the only device, and is pulled out.
+  Set-Card 0; Press '!plug'; Start-Sleep 10
+  Hear-It 'pulled' 'goes' 'pulled'; Press '!unplug'; Start-Sleep 5
+  Hear-It 'none' 'hear' ''; if ($trial) { Hear-It 'idle' 'idle' '' }; Hear-It 'judge' 'judge' '' }
+} finally {
+  if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
+  $rows = @('events.previous.jsonl', 'events.jsonl' | ForEach-Object { Get-Content "C:\ProgramData\Multitap\Host\$_" -ErrorAction SilentlyContinue }); $rows | Set-Content "$out\host-events.jsonl" -Encoding UTF8
+  Say "the Host's rows of the sound:"; $mine = @($rows | Where-Object { $_ -match '"action":(297|313)\b' }); for ($i = 0; $i -lt $mine.Count; $i += 12) { Say ($mine[$i..([Math]::Min($i + 11, $mine.Count - 1))] -join "`n") }
+  Say "after everything: $(& $env:SOUND_EXE list)"; Say-Events $since }
+$code

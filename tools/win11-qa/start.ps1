@@ -4,7 +4,7 @@ param([string]$Phase = '')
 $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; $base = 'http://10.0.2.2:8000'
 function Say([string]$text) { try { Invoke-RestMethod -Method Post "$base/say" -Body ([Text.Encoding]::UTF8.GetBytes($text)) -ContentType 'text/plain; charset=utf-8' | Out-Null } catch { } }
 function Send([string]$file, [string]$name) { try { Invoke-RestMethod -Method Put "$base/$name" -InFile $file -ContentType 'application/octet-stream' | Out-Null } catch { Say "could not send $name $_" } }
-# The machine's own keyboard (names of QEMU: spc, ret, ctrl, a), and its sleep: '!wake@60' wakes it 60 s after the next time it goes to sleep, '!power' is its power button, '!reset' takes its power away for a moment, 'shift@480' a key after 480 s.
+# The machine's own keyboard (names of QEMU: spc, ret, ctrl, a), and its sleep: '!wake@60' wakes it 60 s after the next time it goes to sleep, '!power' is its power button, '!plug' and '!unplug' a USB headset that is put in and pulled out, '!reset' takes its power away for a moment, 'shift@480' a key after 480 s.
 function Press([string]$keys) { Invoke-RestMethod -Method Post "$base/press" -Body $keys -ContentType 'text/plain' | Out-Null }
 # The rest of the job after the next start of this Windows, with $Phase set; Again restarts it for that.
 function Register-Again([string]$next) {

@@ -93,9 +93,10 @@ void pace() {
   require(pace.add(at(100), 10) == at(110) && pace.add(at(100), 10) == at(120) && pace.add(at(100.5), 10) == at(130), "Transfers sent ahead are not over one after the other");
   require(pace.add(at(111), 10) == at(140) && pace.add(at(139), 10) == at(150) && pace.gaps() == 0, "A transfer on time moved");
   // Up to the slack too late it is played where it belongs: what was lost is caught up.
-  require(pace.add(at(165), 10) == at(160) && pace.add(at(165), 10) == at(170) && pace.gaps() == 0, "A busy moment slowed the sound down for good");
-  require(pace.add(at(400), 10) == at(410) && pace.gaps() == 1, "After a pause the sound did not begin anew");
-  pace.stop(); require(pace.add(at(412), 10) == at(422) && pace.gaps() == 1, "After a stop the sound did not begin anew, or the stop was counted as a gap");
+  require(pace.add(at(245), 10) == at(160) && pace.add(at(245), 10) == at(170) && pace.gaps() == 0, "A busy moment slowed the sound down for good");
+  require(pace.add(at(271), 10) == at(281) && pace.gaps() == 1, "What came later than that did not begin anew");
+  require(pace.add(at(400), 10) == at(410) && pace.gaps() == 2, "After a pause the sound did not begin anew");
+  pace.stop(); require(pace.add(at(412), 10) == at(422) && pace.gaps() == 2, "After a stop the sound did not begin anew, or the stop was counted as a gap");
   // An hour of it is an hour: no rounding adds up.
   usb::SpeakerPace hour; Clock::time_point end{}; for (int i = 0; i < 360000; ++i) end = hour.add(at(0), 10); require(end == t + 1h, "An hour of sound is not an hour");
 }
@@ -171,7 +172,8 @@ usb::Bytes onTheWire(const usb::Urb& urb, const usb::Bytes& data = {}, const std
 void server() {
   usb::UsbIpAccess anybody; anybody.trusted = [](SOCKET) { return true; };
   {
-    usb::SpeakerDeviceCore core; usb::BasicUsbIpServer<usb::SpeakerDeviceCore> server; const uint16_t port = server.start(core, anybody);
+    usb::SpeakerDeviceCore core; std::atomic<int> priority{0}; core.heard = [&](const usb::Bytes&) { priority = GetThreadPriority(GetCurrentThread()); };
+    usb::BasicUsbIpServer<usb::SpeakerDeviceCore> server; const uint16_t port = server.start(core, anybody);
     SOCKET kernel = connectLoopback(port); require(port && kernel != INVALID_SOCKET && importOver(kernel), "The speaker was not imported over the loopback");
     // Its own clock: 300 ms of sound, three transfers ahead as Windows keeps them, take 300 ms.
     const auto began = Clock::now(); uint32_t sent = 0, back = 0; usb::Bytes reply; Clock::time_point first{};
@@ -182,6 +184,7 @@ void server() {
       if (sent < 30) { ++sent; require(sendAll(kernel, onTheWire(soundUrb(sent, 10), soundOf(10), packetsOf(10))), "A transfer was not sent"); }
     }
     const auto whole = Clock::now() - began; std::cout << "  300 ms of sound took " << std::chrono::duration<double, std::milli>(whole).count() << " ms, its first 10 ms " << std::chrono::duration<double, std::milli>(first - began).count() << " ms" << std::endl;
+    require(priority == THREAD_PRIORITY_TIME_CRITICAL, "The thread that takes the sound stands behind a busy desktop");
     require(whole < 400ms && first - began < 60ms, "300 ms of sound took far longer");
     // Broken input ends the connection: packets that do not fill the buffer, and more packets than a transfer has.
     require(sendAll(kernel, onTheWire(soundUrb(99, 10), soundOf(10), packetsOf(10, 191))) && !readAll(kernel, reply, 48) && waitFor([&] { return !core.imported(); }), "Broken packets did not end the connection");

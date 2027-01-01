@@ -28,7 +28,7 @@ const vm = spawn('qemu-system-x86_64', ['-uuid', randomUUID(), '-machine', 'q35,
   '-drive', 'if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd', '-drive', 'if=pflash,format=raw,file=vars.fd',
   '-drive', 'file=disk.qcow2,if=none,id=d,cache=unsafe,discard=unmap', '-device', 'nvme,drive=d,serial=one,bootindex=1',
   '-drive', 'file=windows.iso,if=none,id=c,media=cdrom,readonly=on', '-device', 'ide-cd,drive=c,bus=ide.0,bootindex=2', '-drive', 'file=answer.iso,if=none,id=a,media=cdrom,readonly=on', '-device', 'ide-cd,drive=a,bus=ide.1',
-  '-nic', 'user,model=e1000e', '-vga', 'std', '-device', 'intel-hda', '-device', 'hda-duplex,audiodev=s', '-audiodev', 'none,id=s', '-display', 'none', '-rtc', 'base=utc', '-qmp', 'unix:qmp.sock,server=on,wait=off'], { stdio: ['ignore', 'inherit', 'inherit'] });
+  '-nic', 'user,model=e1000e', '-vga', 'std', '-device', 'intel-hda', '-device', 'hda-duplex,audiodev=s', '-audiodev', 'none,id=s', '-device', 'qemu-xhci,id=x', '-audiodev', 'none,id=u', '-display', 'none', '-rtc', 'base=utc', '-qmp', 'unix:qmp.sock,server=on,wait=off'], { stdio: ['ignore', 'inherit', 'inherit'] });
 vm.on('exit', c => { say('the machine ended', c); if (code === null) code = 90; });
 writeFileSync('serve/host.txt', readdirSync('serve').find(f => /^Multitap-Host-.*\.exe$/.test(f)) ?? '');
 const sleep = ms => new Promise(r => setTimeout(r, ms)); await sleep(1500);
@@ -43,7 +43,7 @@ while (code === null && Date.now() - began < limit) {
   await sleep(200);
   // Windows' own setup can stand still for good (run 53085966840: "Please keep your PC on" for 75 minutes); it is at its desktop after 9 to 15.
   if (!existsSync(join(out, 'hello')) && Date.now() - began > 30 * 60_000) { say('Windows has not come to its desktop in 30 minutes: this machine has shown nothing'); code = 93; break; }
-  if (wanted.length) { const k = wanted.shift(); say('key', k); const w = /^!wake@(\d+)$/.exec(k); const later = /^([a-z0-9+_]+)@(\d+)$/.exec(k); if (w) wake = Number(w[1]); else if (later) setTimeout(() => { say('key', later[1]); key(later[1]); }, later[2] * 1000); else if (k === '!wake') ask('system_wakeup'); else if (k === '!power') ask('system_powerdown'); else if (k === '!reset') ask('system_reset'); else key(k); await sleep(120); }
+  if (wanted.length) { const k = wanted.shift(); say('key', k); const w = /^!wake@(\d+)$/.exec(k); const later = /^([a-z0-9+_]+)@(\d+)$/.exec(k); if (w) wake = Number(w[1]); else if (later) setTimeout(() => { say('key', later[1]); key(later[1]); }, later[2] * 1000); else if (k === '!wake') ask('system_wakeup'); else if (k === '!power') ask('system_powerdown'); else if (k === '!reset') ask('system_reset'); else if (k === '!plug') ask('device_add', { driver: 'usb-audio', id: 'headset', audiodev: 'u', bus: 'x.0' }); else if (k === '!unplug') ask('device_del', { id: 'headset' }); else key(k); await sleep(120); }
   if (Date.now() < next) continue; next = Date.now() + 8000;
   // One that shows what the last showed is not kept.
   if (last && existsSync(last.toString())) { const bytes = readFileSync(last.toString()); if (last.same && bytes.equals(last.same)) unlinkSync(last.toString()); else last.same = bytes; }

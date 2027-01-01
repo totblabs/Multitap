@@ -599,14 +599,15 @@ void main() {
       await rig.start(before: 'locked');
       expect(rig.session.windowsLock, WindowsLock.locked);
       expect(rig.session.lockHolds, isTrue);
-      var told = 0;
-      rig.session.addListener(() => told++);
+      // The session also tells of its own statistics now and then.
+      final told = <WindowsLock?>{};
+      rig.session.addListener(() => told.add(rig.session.windowsLock));
       rig.say(_word('locked'));
       rig.say(_word('screensaver'));
       rig.say(_word('ready', session: 'another-session'));
       await flush();
       expect(rig.session.windowsLock, WindowsLock.locked);
-      expect(told, 0);
+      expect(told.difference({WindowsLock.locked}), isEmpty);
       rig.say(_word('unlocked'));
       await flush();
       expect(rig.session.lockHolds, isTrue, reason: 'its screens come back');

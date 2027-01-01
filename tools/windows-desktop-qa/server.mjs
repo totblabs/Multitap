@@ -54,7 +54,7 @@ const listDesktops = store.listDesktops.bind(store);
 store.listDesktops = id => listDesktops(id).map(({ hostMachineTag, ...row }) => row);
 const proxmox = { inventory: async () => vms, machineIdentity: async (config, vmid) => ({ machineUuid: (vms.find(v => v.vmid === vmid) ?? vm).machineUuid, pveOsType: 'win11', osFamily: 'windows', osSource: 'proxmox-config' }) };
 const port = Number(new URL(publicOrigin).port || 80), line = withLine === 'line' ? new Line(seeded(1)) : null, inner = line ? port + 10 : port;
-const directory = mkdtempSync(join(tmpdir(), 'multitap-probe-')); let server;
+const directory = mkdtempSync(join(tmpdir(), 'multitap-probe-')), ends = []; let server;
 async function start() {
 const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true, downloadDir: process.env.PROBE_DOWNLOADS || undefined, pcPowerOptions: { wakeBlocked: () => 'NO_LAN_SENDER' },
   relayOptions: { carried: takeCarried(directory), udp: { host: '127.0.0.1', port: port + 2, media: true, logger: console,
@@ -63,6 +63,8 @@ const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsec
 next.prependListener('request', q => say('http', q.method, q.url.split('?')[0]));
 next.prependListener('upgrade', q => say('upgrade', q.url.split('?')[0].replace(/[0-9a-f-]{36}/, ':id')));
 next.listen(inner, '127.0.0.1'); await once(next, 'listening'); server = next;
+// Why each stream ended, or waits for its viewer, in the server's own words, with what was still to be sent to the viewer: a viewer whose line is cut off is told nothing (close code 1006).
+for (const [owner, name, what] of [[next.relay, 'stop', 'ends'], [next.relay.resume, 'detachClient', 'waits']]) { const work = owner[name].bind(owner); owner[name] = (session, ...rest) => { const row = { at: new Date().toISOString(), what, reason: rest[0] ?? 'disconnected', ...(typeof rest[1] === 'string' ? { detail: rest[1] } : {}), unsent: session.ws?.bufferedAmount ?? null, answered: session.alive }; ends.push(row); say('a stream', JSON.stringify(row)); return work(session, ...rest); }; }
 }
 await start();
 let door = null;
@@ -200,7 +202,7 @@ const state = () => {
   if (!server) return { version: VERSION, host: { connected: false }, sessions: [], events: [], hostRows: [] };
   const host = server.relay.hosts.get(desk);
   return { version: VERSION, host: host ? { connected: true, version: host.version, capabilities: host.capabilities } : { connected: false },
-    sessions: [...server.relay.sessions.values()].map(s => ({ id: s.id, attached: !!s.ws, ready: s.streamReady === true })),
+    sessions: [...server.relay.sessions.values()].map(s => ({ id: s.id, attached: !!s.ws, ready: s.streamReady === true })), ends: ends.slice(-6),
     events: store.db.prepare('SELECT event,subject,created_at FROM audit_events ORDER BY created_at').all(),
     hostRows: store.db.prepare("SELECT row FROM records.host_diagnostic_events ORDER BY received_at").all().map(r => JSON.parse(r.row)) };
 };

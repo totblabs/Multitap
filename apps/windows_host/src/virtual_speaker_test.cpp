@@ -306,6 +306,9 @@ void threads() {
   }
   // A remembered desktop whose sound service does not run: nothing is plugged in until the worker says that there is no device.
   { Speaker s; s.needed = true; s.runs = false; VirtualSpeaker speaker(s.access()); require(speaker.begin("a", true), "remembered"); std::this_thread::sleep_for(50ms); require(!s.plugs, "plugged in with a stopped sound service"); speaker.output("a", {Output::none, false}); require(soon([&] { return s.in.load(); }) && s.plugs == 1, "the worker's word"); }
+  // The worker's word that the sound service does not run is no need, whatever the service finds itself: no plug, and its row is written at
+  // once, not when something else first needs the thread.
+  { Speaker s; VirtualSpeaker speaker(s.access()); (void)speaker.begin("a", true); speaker.output("a", {Output::stopped, false}); require(soon([&] { return s.records == 1; }, 3000ms), "the row of a stopped sound service was not written"); std::this_thread::sleep_for(50ms); speaker.end("a"); speaker.stop(); require(!s.plugs && !s.saves && s.records == 1, "a stopped sound service was a need"); }
   // Destroyed without a stop: the same.
   { Speaker s; s.needed = true; { VirtualSpeaker speaker(s.access()); (void)speaker.begin("a", true); require(soon([&] { return s.in.load(); }), "in"); } require(!s.in, "left by the destructor"); }
   // The stream's hold: every way out of its thread, also an exception, ends it; without the service's speaker it does nothing.
@@ -316,15 +319,16 @@ void threads() {
   { Speaker s; auto access = s.access(); access.possible = [] { return false; }; access.supported = [] { return false; }; VirtualSpeaker speaker(access); (void)speaker.begin("a", true); speaker.output("a", {Output::stopped, false}); speaker.output("a", {Output::none, false}); speaker.end("a"); std::this_thread::sleep_for(50ms); speaker.stop(); require(!s.records && !s.plugs, "records on a Windows that cannot have it"); }
   // Many at once, for the locks: streams, words and a stop from several threads.
   { Speaker s; VirtualSpeaker speaker(s.access()); std::vector<std::thread> all; for (int t = 0; t < 4; ++t) all.emplace_back([&, t] { const auto id = std::string(1, char('a' + t)); for (int i = 0; i < 2000; ++i) { (void)speaker.begin(id, i % 3 != 0); speaker.output(id, {i % 2 ? Output::none : Output::own, false}); if (i % 5) speaker.end(id); } }); for (auto& one : all) one.join(); speaker.stop(); require(!s.in && s.plugs == s.unplugs, "plugs and unplugs: " + std::to_string(s.plugs) + " " + std::to_string(s.unplugs)); }
-  // The real device's own thread, with a substituted controller that refuses: each stream tries once, and waits for the end of its own
-  // try, not for the one before.
+  // The real device's own thread, with a substituted controller that refuses: each stream asks it once, and waits for the end of its own
+  // try, not for the one before. One plug() attaches twice: a USB session that ends stops every attach of the machine, so the device tries
+  // once more by itself (speaker_device.hpp plugIn).
   { Speaker s; s.needed = true; std::atomic<unsigned> tries{0}, rows{0}, error{0}; std::atomic<bool> hold{false}; usb::SpeakerDevice::Options options;
     options.driver.platformSupported = options.driver.packagePresent = options.driver.packageVerified = options.driver.protect = options.driver.protectionProven = [] { return true; }; options.driver.controllerState = [] { return 1; }; options.driver.install = [](bool&) { return DWORD(5); }; options.driver.detachAll = [] { return 0; };
     options.attach = [&](const std::string&, uint16_t, const std::string&) { ++tries; while (hold) std::this_thread::sleep_for(1ms); return 0; }; options.detach = [](int) { return true; };
     usb::SpeakerDevice device(options); auto access = s.access(); access.possible = [&] { return device.possible(); }; access.plug = [&] { return device.plug(); }; access.unplug = [&] { device.unplug(); }; access.seen = [&] { return speakerSeen(device); };
     access.record = [&](const SpeakerRow& row) { error = row.stage == Stage::failed && row.cause == uint32_t(Fault::attach) ? row.error : 999; ++rows; };
-    VirtualSpeaker speaker(access); (void)speaker.begin("a", true); require(soon([&] { return rows == 1; }) && error == usb::speakerAttachFailed && tries == 1, "a refused plug"); std::this_thread::sleep_for(600ms); require(tries == 1 && !speaker.in(), "tried again in the same stream"); speaker.end("a");
-    hold = true; (void)speaker.begin("b", true); require(soon([&] { return tries == 2; }), "the next stream did not try"); std::this_thread::sleep_for(600ms); require(rows == 1, "the next stream was given up for the failure of the one before"); hold = false; require(soon([&] { return rows == 2; }) && tries == 2, "the second failure"); speaker.end("b"); }
+    VirtualSpeaker speaker(access); (void)speaker.begin("a", true); require(soon([&] { return rows == 1; }) && error == usb::speakerAttachFailed && tries == 2, "a refused plug"); const unsigned each = tries; std::this_thread::sleep_for(600ms); require(tries == each && !speaker.in(), "tried again in the same stream"); speaker.end("a");
+    hold = true; (void)speaker.begin("b", true); require(soon([&] { return tries == each + 1; }), "the next stream did not try"); std::this_thread::sleep_for(600ms); require(rows == 1, "the next stream was given up for the failure of the one before"); hold = false; require(soon([&] { return rows == 2; }) && tries == each * 2, "the second failure"); speaker.end("b"); }
   // What the device or the file throws stays there.
   { VirtualSpeaker speaker({[]() -> bool { throw std::runtime_error("x"); }, []() -> bool { throw std::runtime_error("x"); }, [] { return true; }, [] { throw std::runtime_error("x"); }, {}, []() -> bool { throw std::runtime_error("x"); }, [](bool) { throw std::runtime_error("x"); }, [](const SpeakerRow&) { throw std::runtime_error("x"); }}); (void)speaker.begin("a", true); speaker.output("a", {Output::none, false}); std::this_thread::sleep_for(20ms); speaker.end("a"); }
 }

@@ -170,6 +170,8 @@ template <class Core> class BasicUsbIpServer {
     if (!send(*connection, encodeImportReply(imported->exported))) { core_->kernelClosed(id); return; }
     timeout = 0;                                           // requests wait as long as the VM is quiet
     setsockopt(connection->socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    // Sound comes every ten milliseconds, and the thread that answers it waits for the same lock: neither stands behind a busy desktop.
+    if constexpr (requires { Core::isochronous; }) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     std::vector<uint8_t> header(usbipHeaderSize);
     while (!stopped_) {
       if (!receiveAll(connection->socket, header.data(), header.size(), stopped_)) break;

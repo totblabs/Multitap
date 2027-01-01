@@ -1,8 +1,9 @@
 // Explicit probe only, for a Windows that is thrown away (administrator, in a signed-in session): plugs the Host's own speaker
 // (speaker_device.hpp) in through the real controller and loopback server and does what it is told, one step after the other:
-//   plug  unplug  default  play:S  compare:S  pressed:S  idle:S  load:S  quiet:S  volume  rounds:N  crash  sleep:MS  run:COMMAND
+//   plug  unplug  default  play:S  compare:S  pressed:S  slack:MS  idle:S  load:S  quiet:S  volume  rounds:N  crash  sleep:MS  run:COMMAND
 // compare plays into whatever is the default output and judges nothing (a real device of the same machine, or this one); pressed does
-// so while another program takes two thirds of the processors, half of it in the kernel and on the disk; quiet waits up to S seconds
+// so while another program keeps the whole machine at 70 % of its processor time, half of it in the kernel and on the disk; slack sets how
+// late a transfer may come and still be caught up (speaker_device.hpp), for the next plug; quiet waits up to S seconds
 // until the machine has been under a tenth of its processor time for 20 seconds one after the other.
 // It plays a tone as any program does and listens to it in three places: what Windows sends the speaker, the loopback of the
 // speaker as the default device, and process loopback. One JSON line a step; exit code 0 when every step did what it should.
@@ -14,6 +15,7 @@
 #include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmdeviceapi.h>
+#include <timeapi.h>
 #include <tlhelp32.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
@@ -22,6 +24,7 @@
 #include <numbers>
 #pragma comment(lib, "mmdevapi.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "winmm.lib")
 using namespace host;
 using Microsoft::WRL::ComPtr;
 namespace {
@@ -190,18 +193,21 @@ struct Child {
   ~Child() { end(); }
 };
 void calculate() { volatile double x = 1; for (;;) for (int n = 0; n < 1000; ++n) x = std::sqrt(x + n); }
-// Two thirds of one processor, 13 of 20 milliseconds: every other thread calculates, the rest lets the kernel give and take memory, and the first also
-// writes through to the disk.
+// A share of every 20 milliseconds of one processor: every other thread calculates, the rest lets the kernel give and take memory, and the first also
+// writes through to the disk, and sets that share twice a second by what the whole machine does.
 void pressing(unsigned which) {
   wchar_t folder[MAX_PATH]{}, name[MAX_PATH]{}; GetTempPathW(MAX_PATH, folder); HANDLE file = INVALID_HANDLE_VALUE; volatile double x = 1; static char block[1 << 18]{};
   if (which == 0 && GetTempFileNameW(folder, L"spk", 0, name)) file = CreateFileW(name, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_WRITE_THROUGH | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  static std::atomic<double> share{13}; auto looked = busy(); timeBeginPeriod(1);
   for (;;) {
-    for (const auto from = Clock::now(); msSince(from) < 13;) {
+    if (which == 0 && msSince(looked.at) > 500) { const auto now = busy(); const double whole = (now.all - looked.all) / std::chrono::duration<double, std::milli>(now.at - looked.at).count() / std::thread::hardware_concurrency(); looked = now; share = std::clamp(share + (0.7 - whole) * 8, 1.0, 19.0); }
+    const double work = share;
+    for (const auto from = Clock::now(); msSince(from) < work;) {
       if (which % 2) { for (int n = 0; n < 1000; ++n) x = std::sqrt(x + n); continue; }
       if (auto* memory = static_cast<char*>(VirtualAlloc(nullptr, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) { for (int at = 0; at < 1 << 20; at += 4096) memory[at] = 1; VirtualFree(memory, 0, MEM_RELEASE); }
       DWORD wrote = 0; if (file != INVALID_HANDLE_VALUE) { SetFilePointer(file, 0, nullptr, FILE_BEGIN); WriteFile(file, block, sizeof(block), &wrote, nullptr); }
     }
-    Sleep(7);
+    Sleep(DWORD(std::max(1.0, 20 - work)));
   }
 }
 DWORD handles() { DWORD count = 0; GetProcessHandleCount(GetCurrentProcess(), &count); return count; }
@@ -238,7 +244,7 @@ int main(int argc, char** argv) {
     const auto before = speaker.core().counted(); const auto from = busy(); const auto played = play(seconds); const auto to = busy(); Sleep(300); stop = true; one.join(); two.join(); const auto after = speaker.core().counted();
     std::string device = told(); int64_t breaks = 0; double ms = 0; { std::lock_guard lock(arrived.mutex); breaks = arrived.tone.breaks(); ms = arrived.tone.soundMs(); }
     const auto fine = [&](const Tone& tone) { return tone.breaks() == 0 && std::abs(tone.soundMs() - seconds * 1000) < 60 && std::abs(tone.hertz() - toneLeft) < 0.5; };
-    Line line(name); line.text("device", utf8(into.name)).number("seconds", seconds).text("played", hr(played.result)).text("playedAt", played.at).count("playedFrames", played.frames).number("playedMs", played.ms).number("startMs", played.firstMs).count("ranDry", played.empty).number("longestWakeMs", played.longestWakeMs).raw("speaker", device).number("arrivedMs", ms)
+    Line line(name); line.text("device", utf8(into.name)).number("seconds", seconds).count("slackMs", speaker.core().slack.count()).text("played", hr(played.result)).text("playedAt", played.at).count("playedFrames", played.frames).number("playedMs", played.ms).number("startMs", played.firstMs).count("ranDry", played.empty).number("longestWakeMs", played.longestWakeMs).raw("speaker", device).number("arrivedMs", ms)
       .text("endpoint", hr(endpoint.result)).text("mix", endpoint.format).raw("endpointTone", endpoint.tone.json()).count("endpointPackets", endpoint.packets).count("endpointDiscontinuities", endpoint.discontinuities).number("endpointLongestWaitMs", endpoint.longestWaitMs)
       .text("process", hr(process.result)).raw("processTone", process.tone.json()).count("processDiscontinuities", process.discontinuities).number("processLongestWaitMs", process.longestWaitMs)
       .raw("cpu", spent(from, to)).count("gaps", int64_t(after.gaps) - before.gaps).raw("core", counts(speaker.core()));
@@ -257,6 +263,7 @@ int main(int argc, char** argv) {
     else if (name == "play") playing(step.c_str(), number, true);
     else if (name == "compare") playing(step.c_str(), number, false);
     else if (name == "pressed") { Child other(L"--press"); Sleep(1500); playing(step.c_str(), number, false); }
+    else if (name == "slack") { speaker.listened().slack = std::chrono::milliseconds(int(number)); Line(step).say(!speaker.plugged()); }
     else if (name == "quiet") {
       const auto from = Clock::now(); int calm = 0; double most = 0, last = 0; const double tenth = std::thread::hardware_concurrency() * 10.0;
       while (calm < 20 && msSince(from) < number * 1000) { const auto a = busy(); Sleep(1000); const auto b = busy(); last = (b.all - a.all) * 100 / std::chrono::duration<double, std::milli>(b.at - a.at).count(); most = std::max(most, last); calm = last < tenth ? calm + 1 : 0; }

@@ -1,0 +1,64 @@
+// node --test sound.test.mjs: the measuring itself, with sound made here. Each fault that a stream can have must be found, and a good one must have none.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+import { compare, decode, faults, measure, ogg, packet, stretches } from './sound.mjs';
+
+// `seconds` of 440 Hz as the Host sends it: 10 ms a packet, the left side twice as loud. `edit` may change the samples or the times.
+function tone(seconds, { pitch = 440, level = 0.25, start = 3_000_000, silence = 0, sample = (n, v) => v, pts = (n, t) => t, drop = () => false, arrive = (n, t) => t } = {}) {
+  const out = []; let phase = 0, clock = 0;
+  for (let n = 0; n < (seconds + silence) * 100; n++) {
+    const message = Buffer.alloc(12 + 1920); message[0] = 2; message.writeBigUInt64LE(BigInt(Math.round(pts(n, start + n * 10_000))), 4);
+    for (let i = 0; i < 480; i++, clock++) { const quiet = clock < silence * 48_000, v = quiet ? 0 : sample(clock - silence * 48_000, Math.sin(phase) * level); if (!quiet) phase += 2 * Math.PI * pitch / 48_000; message.writeInt16LE(Math.round(v * 32767), 12 + i * 4); message.writeInt16LE(Math.round(v / 2 * 32767), 14 + i * 4); }
+    if (!drop(n)) out.push(packet(arrive(n, 1000 + n * 10), message));
+  }
+  return out;
+}
+const near = (value, want, by, what) => assert.ok(Math.abs(value - want) <= by, `${what}: ${value}, not ${want}`);
+test('a whole tone has no fault', () => {
+  const v = measure(decode(tone(5, { silence: 0.5 }), false), { from: 900 }); assert.deepEqual(faults(v, { playedMs: 5000 }), []);
+  near(v.pitch, 440, 0.01, 'pitch'); near(v.level, 0.25, 0.002, 'level'); near(v.right, 0.125, 0.002, 'right'); near(v.lengthMs, 5000, 2, 'length'); assert.equal(v.holes, 0); assert.equal(v.jumps, 0); assert.equal(v.firstPacketMs, 100); assert.equal(v.firstToneMs, 600); assert.ok(v.noiseDb < -60); near(v.clockPpm, 0, 5, 'clock');
+});
+test('silence, nothing, and something else', () => {
+  assert.deepEqual(faults(measure([])), ['no sound']); assert.match(faults(measure(decode(tone(2, { level: 0 }), false)))[0], /no tone in them/);
+  assert.match(faults(measure(decode(tone(3, { pitch: 447 }), false)))[0], /pitch is 447/); assert.match(faults(measure(decode(tone(3, { level: 0.1 }), false)))[0], /level is 0\.1/);
+});
+test('a hole that was sent as silence', () => {
+  for (const size of [3, 15, 25, 300]) { const v = measure(decode(tone(5, { sample: (n, s) => n >= 96_000 && n < 96_000 + size * 48 ? 0 : s }), false)); assert.equal(v.holes, 1, size); near(v.longestHoleMs, size, 1, 'hole'); near(v.holesAt[0].at, 2, 0.02, 'place'); assert.equal(faults(v, { playedMs: 5000 }).length, size > 20 ? 1 : 0); }
+});
+test('a hole that was not sent at all', () => {
+  const lost = measure(decode(tone(5, { drop: n => n >= 200 && n < 205 }), false)); assert.equal(lost.holes, 1); near(lost.longestHoleMs, 50, 1, 'hole'); assert.equal(lost.pauses, 1); near(lost.lengthMs, 5000, 2, 'length');
+  // The device came back after a second: the tone goes on where it was, its times do not.
+  const away = measure(decode(tone(5, { pts: (n, t) => n >= 200 ? t + 1_000_000 : t }), false)); near(away.longestHoleMs, 1000, 1, 'hole'); near(away.lengthMs, 6000, 2, 'length'); near(away.soundMs, 5000, 2, 'sound');
+});
+test('samples left out or played twice are jumps, times that wander are none', () => {
+  let phase = 0; const cut = measure(decode(tone(4, { sample: n => { if (n === 100_000) phase += 20 * 2 * Math.PI * 440 / 48_000; phase += 2 * Math.PI * 440 / 48_000; return Math.sin(phase) * 0.25; } }), false)); assert.ok(cut.jumps >= 1); near(cut.jumpsAt.reduce((sum, j) => sum + j.ms, 0), 20 / 48, 0.05, 'jump');
+  const wander = measure(decode(tone(20, { pts: (n, t) => t * 1.0005 }), false)); assert.equal(wander.holes, 0); assert.equal(wander.jumps, 0); assert.equal(wander.pauses, 0); near(wander.clockPpm, -500, 10, 'clock');
+});
+test('packets that come late', () => { const v = measure(decode(tone(5, { arrive: (n, t) => n >= 300 && n < 308 ? 1000 + 308 * 10 : t }), false)); near(v.lateMs.most, 80, 1, 'late'); near(v.longestWaitMs, 90, 1, 'wait'); assert.equal(v.holes, 0); });
+test('noise is told', () => { const v = measure(decode(tone(3, { sample: (n, s) => s + (n % 7 < 3 ? 0.02 : -0.015) }), false)); assert.ok(v.noiseDb > -25 && v.noiseDb < -10, v.noiseDb); });
+// The tone went to the card for 5 s and then to the speaker: a hole of each belongs to the device that played, the change itself to neither.
+test('each hole belongs to the device that played', () => {
+  const uses = [{ at: 1000, event: 'plays', name: 'Card' }, { at: 6000, event: 'moved', name: 'Card' }, { at: 7000, event: 'plays', name: 'Speaker' }, { at: 17_000, event: 'closed', name: 'Speaker' }];
+  const v = stretches(uses, { toneAt: 1000, long: [{ at: 2, ms: 30 }, { at: 5, ms: 1000 }, { at: 6.5, ms: 80 }, { at: 9, ms: 25 }, { at: 15.99, ms: 33 }] });
+  assert.deepEqual(v, [{ name: 'Card', seconds: 4.7, holes: [30] }, { name: 'Speaker', seconds: 9, holes: [25, 33] }]); assert.deepEqual(stretches([], { toneAt: 0 }), []);
+  assert.deepEqual(stretches([{ at: 0, event: 'plays', name: 'Card' }, { at: 300, event: 'lost', name: 'Card' }], { toneAt: 0, long: [] }), []); // too short to say anything
+});
+test('the speaker beside the machine\'s own device', () => {
+  const row = (name, load, seconds, ...holes) => ({ name, load, seconds, holes }), judge = (...rows) => compare(rows, n => n === 's', n => n === 'c').wrong;
+  assert.deepEqual(judge(row('c', 'rest', 20, 30, 40), row('s', 'rest', 20, 25, 40)), []); // as many, as long
+  assert.equal(judge(row('c', 'rest', 20, 30, 40), row('s', 'rest', 20, 25, 25, 25)).length, 1); // one more
+  assert.equal(judge(row('c', 'rest', 20, 30, 40), row('s', 'rest', 20, 41)).length, 1); // longer
+  assert.deepEqual(judge(row('c', 'rest', 20, 30), row('s', 'rest', 30, 30), row('s', 'rest', 30, 30), row('headset', 'rest', 9, 2058)), []); // three times as long: three are allowed
+  assert.equal(judge(row('c', 'rest', 20), row('s', 'rest', 20, 21)).length, 2); assert.deepEqual(judge(row('c', 'rest', 20), row('s', 'rest', 20)), []);
+  assert.equal(judge(row('c', 'rest', 20, 50), row('c', 'game', 20), row('s', 'game', 20, 21)).length, 2); // each load by itself
+  assert.equal(judge(row('s', 'rest', 20)).length, 1); assert.deepEqual(judge(row('s', 'full', 20, 300), row('c', 'rest', 9), row('s', 'rest', 9)), []); // nothing to compare with; every processor full is told only
+});
+// What the Host sends is Opus where the viewer asks for it. Needs ffmpeg with an Opus encoder.
+const ffmpeg = process.env.FFMPEG || 'ffmpeg', has = spawnSync(ffmpeg, ['-version'], { windowsHide: true }).status === 0;
+test('Opus', { skip: has ? false : 'no ffmpeg here' }, () => {
+  const pcm = Buffer.concat(tone(5).map(p => p.body)), made = spawnSync(ffmpeg, ['-v', 'error', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', 'pipe:0', '-c:a', 'libopus', '-application', 'lowdelay', '-frame_duration', '10', '-b:a', '128k', '-f', 'ogg', '-page_duration', '1', 'pipe:1'], { input: pcm, maxBuffer: 1 << 26, windowsHide: true }); assert.equal(made.status, 0, String(made.stderr));
+  const bodies = []; for (let i = 0, b = made.stdout; i < b.length;) { const n = b[i + 26]; let o = i + 27 + n, size = 0; for (let k = 0; k < n; k++) { size += b[i + 27 + k]; if (b[i + 27 + k] < 255) { bodies.push(b.subarray(o, o + size)); o += size; size = 0; } } i = o; }
+  const packets = bodies.slice(2).map((body, n) => ({ at: n * 10, pts: n * 10_000, body: Buffer.concat([Buffer.from([n & 255, n >> 8]), body]) })); assert.ok(ogg(packets).length > 1000);
+  const v = measure(decode(packets, true)); near(v.pitch, 440, 0.05, 'pitch'); near(v.level, 0.25, 0.01, 'level'); near(v.lengthMs, 5000, 15, 'length'); assert.equal(v.holes, 0); assert.ok(v.noiseDb < -25, v.noiseDb); assert.equal(decode(packets.filter((_, n) => n !== 50), true).missing, 1);
+});
