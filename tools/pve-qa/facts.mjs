@@ -22,7 +22,7 @@ sections.setup = async () => {
   for (const m of [a, b, c]) { await m.show('pveversion -v | head -4; ls -l /dev/kvm; nproc; free -m | sed -n 2p; cat /etc/pve/storage.cfg; grep -c . /etc/pve/priv/authorized_keys'); await certificate('of ' + m.id, m.ip); state.ca ??= {}; state.ca[m.id] = await authority(m); }
   for (const m of [a, b, c]) for (const pin of [false, true]) {
     const r = await enroll(m, { address: pin ? m.secondUrl : '' }); say(`setup script on ${m.id}${pin ? ', given ' + m.secondUrl : ''}: ended ${r.ended}\n${r.text.replace(/^/gm, '        ')}`);
-    if (!r.settings) throw Error('no connection block'); const stored = validateProxmox(r.settings); S[m.id + (pin ? '-pin' : '')] = stored; keep();
+    if (!r.settings) throw Error('no connection block'); hide(r.settings.secret); const stored = validateProxmox(r.settings); S[m.id + (pin ? '-pin' : '')] = stored; keep();
     say(`stored: ${stored.endpoint} ${stored.tokenId} until ${stored.expiresAt}, CA ${stored.ca ? new X509Certificate(stored.ca).subject.replaceAll('\n', ', ') : 'none'}, pin ${stored.fingerprint?.slice(0, 23) ?? 'none'}; its token may move to another address: ${tokenMoves(stored)}`);
     await client('tokenStatus', p => p.tokenStatus(stored)); await client('readRights', async p => { const rights = await readRights(p, stored); return { ...rights, access: accessOf(rights) }; }); await client('machineIndex', p => p.machineIndex(stored));
   }
@@ -56,7 +56,7 @@ sections.power = async () => {
   await a.ssh('qm create 109 --name cannot --memory 64 --kvm 0 --args "-nosuchoption"'); U[109] = (await identity(a, 109)).smbios; await go(109, 'start'); await a.ssh('qm set 109 --delete args && qm set 109 --lock backup'); await go(109, 'start'); await a.ssh('qm unlock 109 && qm set 109 --template 1 || true'); await client('a template', p => p.machineIdentity(C, 109, target(109))); await a.ssh('qm destroy 109', { allow: true });
   // One that hears it.
   U[104] = (await tinyLinux(a, 104)).uuid; keep();
-  await go(104, 'start'); await sleep(45_000); await a.show('timeout 2 qm monitor 104 <<< "info status" | head -5'); await go(104, 'reboot', { limit: 240_000 }); await sleep(45_000); await go(104, 'shutdown', { limit: 240_000 }); await client('consoleIdentity of one with args', p => p.consoleIdentity(C, 104, target(104)));
+  await go(104, 'start'); await sleep(45_000); await a.show('timeout 2 qm monitor 104 <<< "info status" | head -5'); await go(104, 'reboot', { limit: 240_000 }); await sleep(45_000); await go(104, 'shutdown', { limit: 240_000 }); await a.ssh('qm set 104 --kvm 1'); say('the same with the processor\'s own virtualization, two levels down:'); await go(104, 'start'); await sleep(15_000); await go(104, 'shutdown', { limit: 240_000 }); await a.ssh('qm stop 104; qm set 104 --kvm 0', { allow: true }); await client('consoleIdentity of one with args', p => p.consoleIdentity(C, 104, target(104)));
 };
 
 // ---- what Proxmox says of a VM that is not there
@@ -104,19 +104,19 @@ sections.pool = async () => {
     await client(name + ': accessOf', async p => { const r = await readRights(p, C); return { none: accessOf(r), registered: accessOf(r, [100]), other: accessOf(r, [101]) }; }); await client(name + ': machineIndex', p => p.machineIndex(C)); await client(name + ': 100', p => p.machineIdentity(C, 100, target(100))); await client(name + ': 101, not its own', p => p.machineIdentity(C, 101, target(101))); await see(C, '/nodes/pve/qemu/999/config', { name: name + ', a VM that is not there' }); await see(C, '/nodes/pve/qemu/101/status/current', { name: name + ', not its own' }); };
   const pool = await token('pool'); await look('a token without rights of its own', pool); await a.ssh("pveum acl modify /pool/desks --tokens 'part@pve!pool' --roles QaPart"); await look('a token for the pool', pool);
   await a.ssh('pveum pool modify desks --vms 101'); await see(pool, '/cluster/resources?type=vm', { name: 'after 101 joined the pool', pick: d => d.map(v => v.vmid) }); await a.ssh('pveum pool modify desks --vms 101 --delete 1');
-  await a.ssh('pveum user add one@pve && pveum acl modify /vms/100 --users one@pve --roles QaPart'); const one = { ...S.a, tokenId: 'one@pve!x', secret: JSON.parse(await a.ssh('pveum user token add one@pve x --privsep 0 --output-format json')).value }; await look('a token for VM 100 alone', one);
-  await a.ssh('pveum user add flat@pve && pveum acl modify /vms --users flat@pve --roles QaPart --propagate 0'); const flat = { ...S.a, tokenId: 'flat@pve!x', secret: JSON.parse(await a.ssh('pveum user token add flat@pve x --privsep 0 --output-format json')).value }; await look('a token for /vms that does not propagate', flat);
+  await a.ssh('pveum user add one@pve && pveum acl modify /vms/100 --users one@pve --roles QaPart'); const one = { ...S.a, tokenId: 'one@pve!qa', secret: JSON.parse(await a.ssh('pveum user token add one@pve qa --privsep 0 --output-format json')).value }; await look('a token for VM 100 alone', one);
+  await a.ssh('pveum user add flat@pve && pveum acl modify /vms --users flat@pve --roles QaPart --propagate 0'); const flat = { ...S.a, tokenId: 'flat@pve!qa', secret: JSON.parse(await a.ssh('pveum user token add flat@pve qa --privsep 0 --output-format json')).value }; await look('a token for /vms that does not propagate', flat);
   const root = { ...S.a, tokenId: 'root@pam!qa', secret: JSON.parse(await a.ssh('pveum user token add root@pam qa --privsep 0 --output-format json')).value }; await look('a token of root', root); state.root = { secret: root.secret }; keep(); await client('tokenStatus of root\'s', p => p.tokenStatus(root)); await client('tokenStatus of the pool\'s', p => p.tokenStatus(pool));
 };
 
 // ---- tokens that no longer do
 sections.tokens = async () => {
-  const fresh = async (name, privs, expire = 0) => { await a.ssh(`pveum role add Qa-${name} --privs "${privs}" && pveum user add ${name}@pve && pveum acl modify /vms --users ${name}@pve --roles Qa-${name}`); return { ...S.a, tokenId: name + '@pve!t', secret: JSON.parse(await a.ssh(`pveum user token add ${name}@pve t --privsep 0 --expire ${expire} --output-format json`)).value }; };
+  const fresh = async (name, privs, expire = 0) => { await a.ssh(`pveum role add Qa-${name} --privs "${privs}" && pveum user add ${name}@pve && pveum acl modify /vms --users ${name}@pve --roles Qa-${name}`); return { ...S.a, tokenId: name + '@pve!qa', secret: JSON.parse(await a.ssh(`pveum user token add ${name}@pve qa --privsep 0 --expire ${expire} --output-format json`)).value }; };
   const ask = async (name, C) => { await see(C, '/cluster/resources?type=vm', { name, pick: d => d.map(v => v.vmid) }); await see(C, '/nodes/pve/qemu/100/status/current', { name, pick: d => d.status }); await client(name + ': one VM', p => p.machineIdentity(C, 100, target(100))); await client(name + ': readRights', async p => accessOf(await readRights(p, C), [100])); await client(name + ': machineIndex', p => p.machineIndex(C)); await client(name + ': tokenStatus', p => p.tokenStatus(C)); await client(name + ': start', p => p.power(C, 100, 'start', target(100))); };
   const good = await fresh('good', 'VM.Audit VM.PowerMgmt'); await see(good, '/cluster/resources?type=vm', { name: 'good', pick: d => d.length });
-  await a.ssh('pveum user token modify good@pve t --expire $(($(date +%s) + 2))'); await sleep(3500); await ask('expired token', good);
-  await a.ssh('pveum user token modify good@pve t --expire 0 && pveum user modify good@pve --expire $(($(date +%s) + 2))'); await sleep(3500); await ask('expired user', good); await a.ssh('pveum user modify good@pve --expire 0 --enable 0'); await ask('disabled user', good); await a.ssh('pveum user modify good@pve --enable 1'); await see(good, '/cluster/resources?type=vm', { name: 'good again', pick: d => d.length });
-  await ask('wrong secret', { ...good, secret: randomUUID() }); await a.ssh('pveum user token remove good@pve t'); await ask('deleted token', good); await a.ssh('pveum user delete good@pve'); await ask('deleted user', good);
+  await a.ssh('pveum user token modify good@pve qa --expire $(($(date +%s) + 2))'); await sleep(3500); await ask('expired token', good);
+  await a.ssh('pveum user token modify good@pve qa --expire 0 && pveum user modify good@pve --expire $(($(date +%s) + 2))'); await sleep(3500); await ask('expired user', good); await a.ssh('pveum user modify good@pve --expire 0 --enable 0'); await ask('disabled user', good); await a.ssh('pveum user modify good@pve --enable 1'); await see(good, '/cluster/resources?type=vm', { name: 'good again', pick: d => d.length });
+  await ask('wrong secret', { ...good, secret: randomUUID() }); await a.ssh('pveum user token remove good@pve qa'); await ask('deleted token', good); await a.ssh('pveum user delete good@pve'); await ask('deleted user', good);
   const looks = await fresh('looks', 'VM.Audit'); await ask('no VM.PowerMgmt', looks); await client('no VM.Console', p => p.consoleSnapshot(looks, 100, target(100))); await client('no guest agent right', p => p.agentPing(looks, 'pve', 100)); const acts = await fresh('acts', 'VM.PowerMgmt'); await ask('no VM.Audit', acts); await see(acts, '/nodes/pve/qemu/100/status/start', { method: 'POST', name: 'no VM.Audit: start on the wire' }).then(r => r.status === 200 && follow(S.a, { node: 'pve', task: r.data, action: 'start' })); await a.ssh('qm stop 100', { allow: true });
 };
 
@@ -174,6 +174,6 @@ sections.cluster = async () => {
 let stopped = 0;
 for (const [name, run] of Object.entries(sections)) {
   if (wanted.length && !wanted.includes(name)) continue; logTo(name); const start = performance.now(); say(`==== ${name}`);
-  try { await run(); say(`==== ${name} over after ${((performance.now() - start) / 1000).toFixed(0)} s`); } catch (error) { stopped++; say(`==== ${name} STOPPED after ${((performance.now() - start) / 1000).toFixed(0)} s: ${error.stack}`); } keep();
+  try { await run(); say(`==== ${name} over after ${((performance.now() - start) / 1000).toFixed(0)} s`); } catch (error) { stopped++; say(`==== ${name} STOPPED after ${((performance.now() - start) / 1000).toFixed(0)} s: ${error.stack}`); } keep(); if (stopped && name === 'setup') break;
 }
 process.exit(stopped);

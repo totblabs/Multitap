@@ -59,8 +59,11 @@ export class Machine {
   // The same, shown in the log with its answer.
   async show(command, options) { const text = (await this.ssh(command, { allow: true, ...options })).trim(); say(`${this.id}$ ${command}\n${text.slice(0, 6000).replace(/^/gm, '        ')}`); return text; }
   async scp(from, to) { await this.ssh(`cat > ${to}`, { input: readFileSync(from) }); }
-  // Proxmox answers a question of its own shell tool: all of its daemons are there.
-  ready(limit = 240_000) { return until(this.id + ' ready', async () => (await this.ssh('pvesh get /nodes/localhost/status --output-format json > /dev/null && echo yes', { timeout: 20_000 })).includes('yes'), { limit, every: 1500 }); }
+  // Proxmox answers a question of its own shell tool, and its web service listens (some seconds later: run 53151267534).
+  async ready(limit = 240_000) {
+    await until(this.id + ' ready', async () => (await this.ssh('pvesh get /nodes/localhost/status --output-format json > /dev/null && echo yes', { timeout: 20_000 })).includes('yes'), { limit, every: 1500 });
+    await until(this.id + ' listens', () => new Promise((resolve, reject) => { const s = connect({ host: this.ip, port: 8006, timeout: 3000 }, () => { s.destroy(); resolve(true); }); s.on('error', reject); s.on('timeout', () => { s.destroy(); reject(Error('silent')); }); }), { limit, every: 200 });
+  }
 }
 export const machines = { a: new Machine('a', 1, 'pve'), b: new Machine('b', 2, 'pve'), c: new Machine('c', 3, 'pve-c') };
 
@@ -129,7 +132,7 @@ export async function enroll(m, { address = '', origin = 'https://multitap.test'
   let text = '', read = 0; const answers = [[/New integration ID[^\n]*: $/, '\n'], [/Create these\? \(y\/N\)[^\n]*: $/, 'y\n'], [/[Pp]assword: ?$/, password + '\n'], [/Renew with these settings\? \(y\/N\)[^\n]*: $/, 'y\n'], [/Proxmox web address \(not[^\n]*: $/, '\x03']];
   talk.stdout.setEncoding('utf8'); talk.stdout.on('data', t => { text += t; const open = text.slice(read); for (const [question, answer] of answers) if (question.test(open)) { read = text.length; talk.stdin.write(answer); break; } });
   const ended = await Promise.race([new Promise(r => talk.on('close', () => r(true))), sleep(120_000)]); if (!ended) talk.kill();
-  const shown = text.replaceAll('\r', '').replace(/(MULTITAP-CONNECTION-V1:\n)[\s\S]*?(\nEND-MULTITAP)/, '$1(the block)$2'), block = /MULTITAP-CONNECTION-V1:\s+([\s\S]*?)\s+END-MULTITAP-CONNECTION/.exec(text);
-  return { text: shown, ended: /\[setup ended (\d+)\]/.exec(text)?.[1] ?? null, settings: block ? JSON.parse(Buffer.from(block[1].replace(/\s/g, ''), 'base64').toString('utf8')) : null };
+  const plain = text.replaceAll('\r', ''), lines = /^(MULTITAP-CONNECTION-V1:\n)([\s\S]*?)(\nEND-MULTITAP-CONNECTION)$/m, block = lines.exec(plain), shown = plain.replace(lines, '$1(the block)$3');
+  return { text: shown, ended: /\[setup ended (\d+)\]/.exec(text)?.[1] ?? null, settings: block ? JSON.parse(Buffer.from(block[2].replace(/\s/g, ''), 'base64').toString('utf8')) : null };
 }
 export const rootPassword = () => secrets().password;
