@@ -118,9 +118,13 @@ void main() {
         .where((event) => event['type'] == 'udp.tracks.key')
         .toList();
     // The legs are read every 100 ms; a busy machine takes longer.
-    for (var n = 0; n < 100 && sentKeys().length < 2; n++) {
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+    Future<void> until(bool Function() there) async {
+      for (var n = 0; n < 100 && !there(); n++) {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
     }
+
+    await until(() => sentKeys().length >= 2);
     expect(legs.length, 2);
     expect(legs.map((leg) => leg.starts), [1, 1]);
     final keys = sentKeys();
@@ -158,7 +162,11 @@ void main() {
       arrivals: [(10, 10, 120)],
     );
     legs[1].reading = const UdpLegReading(report: {'udpActivePath': 0});
-    await Future<void>.delayed(const Duration(milliseconds: 130));
+    await until(
+      () =>
+          session.videoPathLabel == '1:P2P / 2:TCP' &&
+          socket.sent.any((event) => event['type'] == 'udp.tracks.feedback'),
+    );
     expect(session.videoPathLabel, '1:P2P / 2:TCP');
     final feedback = socket.sent.lastWhere(
       (event) => event['type'] == 'udp.tracks.feedback',
@@ -171,7 +179,7 @@ void main() {
       'bytes': 120,
     });
     await control(grant(2));
-    await Future<void>.delayed(const Duration(milliseconds: 130));
+    await until(() => legs.length >= 4);
     expect(legs.length, 4);
     expect(legs.take(2).map((leg) => leg.stops), [1, 1]);
     await control({
@@ -197,7 +205,7 @@ void main() {
     legs[3].reading = const UdpLegReading(
       report: {'udpProbe': 1, 'udpActivePath': 1, 'udpGaps': 3},
     );
-    await Future<void>.delayed(const Duration(milliseconds: 130));
+    await until(() => session.udpReport?['udpGaps'] == 5);
     expect(session.udpReport, {
       'udpProbe': 1,
       'udpActivePath': 1,

@@ -36,6 +36,13 @@ function Test-Lock([string]$name, [string]$how, [string]$word, [scriptblock]$bet
   if ($unlocks -and (Get-Reason) -eq 'windows_session_locked') { throw 'still locked from before' }; Lock-It; if ($between) { & $between }; Look-At $name $how $word }
 # Windows 10 and 11 lock without Ctrl+Alt+Del and a server asks for it, so this machine is made like the PCs this is for.
 function Set-AskForKeys([bool]$ask) { Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' DisableCAD ([int](-not $ask)) -Type DWord }
+# This session is taken from the machine's own screen, and given back to it by SYSTEM, which needs no password for that; a Windows that was locked comes back
+# open (53140329304). What is asked for meanwhile, and what it said, is given back.
+function Away-And-Back([scriptblock]$meanwhile) {
+  $mine = (Get-Process -Id $PID).SessionId; & tsdiscon.exe $mine; if ($LASTEXITCODE) { throw "tsdiscon: $LASTEXITCODE" }
+  try { & $meanwhile } finally { $null = & schtasks.exe /create /f /tn ProbeGiveBack /ru SYSTEM /sc once /st 00:00 /tr "tscon.exe $mine /dest:console"; $null = & schtasks.exe /run /tn ProbeGiveBack }
+  $null = Wait-For 'this session to be back at the screen' 60 { @((& query.exe session 2>$null) -match "console\s+\S+\s+$mine\s+Active") }; $null = & schtasks.exe /delete /f /tn ProbeGiveBack
+}
 $asks = @('SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' | ForEach-Object { "$((Get-ItemProperty "HKLM:\$_").DisableCAD)" }) -join ' / '
 $lockWord = 'Pv-lock7'
 $null = Step 'lockSetup' { Set-OwnPassword $lockWord; Set-AskForKeys $false; $ready = Look-At 'ready' 'ready' ''; [ordered]@{ user = $env:USERNAME; disableCADWas = $asks; screens = Get-Screens; ready = $ready } }
@@ -79,17 +86,14 @@ $null = Step 'lockNoMonitor' {
 if ($LockVm -and $unlocks) {
   $null = Step 'vmSize' { Test-Lock 'size' 'key,size,places' $lockWord }
   $null = Step 'vmConsole' { Test-Lock 'console' 'console' $lockWord; Look-At 'consoleopen' 'key,places' $lockWord }
-  # Nobody signed in at the machine's own screen: this session is taken from it, and given back by SYSTEM, which needs no password for that.
+  # Nobody signed in at the machine's own screen.
   $null = Step 'vmSignedOut' {
-    $mine = (Get-Process -Id $PID).SessionId; $give = { $null = & schtasks.exe /create /f /tn ProbeGiveBack /ru SYSTEM /sc once /st 00:00 /tr "tscon.exe $mine /dest:console"; $null = & schtasks.exe /run /tn ProbeGiveBack }
-    & tsdiscon.exe $mine; if ($LASTEXITCODE) { throw "tsdiscon: $LASTEXITCODE" }
-    try {
+    $away = Away-And-Back {
       $null = Wait-For 'the Host to say that nobody is there' 40 { $c = (Invoke-RestMethod "$control/state").host.capabilities; $c -and $c.interactiveSession -eq $false -and $c.consoleRecoveryReason -ne 'windows_session_locked' }
-      $sessions = @((& query.exe session 2>$null) -replace '\s+', ' '); $reason = Get-Reason; $seen = Look-At 'signedout' 'refused' ''
-    } finally { & $give }
-    $null = Wait-For 'this session to be back at the screen' 60 { @((& query.exe session 2>$null) -match "console\s+\S+\s+$mine\s+Active") }
-    $null = Wait-For 'the Host to offer the desktop again' 60 { (Invoke-RestMethod "$control/state").host.capabilities.streaming }; $null = & schtasks.exe /delete /f /tn ProbeGiveBack
-    [ordered]@{ sessions = $sessions; reason = $reason; refused = $seen; lockedNow = (Get-Reason) -eq 'windows_session_locked'; after = $(if ((Get-Reason) -eq 'windows_session_locked') { Look-At 'signedback' 'key,places' $lockWord } else { Look-At 'signedback' 'under,key,places' $lockWord }) }
+      [pscustomobject]@{ sessions = @((& query.exe session 2>$null) -replace '\s+', ' '); reason = Get-Reason; refused = Look-At 'signedout' 'refused' '' }
+    }
+    $null = Wait-For 'the Host to offer the desktop again' 60 { (Invoke-RestMethod "$control/state").host.capabilities.streaming }
+    [ordered]@{ sessions = $away.sessions; reason = $away.reason; refused = $away.refused; lockedNow = (Get-Reason) -eq 'windows_session_locked'; after = $(if ((Get-Reason) -eq 'windows_session_locked') { Look-At 'signedback' 'key,places' $lockWord } else { Look-At 'signedback' 'under,key,places' $lockWord }) }
   }
 }
 # An account without a password. A server's own rules ask for one: they are put aside on this machine first. Where no clock is held over the lock
@@ -119,3 +123,11 @@ $null = Step 'lockRows' {
   foreach ($one in @(1, 16, 20) + @(if ($unlocks) { 17, 18 })) { if ($kinds -notcontains $one) { throw "no row of $one`: $($told -join ' | ')" } }; $missing = @($rows | Where-Object { $_.values.error -eq 19 }).Count
   if ($missing -ne $(if ($unlocks) { 2 } else { 0 })) { throw "$missing displays that did not come, and only 'lockNoDisplay' has two: $($told -join ' | ')" }; $told
 }
+# Windows is open again before the Host is removed. The lock of 'lockSasUnder' ended a stream, whose displays the Host puts back at an open desktop only, and
+# until then the removal leaves its display, driver and certificate (host_removal.hpp, display_restore_pending; 53137950597). Nothing in a stream opens this
+# one: Windows goes on asking for Ctrl+Alt+Del at a lock that began so, also with the setting taken back. What is left after this is a fault of the removal.
+if ($unlocks) { $null = Step 'lockOver' {
+  $kept = Join-Path $env:ProgramData 'Multitap\Host\private\display-v2.state'; $before = [ordered]@{ reason = Get-Reason; toPutBack = Test-Path $kept }; Away-And-Back { Start-Sleep 3 }
+  $null = Wait-For 'Windows to be open and the Host to offer it' 60 { $c = (Invoke-RestMethod "$control/state").host.capabilities; $c.streaming -and $c.windowsLocked -ne $true -and $c.consoleRecoveryReason -ne 'windows_session_locked' }
+  $null = Wait-For 'the Host to have put the displays back' 60 { -not (Test-Path $kept) }; [ordered]@{ before = $before; now = Get-Reason; screens = Get-Screens }
+} }
