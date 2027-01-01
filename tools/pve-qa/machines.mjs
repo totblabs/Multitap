@@ -132,7 +132,7 @@ export async function enroll(m, { address = '', origin = 'https://multitap.test'
   let text = '', read = 0; const answers = [[/New integration ID[^\n]*: $/, '\n'], [/Create these\? \(y\/N\)[^\n]*: $/, 'y\n'], [/[Pp]assword: ?$/, password + '\n'], [/Renew with these settings\? \(y\/N\)[^\n]*: $/, 'y\n'], [/Proxmox web address \(not[^\n]*: $/, '\x03']];
   talk.stdout.setEncoding('utf8'); talk.stdout.on('data', t => { text += t; const open = text.slice(read); for (const [question, answer] of answers) if (question.test(open)) { read = text.length; talk.stdin.write(answer); break; } });
   const ended = await Promise.race([new Promise(r => talk.on('close', () => r(true))), sleep(120_000)]); if (!ended) talk.kill();
-  const shown = text.replaceAll('\r', '').replace(/(MULTITAP-CONNECTION-V1:\n)[\s\S]*?(\nEND-MULTITAP)/, '$1(the block)$2'), block = /MULTITAP-CONNECTION-V1:\s+([\s\S]*?)\s+END-MULTITAP-CONNECTION/.exec(text);
-  return { text: shown, ended: /\[setup ended (\d+)\]/.exec(text)?.[1] ?? null, settings: block ? JSON.parse(Buffer.from(block[1].replace(/\s/g, ''), 'base64').toString('utf8')) : null };
+  const plain = text.replaceAll('\r', ''), lines = /^(MULTITAP-CONNECTION-V1:\n)([\s\S]*?)(\nEND-MULTITAP-CONNECTION)$/m, block = lines.exec(plain), shown = plain.replace(lines, '$1(the block)$3');
+  return { text: shown, ended: /\[setup ended (\d+)\]/.exec(text)?.[1] ?? null, settings: block ? JSON.parse(Buffer.from(block[2].replace(/\s/g, ''), 'base64').toString('utf8')) : null };
 }
 export const rootPassword = () => secrets().password;
