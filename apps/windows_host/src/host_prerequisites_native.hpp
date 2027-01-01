@@ -31,9 +31,15 @@ inline bool publisherCertificate(PCCERT_CONTEXT certificate){
   BYTE digest[20]{};DWORD size=sizeof(digest);const auto expected=publisherDigest();
   return certificate&&CertGetCertificateContextProperty(certificate,CERT_SHA1_HASH_PROP_ID,digest,&size)&&size==sizeof(digest)&&std::memcmp(digest,expected.data(),sizeof(digest))==0;
 }
+// A fresh Windows 11 (24H2) has no TrustedPublisher store yet: Windows makes it with the first certificate anybody puts
+// there. Until Host 1.1.121 only a store that existed was opened, and the display driver could not be installed on such a PC.
+// Only the step that adds the certificate makes a store; reading and removing never do.
+enum class StoreUse{read,remove,add};
+inline constexpr DWORD storeFlags(StoreUse use){return CERT_SYSTEM_STORE_LOCAL_MACHINE|(use==StoreUse::add?0:CERT_STORE_OPEN_EXISTING_FLAG)|(use==StoreUse::read?CERT_STORE_READONLY_FLAG:0);}
+static_assert(!(storeFlags(StoreUse::add)&(CERT_STORE_OPEN_EXISTING_FLAG|CERT_STORE_READONLY_FLAG))&&(storeFlags(StoreUse::remove)&CERT_STORE_OPEN_EXISTING_FLAG)&&!(storeFlags(StoreUse::remove)&CERT_STORE_READONLY_FLAG)&&(storeFlags(StoreUse::read)&CERT_STORE_OPEN_EXISTING_FLAG)&&(storeFlags(StoreUse::read)&CERT_STORE_READONLY_FLAG));
 struct CertificateStore {
   HCERTSTORE value=nullptr;
-  CertificateStore(const wchar_t* name,bool write):value(CertOpenStore(CERT_STORE_PROV_SYSTEM_W,0,0,CERT_SYSTEM_STORE_LOCAL_MACHINE|CERT_STORE_OPEN_EXISTING_FLAG|(write?0:CERT_STORE_READONLY_FLAG),name)){}
+  CertificateStore(const wchar_t* name,StoreUse use):value(CertOpenStore(CERT_STORE_PROV_SYSTEM_W,0,0,storeFlags(use),name)){}
   ~CertificateStore(){if(value)CertCloseStore(value,0);}
   CertificateStore(const CertificateStore&)=delete;CertificateStore& operator=(const CertificateStore&)=delete;
   // The pinned publisher's entry, or null. The caller frees it.
@@ -47,7 +53,7 @@ inline const wchar_t* publisherStoreName(const std::string& store){return store=
 // The pinned publisher in both local-machine stores (read only).
 inline bool publisherTrusted(){
   for(const auto* name:{L"Root",L"TrustedPublisher"}){
-    CertificateStore store(name,false);const auto found=store.publisher();
+    CertificateStore store(name,StoreUse::read);const auto found=store.publisher();
     if(!found)return false;
     CertFreeCertificateContext(found);
   }
@@ -104,7 +110,7 @@ class Machine final:public Access {
   bool addCertificate(std::vector<std::string>& added)override{
     if(!certificate_||!publisherCertificate(certificate_))return false;
     for(const char* name:{"Root","TrustedPublisher"}){
-      CertificateStore store(publisherStoreName(name),true);
+      CertificateStore store(publisherStoreName(name),StoreUse::add);
       if(!store.value)return false;
       if(const auto found=store.publisher()){CertFreeCertificateContext(found);continue;}
       if(!CertAddCertificateContextToStore(store.value,certificate_,CERT_STORE_ADD_NEW,nullptr))return false;
@@ -114,7 +120,7 @@ class Machine final:public Access {
   }
   void removeCertificate(const std::string& name)override{
     const auto* storeName=publisherStoreName(name);if(!storeName)return;
-    CertificateStore store(storeName,true);
+    CertificateStore store(storeName,StoreUse::remove);
     // CertDeleteCertificateFromStore frees the context it is given.
     if(const auto found=store.publisher())CertDeleteCertificateFromStore(found);
   }

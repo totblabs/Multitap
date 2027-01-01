@@ -84,6 +84,32 @@ int main() {
       require(amf::levelBoundedRate(30000000, *full, 100000000) == 30000000, "A target within the level did not run as asked");
       require(amf::levelBoundedRate(80000000, *full, 100000000) == 50000000 && amf::levelBoundedRate(25000000, *small, 100000000) == 20000000, "A target above the opening level left the GPU instead of running at the level's limit");
       require(amf::levelBoundedRate(80000000, *full, 40000000) == 40000000, "A target above the GPU's reported maximum was not held at it");
+      // The encoder opens with room for half its pictures, each with twice the bits; 1920x1080 had it already.
+      const auto opens = [](uint32_t width, uint32_t height, uint32_t fps, uint64_t bitrate, int64_t maximum = 52) { const auto found = amf::openingLevel(width, height, fps, bitrate, maximum); return found ? found->value : 0; };
+      require(opens(1280, 720, 60, 20000000) == 41 && opens(1920, 1080, 60, 20000000) == 42 && opens(1280, 720, 30, 20000000) == 32 && opens(1920, 1080, 30, 8000000) == 40, "The level an encoder opens at");
+      for (const auto& [width, height] : {std::pair{1280u, 720u}, {1600u, 900u}, {1920u, 1080u}, {2560u, 1440u}, {3840u, 2160u}}) for (const uint32_t fps : {30u, 45u, 60u}) for (const uint64_t bitrate : {500000u, 8000000u, 20000000u, 50000000u}) {
+        const auto level = amf::openingLevel(width, height, fps, bitrate, 52); require(level && amf::levelBoundedRate(amf::toldRate(bitrate, fps, 30), *level, UINT64_MAX) == amf::toldRate(bitrate, fps, 30), "A picture has less than its share at 30 a second");
+      }
+      require(opens(1280, 720, 60, 20000000, 32) == 32 && opens(1920, 1080, 60, 100000000, 42) == 42 && !opens(1920, 1080, 0, 20000000), "A card whose highest level has no such room is asked for that one");
+    }
+    // amf-open-v1: what this process has learned of a card (CardMemory).
+    {
+      using Memory = host::gpu::amf_detail::CardMemory; using Why = Memory::Why; const auto site = [](const std::optional<Why>& why) { return why ? why->site : 0u; };
+      Memory memory; require(!memory.held(1, 320, 192) && memory.textures(1), "A card nothing is known of");
+      memory.failed(1, 320, 192, {38, 206, 1}); require(site(memory.held(1, 320, 192)) == 206 && !memory.held(1, 1920, 1080) && !memory.held(2, 320, 192), "One size says nothing of another, nor of another card");
+      memory.failed(1, 320, 192, {38, 205, 1}); require(!memory.held(1, 1920, 1080) && site(memory.held(1, 320, 192)) == 206, "The same size twice was taken for two, or its first reason was lost");
+      memory.failed(1, 1920, 1080, {37, 203, 2}); require(site(memory.held(1, 1280, 720)) == 203 && site(memory.held(1, 320, 192)) == 206, "Two sizes do not say it of the card");
+      memory.gave(1); require(!memory.held(1, 320, 192), "A card that gave a picture is still held not to open"); memory.failed(1, 320, 192, {38, 206, 1}); memory.failed(1, 640, 360, {38, 206, 1}); require(!memory.held(1, 320, 192) && !memory.silent(1, {41, 210, 0}, false) && !memory.held(1, 320, 192), "A card that works was given up for good");
+      for (uint32_t n = 0; n < 40; ++n) memory.failed(3, 1000 + n, 700, {37, 206, 1}, true); require(!memory.held(3, 320, 180) && !memory.held(3, 1000, 700) && memory.held(3, 1039, 700), "A rate that is too high was said of the card, or the list grows without end");
+      require(!memory.silent(4, {41, 210, 0}, true) && !memory.textures(4) && !memory.held(4, 320, 180), "Textures that give nothing ended the card"); require(memory.silent(4, {41, 210, 0}, false) && site(memory.held(4, 1, 1)) == 210, "A card that gives nothing for bytes either");
+      memory.failed(6, 320, 192, {38, 206, 1}); memory.forget(6); memory.forget(4); memory.forget(1); memory.forget(7); memory.failed(1, 320, 192, {38, 206, 1});
+      require(!memory.held(6, 320, 192) && !memory.held(4, 1, 1) && memory.textures(4) && !memory.held(1, 320, 192) && memory.held(3, 1039, 700), "A driver reset left what a card answered, took what another did, or a card that works for one that never did");
+      require(!memory.silent(5, {41, 210, 0}, true), "Textures first"); memory.gave(5); require(!memory.textures(5) && !memory.held(5, 320, 180) && memory.textures(1), "A card that works with bytes alone had its textures tried again");
+    }
+    // amf-open-v1: the largest picture, four shares of the target and no less than an IDR of the size takes at the highest QP.
+    {
+      using host::gpu::amf_detail::largestPicture; constexpr uint64_t least = host::gpu::amf_detail::leastBitsPerMacroblock, most = 30000000;
+      require(largestPicture(133333, 1920, 1080, most) == 533332 && largestPicture(1000, 1920, 1080, most) == 8160 * least && largestPicture(1000, 3840, 2160, most) == 32400 * least && largestPicture(1000, 320, 180, most) == std::max<uint64_t>(4000, 240 * least) && largestPicture(most, 320, 180, most) == most, "The largest picture");
     }
     // amf-open-v1: a card that does not say its highest level, or says one below the pictures a second, is asked all the same.
     {

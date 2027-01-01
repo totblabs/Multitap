@@ -12,10 +12,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 namespace host::gpu {
-namespace amftesting { std::atomic<::amf::AMFFactory*> factory{nullptr}; }
+namespace {
+// Of this process: streams, the encoder opened ahead and a retry ask on threads of their own.
+std::mutex learnedMutex;
+amf_detail::CardMemory learned;
+}
+namespace amftesting {
+std::atomic<::amf::AMFFactory*> factory{nullptr};
+void forget() { std::lock_guard lock(learnedMutex); learned = {}; }
+}
+void forgetAdapterFailures(uint64_t luid) { std::lock_guard lock(learnedMutex); learned.forget(luid); }
 namespace {
 using amf_detail::Ask;
 using amf_detail::Holds;
@@ -24,6 +34,7 @@ using amf_detail::OutputFault;
 using amf_detail::Verdict;
 using amf_detail::askRecord;
 using Site = EncoderGpuFailureSite;
+static_assert(amfRateNotAsked == askRecord(Ask::frameRate, 0));
 static_assert(amf_detail::resultDenied == AMF_ACCESS_DENIED && amf_detail::resultInvalid == AMF_INVALID_ARG && amf_detail::resultRange == AMF_OUT_OF_RANGE &&
   amf_detail::resultMemory == AMF_OUT_OF_MEMORY && amf_detail::resultNoInterface == AMF_NO_INTERFACE && amf_detail::resultNotImplemented == AMF_NOT_IMPLEMENTED &&
   amf_detail::resultNotSupported == AMF_NOT_SUPPORTED && amf_detail::resultNotFound == AMF_NOT_FOUND && amf_detail::resultNoDevice == AMF_NO_DEVICE &&
@@ -71,7 +82,7 @@ Holds holds(amf::AMFPropertyStorage* object, Ask ask, const wchar_t* name, const
   const auto baseline = [](amf_int64 value) { return value == AMF_VIDEO_ENCODER_PROFILE_BASELINE || value == AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE; };
   if (ask == Ask::profile && baseline(*asked)) return same(baseline(*actual));
   // A rate may be kept in the card's own steps.
-  if (ask == Ask::targetBitrate || ask == Ask::peakBitrate || ask == Ask::vbvBuffer) return same(std::abs(*actual - *asked) <= *asked / 50);
+  if (ask == Ask::targetBitrate || ask == Ask::peakBitrate || ask == Ask::vbvBuffer || ask == Ask::maximumPicture) return same(std::abs(*actual - *asked) <= *asked / 50);
   return same(*actual == *asked);
 }
 void sameAdapter(ID3D11Device* device, const Adapter& selected) {
@@ -93,6 +104,10 @@ struct State {
   amf::AMFComponentPtr encoder;
   Com<ID3D11Device> device;
   Com<ID3D11DeviceContext> deviceContext;
+  // The textures of the pictures in the encoder (textureSurface): AMD does not say that a surface made of a texture holds
+  // it, and its samples, FFmpeg and OBS keep the texture themselves until the picture's output is there. One is under way
+  // at a time; what an error leaves here goes after the encoder and the context are closed.
+  std::vector<Com<ID3D11Texture2D>> lent;
   // Sleep(1) is up to 15.6 ms on Windows' default timer: as long as a whole picture at 60 a second.
   HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
   void pause() const {
@@ -105,6 +120,7 @@ struct State {
     // timer. outputDeadlineMs bounds output polling, not arbitrary driver calls.
     closeEncoder();
     if (context) { context->Terminate(); context.Release(); }
+    lent.clear();
     deviceContext.Reset(); device.Reset(); factory = nullptr;
     if (module) FreeLibrary(module);
     if (timer) CloseHandle(timer);
@@ -129,8 +145,9 @@ Com<IDXGIAdapter1> adapterOf(const Adapter& adapter) {
 // gpu-capture-v1 for AMF: opened on the capture's own device (`shared`), the capture's NV12 picture
 // is copied on the GPU into a new NV12 texture that AMF wraps (CreateSurfaceFromDX11Native) instead of being read
 // back to the CPU and uploaded again. Every encode is synchronous (its output is awaited), so the texture is free
-// when encode returns. A device AMF refuses opens the encoder on its own device (createAmfEncoder), and a copy, a wrap
-// or a texture the encoder does not take ends texture input for this encoder: the same picture's bytes go the upload path.
+// when encode returns, and until then it is held here (State::lent). A device AMF refuses opens the encoder on its own
+// device (ask), and a copy, a wrap or a texture the encoder does not take ends texture input for this encoder: the same
+// picture's bytes go the upload path.
 // This route has not run on an AMD GPU (none was available); the same texture route of the Intel MFT is measured
 // on an NVIDIA GPU (MultitapHostMftTextureTest).
 // amf-open-v1: which setting the stream cannot do without, and what every refusal means: gpu_h264_amf_policy.hpp. What
@@ -143,7 +160,7 @@ class AmfEncoder final : public EncoderImplementation {
       : state_(std::make_unique<State>()), width_(width), height_(height), fps_(fps), bitrate_(bitrate), paced_(fps) {
     static_assert(sizeof(void*) == 8, "The installed AMF runtime path is64bit only");
     if (adapter.vendorId != 0x1002) throw Failure(encoderGpuVendorUnsupported, "Selected adapter is not an AMD GPU");
-    if (width < 16 || height < 16 || fps < 1 || fps > 240 || bitrate < encoderMinimumBitrate || bitrate > encoderMaximumBitrate ||
+    if (width < 16 || height < 16 || fps < 1 || fps > amf_detail::highestRate || bitrate < encoderMinimumBitrate || bitrate > encoderMaximumBitrate ||
         !checkedFrameLayout(uint64_t(width), uint64_t(height))) throw Failure(encoderGpuCapabilityUnsupported, "AMF input representation is invalid");
     validateFrameMemory(width, height, 0, 12);
     auto* const injected = amftesting::factory.load();
@@ -199,16 +216,20 @@ class AmfEncoder final : public EncoderImplementation {
     const auto timing = amf_detail::timing(ptsUs, uint32_t(fps_), havePts_, lastPts_);
     if (!timing || frameCount_ == UINT64_MAX) throw Failure(encoderGpuOutputContract, "AMF input timestamp is invalid");
     checkDevice();
-    amf::AMFSurfacePtr surface; AMF_RESULT offered = AMF_FAIL;
+    amf::AMFSurfacePtr surface; AMF_RESULT offered = AMF_FAIL; const size_t lent = state_->lent.size();
     try { surface = textureSurface(picture.texture); offered = offer(surface, *timing); } catch (...) { }
     // Nothing of this picture is in the encoder yet: it goes again as bytes, and so does every later one.
-    if (!took(offered)) { checkDevice(); textureInput_ = false; surface.Release(); EncoderImplementation::encodePicture(picture, ptsUs, output); return; }
+    if (!took(offered)) { checkDevice(); textureInput_ = false; surface.Release(); state_->lent.resize(lent); EncoderImplementation::encodePicture(picture, ptsUs, output); return; }
     collect(*timing, ptsUs, offered == AMF_NEED_MORE_INPUT, output);
+    // Its output is here: the surface goes, and the texture after it. A picture that failed keeps its texture until the
+    // encoder is closed, which may still have it.
+    surface.Release(); state_->lent.resize(lent);
   }
   ID3D11Device* textureDevice() const override { return textureInput_ ? state_->device.Get() : nullptr; }
  private:
   bool onDevice(ID3D11Texture2D* texture) const { Com<ID3D11Device> owner; texture->GetDevice(&owner); return owner.Get() == state_->device.Get(); }
-  // The capture's NV12 picture, copied on the GPU into a new plain NV12 texture that AMF wraps.
+  // The capture's NV12 picture, copied on the GPU into a new plain NV12 texture that AMF wraps. The caller lets the texture
+  // go (State::lent) after the surface.
   amf::AMFSurfacePtr textureSurface(ID3D11Texture2D* picture) {
     D3D11_TEXTURE2D_DESC source{}; picture->GetDesc(&source);
     if (source.Format != DXGI_FORMAT_NV12 || source.Width != UINT(width_) || source.Height != UINT(height_) || source.ArraySize != 1 || source.SampleDesc.Count != 1 || source.MipLevels != 1)
@@ -223,6 +244,7 @@ class AmfEncoder final : public EncoderImplementation {
     }
     state_->deviceContext->CopyResource(texture.Get(), picture);
     checkDevice();
+    state_->lent.push_back(texture);
     amf::AMFSurfacePtr surface;
     requireAmf(state_->context->CreateSurfaceFromDX11Native(texture.Get(), &surface, nullptr), encoderGpuSubmissionFailed, "Wrap GPU NV12 picture for AMD", Site::amfInput);
     if (!surface || surface->GetMemoryType() != amf::AMF_MEMORY_DX11 || surface->GetFormat() != amf::AMF_SURFACE_NV12) throw Failure(encoderGpuOutputContract, "AMF did not wrap native DX11 NV12 input");
@@ -254,8 +276,12 @@ class AmfEncoder final : public EncoderImplementation {
       if (data) break;
       if (result != AMF_REPEAT && result != AMF_OK && result != AMF_NEED_MORE_INPUT) { checkDevice(); requireAmf(result, encoderGpuOutputContract, "AMD H264 output query failed", Site::amfOutputWait); }
       if (Clock::now() >= deadline) {
-        if (late) throw fault(OutputFault::delayed, "AMF delayed a zero-reorder picture");
-        throw Failure(encoderGpuOutputTimeout, "AMD H264 output did not complete before its deadline", failureDetail(Site::amfOutputWait));
+        const char* const what = late ? "AMF delayed a zero-reorder picture" : "AMD H264 output did not complete before its deadline";
+        const uint32_t code = late ? encoderGpuOutputContract : encoderGpuOutputTimeout;
+        auto why = late ? failureDetail(Site::amfOutput, uint32_t(OutputFault::delayed)) : failureDetail(Site::amfOutputWait);
+        // From a card that has never given one it is no busy moment: the stream does not stand for it again.
+        if (!frameCount_) { std::lock_guard lock(learnedMutex); why.lasting = learned.silent(info_.adapterLuid, {code, why.site, why.nativeStatus}, !state_->lent.empty()); }
+        throw Failure(code, what, why);
       }
       state_->pause();
     }
@@ -274,6 +300,7 @@ class AmfEncoder final : public EncoderImplementation {
       if (extra) throw fault(OutputFault::additional, "AMF produced an unexpected additional picture");
     }
     output.push_back(std::move(frame));
+    if (!frameCount_) { std::lock_guard lock(learnedMutex); learned.gave(info_.adapterLuid); }
     // Actual validated bytes, not inventory/API initialization, establish this.
     info_.hardwareVerified = true; havePts_ = true; lastPts_ = ptsUs; ++frameCount_; keyRequested_ = false;
   }
@@ -324,14 +351,16 @@ class AmfEncoder final : public EncoderImplementation {
   int reportedBitrate() const override {
     const auto held = read(state_->encoder, AMF_VIDEO_ENCODER_TARGET_BITRATE);
     if (!held) return 0;
-    const amf_int64 value = *held == told_ ? bitrate_ : *held * paced_ / fps_;
+    const amf_int64 value = *held == told_ && wholeShare() ? bitrate_ : *held * paced_ / fps_;
     return value >= encoderMinimumBitrate && value <= encoderMaximumBitrate ? int(value) : 0;
   }
+  // False also where the level or the card's maximum leaves a picture less than its share at this pace (openingLevel has
+  // room down to 30 a second): it then gets what there is.
   bool setFrameRate(int paced) override {
     paced = std::clamp(paced, 1, fps_);
-    if (paced == paced_) return true;
+    if (paced == paced_) return wholeShare();
     const int before = paced_;
-    try { changeRate(bitrate_, paced); paced_ = paced; return true; }
+    try { changeRate(bitrate_, paced); paced_ = paced; return wholeShare(); }
     catch (...) { try { changeRate(bitrate_, before); } catch (...) { } return false; }
   }
   EncoderTuning reportedTuning() const override { return {}; }
@@ -422,8 +451,7 @@ class AmfEncoder final : public EncoderImplementation {
       throw lacks(Ask::baseline, "AMD H264 Baseline profile unavailable");
     const auto bitrate = read(caps, AMF_VIDEO_ENCODER_CAP_MAX_BITRATE);
     maximumBitrate_ = bitrate && *bitrate >= encoderMinimumBitrate ? std::min<amf_int64>(*bitrate, encoderMaximumBitrate) : encoderMaximumBitrate;
-    const auto level = amf_detail::selectLevel(uint32_t(width_), uint32_t(height_), uint32_t(fps_), uint64_t(bitrate_), uint64_t(vbvBits(bitrate_)),
-      read(caps, AMF_VIDEO_ENCODER_CAP_MAX_LEVEL).value_or(0));
+    const auto level = amf_detail::openingLevel(uint32_t(width_), uint32_t(height_), uint32_t(fps_), uint64_t(bitrate_), read(caps, AMF_VIDEO_ENCODER_CAP_MAX_LEVEL).value_or(0));
     if (!level) throw lacks(Ask::level, "No AMD H264 level holds the requested picture");
     level_ = *level;
   }
@@ -470,8 +498,8 @@ class AmfEncoder final : public EncoderImplementation {
     told_ = amf_int64(bounded(uint64_t(bitrate_))); bitrate_ = int(told_);
     set(Ask::peakBitrate, AMF_VIDEO_ENCODER_PEAK_BITRATE, told_, Need::may);  // CBR holds the target; the peak is for the other methods
     set(Ask::targetBitrate, AMF_VIDEO_ENCODER_TARGET_BITRATE, told_, Need::must);
-    set(Ask::vbvBuffer, AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbvBits(told_), Need::may);
-    set(Ask::maximumPicture, AMF_VIDEO_ENCODER_MAX_AU_SIZE, amf_int64(encoderMaximumFrameBytes) * 8, Need::may);
+    set(Ask::vbvBuffer, AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, share(told_), Need::may);
+    set(Ask::maximumPicture, AMF_VIDEO_ENCODER_MAX_AU_SIZE, largest(told_), Need::may);
     initialize();
   }
   void setBaseline() {
@@ -503,12 +531,11 @@ class AmfEncoder final : public EncoderImplementation {
     auto* encoder = state_->encoder.operator->();
     // The figure follows the preset and the other settings, and some drivers give none (0, or no such property: AMF issues
     // 342 and 513): then it is not known. It refuses nothing (encoder-rate-v1, gpu_h264_nvenc.cpp): the card answers for
-    // itself. One that does not open above it, or above 60 a second (what this runtime takes there is not known), is told as
-    // an unsupported rate, so that the next lower one is tried (Encoder, media.cpp).
+    // itself. One that does not open above it is told as an unsupported rate.
     amf::AMFCapsPtr caps; info_.statedMacroblockRate = 0;
     if (encoder->GetCaps(&caps) == AMF_OK && caps) if (const auto stated = read(caps, AMF_VIDEO_ENCODER_CAP_MAX_THROUGHPUT); stated && *stated > 0) { info_.statedMacroblockRate = uint64_t(*stated); facts_ |= amf_detail::factRateStated; }
     requireAmf(encoder->Init(amf::AMF_SURFACE_NV12, width_, height_),
-      fps_ > 60 || aboveStatedRate(info_.statedMacroblockRate, uint32_t(width_), uint32_t(height_), uint32_t(fps_)) ? encoderGpuCapabilityUnsupported : encoderGpuInitializationFailed,
+      aboveStatedRate(info_.statedMacroblockRate, uint32_t(width_), uint32_t(height_), uint32_t(fps_)) ? encoderGpuCapabilityUnsupported : encoderGpuInitializationFailed,
       "Selected AMD H264 encoder initialization failed", Site::amfInitialize);
     // Init may settle on other values than those it was given: what the encoder holds now is what counts.
     for (const auto& setting : settings_) {
@@ -541,11 +568,21 @@ class AmfEncoder final : public EncoderImplementation {
     if (const HRESULT reason = state_->device->GetDeviceRemovedReason(); FAILED(reason)) throw Failure(encoderGpuDeviceLost, "Selected AMD D3D11 device was lost", failureDetail(Site::amfDevice, uint32_t(reason)));
   }
   uint64_t bounded(uint64_t target) const { return amf_detail::levelBoundedRate(target, level_, uint64_t(maximumBitrate_)); }
-  amf_int64 vbvBits(amf_int64 told) const {
-    return std::max<amf_int64>(1000, std::min<amf_int64>(told / fps_, amf_int64(encoderMaximumFrameBytes) * 8));
-  }
+  static constexpr amf_int64 mostBits = amf_int64(encoderMaximumFrameBytes) * 8;
+  static_assert(mostBits <= 100000000, "AMF Video Encode API: MAX_AU_SIZE is 0 to 100 000 000 bits, and 0 is no limit");
+  // The buffer: one picture's share of the target, which is what the Host gives NVENC (nvencRate: a one-frame buffer, so
+  // that no picture waits for the one before it).
+  amf_int64 share(amf_int64 told) const { return std::max<amf_int64>(1000, std::min<amf_int64>(told / fps_, mostBits)); }
+  // And the largest picture, an IDR too, which is this card's answer to every lost picture. The buffer alone does not hold
+  // one: scene changes came at five to eight times the average, and AMD's answer is AMF_VIDEO_ENCODER_MAX_AU_SIZE (AMF issue
+  // 577), which its rate control may still exceed for the picture's quality. Four shares: one cannot hold an IDR of a large
+  // picture at a low target.
+  amf_int64 largest(amf_int64 told) const { return amf_int64(amf_detail::largestPicture(uint64_t(share(told)), uint32_t(width_), uint32_t(height_), uint64_t(mostBits))); }
+  // Whether the encoder holds the whole target for this pace.
+  bool wholeShare() const { return uint64_t(told_) >= amf_detail::toldRate(uint64_t(bitrate_), uint32_t(fps_), uint32_t(paced_)); }
   // Live: "changes will be flushed to encoder only before the next Submit()" (AMF Video Encode API 2.2.2). The target has to
-  // be taken. The peak means nothing to CBR, and with the buffer of before the stream is right but less even.
+  // be taken. The peak means nothing to CBR, and with the buffer or the largest picture of before the stream is right but
+  // less even.
   void changeRate(int bitrate, int paced) {
     const auto told = amf_int64(bounded(amf_detail::toldRate(uint64_t(bitrate), uint32_t(fps_), uint32_t(paced))));
     if (told == told_) return;
@@ -555,7 +592,7 @@ class AmfEncoder final : public EncoderImplementation {
     if (put(Ask::targetBitrate, AMF_VIDEO_ENCODER_TARGET_BITRATE, amf::AMFVariant(told), Need::must, result) != Verdict::taken)
       throw Failure(encoderGpuReconfigureFailed, "AMD H264 bitrate change was refused", failureDetail(Site::amfReconfigure, askRecord(Ask::targetBitrate, result)));
     if (told < told_ && !neededOnly_) (void)encoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, told);
-    if (!neededOnly_) (void)encoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbvBits(told));
+    if (!neededOnly_) { (void)encoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, share(told)); (void)encoder->SetProperty(AMF_VIDEO_ENCODER_MAX_AU_SIZE, largest(told)); }
     told_ = told;
   }
   static std::optional<amf_detail::PlaneLayout> plane(amf::AMFPlane* value, uint32_t pixels, uint32_t rows, uint32_t pixelBytes) {
@@ -582,13 +619,41 @@ class AmfEncoder final : public EncoderImplementation {
   bool havePts_ = false, keyRequested_ = false, forcedIdr_ = false, textureInput_ = false, asksForMore_ = false, neededOnly_ = false;
   EncoderHardwareInfo info_;
 };
-}
-std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* shared) {
+std::unique_ptr<EncoderImplementation> ask(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* shared) {
   // The capture's device first; an AMF runtime that refuses it opens on its own device. What the card says of itself and
   // of a setting does not depend on the device: not asked twice.
   if (shared) try { return std::make_unique<AmfEncoder>(width, height, fps, bitrate, adapter, shared); }
   catch (const Failure& error) { const auto site = error.gpuFailure().site; if (site == uint32_t(Site::amfCapability) || site == uint32_t(Site::amfSetting)) throw; }
   catch (...) {}
   return std::make_unique<AmfEncoder>(width, height, fps, bitrate, adapter, nullptr);
+}
+// An answer of the card or its driver about itself, which another question would only bring again. Not one: a card that is
+// gone or out of memory, a runtime that is not there (nothing was asked of it), and a picture that is too large.
+bool lasts(const Failure& error) {
+  if (error.code() == encoderGpuDeviceLost || error.code() == encoderGpuAllocationFailed) return false;
+  const auto& why = error.gpuFailure(); const auto about = Ask(why.nativeStatus / 100);
+  if (why.site == uint32_t(Site::amfCapability)) return about != Ask::pictureSize && about != Ask::level;
+  return why.site == uint32_t(Site::amfContext) || why.site == uint32_t(Site::amfComponent) || why.site == uint32_t(Site::amfSetting) ||
+    why.site == uint32_t(Site::amfInitialize) || why.site == uint32_t(Site::amfHeld);
+}
+}
+std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* shared) {
+  // Asked nothing: with a card of another vendor beside it, that one's rate is found as if this one were not there
+  // (StreamRefreshProbe, and the Encoder's next lower rate in media.cpp).
+  if (fps > amf_detail::highestRate) throw Failure(encoderGpuCapabilityUnsupported, "An AMD card is not asked for more than 60 pictures a second", failureDetail(Site::amfCapability, amfRateNotAsked));
+  // A card that is known not to open costs three questions on each of two devices, and nothing more after that: the later
+  // stream is told the same reason, and writes it (CardMemory).
+  std::optional<amf_detail::CardMemory::Why> known;
+  { std::lock_guard lock(learnedMutex); known = learned.held(adapter.luid, uint32_t(width), uint32_t(height)); if (!learned.textures(adapter.luid)) shared = nullptr; }
+  if (known) { auto why = failureDetail(known->site, known->native); why.lasting = why.remembered = true; throw Failure(known->code, "The AMD H264 encoder did not open earlier in this process", why); }
+  try { return ask(width, height, fps, bitrate, adapter, shared); }
+  catch (const Failure& error) {
+    const auto& why = error.gpuFailure();
+    if (!lasts(error)) throw;
+    // Init refused above the rate the card states (initialize): said of pictures as large as this one, not of the card.
+    const bool rate = error.code() == encoderGpuCapabilityUnsupported && why.site == uint32_t(Site::amfInitialize);
+    std::lock_guard lock(learnedMutex); learned.failed(adapter.luid, uint32_t(width), uint32_t(height), {error.code(), why.site, why.nativeStatus}, rate);
+    throw;
+  }
 }
 }

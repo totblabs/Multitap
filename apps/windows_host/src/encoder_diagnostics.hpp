@@ -70,13 +70,16 @@ template<class JsonValue> inline std::optional<EncoderDiagnostic> parseEncoderDi
 }
 // Optional private detail only. Unknown candidate identity must not erase the
 // legacy actual CPU output observation or enter the released ten-field JSON.
+// `remembered` is there only when it is true: a real attempt reads as it always did.
 inline std::string encoderGpuFailureJson(const EncoderGpuFailure& value){
- return "{\"site\":"+std::to_string(value.site)+",\"nativeStatus\":"+std::to_string(value.nativeStatus)+",\"vendorId\":"+std::to_string(value.vendorId)+",\"deviceId\":"+std::to_string(value.deviceId)+'}';
+ return "{\"site\":"+std::to_string(value.site)+",\"nativeStatus\":"+std::to_string(value.nativeStatus)+",\"vendorId\":"+std::to_string(value.vendorId)+",\"deviceId\":"+std::to_string(value.deviceId)+(value.remembered?",\"remembered\":true}":"}");
 }
 template<class JsonValue>inline std::optional<EncoderGpuFailure> parseEncoderGpuFailure(const JsonValue& raw){
  const auto* fields=std::get_if<typename JsonValue::Object>(&raw.value);constexpr std::array<const char*,4> keys{"site","nativeStatus","vendorId","deviceId"};
- if(!fields||fields->size()!=keys.size())return {};for(const auto key:keys)if(!fields->contains(key))return {};
- EncoderGpuFailure result;const auto number=[&](const char* key,uint32_t& target){const auto* n=std::get_if<double>(&raw.get(key).value);if(!n||!std::isfinite(*n)||*n<0||*n>4294967295.0||std::floor(*n)!=*n)return false;target=uint32_t(*n);return true;};
+ if(!fields)return {};const bool remembered=fields->contains("remembered");
+ if(fields->size()!=keys.size()+size_t(remembered))return {};for(const auto key:keys)if(!fields->contains(key))return {};
+ EncoderGpuFailure result;if(remembered){const auto* said=std::get_if<bool>(&raw.get("remembered").value);if(!said||!*said)return {};result.remembered=true;}
+ const auto number=[&](const char* key,uint32_t& target){const auto* n=std::get_if<double>(&raw.get(key).value);if(!n||!std::isfinite(*n)||*n<0||*n>4294967295.0||std::floor(*n)!=*n)return false;target=uint32_t(*n);return true;};
  if(!number("site",result.site)||!number("nativeStatus",result.nativeStatus)||!number("vendorId",result.vendorId)||!number("deviceId",result.deviceId)||!encoderGpuFailureDetailKnown(result))return {};
  return result;
 }
@@ -129,11 +132,13 @@ inline const char* encoderUsageBackend(uint32_t backend){return backend==1?"x264
 // action255: stage=site, win32=raw uint32 native status, format/cause=
 // failed candidate vendor/device, error=GPU fallback enum, fallback=actual CPU
 // backend (1 x264,2 software MFT), items=track and expected=track epoch.
-struct EncoderGpuFailureJournalRecord {uint32_t site,nativeStatus,vendorId,deviceId,gpuFallbackCode,cpuBackend,track,epoch;};
+// stale=1 (amf-open-v1): not an attempt of now. The reason was learned earlier in
+// this connection's worker, and the card was not asked again (CardMemory).
+struct EncoderGpuFailureJournalRecord {uint32_t site,nativeStatus,vendorId,deviceId,gpuFallbackCode,cpuBackend,track,epoch;bool remembered=false;};
 inline std::optional<EncoderGpuFailureJournalRecord> encoderGpuFailureJournalRecord(const EncoderUsageObservation& value){
  if(!encoderUsageGpuFailure(value.track)||encoderUsagePacket(value).empty())return {};
  const auto& failure=value.track.info.gpuFailure;
- return EncoderGpuFailureJournalRecord{failure.site,failure.nativeStatus,failure.vendorId,failure.deviceId,value.track.info.gpuFallbackCode,encoderUsageBackend(value.track.info.backend),value.track.id=="0"?0u:1u,value.track.epoch};
+ return EncoderGpuFailureJournalRecord{failure.site,failure.nativeStatus,failure.vendorId,failure.deviceId,value.track.info.gpuFallbackCode,encoderUsageBackend(value.track.info.backend),value.track.id=="0"?0u:1u,value.track.epoch,failure.remembered};
 }
 class EncoderUsageJournalPolicy {
  public:

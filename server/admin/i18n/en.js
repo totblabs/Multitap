@@ -3225,6 +3225,7 @@ export default {
   "timeline.361": "GPU encoder time per picture: {value} ms on average, {longest} ms at most",
   "timeline.362": "AMD GPU encoder didn't open · streaming on the CPU encoder",
   "timeline.363": "AMD GPU encoder couldn't produce a picture · streaming continues on the CPU encoder",
+  "timeline.364": "Remembered from earlier in this connection, not tried again",
   "timeline.285": "Through the Host's USB mouse",
   "timeline.286": "No USB mouse, so input was injected",
   "timeline.287": "Filled the screen",

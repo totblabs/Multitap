@@ -463,9 +463,9 @@ uint64_t Encoder::gpuRetryNow() const {
 void Encoder::notifyGpuRetry(uint32_t kind, uint32_t code) noexcept {
   if (gpuRetryObserver_) try { gpuRetryObserver_(kind, gpuRetry_.attempts(), code); } catch (...) { }
 }
-void Encoder::gpuRetryFailed(uint32_t kind, uint32_t code) {
+void Encoder::gpuRetryFailed(uint32_t kind, uint32_t code, bool lasting) {
   notifyGpuRetry(kind, code);
-  gpuRetry_.left(gpuRetryTransient(code, true), gpuRetryNow());
+  gpuRetry_.left(!lasting && gpuRetryTransient(code, true), gpuRetryNow());
   if (!gpuRetry_.pending()) notifyGpuRetry(gpuRetryEnded, code);
 }
 // encoder_gpu_retry.hpp. The CPU encoder stays untouched until the GPU encoder
@@ -488,12 +488,12 @@ bool Encoder::returnToGpu(const uint8_t* nv12, uint64_t ptsUs) {
     return false;
   }
   if (gpuCandidate_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
-  std::unique_ptr<EncoderImplementation> candidate; uint32_t failure = 0;
+  std::unique_ptr<EncoderImplementation> candidate; uint32_t failure = 0; bool lasting = false;
   try { candidate = gpuCandidate_.get(); if (!candidate || !candidate->hardwareInfo().initialized) failure = encoderGpuInitializationFailed; }
-  catch (const std::exception& error) { failure = gpu::failureCode(error); }
+  catch (const std::exception& error) { failure = gpu::failureCode(error); lasting = gpu::failureInfo(error).lasting; }
   catch (...) { failure = encoderGpuInitializationFailed; }
   gpuCandidate_ = {};
-  if (failure) { candidate.reset(); gpuRetryFailed(gpuRetryOpenFailed, failure); return false; }
+  if (failure) { candidate.reset(); gpuRetryFailed(gpuRetryOpenFailed, failure, lasting); return false; }
   std::vector<Frame> frames;
   try {
     // The target moved while it opened: it must take the current one.
@@ -503,9 +503,9 @@ bool Encoder::returnToGpu(const uint8_t* nv12, uint64_t ptsUs) {
       if (frames.size() != 1 || !frames.front().key || frames.front().ptsUs != ptsUs || frames.front().bytes.empty()) failure = encoderGpuOutputContract;
     }
   }
-  catch (const std::exception& error) { failure = gpu::failureCode(error); }
+  catch (const std::exception& error) { failure = gpu::failureCode(error); lasting = gpu::failureInfo(error).lasting; }
   catch (...) { failure = encoderGpuSubmissionFailed; }
-  if (failure) { frames.clear(); candidate.reset(); gpuRetryFailed(gpuRetryOutputFailed, failure ? failure : uint32_t(encoderGpuSubmissionFailed)); return false; }
+  if (failure) { frames.clear(); candidate.reset(); gpuRetryFailed(gpuRetryOutputFailed, failure ? failure : uint32_t(encoderGpuSubmissionFailed), lasting); return false; }
   pending_ = std::move(frames);
   takeGpu(std::move(candidate));
   return true;
@@ -518,15 +518,17 @@ void Encoder::takeGpu(std::unique_ptr<EncoderImplementation> opened) {
 }
 void Encoder::renewDevice(std::optional<uint64_t> captureAdapter, ID3D11Device* captureDevice) {
   if (!gpuReopen_) return;
-  // Whatever was on the old device is over, also an attempt under way there.
-  captureAdapter_ = captureAdapter; gpuCandidate_ = {};
+  // Whatever was on the old device is over, also an attempt under way there, and what the card answered under that driver.
+  gpuCandidate_ = {};
   if (hardwareEncoderBackend(backend_)) fallBackGpu(encoderGpuDeviceLost);
+  for (const auto& card : {captureAdapter_, captureAdapter}) if (card) gpu::forgetAdapterFailures(*card);
+  captureAdapter_ = captureAdapter;
   gpuRetry_.begin(); notifyGpuRetry(gpuRetryStarted, gpuFallback_);
-  std::unique_ptr<EncoderImplementation> opened; uint32_t failure = 0;
+  std::unique_ptr<EncoderImplementation> opened; uint32_t failure = 0; bool lasting = false;
   try { opened = gpuReopen_(bitrate_, captureAdapter, captureDevice); if (!opened || !opened->hardwareInfo().initialized) failure = encoderGpuInitializationFailed; }
-  catch (const std::exception& error) { failure = gpu::failureCode(error); }
+  catch (const std::exception& error) { failure = gpu::failureCode(error); lasting = gpu::failureInfo(error).lasting; }
   catch (...) { failure = encoderGpuInitializationFailed; }
-  if (failure) { opened.reset(); gpuRetryFailed(gpuRetryOpenFailed, failure); } else takeGpu(std::move(opened));
+  if (failure) { opened.reset(); gpuRetryFailed(gpuRetryOpenFailed, failure, lasting); } else takeGpu(std::move(opened));
 }
 void Encoder::fallBackGpu(uint32_t code, EncoderGpuFailure detail) {
   // This encoder emits one validated output per input. Failed GPU output is
@@ -542,8 +544,8 @@ void Encoder::fallBackGpu(uint32_t code, EncoderGpuFailure detail) {
   // process quarantine. Snapshot only after it returns, never at throw time.
   freezeEncoderGpuObservation(detail); gpuFailure_ = std::move(detail);
   ++outputGeneration_; gpuFallback_ = code ? code : uint32_t(encoderGpuInitializationFailed);
-  // A missed output deadline may be tried again later (encoder_gpu_retry.hpp).
-  gpuRetry_.left(bool(gpuReopen_) && gpuRetryTransient(gpuFallback_, false), gpuRetryNow());
+  // A missed output deadline may be tried again later (encoder_gpu_retry.hpp), but not on a card that never gave a picture.
+  gpuRetry_.left(bool(gpuReopen_) && !gpuFailure_.lasting && gpuRetryTransient(gpuFallback_, false), gpuRetryNow());
 
 #ifdef MULTITAP_X264
   try { impl_ = createX264Encoder(width_, height_, std::min(fps_,60), bitrate_, configuredX264Settings()); backend_ = EncoderBackend::x264; return; }

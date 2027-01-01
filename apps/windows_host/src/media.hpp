@@ -284,7 +284,7 @@ class Encoder {
   // running one, and its output waits in pending_. False: nothing changed.
   bool returnToGpu(const uint8_t* nv12, uint64_t ptsUs);
   void takeGpu(std::unique_ptr<EncoderImplementation> opened);
-  void gpuRetryFailed(uint32_t kind, uint32_t code);
+  void gpuRetryFailed(uint32_t kind, uint32_t code, bool lasting = false);
   void notifyGpuRetry(uint32_t kind, uint32_t code) noexcept;
   uint64_t gpuRetryNow() const;
   void deliverOutput(Frame frame,const std::function<void(Frame)>& output);

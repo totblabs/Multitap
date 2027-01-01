@@ -3226,6 +3226,7 @@ export default {
   "timeline.361": "GPU 인코더의 화면 한 장: 평균 {value} ms, 최대 {longest} ms",
   "timeline.362": "AMD GPU 인코더가 열리지 않음 · CPU 인코더로 스트리밍",
   "timeline.363": "AMD GPU 인코더가 화면을 만들지 못함 · CPU 인코더로 계속 스트리밍",
+  "timeline.364": "이 연결에서 앞서 확인한 결과이며 다시 시도하지 않음",
   "timeline.285": "Host의 USB 마우스로 전달",
   "timeline.286": "USB 마우스가 없어 입력을 직접 넣음",
   "timeline.287": "화면을 가득 채움",

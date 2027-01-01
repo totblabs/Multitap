@@ -165,6 +165,7 @@ class VerifiedCandidates final : public EncoderImplementation {
         accepted = true;
       } catch (const std::exception& error) { last_ = failureCode(error); lastFailure_ = failureInfo(error, candidates_[at_ - 1], EncoderGpuFailureSite::encoderSubmit); bindEncoderGpuObservationPhase(lastFailure_, verified_); }
       catch (...) { last_ = encoderGpuSubmissionFailed; lastFailure_ = boundFailure(EncoderGpuFailureSite::encoderSubmit); }
+      if (!accepted) lasting_ = lasting_ && lastFailure_.lasting;
       // Destination allocation/caller behavior must not be mistaken for a
       // failed device and must never repeat an already successful input.
       if (accepted) { frames.push_back(std::move(pending.front())); return; }
@@ -212,20 +213,24 @@ class VerifiedCandidates final : public EncoderImplementation {
         return;
       } catch (const std::exception& error) {
         const auto detail = failureInfo(error, adapter, EncoderGpuFailureSite::candidateOpen);
+        lasting_ = lasting_ && detail.lasting;
         // A failed NVENC teardown can fence later NVIDIA opens in this process.
         // That admission refusal is a consequence, not a replacement for the
         // concrete failure that caused the previous candidate to be retired.
-        if (detail.site != uint32_t(EncoderGpuFailureSite::nvencEndOfStream) || !lastFailure_.site) {
+        // Neither is the refusal of a rate that an AMD card was not asked for.
+        if ((detail.site != uint32_t(EncoderGpuFailureSite::nvencEndOfStream) && !encoderGpuRateNotAsked(detail)) || !lastFailure_.site) {
           last_ = failureCode(error); lastFailure_ = detail;
         }
       }
-      catch (...) { last_ = encoderGpuInitializationFailed; lastFailure_ = boundFailure(EncoderGpuFailureSite::candidateOpen); }
+      catch (...) { last_ = encoderGpuInitializationFailed; lastFailure_ = boundFailure(EncoderGpuFailureSite::candidateOpen); lasting_ = false; }
       if (remember_) remember_(adapter.luid, false); encoder_.reset();
     }
+    lastFailure_.lasting = lasting_;
     throw Failure(last_, "Bounded GPU candidates did not produce a valid first output", lastFailure_);
   }
   std::vector<Adapter> candidates_; size_t at_ = 0; bool verified_ = false; uint32_t last_ = encoderGpuAdapterUnavailable;
   EncoderGpuFailure lastFailure_;
+  bool lasting_ = true;  // every candidate that failed would fail again: one that might not is worth another try of all
   std::function<std::unique_ptr<EncoderImplementation>(const Adapter&)> open_; std::function<void(uint64_t, bool)> remember_;
   std::unique_ptr<EncoderImplementation> encoder_;
   std::optional<int> changedBitrate_, pacedRate_;

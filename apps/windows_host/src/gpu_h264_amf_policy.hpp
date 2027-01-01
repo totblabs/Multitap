@@ -64,11 +64,24 @@ inline constexpr std::optional<Level> selectLevel(uint32_t width, uint32_t heigh
   }
   return highest;
 }
-// The rate a target runs at on an encoder opened at `level` (chosen from the opening rate): the level's limit
-// (Annex A MaxBR; the one-frame VBV stays far under its CPB) and the GPU's reported maximum bound it. A target
-// above them runs at that bound on this GPU. Refusing it moved the stream to the CPU encoder for the rest of the
-// session: an automatic rate opens at 20 Mbps, which at 1920x1080 60 fps is level 4.2 with a 50 Mbps limit and
-// at 1280x720 60 fps level 3.2 with 20 Mbps.
+// A picture's share of the bits is the target over the rate the encoder was opened at. While the capture paces fewer
+// pictures a second (EncoderImplementation::setFrameRate) the target told is higher by that much, so that each picture's
+// share, and what is sent in a second, is that of `target` at `paced`; no new SPS and no IDR come of it.
+inline constexpr uint64_t toldRate(uint64_t target, uint32_t fps, uint32_t paced) { return paced && paced < fps ? target * fps / paced : target; }
+// The level an encoder is opened at. It bounds the target told for as long as the encoder lives, and that one is higher
+// at a lower pace (toldRate): chosen from the opening rate alone, 20 Mbps at 1280x720 and 60 a second was level 3.2, whose
+// 20 Mbps left each picture at 30 a second half of its share. So there is room for the lowest pace that follows a narrow
+// path (path_frame_rate.hpp, pathFrameLowest). NVENC needs none: it is told the pace itself and chooses its own level.
+inline constexpr uint32_t lowestPace = 30;
+inline constexpr std::optional<Level> openingLevel(uint32_t width, uint32_t height, uint32_t fps, uint64_t bitrate, int64_t reportedMaximum) {
+  if (!fps) return {};
+  const uint64_t most = toldRate(bitrate, fps, lowestPace);
+  return selectLevel(width, height, fps, most, std::max<uint64_t>(1, most / fps), reportedMaximum);
+}
+// The rate a target runs at on an encoder opened at `level` (openingLevel): the level's limit (Annex A MaxBR; the
+// one-frame VBV stays far under its CPB) and the GPU's reported maximum bound it. A target above them runs at that
+// bound on this GPU. Refusing it moved the stream to the CPU encoder for the rest of the session: an automatic rate
+// opens at 20 Mbps, which at 1920x1080 60 fps is level 4.2 and at 1280x720 60 fps level 4.1, both with a 50 Mbps limit.
 inline constexpr uint64_t levelBoundedRate(uint64_t target, const Level& level, uint64_t gpuMaximum) {
   return std::min(target, std::min(level.bitrate, gpuMaximum));
 }
@@ -244,10 +257,61 @@ inline constexpr uint32_t factTexture = 1u << 16,  // takes the capture's pictur
 inline constexpr uint32_t openingFacts(const Sps& sps, uint32_t flags) {
   return uint32_t(sps.level) | uint32_t(std::min<uint8_t>(sps.references, 15)) << 8 | uint32_t(sps.countType & 3) << 12 | flags;
 }
-// A picture's share of the bits is the target over the rate the encoder was opened at. While the capture paces fewer
-// pictures a second (EncoderImplementation::setFrameRate) the target told is higher by that much, so that each picture's
-// share, and what is sent in a second, is that of `target` at `paced`; no new SPS and no IDR come of it.
-inline constexpr uint64_t toldRate(uint64_t target, uint32_t fps, uint32_t paced) { return paced && paced < fps ? target * fps / paced : target; }
+// An AMD card is not asked for more in this release, whatever it takes: that it opens at a rate does not say that it keeps
+// up, and none was there to measure. The records of real ones (hostAction 200 stage 265) have to say so first.
+inline constexpr int highestRate = 60;
+// The most one picture may have (MAX_AU_SIZE), in bits: four shares of the target, and never less than an IDR of this size
+// takes at the highest QP, or the encoder is asked for what no stream of H.264 is. That is 8 bits for each macroblock,
+// from the syntax of an I slice in CAVLC (ITU-T H.264 7.3.5, tables 7-11 and 9-5): 3 or 5 for the type of an Intra 16x16
+// block with no coefficient, 1 each for the chroma mode, the QP and the empty token; 49 to 65 kbit at 1920x1080. x264 takes
+// 6.04 for a picture of one colour at QP 51 (gpu_h264_amf_test.cpp), and 83 for a page full of text: such a page is above
+// four shares below some 10 Mbps at 60 a second, and the limit, which this card may exceed, then only says "as small as it goes".
+inline constexpr uint64_t leastBitsPerMacroblock = 8;
+inline constexpr uint64_t largestPicture(uint64_t share, uint32_t width, uint32_t height, uint64_t most) {
+  const uint64_t blocks = ((uint64_t(width) + 15) / 16) * ((uint64_t(height) + 15) / 16);
+  return std::min(std::max(share * 4, blocks * leastBitsPerMacroblock), most);
+}
+// What this process has learned of the encoders that have not given a picture yet, by adapter LUID: what was answered once
+// is not asked again by every stream, every resize and the encoder opened ahead (warmGpuEncoder). A card that does not open
+// is asked for nothing more at the same picture size, and once two sizes have failed at no size: one alone may be the
+// size's doing (the one opened ahead is 320x192), and a rate above the card's own figure always is. A first picture that
+// never came holds at once, for it stood the stream for the whole deadline; one that was the capture's own texture is first
+// asked for as bytes, on the encoder's own device, which is what a retry does and may be all that was wrong. The card's
+// first picture ends all of it: such a card works, and a later failure is the moment's (encoder_gpu_retry.hpp).
+class CardMemory {
+ public:
+  struct Why { uint32_t code = 0, site = 0, native = 0; };
+  // Why the card is not asked for this picture; nothing: it is.
+  std::optional<Why> held(uint64_t luid, uint32_t width, uint32_t height) const {
+    const auto* card = find(luid); if (!card || card->works) return {};
+    if (card->silent) return card->silent;
+    int sizes = 0; std::optional<Why> last;
+    for (const auto& one : card->failed) { if (one.width == width && one.height == height) return one.why; if (!one.rate) { ++sizes; last = one.why; } }
+    return sizes >= 2 ? last : std::nullopt;
+  }
+  void failed(uint64_t luid, uint32_t width, uint32_t height, const Why& why, bool rate = false) {
+    auto& card = at(luid); if (card.works || held(luid, width, height)) return;
+    if (card.failed.size() >= 16) card.failed.erase(card.failed.begin());
+    card.failed.push_back({width, height, why, rate});
+  }
+  // A first picture that never came, given as a texture or as bytes. True: this card is not asked again.
+  bool silent(uint64_t luid, const Why& why, bool texture) {
+    auto& card = at(luid); if (card.works) return false;
+    if (texture && card.textures) { card.textures = false; return false; }
+    card.silent = why; return true;
+  }
+  void gave(uint64_t luid) { auto& card = at(luid); card.works = true; card.silent.reset(); card.failed.clear(); }
+  // Its driver was started anew (Encoder::renewDevice): what it answered before says nothing of it now.
+  void forget(uint64_t luid) { std::erase_if(cards_, [&](const Card& card) { return card.luid == luid && !card.works; }); }
+  // Whether the capture's textures are still to be tried on it.
+  bool textures(uint64_t luid) const { const auto* card = find(luid); return !card || card->textures; }
+ private:
+  struct Failed { uint32_t width, height; Why why; bool rate; };
+  struct Card { uint64_t luid = 0; bool works = false, textures = true; std::optional<Why> silent; std::vector<Failed> failed; };
+  const Card* find(uint64_t luid) const { for (const auto& card : cards_) if (card.luid == luid) return &card; return nullptr; }
+  Card& at(uint64_t luid) { for (auto& card : cards_) if (card.luid == luid) return card; cards_.push_back({luid, false, true, {}, {}}); return cards_.back(); }
+  std::vector<Card> cards_;
+};
 struct PlaneLayout { size_t pitch = 0, rows = 0, bytes = 0; };
 inline constexpr std::optional<PlaneLayout> planeLayout(uint32_t pixels, uint32_t rows, uint32_t pixelBytes,
     int32_t actualPixels, int32_t actualRows, int32_t actualPixelBytes,

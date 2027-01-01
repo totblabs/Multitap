@@ -207,7 +207,7 @@ class Machine final:public Access {
   bool removeCertificate(const std::string& store)override{
     try{
       const auto* name=prerequisites::publisherStoreName(store);if(!name)return false;
-      {prerequisites::CertificateStore opened(name,true);
+      {prerequisites::CertificateStore opened(name,prerequisites::StoreUse::remove);
        // CertDeleteCertificateFromStore frees the context it is given.
        if(const auto found=opened.publisher())CertDeleteCertificateFromStore(found);}
       return !certificateInMachineStore(store,prerequisites::PublisherThumbprint);

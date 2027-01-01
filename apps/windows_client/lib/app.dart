@@ -2261,13 +2261,18 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   }
 
   /// A PC's power state for the question before its 종료. The list stands
-  /// still while a power request runs, and that one may be the 종료 of the
-  /// last PC that could have started this one: it is read anew then.
+  /// still while a power request or a change of monitors runs, and may be
+  /// behind what the server has told since: another PC that could have
+  /// started this one may be off by now. It is read anew then.
   Future<PcPowerState?> _pcPowerNow(String desktopId) async {
     PcPowerState? shown() =>
         _desktops.where((m) => m.id == desktopId).firstOrNull?.pcPower;
     final session = _session, api = _api;
-    if (_powerRequests.isEmpty || session == null || api == null) {
+    if (session == null ||
+        api == null ||
+        (_powerRequests.isEmpty &&
+            _displayRequests.isEmpty &&
+            _desktopRevision == _appliedDesktopRevision)) {
       return shown();
     }
     try {

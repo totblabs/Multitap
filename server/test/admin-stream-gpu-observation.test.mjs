@@ -150,6 +150,11 @@ test('an AMD encoder: what it opened without, what it takes for a picture, and w
   const refused = row({action: 255, stage: 205, win32: 4410, format: 0x1002, cause: 0x1900, error: 37, fallback: 1, items: 0, expected: 1, ok: false});
   assert.equal(refused.failure, true); assert.match(refused.detail.join(' '), /AMD GPU 인코더가 열리지 않음 · CPU 인코더로 스트리밍.*요청한 H\.264 형식 미지원.*205.*4,?410/);
   assert.match(row({action: 255, stage: 211, win32: 4, format: 0x1002, cause: 0x1900, error: 42, fallback: 1, ok: false}).detail.join(' '), /AMD GPU 인코더가 화면을 만들지 못함/);
+  // Told from memory: the reason as it was, and that the card was not asked again.
+  const before = {action: 255, stage: 206, win32: 1, format: 0x1002, cause: 0x1900, error: 38, fallback: 1, items: 0, expected: 2, ok: false, active: true};
+  assert.deepEqual(safeHostEvent({time: '2026-11-04T15:00:00.000Z', event: 'hostAction', values: {...before, stale: 1}})?.values, {...before, stale: 1});
+  assert.match(row({...before, stale: 1}).detail.join(' '), /AMD GPU 인코더가 열리지 않음.*GPU 초기화 실패.*이 연결에서 앞서 확인한 결과이며 다시 시도하지 않음.*206/);
+  for (const real of [before, {...before, stale: 0}, {...before, format: 0x10de, stage: 109, stale: 1}]) assert.doesNotMatch(row(real).detail.join(' '), /앞서 확인한/, 'an attempt is not told as a memory');
   for (const other of [{action: 255, stage: 109, format: 0x10de, error: 38, ok: false}, {action: 255, stage: 1, format: 0x1002, error: 37, cause: 6400, ok: false}]) assert.doesNotMatch(row(other).detail.join(' '), /AMD GPU 인코더/, 'the rows of before read as before');
 });
 

@@ -60,12 +60,13 @@ class StreamRefreshProbe {
   static int supportedRate(const Shapes& shapes, const gpu::Selection& selection, const std::atomic_bool* stop = nullptr) {
     Runtime runtime;
     if (shapes.empty() || shapes.size() > 2 || gpu::orderedCandidates(gpu::enumerateAdapters(), selection).empty()) return 60;
+    if (RefreshCeiling::onlyAmd(adapterSignature(selection))) return 60;
     std::vector<std::vector<uint8_t>> samples;
     for (const auto& [width, height] : shapes) {
       validateFrameMemory(width, height, 0, 4);
       samples.emplace_back(size_t(width) * height * 3 / 2, uint8_t{128});
     }
-    const auto accepts = [&](int fps) {
+    return RefreshCeiling::highest([&](int fps) {
       std::vector<std::unique_ptr<EncoderImplementation>> encoders;
       try {
         for (size_t i = 0; i < shapes.size(); ++i) {
@@ -85,15 +86,7 @@ class StreamRefreshProbe {
         if (error.code() != encoderGpuCapabilityUnsupported) throw;
         return false;
       }
-    };
-    if (accepts(240)) return 240;
-    int low = 60, high = 239;
-    while (low < high) {
-      const int middle = (low + high + 1) / 2;
-      if (accepts(middle)) low = middle;
-      else high = middle - 1;
-    }
-    return low;
+    });
   }
 
  private:

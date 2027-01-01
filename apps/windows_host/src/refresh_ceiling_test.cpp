@@ -313,6 +313,26 @@ void outsideFailures() {
   }
 }
 
+// amf-open-v1: 60 on an AMD card in this release; every other card as before.
+void amdCards() {
+  const std::string amd = "1002:15bf:0a1b2c3d", two = amd + ";1002:744c:00000001", mixed = amd + ";" + card;
+  require(RefreshCeiling::onlyAmd(amd) && RefreshCeiling::onlyAmd(two) && !RefreshCeiling::onlyAmd(mixed) && !RefreshCeiling::onlyAmd(card + ";" + amd) && !RefreshCeiling::onlyAmd(card) && !RefreshCeiling::onlyAmd("") && !RefreshCeiling::onlyAmd("10de:1002:00000001"), "Which cards are AMD's");
+  { // An answer above 60 that an earlier Host saved for such a card is not used, and the next one is 60.
+    Bench b; b.adapters = amd; b.file = Saved{1, amd, 240}; auto c = b.make();
+    require(c.maximum(automatic, desk, true, 0) == 60 && b.flights.size() == 1 && b.rows.empty(), "A rate saved for an AMD card was told");
+    b.last().finish(60, amd); require(c.maximum(automatic, desk, true, 10) == 60 && b.file == Saved{1, amd, 60}, "The saved rate was not replaced");
+  }
+  { Bench b; b.adapters = mixed; b.file = Saved{1, mixed, 144}; auto c = b.make(); require(c.maximum(automatic, desk, true, 0) == 144, "A saved rate of a Host with another card beside it was lost"); }
+  // The measurement: what the other cards' encoders were asked, in the same order, and what was told of them.
+  for (const int takes : {240, 239, 165, 144, 113, 61, 60}) {
+    std::vector<int> asked, before; const auto accepts = [&](int fps) { before.push_back(fps); return fps <= takes; };
+    const int old = [&] { if (accepts(240)) return 240; int low = 60, high = 239; while (low < high) { const int middle = (low + high + 1) / 2; if (accepts(middle)) low = middle; else high = middle - 1; } return low; }();
+    const int now = RefreshCeiling::highest([&](int fps) { asked.push_back(fps); return fps <= takes; });
+    require(now == old && now == takes && asked == before, "Another card's rate is measured otherwise");
+  }
+  bool thrown = false; try { (void)RefreshCeiling::highest([](int fps) { if (fps > 60) throw std::runtime_error("busy"); return false; }); } catch (...) { thrown = true; } require(thrown, "A failure that is no refusal became an answer");
+}
+
 void file() {
   const Saved saved{2, "10de:1b38:0a1b2c3d", 113};
   const auto bytes = RefreshCeiling::bytes(saved);
@@ -355,6 +375,7 @@ int main() {
     choiceChanges();
     noCard();
     outsideFailures();
+    amdCards();
     file();
     std::printf("refresh ceiling: %lld checks\n", checks);
     return 0;

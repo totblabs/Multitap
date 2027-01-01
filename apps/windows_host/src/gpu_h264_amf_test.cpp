@@ -5,6 +5,7 @@
 #include "gpu_h264_amf_testing.hpp"
 #include "gpu_h264_amf_fake.hpp"
 #include "encoder_diagnostics.hpp"
+#include "refresh_ceiling.hpp"
 #include "support.hpp"
 #include "remote_decoder.h"
 #include <iostream>
@@ -14,6 +15,7 @@ struct EncoderGpuTestAccess {
   static void install(Encoder& encoder, std::unique_ptr<EncoderImplementation> implementation) {
     encoder.impl_ = std::move(implementation); encoder.backend_ = EncoderBackend::nvenc; encoder.gpuFallback_ = encoderGpuNone;
   }
+  static void retry(Encoder& encoder, Encoder::GpuReopen reopen, std::function<uint64_t()> clock) { encoder.gpuReopen_ = std::move(reopen); encoder.gpuRetryClock_ = std::move(clock); }
   static const EncoderGpuFailure& failure(const Encoder& encoder) { return encoder.gpuFailure_; }
 };
 namespace gpu { std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* shared); }
@@ -42,7 +44,7 @@ struct Setting { Ask ask; const wchar_t* name; Need need; amf::AMFVariant wanted
 const std::vector<Setting>& settings() {
   const auto n = [](amf_int64 value) { return amf::AMFVariant(value); }; const auto b = [](bool value) { return amf::AMFVariant(value); };
   static const std::vector<Setting> all{
-    {Ask::profileLevel, AMF_VIDEO_ENCODER_PROFILE_LEVEL, Need::may, n(22)}, {Ask::referenceFrames, AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, Need::may, n(1)}, {Ask::longTermFrames, AMF_VIDEO_ENCODER_MAX_LTR_FRAMES, Need::may, n(0)},
+    {Ask::profileLevel, AMF_VIDEO_ENCODER_PROFILE_LEVEL, Need::may, n(30)}, {Ask::referenceFrames, AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, Need::may, n(1)}, {Ask::longTermFrames, AMF_VIDEO_ENCODER_MAX_LTR_FRAMES, Need::may, n(0)},
     {Ask::temporalLayers, AMF_VIDEO_ENCODER_NUM_TEMPORAL_ENHANCMENT_LAYERS, Need::may, n(1)}, {Ask::consecutiveBPictures, AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES, Need::may, n(0)},
     {Ask::qualityPreset, AMF_VIDEO_ENCODER_QUALITY_PRESET, Need::may, n(AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED)}, {Ask::lowLatency, AMF_VIDEO_ENCODER_LOWLATENCY_MODE, Need::may, b(true)}, {Ask::preEncode, AMF_VIDEO_ENCODER_PREENCODE_ENABLE, Need::may, n(0)},
     {Ask::smartAccess, AMF_VIDEO_ENCODER_ENABLE_SMART_ACCESS_VIDEO, Need::may, b(false)}, {Ask::fillerData, AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, Need::may, b(false)}, {Ask::adaptiveQuantization, AMF_VIDEO_ENCODER_ENABLE_VBAQ, Need::may, b(false)},
@@ -51,7 +53,7 @@ const std::vector<Setting>& settings() {
     {Ask::inputProfile, AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE, Need::may, n(0)}, {Ask::outputProfile, AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, Need::may, n(0)}, {Ask::inputPrimaries, AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES, Need::may, n(2)},
     {Ask::outputPrimaries, AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, Need::may, n(2)}, {Ask::inputTransfer, AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC, Need::may, n(2)}, {Ask::outputTransfer, AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, Need::may, n(2)},
     {Ask::fullRange, AMF_VIDEO_ENCODER_FULL_RANGE_COLOR, Need::may, b(false)}, {Ask::peakBitrate, AMF_VIDEO_ENCODER_PEAK_BITRATE, Need::may, n(Bitrate)}, {Ask::vbvBuffer, AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, Need::may, n(Bitrate / Fps)},
-    {Ask::maximumPicture, AMF_VIDEO_ENCODER_MAX_AU_SIZE, Need::may, n(amf_int64(encoderMaximumFrameBytes) * 8)},
+    {Ask::maximumPicture, AMF_VIDEO_ENCODER_MAX_AU_SIZE, Need::may, n(Bitrate / Fps * 4)},
     {Ask::bPictures, AMF_VIDEO_ENCODER_B_PIC_PATTERN, Need::never, n(0)}, {Ask::skipFrames, AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE, Need::never, b(false)}, {Ask::preAnalysis, AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, Need::never, b(false)},
     {Ask::profile, AMF_VIDEO_ENCODER_PROFILE, Need::must, n(AMF_VIDEO_ENCODER_PROFILE_BASELINE)}, {Ask::frameSize, AMF_VIDEO_ENCODER_FRAMESIZE, Need::must, amf::AMFVariant(AMFConstructSize(W, H))}, {Ask::frameRate, AMF_VIDEO_ENCODER_FRAMERATE, Need::must, amf::AMFVariant(AMFConstructRate(Fps, 1))},
     {Ask::rateControl, AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, Need::must, n(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR)}, {Ask::targetBitrate, AMF_VIDEO_ENCODER_TARGET_BITRATE, Need::must, n(Bitrate)}, {Ask::idrPeriod, AMF_VIDEO_ENCODER_IDR_PERIOD, Need::must, n(0)},
@@ -65,12 +67,14 @@ std::vector<uint8_t> pixels(int frame, int width = W, int height = H) {
 }
 uint64_t time(int frame) { return uint64_t(frame) * 1000000 / Fps; }
 struct Opened { std::unique_ptr<EncoderImplementation> encoder; uint32_t code = 0; EncoderGpuFailure failure; std::string error; };
-Opened open(int width = W, int height = H, int fps = Fps, int bitrate = Bitrate, ID3D11Device* device = nullptr) {
+// In the same process as the one before it: what was learned of the card stands (CardMemory).
+Opened openAgain(int width = W, int height = H, int fps = Fps, int bitrate = Bitrate, ID3D11Device* device = nullptr, const gpu::Adapter& adapter = card) {
   Opened result; seen = {};
-  try { result.encoder = gpu::createAmfEncoder(width, height, fps, bitrate, card, device); }
+  try { result.encoder = gpu::createAmfEncoder(width, height, fps, bitrate, adapter, device); }
   catch (const gpu::Failure& error) { result.code = error.code(); result.failure = error.gpuFailure(); result.error = error.what(); }
   return result;
 }
+Opened open(int width = W, int height = H, int fps = Fps, int bitrate = Bitrate, ID3D11Device* device = nullptr) { gpu::amftesting::forget(); return openAgain(width, height, fps, bitrate, device); }
 std::string told(const Opened& opened) { return opened.encoder ? "it opened" : "code " + std::to_string(opened.code) + " site " + std::to_string(opened.failure.site) + " native " + std::to_string(opened.failure.nativeStatus) + " (" + opened.error + ")"; }
 // The stream as a client has it.
 struct Viewer {
@@ -213,9 +217,12 @@ void steps() {
     works(what, askBit(Ask::usage), askRecord(Ask::usage, AMF_FAIL)); auto opened = open();
     expect(opened.encoder && seen.opened == 3 && seen.live == 1 && runs(*opened.encoder).empty() && opened.encoder->setBitrate(2000000) && (opened.encoder->hardwareInfo().opening.facts & (factNeededOnly | factOtherUsage)) == (factNeededOnly | factOtherUsage), what + ": what is told");
   }
-  // Above 60 a second what the runtime takes is not known: a failure there has the next lower rate tried.
-  script = {}; script.initializeAbove = 120;
-  { const auto fast = open(W, H, 144); expect(!fast.encoder && fast.code == encoderGpuCapabilityUnsupported && fast.failure.site == uint32_t(Site::amfInitialize), "144 a second: " + told(fast)); const auto next = open(W, H, 120); expect(next.encoder != nullptr, "120 a second: " + told(next)); }
+  // Above 60 a second the card is not asked, whatever it takes: the next lower rate is tried, and nothing is learned of it.
+  script = {};
+  for (const int fps : {61, 75, 120, 144, 240}) {
+    const auto fast = open(W, H, fps); expect(!fast.encoder && fast.code == encoderGpuCapabilityUnsupported && encoderGpuRateNotAsked(fast.failure) && !fast.failure.lasting && !fast.failure.remembered && !seen.opened, std::to_string(fps) + " a second: " + told(fast));
+    const auto next = openAgain(); expect(next.encoder && seen.opened == 1, "and 60 after it: " + told(next));
+  }
   script.initializeAbove = 30; { const auto slow = open(); expect(!slow.encoder && slow.code == encoderGpuInitializationFailed, "60 a second is no rate that is too high: " + told(slow)); }
   script = {}; script.initialize[1] = AMF_NO_DEVICE; givenUp("the card is gone at Init", encoderGpuDeviceLost, Site::amfInitialize, AMF_NO_DEVICE); expect(seen.opened == 1, "a card that is gone is asked once");
 }
@@ -223,7 +230,7 @@ std::optional<gpu::amf_detail::Sps> spsOf(const Frame& frame) { const auto place
 // A stream as a person has it: the product's own choice of encoder and its way to the processor. `from`: the first picture
 // that goes wrong. Nothing of the broken output may reach the viewer, and no picture may be missing.
 void fallsBack(const std::string& what, int from, uint32_t code, uint32_t site, uint32_t native, const std::function<void(Encoder&, int)>& before = {}) {
-  script.from = from; seen = {};
+  script.from = from; seen = {}; gpu::amftesting::forget();
   std::vector<gpu::Adapter> cards{card}; std::vector<std::string> used; Viewer viewer; std::vector<uint64_t> given; int keys = 0, count = from + 6, wrongKey = -1;
   Encoder encoder(W, H, Fps, Bitrate, {}, EncoderBackend::x264);
   encoder.setOutputObserver([&](const EncoderOutputObservation& value) { used.push_back(value.backend); });
@@ -312,12 +319,21 @@ void whileRunning() {
     expect(keys == 1, "a change of rate costs no IDR");
     expect(encoder.setBitrate(100000000) && next().first <= 100000000 && encoder.reportedBitrate() >= 14000000, "above the level it runs at the level's bound");
     expect(!encoder.setBitrate(100), "below the smallest rate");
+    // No picture, an IDR neither, is to be larger than four shares: the buffer, which stays one, does not hold it on this card.
+    for (const int rate : {20000000, 3000000, 12000000}) expect(encoder.setBitrate(rate) && next().second == rate / 60 && seen.held[AMF_VIDEO_ENCODER_MAX_AU_SIZE] == rate / 60 * 4, "the largest picture at " + std::to_string(rate));
+    expect(encoder.setBitrate(6000000) && encoder.setFrameRate(30) && next().second == 200000 && seen.held[AMF_VIDEO_ENCODER_MAX_AU_SIZE] == 800000 && encoder.setFrameRate(60), "the largest picture at a lower pace");
     // No long-term references and no other recovery: a lost picture is answered by an IDR (Encoder::recover).
     expect(!encoder.recover(time(1)) && !encoder.widenReferences(), "recovery that is not there is said to be there");
     encoder.requestKeyFrame(); next(); expect(keys == 2 && seen.keys == 2, "the IDR that was asked for"); next(); expect(keys == 2, "one IDR, once");
     viewer.end(); expect(!viewer.broken && int(viewer.shown.size()) == frame, "the client decodes all of it");
   }
-  script = {}; script.refuseLive[AMF_VIDEO_ENCODER_PEAK_BITRATE] = AMF_ACCESS_DENIED; script.refuseLive[AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE] = AMF_ACCESS_DENIED;
+  // An automatic rate opens at 20 Mbps. At half the pictures each has twice the bits, and the level has room for them.
+  { script = {}; auto opened = open(1280, 720, 60, 20000000); std::vector<Frame> out; if (!opened.encoder) { expect(false, told(opened)); return; }
+    auto& encoder = *opened.encoder; int frame = 0; const auto next = [&] { out.clear(); const auto source = pixels(frame, 1280, 720); encoder.encode(source.data(), time(frame++), out); return seen.held[AMF_VIDEO_ENCODER_TARGET_BITRATE]; };
+    expect(next() == 20000000, "the opening rate of an automatic stream"); expect(encoder.setFrameRate(30) && next() == 40000000 && encoder.reportedBitrate() == 20000000, "1280x720 at half the pace: " + std::to_string(seen.held[AMF_VIDEO_ENCODER_TARGET_BITRATE]));
+    expect(!encoder.setFrameRate(15) && next() == 50000000 && encoder.reportedBitrate() == 12500000, "a pace beyond the level is said to be held, or its rate told wrong: " + std::to_string(encoder.reportedBitrate())); expect(!encoder.setFrameRate(15), "the same pace once more");
+    expect(encoder.setFrameRate(60) && next() == 20000000 && encoder.reportedBitrate() == 20000000, "and its own pace again"); }
+  script = {}; script.refuseLive[AMF_VIDEO_ENCODER_PEAK_BITRATE] = AMF_ACCESS_DENIED; script.refuseLive[AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE] = AMF_ACCESS_DENIED; script.refuseLive[AMF_VIDEO_ENCODER_MAX_AU_SIZE] = AMF_ACCESS_DENIED;
   { auto opened = open(); std::vector<Frame> out; const auto source = pixels(0); bool changed = false; try { opened.encoder->encode(source.data(), 0, out); changed = opened.encoder->setBitrate(2000000) && opened.encoder->reportedBitrate() == 2000000; } catch (...) { } expect(changed, "the peak and the buffer stay, the target goes"); }
   for (const AMF_RESULT answer : {AMF_ACCESS_DENIED, AMF_INVALID_ARG}) {
     script = {}; script.refuseLive[AMF_VIDEO_ENCODER_TARGET_BITRATE] = answer;
@@ -326,9 +342,89 @@ void whileRunning() {
     fallsBack("an IDR cannot be asked for", 3, encoderGpuSubmissionFailed, uint32_t(Site::amfSubmit), askRecord(Ask::pictureType, answer), [&](Encoder& encoder, int i) { if (i == 3) { expect(!encoder.recover(time(1)), "no recovery"); encoder.requestKeyFrame(); } });
   }
   // Two outputs: one encoder each, on one card.
-  group = "two encoders"; script = {}; seen = {};
+  group = "two encoders"; script = {}; seen = {}; gpu::amftesting::forget();
   { auto one = gpu::createAmfEncoder(W, H, Fps, Bitrate, card, nullptr), two = gpu::createAmfEncoder(640, 360, 30, Bitrate, card, nullptr); expect(seen.live == 2, "both are open");
     const auto first = runs(*one, 5), second = runs(*two, 5, 640, 360); expect(first.empty() && second.empty(), first + second); one.reset(); expect(seen.live == 1, "one is let go"); }
+}
+// An IDR answers every lost picture here, and a low target has room for one of a large picture only if the limit knows it.
+void largestPicture() {
+  group = "the largest picture"; script = {}; const auto blocks = [](int width, int height) { return amf_int64((width + 15) / 16) * ((height + 15) / 16); };
+  const auto held = [](const wchar_t* name) { return seen.held[name]; };
+  for (const auto& [width, height] : {std::pair{1920, 1080}, {3840, 2160}, {1280, 720}}) {
+    const amf_int64 least = blocks(width, height) * gpu::amf_detail::leastBitsPerMacroblock; const auto what = std::to_string(width) + "x" + std::to_string(height);
+    auto opened = open(width, height, 60, 2000000); if (!opened.encoder) { expect(false, what + ": " + told(opened)); continue; }
+    int frame = 0; const auto source = pixels(0, width, height); const auto next = [&] { std::vector<Frame> out; opened.encoder->encode(source.data(), time(frame++), out); return out.size() == 1; };
+    bool came = next(); expect(came && held(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE) == 33333 && held(AMF_VIDEO_ENCODER_MAX_AU_SIZE) == std::max<amf_int64>(133332, least), what + " at 2 Mbps: " + std::to_string(held(AMF_VIDEO_ENCODER_MAX_AU_SIZE)) + " bits");
+    for (const int rate : {500000, 1000000, 8000000, 20000000}) { came = opened.encoder->setBitrate(rate) && next(); expect(came && held(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE) == rate / 60 && held(AMF_VIDEO_ENCODER_MAX_AU_SIZE) == std::max<amf_int64>(rate / 60 * 4, least), what + " at " + std::to_string(rate) + ": " + std::to_string(held(AMF_VIDEO_ENCODER_MAX_AU_SIZE)) + " bits"); }
+  }
+  // What an IDR takes at the highest QP, measured on x264 in the form this encoder is asked for (Baseline, CAVLC).
+  // The number is the syntax's own (gpu_h264_amf_policy.hpp); a page of text from edge to edge only says what the limit means.
+  constexpr int width = 1920, height = 1080; std::vector<uint8_t> grey(size_t(width) * height * 3 / 2, 128), page = grey;
+  {
+    BITMAPINFO info{}; info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, 0, 0, 0, 0, 0}; void* bits = nullptr;
+    const HDC canvas = CreateCompatibleDC(nullptr); const HBITMAP bitmap = CreateDIBSection(canvas, &info, DIB_RGB_COLORS, &bits, nullptr, 0); const HFONT font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    const auto oldBitmap = SelectObject(canvas, bitmap), oldFont = SelectObject(canvas, font); PatBlt(canvas, 0, 0, width, height, WHITENESS);
+    const std::wstring words = L"The quick brown fox jumps over the lazy dog while 1234567890 pictures a second leave the encoder; every line of this page is another part of it. "; std::wstring all; while (all.size() < 1000) all += words;
+    for (int line = 0; line * 20 < height; ++line) TextOutW(canvas, 0, line * 20, all.c_str() + line * 37 % 140, 400);
+    GdiFlush(); for (size_t i = 0; bits && i < size_t(width) * height; ++i) page[i] = uint8_t(16 + static_cast<const uint8_t*>(bits)[i * 4 + 1] * 219 / 255);
+    SelectObject(canvas, oldBitmap); SelectObject(canvas, oldFont); DeleteObject(bitmap); DeleteObject(font); DeleteDC(canvas);
+  }
+  // The picture alone, without its parameter sets and x264's own note.
+  const auto coded = [](const std::vector<uint8_t>& unit) { size_t all = 0; for (size_t i = 0, from = 0; i <= unit.size(); ++i) { const bool end = i == unit.size(), start = i + 3 < unit.size() && !unit[i] && !unit[i + 1] && unit[i + 2] == 1; if (!end && !start) continue; if (from && (unit[from] & 31) == 5) all += i - from; from = i + 3; } return all; };
+  for (const auto& [what, source, least] : {std::tuple{"one colour", &grey, true}, {"a page of text", &page, false}}) {
+    host::X264Settings settings; settings.threads = 1; settings.parameters = {{"qpmin", "51"}, {"qpmax", "51"}};
+    std::vector<Frame> out; createX264Encoder(width, height, 60, 100000000, settings)->encode(source->data(), 0, out); const double bits = coded(out.at(0).bytes) * 8.0 / double(blocks(width, height));
+    std::cout << "  an IDR of " << what << " at QP 51: " << bits << " bits for each macroblock\n"; if (least) expect(out[0].key && bits > 5 && bits <= gpu::amf_detail::leastBitsPerMacroblock, std::string("an IDR of ") + what + " at QP 51 is above the least that is asked for: " + std::to_string(bits));
+  }
+}
+// A card of NVIDIA's as the Host sees it (x264 behind the interface): `takes` is the highest rate it opens at (gpu_h264_nvenc.cpp
+// refuses a higher one with 37), and it may fail otherwise, when it opens or at its first picture.
+struct Nvidia final : EncoderImplementation {
+  static inline int takes = 240; static inline uint32_t failsOpening = 0, failsCoding = 0; static inline std::vector<int> asked;
+  explicit Nvidia(int fps, int bitrate) { asked.push_back(fps); if (failsOpening || fps > takes) throw gpu::Failure(failsOpening ? failsOpening : uint32_t(encoderGpuCapabilityUnsupported), "NVIDIA fixture", gpu::failureDetail(Site::nvencInitialize, 8)); cpu = createX264Encoder(W, H, std::min(fps, 60), bitrate, {}); }
+  void encode(const uint8_t* source, uint64_t pts, std::vector<Frame>& out) override { if (failsCoding) throw gpu::Failure(failsCoding, "NVIDIA fixture", gpu::failureDetail(Site::nvencOutputWait)); cpu->encode(source, pts, out); verified = true; }
+  void finish(std::vector<Frame>& out) override { cpu->finish(out); }
+  bool setBitrate(int value) override { return cpu->setBitrate(value); }
+  int reportedBitrate() const override { return cpu->reportedBitrate(); }
+  EncoderTuning reportedTuning() const override { return cpu->reportedTuning(); }
+  void requestKeyFrame() override { cpu->requestKeyFrame(); }
+  EncoderHardwareInfo hardwareInfo() const override { EncoderHardwareInfo info; info.initialized = true; info.hardwareVerified = verified; info.adapterLuid = 9; info.vendorId = 0x10de; info.deviceId = 0x2484; return info; }
+  std::unique_ptr<EncoderImplementation> cpu; bool verified = false;
+};
+// A PC with a card of each: whatever is asked above 60 a second is answered as by the NVIDIA card alone, which is what Host
+// 1.1.121 answered there, for on a real AMD card it never opened.
+void besideNvidia() {
+  group = "an AMD and an NVIDIA card"; const gpu::Adapter nvidia{9, 0x10de, 0x2484, "NVIDIA fixture"}; const auto source = pixels(0);
+  const std::vector<gpu::Adapter> one{nvidia}, first{nvidia, card}, second{card, nvidia};
+  // Who coded a picture at this rate; or the code and the card of what is told, as the callers of createEncoder have them.
+  struct Said { uint32_t vendor = 0, code = 0, failed = 0, site = 0; bool operator==(const Said&) const = default; };
+  const auto ask = [&](const std::vector<gpu::Adapter>& cards, int fps) -> Said {
+    try {
+      const auto encoder = gpu::createVerifiedFromAdapters(cards, {gpu::Mode::automatic, {}}, {}, [fps](const gpu::Adapter& adapter) -> std::unique_ptr<EncoderImplementation> { if (adapter.vendorId == 0x10de) return std::make_unique<Nvidia>(fps, Bitrate); return gpu::createAmfEncoder(W, H, fps, Bitrate, adapter, nullptr); });
+      std::vector<Frame> out; encoder->encode(source.data(), 0, out); return {encoder->hardwareInfo().vendorId, 0, 0, 0};
+    } catch (const gpu::Failure& error) { return {0, error.code(), error.gpuFailure().vendorId, error.gpuFailure().site}; }
+  };
+  // The service's question (stream_refresh.hpp supportedRate; -code: the measurement failed), and the stream's (Encoder, media.cpp).
+  const auto highest = [&](const std::vector<gpu::Adapter>& cards) { uint32_t failed = 0; const int rate = RefreshCeiling::highest([&](int fps) { if (failed) return false; const auto said = ask(cards, fps); if (said.code && said.code != encoderGpuCapabilityUnsupported) failed = said.code; return !said.code; }); return failed ? -int(failed) : rate; };
+  const auto stream = [&](const std::vector<gpu::Adapter>& cards, int fps) { for (;;) { const auto said = ask(cards, fps); if (fps <= 60 || said.code != encoderGpuCapabilityUnsupported) return std::pair{fps, said}; for (const int step : {165, 144, 120, 90, 75, 60}) if (step < fps) { fps = step; break; } } };
+  script = {}; seen = {}; gpu::amftesting::forget(); Nvidia::failsOpening = Nvidia::failsCoding = 0;
+  for (const auto* both : {&first, &second}) {
+    const std::string order = both == &first ? " (NVIDIA first)" : " (AMD first)";
+    for (const int takes : {240, 239, 165, 144, 120, 113, 75, 61, 60}) {
+      Nvidia::takes = takes; const auto at = "an NVIDIA card that takes " + std::to_string(takes) + order; seen = {};
+      Nvidia::asked.clear(); const int alone = highest(one); const auto before = std::exchange(Nvidia::asked, {}); const int now = highest(*both);
+      expect(alone == takes && now == alone && Nvidia::asked == before && !seen.opened, at + ": " + std::to_string(now) + " is told, not " + std::to_string(alone));
+      for (const int fps : {240, 165, 144, 120, 90, 75}) { const auto [rate, said] = stream(one, fps); const auto [mixed, by] = stream(*both, fps); if (rate > 60) expect(mixed == rate && by == said && by.vendor == 0x10de, at + ": a stream at " + std::to_string(fps) + " runs at " + std::to_string(mixed) + ", not " + std::to_string(rate)); else expect(mixed == 60 && by.vendor, at + ": a stream at " + std::to_string(fps)); }
+    }
+    // A failure that is no refusal is told as the NVIDIA card's own: the measurement is made again later, and the stream comes back.
+    Nvidia::takes = 240;
+    for (const bool opening : {true, false}) for (const uint32_t code : {encoderGpuInitializationFailed, encoderGpuOutputTimeout, encoderGpuDeviceLost}) {
+      (opening ? Nvidia::failsOpening : Nvidia::failsCoding) = code; const int alone = highest(one), now = highest(*both); const auto said = ask(one, 144), by = ask(*both, 144); Nvidia::failsOpening = Nvidia::failsCoding = 0;
+      expect(alone == -int(code) && now == alone && by == said && by.failed == 0x10de, "an NVIDIA card that fails with " + std::to_string(code) + order + ": " + std::to_string(now) + ", and code " + std::to_string(by.code) + " of site " + std::to_string(by.site));
+    }
+  }
+  // At 60 the one helps the other out, and alone the AMD card is told as 60.
+  Nvidia::takes = 30; expect(ask(first, 60).vendor == 0x1002 && highest(first) == 60 && highest({card}) == 60 && stream({card}, 240).first == 60 && stream({card}, 240).second.vendor == 0x1002, "60 a second"); Nvidia::takes = 240;
 }
 void textures() {
   group = "pictures from the capture's device"; Com<ID3D11Device> device; Com<ID3D11DeviceContext> context;
@@ -345,6 +441,7 @@ void textures() {
       for (int i = 0; i < 5; ++i) { const auto picture = texture(i); const auto bytes = pixels(i); std::vector<Frame> out; opened.encoder->encodePicture({nullptr, picture.Get(), [&] { ++reads; return bytes.data(); }}, time(i), out); viewer.take(out.at(0)); }
       viewer.end();
     } catch (const std::exception& error) { expect(false, what + ": " + error.what()); return; }
+    context->Flush(); expect(!seen.early, what + ": " + std::to_string(seen.early) + " textures went while the encoder had their picture"); expect(!fakeamf::Marker::live, what + ": " + std::to_string(fakeamf::Marker::live) + " textures were kept after their pictures");
     expect(!viewer.broken && viewer.shown.size() == 5, what + ": the client does not decode it"); expect(seen.textures == expectedTextures && reads == expectedReads, what + ": " + std::to_string(seen.textures) + " textures, " + std::to_string(reads) + " read back");
     const bool told = opened.encoder->hardwareInfo().opening.facts & gpu::amf_detail::factTexture; expect(told == (expectedTextures > 0), what + ": what is told of it"); expect((opened.encoder->textureDevice() != nullptr) == (expectedTextures > 0), what + ": which pictures it still takes");
   };
@@ -352,11 +449,90 @@ void textures() {
   script = {}; script.wrap = AMF_NOT_SUPPORTED; stream("a texture cannot be wrapped", 0, 5);
   script = {}; script.submitTexture = AMF_INVALID_ARG; stream("a texture is not taken", 0, 5);
   script = {}; auto opened = open(W, H, Fps, Bitrate, device.Get()); script.device = AMF_DIRECTX_FAILED; auto refused = open(W, H, Fps, Bitrate, device.Get()); expect(opened.encoder && !refused.encoder, "a device that is refused twice");
+  // A picture that fails: its texture stays until the encoder, which may still have it, is closed. And then it goes.
+  group = "the texture of a picture that fails";
+  for (const auto& [what, output, query] : {std::tuple{"no output", Output::none, AMF_OK}, {"it wants more pictures first", Output::late, AMF_OK}, {"bytes that are no H.264", Output::garbage, AMF_OK}, {"the card is lost", Output::lost, AMF_OK}, {"QueryOutput", Output::good, AMF_FAIL}}) for (const int from : {0, 2}) {
+    script = {}; script.output = output; script.query = query; script.from = from; auto one = open(W, H, Fps, Bitrate, device.Get()); bool ended = false;
+    try { for (int i = 0; i < 4; ++i) { const auto picture = texture(i); std::vector<Frame> out; one.encoder->encodePicture({nullptr, picture.Get(), {}}, time(i), out); } } catch (const gpu::Failure&) { ended = true; }
+    expect(ended && seen.textures == from + 1, std::string(what) + ": it went on"); one.encoder.reset(); context->Flush();
+    expect(!seen.early && !seen.live && !fakeamf::Marker::live, std::string(what) + " at " + std::to_string(from) + ": " + std::to_string(seen.early) + " went too early, " + std::to_string(fakeamf::Marker::live) + " stayed");
+  }
+}
+// CardMemory: what a card has answered is not asked again by every stream, and every one of them is told the reason.
+void learnt() {
+  group = "a card that does not open"; const gpu::Adapter other{8, 0x1002, 0x1901, "another AMD fixture"};
+  const auto never = [] { script = {}; script.initialize[1] = script.initialize[2] = AMF_FAIL; gpu::amftesting::forget(); };
+  const auto reason = [](const Opened& opened) { return !opened.encoder && opened.code == encoderGpuInitializationFailed && opened.failure.site == uint32_t(Site::amfInitialize) && opened.failure.nativeStatus == AMF_FAIL; };
+  const auto asks = [&](const std::string& what, int width, int height, int expected, ID3D11Device* device = nullptr, const gpu::Adapter& adapter = card) {
+    const auto opened = openAgain(width, height, Fps, Bitrate, device, adapter); expect(seen.opened == expected && reason(opened), what + ": " + std::to_string(seen.opened) + " encoders were opened, " + told(opened)); expect(opened.failure.remembered == !expected && opened.failure.lasting == !expected, what + ": whether the card was asked");
+  };
+  never(); asks("the first stream", W, H, 3); asks("the second", W, H, 0); asks("the third", W, H, 0); asks("another size", 640, 360, 3); asks("a third size", 800, 600, 0); asks("the first size", W, H, 0); asks("another card", W, H, 3, nullptr, other);
+  Com<ID3D11Device> device; check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr), "WARP device");
+  never(); asks("the one opened ahead", 320, 192, 6, device.Get()); asks("the stream after it", 1280, 720, 6, device.Get()); asks("the next stream", 1280, 720, 0, device.Get()); asks("a resize", 1000, 700, 0, device.Get());
+  // The Encoder asks for the next lower rate as long as the rate is what is refused (media.cpp).
+  const auto ladder = [&](int from) { int all = 0; std::pair<int, int> end{0, 0}; for (const int fps : {240, 165, 144, 120, 90, 75, 60}) if (fps <= from) { const auto one = openAgain(W, H, fps); all += seen.opened; end = {fps, one.encoder ? 0 : int(one.code)}; if (one.code != encoderGpuCapabilityUnsupported) break; } return std::tuple{all, end.first, end.second}; };
+  never(); { const auto [all, fps, code] = ladder(240); expect(all == 3 && fps == 60 && code == encoderGpuInitializationFailed, "240 a second and every rate below it: " + std::to_string(all) + " encoders were opened, code " + std::to_string(code)); } { const auto [all, fps, code] = ladder(240); expect(!all && code == encoderGpuInitializationFailed, "the next stream at 240: " + std::to_string(all)); }
+  script = {}; gpu::amftesting::forget(); { const auto [all, fps, code] = ladder(240); expect(!code && fps == 60 && all == 1, "a card that works: " + std::to_string(fps)); }
+  // Its driver was started anew: this card is asked again, and no other.
+  never(); asks("before the reset", W, H, 3); asks("another size", 640, 360, 3); asks("another card", W, H, 3, nullptr, other); gpu::forgetAdapterFailures(card.luid); asks("after the reset", W, H, 3); asks("another size after it", 640, 360, 3); asks("and then no more", 800, 600, 0); asks("the other card", W, H, 0, nullptr, other);
+  group = "what is asked again";
+  for (const AMF_RESULT gone : {AMF_NO_DEVICE, AMF_DIRECTX_FAILED, AMF_OUT_OF_MEMORY}) { script = {}; script.initialize[1] = gone; gpu::amftesting::forget(); for (const int width : {320, 640, 800, 320}) { const auto opened = openAgain(width, H); expect(!opened.encoder && seen.opened == 1, "Init answered " + std::to_string(gone) + ": a card that is gone, or out of memory, is taken for one that does not open"); } script = {}; expect(openAgain().encoder != nullptr, "and it is back"); }
+  script = {}; script.maximumWidth = 256; gpu::amftesting::forget(); for (const int width : {320, 640, 800}) expect(!openAgain(width, H).encoder && seen.opened == 1, "a picture too large is not asked for"); { const auto lesser = openAgain(256, 144); expect(lesser.encoder != nullptr, "pictures that are too large say nothing of a smaller one: " + told(lesser)); }
+  script = {}; script.figures[AMF_VIDEO_ENCODER_CAP_MAX_THROUGHPUT] = 50000; script.initializeWider = 640; gpu::amftesting::forget();
+  for (const int width : {1280, 1000, 800}) { expect(openAgain(width, 720).code == encoderGpuCapabilityUnsupported && seen.opened == 3, "above the stated rate"); expect(openAgain(width, 720).code == encoderGpuCapabilityUnsupported && !seen.opened, "above the stated rate, once more"); } { const auto lesser = openAgain(); expect(lesser.encoder != nullptr, "a rate above the card's figure says nothing of a smaller picture: " + told(lesser)); }
+  // A card that has given a picture works: what fails then is the moment's.
+  script = {}; { auto opened = open(); expect(opened.encoder && runs(*opened.encoder).empty(), "it works"); } script.initialize[1] = script.initialize[2] = AMF_FAIL;
+  for (const int width : {320, 640, 800, 320}) { const auto opened = openAgain(width, H); expect(reason(opened) && seen.opened == 3, "a card that has worked is given up for good: " + std::to_string(seen.opened)); } script = {}; expect(openAgain().encoder != nullptr, "and it opens again");
+}
+// A card that opens and gives nothing stands the stream for the deadline: once, not at every retry, resize and stream.
+void silent() {
+  const std::vector<gpu::Adapter> cards{card}; const auto make = [&](ID3D11Device* device = nullptr) { return gpu::createVerifiedFromAdapters(cards, {gpu::Mode::automatic, {}}, {}, [device](const gpu::Adapter& adapter) { return gpu::createAmfEncoder(W, H, Fps, Bitrate, adapter, device); }); };
+  struct Stream { Encoder encoder{W, H, Fps, Bitrate, {}, EncoderBackend::x264}; uint64_t now = 0; int reopened = 0, frame = 0, given = 0; std::vector<uint32_t> records; };
+  const auto start = [&](Stream& stream) {
+    EncoderGpuTestAccess::install(stream.encoder, make()); EncoderGpuTestAccess::retry(stream.encoder, [&](int, std::optional<uint64_t>, ID3D11Device*) { ++stream.reopened; return make(); }, [&] { return stream.now; });
+    stream.encoder.setGpuRetryObserver([&](uint32_t kind, uint32_t, uint32_t) { stream.records.push_back(kind); });
+  };
+  const auto step = [](Stream& stream, int count) { for (int i = 0; i < count; ++i) { const auto source = pixels(stream.frame); stream.encoder.encode(source.data(), time(stream.frame++), [&](Frame) { ++stream.given; }); } };
+  for (const auto& [output, code, site, native] : {std::tuple{Output::none, encoderGpuOutputTimeout, Site::amfOutputWait, 0u}, {Output::late, encoderGpuOutputContract, Site::amfOutput, uint32_t(OutputFault::delayed)}}) {
+    group = "a card that never gave a picture"; const std::string what = output == Output::none ? "no output" : "it wants more pictures first";
+    script = {}; script.output = output; gpu::amftesting::forget(); seen = {}; Stream one; start(one); step(one, 3);
+    for (int i = 0; i < 30; ++i) { one.now += 10000000; step(one, 1); Sleep(1); }
+    expect(one.given == 33 && one.encoder.backend() == EncoderBackend::x264 && one.encoder.hardwareInfo().gpuFallbackCode == uint32_t(code), what + ": the stream goes on with the processor");
+    expect(!one.reopened && seen.submitted == 1 && one.records.empty(), what + ": it was tried again " + std::to_string(one.reopened) + " times, " + std::to_string(seen.submitted) + " pictures were given");
+    // Each later stream is told the reason and writes it (hostAction 255), without an encoder being opened.
+    for (int i = 0; i < 2; ++i) { const int opened = seen.opened; try { const auto next = make(); expect(false, what + ": the next stream asks it again"); } catch (const gpu::Failure& error) { expect(seen.opened == opened && error.code() == uint32_t(code) && error.gpuFailure().site == uint32_t(site) && error.gpuFailure().nativeStatus == native && error.gpuFailure().vendorId == 0x1002 && error.gpuFailure().lasting && error.gpuFailure().remembered, what + ": the next stream's record"); } }
+    expect(!EncoderGpuTestAccess::failure(one.encoder).remembered, what + ": the attempt itself is told as a memory");
+    // The driver was reset under the stream. Of another card that says nothing; this one is asked, and may give pictures now.
+    script = {}; const int opened = seen.opened; one.encoder.renewDevice(card.luid + 1, nullptr); step(one, 2); expect(seen.opened == opened && one.encoder.backend() == EncoderBackend::x264, what + ": another card's driver");
+    one.encoder.renewDevice(card.luid, nullptr); step(one, 3); expect(seen.opened == opened + 1 && one.encoder.backend() == EncoderBackend::amf && one.given == one.frame, what + ": after a driver reset the card is not asked");
+  }
+  // After its first picture, as before: a busy moment, and the way back thirty seconds later.
+  group = "a card that missed one picture"; script = {}; script.output = Output::none; script.from = 4; gpu::amftesting::forget(); seen = {}; Stream two; start(two); step(two, 6); expect(two.encoder.backend() == EncoderBackend::x264, "the processor goes on");
+  script.output = Output::good; two.now += 29000000; step(two, 2); expect(!two.reopened, "too early"); two.now += 2000000; for (int i = 0; i < 300 && two.encoder.backend() != EncoderBackend::amf; ++i) { step(two, 1); Sleep(5); }
+  expect(two.reopened == 1 && two.encoder.backend() == EncoderBackend::amf && two.given == two.frame, "the card is asked again after a picture it missed");
+  // The capture's textures are tried once. A card that gives nothing for them is asked with bytes, and may work.
+  group = "a card that gives nothing for a texture"; Com<ID3D11Device> device; Com<ID3D11DeviceContext> context; check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), "WARP device");
+  D3D11_TEXTURE2D_DESC description{}; description.Width = W; description.Height = H; description.MipLevels = description.ArraySize = 1; description.Format = DXGI_FORMAT_NV12; description.SampleDesc.Count = 1; description.Usage = D3D11_USAGE_DEFAULT; description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  const auto source = pixels(0); const D3D11_SUBRESOURCE_DATA data{source.data(), W, 0}; Com<ID3D11Texture2D> texture; check(device->CreateTexture2D(&description, &data, &texture), "NV12 texture");
+  const auto first = [&](Opened& opened) -> std::optional<EncoderGpuFailure> { std::vector<Frame> out; try { opened.encoder->encodePicture({nullptr, texture.Get(), [&] { return source.data(); }}, 0, out); return {}; } catch (const gpu::Failure& error) { return error.gpuFailure(); } };
+  for (const bool bytes : {true, false}) {
+    script = {}; script.texturesSilent = true; if (!bytes) script.output = Output::none; auto one = open(W, H, Fps, Bitrate, device.Get()); const auto lost = one.encoder && one.encoder->textureDevice() ? first(one) : std::nullopt; expect(lost && !lost->lasting, "the first, a texture"); one.encoder.reset();
+    auto next = openAgain(W, H, Fps, Bitrate, device.Get()); if (!next.encoder) { expect(false, "it is not asked with bytes: " + told(next)); continue; } expect(!next.encoder->textureDevice(), "the textures are tried again"); const auto second = first(next); next.encoder.reset();
+    if (!bytes) { expect(second && second->lasting, "the second, bytes"); const auto third = openAgain(W, H, Fps, Bitrate, device.Get()); expect(!third.encoder && !seen.opened && third.code == encoderGpuOutputTimeout, "a card that gives nothing either way is asked a third time"); continue; }
+    expect(!second, "bytes are coded"); const auto after = openAgain(W, H, Fps, Bitrate, device.Get()); expect(after.encoder && !after.encoder->textureDevice(), "a card that works with bytes alone has the textures tried again");
+  }
+  // Another card may do what this one does not: the way back stays open for it, and only for it.
+  group = "two cards"; const gpu::Adapter busy{9, 0x10de, 1, "a busy fixture"};
+  for (const bool amdFirst : {true, false}) {
+    script = {}; script.output = Output::none; gpu::amftesting::forget(); const std::vector<gpu::Adapter> both = amdFirst ? std::vector{card, busy} : std::vector{busy, card}; const auto source2 = pixels(0);
+    const auto both2 = gpu::createVerifiedFromAdapters(both, {gpu::Mode::automatic, {}}, {}, [](const gpu::Adapter& adapter) -> std::unique_ptr<EncoderImplementation> { if (adapter.vendorId == 0x10de) throw gpu::Failure(encoderGpuOutputTimeout, "busy", gpu::failureDetail(Site::nvencOutputWait)); return gpu::createAmfEncoder(W, H, Fps, Bitrate, adapter, nullptr); });
+    std::vector<Frame> out; try { both2->encode(source2.data(), 0, out); expect(false, "a picture came"); } catch (const gpu::Failure& error) { expect(!error.gpuFailure().lasting, "a card that was only busy is given up with the other"); }
+  }
 }
 // How long the card takes, as the record tells it: of a card that has run a while, and of no other encoder.
 void pace() {
   group = "the pace"; script = {}; script.codingMs = 2; seen = {}; std::vector<uint32_t> told; const std::vector<gpu::Adapter> cards{card};
-  Encoder encoder(W, H, Fps, Bitrate, {}, EncoderBackend::x264); encoder.setPaceObserver([&](uint32_t value) { told.push_back(value); });
+  gpu::amftesting::forget(); Encoder encoder(W, H, Fps, Bitrate, {}, EncoderBackend::x264); encoder.setPaceObserver([&](uint32_t value) { told.push_back(value); });
   EncoderGpuTestAccess::install(encoder, gpu::createVerifiedFromAdapters(cards, {gpu::Mode::automatic, {}}, {}, [](const gpu::Adapter& adapter) { return gpu::createAmfEncoder(W, H, Fps, Bitrate, adapter, nullptr); }));
   const auto source = pixels(0); int frame = 0; const auto run = [&](int count) { for (int i = 0; i < count; ++i) encoder.encode(source.data(), time(frame++), [](Frame) {}); };
   run(120); expect(told.empty(), "told before there is enough of it"); run(1); expect(told.size() == 1, "not told after two seconds of pictures");
@@ -374,7 +550,7 @@ void diagnostics() {
 int main() {
   try {
     Runtime runtime; gpu::amftesting::factory = &fakeamf::factory;
-    plainCard(); cardFigures(); everyRefusal(); otherValues(); steps(); headersAndColours(); whileRunning(); textures(); wrongOutput(); pace(); diagnostics();
+    plainCard(); cardFigures(); everyRefusal(); otherValues(); steps(); headersAndColours(); whileRunning(); largestPicture(); besideNvidia(); textures(); learnt(); silent(); wrongOutput(); pace(); diagnostics();
     script = {}; seen = {};
     group = "what is left behind"; expect(fakeamf::Object<amf::AMFComponent>::objects == 0 && fakeamf::Object<amf::AMFContext>::objects == 0 && fakeamf::Object<amf::AMFSurface>::objects == 0 && fakeamf::Object<amf::AMFBuffer>::objects == 0 && fakeamf::Object<amf::AMFCaps>::objects == 0, "an object of the runtime was not released");
   } catch (const std::exception& error) { ++failures; std::cerr << "FAIL [" << group << "] ended: " << error.what() << "\n"; }

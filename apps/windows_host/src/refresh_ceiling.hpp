@@ -75,6 +75,29 @@ class RefreshCeiling {
 
   explicit RefreshCeiling(Hooks hooks) : hooks_(std::move(hooks)) {}
 
+  // amf-open-v1: an AMD card takes 60 in this release (highestRate, gpu_h264_amf_policy.hpp) and is asked nothing above it.
+  // So a Host with no other card is not measured at all: its service opens no encoder, and asks none again that fails. With
+  // a card of another vendor the answer is that card's, as it was before.
+  // `adapters`: the cards of a choice as the measurement names them. Whether there is none but AMD's.
+  static bool onlyAmd(std::string_view adapters) {
+    if (adapters.empty()) return false;
+    for (;;) {
+      if (adapters.substr(0, 5) != "1002:") return false;
+      const auto next = adapters.find(';'); if (next == std::string_view::npos) return true;
+      adapters.remove_prefix(next + 1);
+    }
+  }
+  // The highest rate the encoder takes. `accepts(fps)`: whether a card coded a picture at that rate.
+  template<class Accepts> static int highest(Accepts&& accepts) {
+    if (accepts(top)) return top;
+    int low = floor, high = top - 1;
+    while (low < high) {
+      const int middle = (low + high + 1) / 2;
+      if (accepts(middle)) low = middle; else high = middle - 1;
+    }
+    return low;
+  }
+
   // The saved answer as one line, {"schema":1,"mode":2,"adapters":"10de:1b38:0a1b2c3d","rate":113}, and its
   // reader, which takes exactly what the writer makes and nothing else.
   static std::string bytes(const Saved& saved) {
@@ -132,7 +155,7 @@ class RefreshCeiling {
   void restore(const Key& key, int64_t nowMs) {
     std::optional<Saved> saved;
     try { if (hooks_.load) saved = hooks_.load(); } catch (...) { return; }
-    if (!saved || saved->mode != key.mode || saved->adapters.empty() || saved->rate <= floor || saved->rate > top) return;
+    if (!saved || saved->mode != key.mode || saved->adapters.empty() || saved->rate <= floor || saved->rate > top || onlyAmd(saved->adapters)) return;
     std::string present;
     try { if (hooks_.adapters) present = hooks_.adapters(key); } catch (...) { return; }
     if (present != saved->adapters) return;

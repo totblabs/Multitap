@@ -41,7 +41,7 @@
 //   - the Multitap printer and its ports, also one that waits for a user who is signed out (print_redirection.hpp): nobody
 //     would take it away any more;
 //   - what "자동으로 잠그지 않기" changed in Windows (keep_unlocked.hpp): every value goes back to what it was, whatever else
-//     waits. The choice itself stays with the Host's other settings.
+//     waits. The choice goes off with it: a Host installed again asks anew.
 // Never touched: WinFsp (a separate product other programs may use), the Host's
 // registration and settings, Windows accounts and automatic login, any other
 // certificate, any Windows security setting. The signed driver files are only

@@ -44,6 +44,8 @@ struct Script {
   std::map<Name, AMF_RESULT> refusePicture;    // on a picture
   AMF_RESULT wrap = AMF_OK, submitTexture = AMF_OK, submit = AMF_OK, query = AMF_OK, allocate = AMF_OK;
   Output output = Output::good; int from = 0;  // from this picture on
+  bool texturesSilent = false;  // what was given as a texture never comes out
+  int initializeWider = 0;      // a picture wider than this does not open
   int codingMs = 0;
   bool typeUnsaid = false, headersGiven = true;
   std::vector<std::pair<std::string, std::string>> stream;  // x264 parameters (the colours the SPS says)
@@ -53,9 +55,22 @@ struct Log {
   std::vector<Name> asked;          // settings in their order, before Init
   std::map<Name, amf_int64> held;   // what the last encoder held when it was let go or asked
   int opened = 0, live = 0, pictures = 0, textures = 0, keys = 0, submitted = 0;
+  int early = 0;  // textures the Host let go while the encoder still had their picture
 };
 inline Script script;
 inline Log seen;
+// Put on a texture, it goes with it.
+class Marker final : public IUnknown {
+ public:
+  explicit Marker(std::shared_ptr<bool> there) : there_(std::move(there)) { ++live; }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override { if (id != __uuidof(IUnknown)) { *result = nullptr; return E_NOINTERFACE; } AddRef(); *result = this; return S_OK; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+  ULONG STDMETHODCALLTYPE Release() override { const auto left = --references_; if (!left) delete this; return left; }
+  static inline std::atomic<int> live{0};
+ private:
+  ~Marker() { *there_ = false; --live; }
+  std::shared_ptr<bool> there_; std::atomic<ULONG> references_{0};
+};
 
 template<class Interface> class Object : public Interface {
  public:
@@ -151,7 +166,12 @@ class Surface final : public Data<amf::AMFSurface, amf::AMF_DATA_SURFACE> {
   // The pitch is wider than the picture, as a driver's is.
   Surface(int width, int height) : width_(width), height_(height), pitch_((width + 255) / 256 * 256), luma_(size_t(pitch_) * height), chroma_(size_t(pitch_) * height / 2),
     y_(amf::AMF_PLANE_Y, luma_, width, height, 1, pitch_), uv_(amf::AMF_PLANE_UV, chroma_, width / 2, height / 2, 2, pitch_) {}
-  Surface(ID3D11Texture2D* texture, int width, int height) : Surface(width, height) { texture_ = texture; memory_ = amf::AMF_MEMORY_DX11; }
+  // No reference is taken: AMD's documentation does not say that AMF takes one.
+  Surface(ID3D11Texture2D* texture, int width, int height) : Surface(width, height) {
+    static const GUID mark{0x6f0d5a31, 0x8a27, 0x4c57, {0x9b, 0x1e, 0x35, 0x70, 0xd2, 0x11, 0x6a, 0x0c}};
+    texture_ = texture; memory_ = amf::AMF_MEMORY_DX11; Com<Marker> marker(new Marker(there_));
+    if (FAILED(texture->SetPrivateDataInterface(mark, marker.Get()))) throw std::runtime_error("fake texture mark");
+  }
   AMF_RESULT AMF_STD_CALL QueryInterface(const amf::AMFGuid& id, void** result) override { return query<Surface, amf::AMFSurface, amf::AMFData, amf::AMFPropertyStorage, amf::AMFInterface>(this, id, result); }
   using Stored<amf::AMFSurface>::SetProperty;
   AMF_RESULT AMF_STD_CALL SetProperty(const wchar_t* name, amf::AMFVariantStruct value) override {
@@ -170,6 +190,8 @@ class Surface final : public Data<amf::AMFSurface, amf::AMF_DATA_SURFACE> {
   void AMF_STD_CALL AddObserver(amf::AMFSurfaceObserver*) override {}
   void AMF_STD_CALL RemoveObserver(amf::AMFSurfaceObserver*) override {}
   bool texture() const { return texture_ != nullptr; }
+  // Whether somebody still holds the texture. D3D11 may put the end of one off: then it is there and has no reference.
+  bool held() const { if (!texture_) return true; if (!*there_) return false; if (texture_->AddRef() < 2) return false; texture_->Release(); return true; }
   amf_int64 asked(const wchar_t* name) const { return whole(name, 0); }
   // The picture as the encoder reads it: from the texture itself where there is one.
   std::vector<uint8_t> nv12() const {
@@ -183,14 +205,14 @@ class Surface final : public Data<amf::AMFSurface, amf::AMF_DATA_SURFACE> {
     D3D11_TEXTURE2D_DESC description{}; texture_->GetDesc(&description); description.Usage = D3D11_USAGE_STAGING; description.BindFlags = 0; description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     Com<ID3D11Texture2D> copy; D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(device->CreateTexture2D(&description, nullptr, &copy))) throw std::runtime_error("fake staging texture");
-    context->CopyResource(copy.Get(), texture_.Get());
+    context->CopyResource(copy.Get(), texture_);
     if (FAILED(context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped))) throw std::runtime_error("fake staging map");
     for (int y = 0; y < height_ * 3 / 2; ++y) std::copy_n(static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch, width_, out.data() + size_t(y) * width_);
     context->Unmap(copy.Get(), 0); return out;
   }
  private:
   template<class T> using Com = Microsoft::WRL::ComPtr<T>;
-  int width_, height_, pitch_; std::vector<uint8_t> luma_, chroma_; Plane y_, uv_; Com<ID3D11Texture2D> texture_; amf::AMF_FRAME_TYPE frame_ = amf::AMF_FRAME_UNKNOWN;
+  int width_, height_, pitch_; std::vector<uint8_t> luma_, chroma_; Plane y_, uv_; ID3D11Texture2D* texture_ = nullptr; std::shared_ptr<bool> there_ = std::make_shared<bool>(true); amf::AMF_FRAME_TYPE frame_ = amf::AMF_FRAME_UNKNOWN;
 };
 class Input final : public Object<amf::AMFIOCaps> {
  public:
@@ -260,7 +282,7 @@ class Component final : public Stored<amf::AMFComponent> {
   AMF_RESULT AMF_STD_CALL Init(amf::AMF_SURFACE_FORMAT, amf_int32 width, amf_int32 height) override {
     if (const auto at = script.initialize.find(whole(AMF_VIDEO_ENCODER_USAGE, -1)); at != script.initialize.end() && at->second != AMF_OK) return at->second;
     const auto rate = values_[AMF_VIDEO_ENCODER_FRAMERATE].rateValue; rate_ = int(rate.num / std::max<amf_uint32>(1, rate.den));
-    if (script.initializeAbove && rate_ > script.initializeAbove) return AMF_FAIL;
+    if ((script.initializeAbove && rate_ > script.initializeAbove) || (script.initializeWider && width > script.initializeWider)) return AMF_FAIL;
     if (std::find(seen.asked.begin(), seen.asked.end(), script.initializeWithout) != seen.asked.end()) return AMF_FAIL;
     width_ = width; height_ = height; initialized_ = true;
     for (const auto& [name, value] : script.settles) values_[name] = value;
@@ -274,7 +296,10 @@ class Component final : public Stored<amf::AMFComponent> {
     return AMF_OK;
   }
   AMF_RESULT AMF_STD_CALL ReInit(amf_int32, amf_int32) override { return AMF_NOT_IMPLEMENTED; }
-  AMF_RESULT AMF_STD_CALL Terminate() override { coder_.reset(); return AMF_OK; }
+  AMF_RESULT AMF_STD_CALL Terminate() override {
+    for (const auto& one : waiting_) if (!one.surface->held()) ++seen.early;
+    waiting_.clear(); coder_.reset(); return AMF_OK;
+  }
   AMF_RESULT AMF_STD_CALL Drain() override { return AMF_OK; }
   AMF_RESULT AMF_STD_CALL Flush() override { return AMF_OK; }
   AMF_RESULT AMF_STD_CALL SubmitInput(amf::AMFData* data) override {
@@ -287,16 +312,23 @@ class Component final : public Stored<amf::AMFComponent> {
     const bool key = surface->asked(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE) == AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR;
     if (key) { ++seen.keys; coder_->requestKeyFrame(); }
     if (surface->texture()) ++seen.textures;
-    const auto picture = surface->nv12(); std::vector<host::Frame> coded;
-    coder_->encode(picture.data(), uint64_t(surface->GetPts()) / 10, coded);
     ++seen.pictures; due_ = Clock::now() + std::chrono::milliseconds(script.codingMs);
-    auto bytes = coded.front().bytes; auto pts = surface->GetPts(); amf_int64 type = coded.front().key ? AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR : AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_P;
-    // A driver puts parameter sets where it was told to.
-    if (coded.front().key && (!surface->asked(AMF_VIDEO_ENCODER_INSERT_SPS) || !surface->asked(AMF_VIDEO_ENCODER_INSERT_PPS))) bytes = parameterSets(bytes, false);
     pending_.clear();
+    const bool never = (odd && (script.output == Output::none || script.output == Output::late || script.output == Output::lost)) || (script.texturesSilent && surface->texture());
+    waiting_.push_back({amf::AMFInterfacePtr_T<Surface>(surface), odd, never});
+    if (odd && script.output == Output::late) return AMF_NEED_MORE_INPUT;
+    if (odd && script.output == Output::lost) lost_ = true;
+    return AMF_OK;
+  }
+  // The card reads the picture when it codes it, not when it is given.
+  bool code(Surface& surface, bool odd) {
+    if (!surface.held()) { ++seen.early; return false; }
+    const auto picture = surface.nv12(); std::vector<host::Frame> coded;
+    coder_->encode(picture.data(), uint64_t(surface.GetPts()) / 10, coded);
+    auto bytes = coded.front().bytes; auto pts = surface.GetPts(); amf_int64 type = coded.front().key ? AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR : AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_P;
+    // A driver puts parameter sets where it was told to.
+    if (coded.front().key && (!surface.asked(AMF_VIDEO_ENCODER_INSERT_SPS) || !surface.asked(AMF_VIDEO_ENCODER_INSERT_PPS))) bytes = parameterSets(bytes, false);
     if (odd) switch (script.output) {
-      case Output::none: return AMF_OK;
-      case Output::late: return AMF_NEED_MORE_INPUT;
       case Output::garbage: bytes.assign(64, 0x5a); break;
       case Output::empty: bytes.clear(); break;
       case Output::predicted: if (coded.front().key) { bytes = {0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x04}; type = AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_P; } break;
@@ -306,15 +338,18 @@ class Component final : public Stored<amf::AMFComponent> {
       case Output::noHeaders: bytes = parameterSets(bytes, false); break;
       case Output::wrongTime: pts += 1; break;
       case Output::twice: add(bytes, pts, type); break;
-      case Output::good: case Output::lost: break;
+      case Output::good: case Output::lost: case Output::none: case Output::late: break;
     }
-    if (odd && script.output == Output::lost) { lost_ = true; return AMF_OK; }
-    add(std::move(bytes), pts, type); return AMF_OK;
+    add(std::move(bytes), pts, type); return true;
   }
   AMF_RESULT AMF_STD_CALL QueryOutput(amf::AMFData** data) override {
     if (lost_) return AMF_DIRECTX_FAILED;
     if (seen.pictures > script.from && script.query != AMF_OK) return script.query;
-    if (pending_.empty() || Clock::now() < due_) return AMF_REPEAT;
+    if (!waiting_.empty() && !waiting_.front().never && Clock::now() >= due_) {
+      const auto next = waiting_.front(); waiting_.erase(waiting_.begin());
+      if (!code(*next.surface, next.odd)) return AMF_FAIL;
+    }
+    if (pending_.empty()) return AMF_REPEAT;
     *data = pending_.front(); (*data)->Acquire(); pending_.erase(pending_.begin()); return AMF_OK;
   }
   amf::AMFContext* AMF_STD_CALL GetContext() override { return nullptr; }
@@ -324,6 +359,9 @@ class Component final : public Stored<amf::AMFComponent> {
  private:
   std::unique_ptr<host::EncoderImplementation> open(int width, int height) const {
     host::X264Settings settings; settings.threads = 1; settings.parameters = script.stream;
+    // The level it was given, raised where the picture needs a higher one.
+    const auto needed = host::gpu::amf_detail::selectLevel(uint32_t(width), uint32_t(height), uint32_t(rate_), 1, 1, 0);
+    settings.parameters.emplace_back("level", std::to_string(std::max(whole(AMF_VIDEO_ENCODER_PROFILE_LEVEL, 0), needed ? needed->value : 0)));
     return host::createX264Encoder(width, height, std::min(rate_, 60), host::encoderMinimumBitrate * 4, settings);
   }
   // Only the SPS and PPS of an access unit, or all but them.
@@ -341,6 +379,8 @@ class Component final : public Stored<amf::AMFComponent> {
     if (!script.typeUnsaid) (void)buffer->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, type);
     pending_.push_back(buffer);
   }
+  struct Waiting { amf::AMFInterfacePtr_T<Surface> surface; bool odd, never; };
+  std::vector<Waiting> waiting_;
   bool initialized_ = false, lost_ = false; int width_ = 0, height_ = 0, rate_ = 0;
   std::unique_ptr<host::EncoderImplementation> coder_; std::vector<amf::AMFBufferPtr> pending_; Clock::time_point due_{};
 };

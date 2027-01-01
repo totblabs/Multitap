@@ -150,7 +150,9 @@ enum class Why : uint32_t { start = 1, choice = 2, signIn = 3, unlock = 4, power
 // One diagnostics row (hostAction 312); -1 leaves a field out. Numbers only: no name, no SID, no power plan.
 //   stage 1 the choice is on: format = why it was looked at, items = values written now, expected = the settings that
 //     Windows does not lock by now, missing = those it refused, win32 = the first error, cause = policies that lock all the
-//     same, changed = a value of ours had been changed since, active = somebody is signed in.
+//     same, changed = a value of ours had been changed since, active = somebody is signed in. Where something was written,
+//     what Windows would have locked by until then, as stage 4 tells it: dropped = the settings, runSeconds =
+//     DelayLockInterval where it is set.
 //   stage 2 it is off again, stage 3 the Host is removed: items = values put back, dropped = those somebody changed since
 //     (left as they are), missing and win32 as above, pending = of a user who is not signed in, put back at the next sign-in.
 //   stage 4 Windows was locked, whoever did it: format = the display at that moment (0 not known, 1 on, 2 dimmed, 3 off),
@@ -254,7 +256,7 @@ class KeepUnlocked {
     Count count; State next = state; next.on = true;
     const auto plan = access_.plan(), user = access_.user(); const bool present = userSid(user) && access_.reach(user);
     const auto policies = access_.policies(present ? user : std::string());
-    uint32_t wanted = 0;
+    uint32_t wanted = 0, locked = 0; std::optional<uint32_t> delay;
     // Another value than ours where ours was written: somebody, or Windows, changed it since. It is what is put back.
     const auto keep = [&](auto& kept, auto now, uint32_t setting) { if (kept && !(state.refused & setting)) count.changed = true; kept = std::move(now); wanted |= setting; };
     for (const bool battery : {false, true}) {
@@ -262,6 +264,7 @@ class KeepUnlocked {
       if (!planId(plan)) { count.refuse(setting, notFound); continue; }
       const auto seen = access_.wake(plan, battery); if (seen.error) { count.refuse(setting, seen.error); continue; }
       if (!seen.value) { count.holds |= setting; continue; }
+      locked |= setting;
       auto* entry = entryOf(next.plans, plan, &Plan::id, mostPlans); if (!entry) { count.refuse(setting, writeFault); continue; }
       keep(battery ? entry->battery : entry->mains, seen.value, setting);
     }
@@ -269,6 +272,7 @@ class KeepUnlocked {
       if (policies.decided & setting) continue;
       const auto seen = access_.read(user, setting); if (seen.error) { count.refuse(setting, seen.error); continue; }
       if (setting == away ? delayOf(seen.value) == neverLock : !asks(seen.value)) { count.holds |= setting; continue; }
+      if (setting == away) { delay = delayOf(seen.value); if (delay) locked |= away; } else if (access_.saverAsks && access_.saverAsks(user)) locked |= saver;
       auto* entry = entryOf(next.users, user, &User::sid, mostUsers); if (!entry) { count.refuse(setting, writeFault); continue; }
       keep(setting == away ? entry->away : entry->saver, std::optional<Held>(seen.value), setting);
     }
@@ -290,26 +294,27 @@ class KeepUnlocked {
     }
     next.refused = count.refused; next.error = count.error; next.done = true;
     if (next != state) (void)save(next);
-    tell({1, int64_t(why), count.wrote, count.holds, count.refused, -1, policies.locks, count.error, -1, -1, count.changed, present, -1, !count.refused}, why, nowMs);
+    tell({1, int64_t(why), count.wrote, count.holds, count.refused, wanted ? int64_t(locked) : -1, policies.locks, count.error, -1, delay ? int64_t(*delay) : -1, count.changed, present, -1, !count.refused}, why, nowMs);
     return present;
   }
 
   bool putBack(State state, Why why, uint32_t stage) {
     Count count; State next;
     for (auto plan : state.plans) {
-      bool use = false; const auto stood = plan;
+      bool use = false, back = false; const auto stood = plan;
       for (const bool battery : {false, true}) {
         auto& kept = battery ? plan.battery : plan.mains; if (!kept) continue;
         const uint32_t setting = battery ? wakeBattery : wakeMains; const auto seen = access_.wake(plan.id, battery);
         if (seen.error == notFound) { kept.reset(); continue; }  // that plan is gone
         if (seen.error) { count.refuse(setting, seen.error); continue; }
-        if (seen.value) { if (seen.value != *kept) ++count.left; kept.reset(); continue; }
+        // As it was already: the last time it may not have reached the disk.
+        if (seen.value) { if (seen.value != *kept) ++count.left; else back = true; kept.reset(); continue; }
         const auto error = access_.setWake(plan.id, battery, *kept); const auto want = *kept; use |= !error;
         if (settle(count, setting, error, [&] { const auto now = access_.wake(plan.id, battery); return !now.error && now.value == want; })) kept.reset();
       }
       if (use) if (const auto error = access_.usePlan(plan.id)) count.refuse(wakeMains | wakeBattery, error);
       // Without this a power cut could bring the Host's value back after the record had forgotten what stood before.
-      if (use) if (const auto error = access_.flush("")) { count.refuse(wakeMains | wakeBattery, error); plan = stood; }
+      if (use || back) if (const auto error = access_.flush("")) { count.refuse(wakeMains | wakeBattery, error); plan = stood; }
       if (plan.mains || plan.battery) next.plans.push_back(plan);
     }
     for (auto user : state.users) {
@@ -318,7 +323,7 @@ class KeepUnlocked {
       for (const uint32_t setting : {uint32_t(away), uint32_t(saver)}) {
         auto& kept = setting == away ? user.away : user.saver; if (!kept) continue;
         const auto seen = access_.read(user.sid, setting); if (seen.error) { count.refuse(setting, seen.error); continue; }
-        if (seen.value != ours(setting)) { if (seen.value != *kept) ++count.left; kept.reset(); continue; }
+        if (seen.value != ours(setting)) { if (seen.value != *kept) ++count.left; else back |= setting; kept.reset(); continue; }
         const auto want = *kept;
         if (settle(count, setting, access_.write(user.sid, setting, want), [&] { const auto now = access_.read(user.sid, setting); return !now.error && now.value == want; })) { kept.reset(); back |= setting; }
       }
@@ -348,7 +353,7 @@ class KeepUnlocked {
   // A start and everything that is not as the last row said are written. What only came again (something else
   // on this computer keeps changing the same value back) is written once an hour.
   void tell(const Row& row, Why why, uint64_t nowMs) {
-    Row same = row; if (last_) { same.format = last_->format; same.items = last_->items; same.changed = last_->changed; }
+    Row same = row; if (last_) { same.format = last_->format; same.items = last_->items; same.changed = last_->changed; same.dropped = last_->dropped; same.runSeconds = last_->runSeconds; }
     const bool news = why == Why::start || !last_ || same != *last_;
     if (!news) { if (!row.items || (againMs_ && nowMs - *againMs_ < 3600000)) return; againMs_ = nowMs; }
     last_ = row; if (access_.record) access_.record(row);

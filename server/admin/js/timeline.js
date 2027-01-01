@@ -171,10 +171,11 @@ function encoderHostUsage(v) {
 }
 // amf-open-v1 (encoder_gpu_failure.hpp, the amf sites): where an AMD card was given up (255), and the time it takes for a
 // picture (200 stage 265, encode_pace.hpp: hundredths of a millisecond, and the longest in tenths << 16). Null for another record.
+// `stale` 1: the reason is from earlier in this connection, and the card was not asked again (encoder_diagnostics.hpp).
 export function amdEncoderDetail(v) {
   if (v?.action === 200 && v.stage === 265 && Number.isInteger(v.error) && v.error > 0) return [t('timeline.361', { value: ((v.error & 0xffff) / 100).toFixed(1), longest: ((v.error >>> 16) / 10).toFixed(1) })];
   if (v?.action !== 255 || v.format !== 0x1002 || !Number.isInteger(v.stage) || v.stage < 200 || v.stage > 213) return null;
-  return [t(v.stage < 208 ? 'timeline.362' : 'timeline.363'), own(gpuFailures, v.error) ?? null, ...['stage', 'win32', 'cause', 'items'].filter(key => Number.isInteger(v[key])).map(key => valueText(key, v[key]))].filter(Boolean);
+  return [t(v.stage < 208 ? 'timeline.362' : 'timeline.363'), own(gpuFailures, v.error) ?? null, v.stale === 1 ? t('timeline.364') : null, ...['stage', 'win32', 'cause', 'items'].filter(key => Number.isInteger(v[key])).map(key => valueText(key, v[key]))].filter(Boolean);
 }
 // service.hpp recordRenderObservation: these fields are adapter identities.
 // `ok` says whether the compositor used a known hardware vendor; it does not

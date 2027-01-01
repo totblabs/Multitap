@@ -35,6 +35,8 @@ std::unique_ptr<EncoderImplementation> createVerifiedFromAdapters(std::span<cons
   const std::function<void(uint64_t, bool)>& remember = {});
 // `captureDevice` (gpu-capture-v1): the capture's device; the candidate on its
 // adapter (captureAdapter) opens on it so it can take the capture's textures.
+// What this process learned of a card that did not open is forgotten: its driver was started anew (gpu_h264_amf.cpp, CardMemory).
+void forgetAdapterFailures(uint64_t luid);
 std::unique_ptr<EncoderImplementation> createEncoder(int width, int height, int fps, int bitrate, const Selection& selection,
   std::optional<uint64_t> captureAdapter = {}, ID3D11Device* captureDevice = nullptr);
 uint32_t failureCode(const std::exception& error);

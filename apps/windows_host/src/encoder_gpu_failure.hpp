@@ -58,6 +58,12 @@ struct EncoderGpuFailure {
   // the immutable scalar snapshot is retained after CPU fallback reset.
   gpu::NvencObservationSnapshot nvencObservation;
   std::shared_ptr<gpu::NvencObservationState> nvencPending;
+  // The same answer would come again for as long as this process lives (gpu_h264_amf_policy.hpp CardMemory): no retry. Of
+  // this process only, as the two above.
+  bool lasting = false;
+  // Said from what was learned earlier in this process: the card was not asked again. The one of these that is told, so that
+  // its row (hostAction 255, `stale`) is not read as another attempt that failed.
+  bool remembered = false;
   bool operator==(const EncoderGpuFailure&) const = default;
 };
 inline void bindEncoderGpuObservationPhase(EncoderGpuFailure& value, bool established) noexcept {
@@ -67,6 +73,12 @@ inline void freezeEncoderGpuObservation(EncoderGpuFailure& value) noexcept {
   if (!value.nvencPending) return;
   value.nvencObservation = value.nvencPending->snapshot();
   value.nvencPending.reset();
+}
+// An AMD card is asked for 60 pictures a second at most (createAmfEncoder, gpu_h264_amf.cpp). Above it the Host answers for
+// the card, which says nothing of a card that was asked before it.
+inline constexpr uint32_t amfRateNotAsked = 4300;  // Ask::frameRate, and no AMF_RESULT
+inline constexpr bool encoderGpuRateNotAsked(const EncoderGpuFailure& value) {
+  return value.site == uint32_t(EncoderGpuFailureSite::amfCapability) && value.nativeStatus == amfRateNotAsked;
 }
 inline constexpr bool encoderGpuFailureKnownVendor(uint32_t vendor) {
   return vendor == 0x10de || vendor == 0x1002 || vendor == 0x8086;

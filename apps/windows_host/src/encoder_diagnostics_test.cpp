@@ -99,6 +99,18 @@ int main(){
  auto different=detailTrack;different.info.gpuFailure.nativeStatus=7;check(detailUsage.observe(second,second,different,true),"different native status in same ticket epoch backend is preserved");
  different.info.gpuFailure.site=113;check(detailUsage.observe(second,second,different,true),"different failure site is not erased by public ten-field dedupe key");
  different.info.gpuFailure={9,7,0x1002,0x164e};check(detailUsage.observe(second,second,different,true),"different known candidate vendor in common site is preserved");
+ // amf-open-v1: said from memory, the card not asked again. One more field, and only then.
+ {
+  auto memory=failureCpu;memory.gpuFailure={206,1,0x1002,0x1900};auto attempt=memory;memory.gpuFailure.lasting=memory.gpuFailure.remembered=true;attempt.gpuFailure.lasting=true;
+  check(encoderGpuFailureJson(attempt.gpuFailure)=="{\"site\":206,\"nativeStatus\":1,\"vendorId\":4098,\"deviceId\":6400}"&&encoderGpuFailureJson(memory.gpuFailure)=="{\"site\":206,\"nativeStatus\":1,\"vendorId\":4098,\"deviceId\":6400,\"remembered\":true}","only a failure from memory says so");
+  const auto journalled=[&](const EncoderDiagnostic& info){return encoderGpuFailureJournalRecord({usageSession,0,{"0",0,info}});};
+  check(journalled(memory)&&journalled(memory)->remembered&&journalled(attempt)&&!journalled(attempt)->remembered,"the journal tells a memory from an attempt");
+  const auto given=[&](J said){auto value=packetValue(true);auto& detail=std::get<J::Object>(std::get<J::Object>(value.value)["gpuFailure"].value);detail["remembered"]=std::move(said);return value;};
+  const auto read=parseEncoderUsagePacket(given(J(true)));check(read&&read->track.info.gpuFailure.remembered&&detailedPrivate&&!detailedPrivate->track.info.gpuFailure.remembered,"the service reads which it is");
+  for(const auto& wrong:{J(false),J(1.0),J("true"),J(nullptr)})check(!parseEncoderUsagePacket(given(wrong)),"another value of it rejects the packet");
+  auto more=given(J(true));std::get<J::Object>(std::get<J::Object>(more.value)["gpuFailure"].value)["extra"]=J(1.0);check(!parseEncoderUsagePacket(more),"and so does a field beside it");
+  EncoderUsageJournalPolicy twice;check(twice.observe(second,second,{"0",0,attempt},true)&&twice.observe(second,second,{"0",0,memory},true)&&!twice.observe(second,second,{"0",0,memory},true),"a memory after the attempt has a row of its own, once");
+ }
  EncoderUsageJournalPolicy oldKey;check(oldKey.observe(second,second,{"0",0,publicCpu},true)&&!oldKey.observe(second,second,{"0",0,unknownFailure},true),"absent or unknown optional detail retains the exact legacy dedupe key");
  for(unsigned scenario=0;scenario<19;++scenario){auto hostile=packetValue(true);auto& top=std::get<J::Object>(hostile.value);auto& detail=std::get<J::Object>(top["gpuFailure"].value);
   switch(scenario){case 0:top["exception"]=J("forged");break;case 1:top.erase("epoch");break;case 2:detail["extra"]=J(1.0);break;case 3:detail.erase("deviceId");break;case 4:detail["site"]=J("112");break;case 5:detail["site"]=J(-1.0);break;case 6:detail["site"]=J(112.5);break;case 7:detail["site"]=J(120.0);break;case 8:detail["nativeStatus"]=J(4294967296.0);break;case 9:detail["nativeStatus"]=J(-1.0);break;case 10:detail["nativeStatus"]=J(std::numeric_limits<double>::quiet_NaN());break;case 11:detail["nativeStatus"]=J(true);break;case 12:detail["vendorId"]=J(double(0x1002));break;case 13:detail["vendorId"]=J(0.0);break;case 14:detail["deviceId"]=J(4294967296.0);break;case 15:std::get<J::Object>(top["encoderInfo"].value)["gpuFallbackCode"]=J(0.0);break;case 16:std::get<J::Object>(top["encoderInfo"].value)["initialized"]=J(false);break;case 17:top["gpuFailure"]=J(nullptr);break;case 18:detail["site"]=J(320.0);break;}

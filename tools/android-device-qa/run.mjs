@@ -932,8 +932,10 @@ const steps = {
       const { starts, stops } = await state(); sh('input', 'keyevent', '4'); const { value: no } = await until('the Cancel button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Cancel$/.test(n.label)).at(-1));
       await mouse.send(...move(-40, -40, far), 700); await mouse.send(...move(1, 1, 5), 300);
       writeFileSync(join(out, 'edges-question.png'), adb('exec-out', 'screencap', '-p')); await inSession('the mouse in the corner over a question'); seen.cancel = [no.x, no.y];
-      sh('input', 'keyevent', '4'); await sleep(800); const after = await state(); if (after.stops !== stops || after.starts !== starts) throw Error('the stream ended');
-      await hears('move', 1, () => mouse.send(...move(4, 4, 30), 300)); seen.taken = sh('dumpsys', 'input').match(/Pointer ?Capture[^\n]*/i)?.[0]?.trim();
+      // The mouse goes on once the question is off the screen: on a slow machine it was still there 0.8 s after Back, and took the moves (run 53067414060).
+      const back = Date.now(); sh('input', 'keyevent', '4'); await until('the question gone after Back', 10_000, () => !nodes().some(n => n.enabled && /^Cancel$/.test(n.label))); seen.questionGoneMs = Date.now() - back;
+      const after = await state(); if (after.stops !== stops || after.starts !== starts) throw Error('the stream ended');
+      try { await hears('move', 1, () => mouse.send(...move(4, 4, 30), 300)); } catch (error) { writeFileSync(join(out, 'edges-after-question.png'), adb('exec-out', 'screencap', '-p')); throw error; } seen.taken = sh('dumpsys', 'input').match(/Pointer ?Capture[^\n]*/i)?.[0]?.trim();
     } finally { await mouse?.unplug(); await act('nopointer'); if (!seen.noCutout) sh('cmd', 'overlay', 'disable', '--user', '0', CUTOUT); }
     return seen;
   },
