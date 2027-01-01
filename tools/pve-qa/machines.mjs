@@ -118,6 +118,8 @@ async function settle(m) {
   const { publicKey } = secrets();
   // Its keys lie in /etc/pve, which a few steps take away: a second place. And the address its certificate does not name, now and after every start.
   await m.ssh(`install -d -m 700 /root/.ssh; cat > /root/.ssh/authorized_keys2; sed -i '/^iface vmbr0 inet static/a\\        post-up ip addr add ${m.second}/24 dev vmbr0 || true' /etc/network/interfaces; ip addr add ${m.second}/24 dev vmbr0 || true`, { input: publicKey + '\n' });
+  // pveproxy's first start fails on a new machine and systemd starts it again (every run): what else has not come up is said here.
+  say(m.id, 'its services:', (await m.ssh('timeout 90 systemctl is-system-running --wait; systemctl --failed --no-legend', { allow: true, timeout: 100_000 })).trim().replaceAll('\n', ' | '));
   // Nothing asks Proxmox's own package servers here.
   await m.ssh('systemctl disable --now pve-daily-update.timer apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true');
 }

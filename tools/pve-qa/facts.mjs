@@ -1,10 +1,10 @@
 // node facts.mjs [section ...]: what the several-Proxmox design assumes of Proxmox, asked of real ones. A section that stops says so and the next one goes on;
-// the exit code is the number of sections that stopped. Each writes results/<section>.log.
+// the exit code is the number of sections that stopped (and of setup scripts that failed). Each writes results/<section>.log.
 import { randomUUID } from 'node:crypto'; import { readFileSync, writeFileSync, existsSync } from 'node:fs'; import { join } from 'node:path'; import { X509Certificate } from 'node:crypto'; import { connect as tlsConnect } from 'node:tls';
 import { enroll, hide, logTo, machines, out, rootPassword, say, sleep, until, work } from './machines.mjs'; import { client, proxmox, see, wire } from './ask.mjs'; import { tinyLinux } from './tiny.mjs';
 import { smbiosUuid, tokenMoves, validateProxmox } from '../../server/src/proxmox.mjs'; import { accessOf, readRights } from '../../server/src/proxmox-access.mjs'; import { findRegistered } from '../../server/src/proxmox-address.mjs';
 const { a, b, c } = machines, file = join(work, 'state.json'), state = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { settings: {}, uuid: {} }, keep = () => writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
-const S = state.settings, U = state.uuid, sections = {}, wanted = process.argv.slice(2); hide(rootPassword());
+let stopped = 0; const S = state.settings, U = state.uuid, sections = {}, wanted = process.argv.slice(2); hide(rootPassword());
 const config = async (m, vmid, node = m.host) => (await m.ssh(`cat /etc/pve/nodes/${node}/qemu-server/${vmid}.conf`));
 const identity = async (m, vmid, node) => { const t = await config(m, vmid, node), line = k => new RegExp('^' + k + ': (.*)$', 'm').exec(t)?.[1] ?? null; return { smbios: smbiosUuid(line('smbios1') ?? ''), vmgenid: line('vmgenid'), net0: line('net0'), template: line('template') }; };
 const compare = (name, was, is) => { const same = k => was[k] === is[k] ? 'SAME' : 'NEW'; say(`${name}: SMBIOS UUID ${same('smbios')}, vmgenid ${same('vmgenid')}, MAC ${same('net0')}  ${JSON.stringify(is)}`); return is; };
@@ -21,11 +21,16 @@ const status = async (config, node, vmid) => { const s = await proxmox.vmStatus(
 sections.setup = async () => {
   for (const m of [a, b, c]) { await m.show('pveversion -v | head -4; ls -l /dev/kvm; nproc; free -m | sed -n 2p; cat /etc/pve/storage.cfg; grep -c . /etc/pve/priv/authorized_keys'); await certificate('of ' + m.id, m.ip); state.ca ??= {}; state.ca[m.id] = await authority(m); }
   for (const m of [a, b, c]) for (const pin of [false, true]) {
-    const r = await enroll(m, { address: pin ? m.secondUrl : '' }); say(`setup script on ${m.id}${pin ? ', given ' + m.secondUrl : ''}: ended ${r.ended}\n${r.text.replace(/^/gm, '        ')}`);
-    if (!r.settings) throw Error('no connection block'); hide(r.settings.secret); const stored = validateProxmox(r.settings); S[m.id + (pin ? '-pin' : '')] = stored; keep();
+    const run = async () => { const r = await enroll(m, { address: pin ? m.secondUrl : '' }); say(`setup script on ${m.id}${pin ? ', given ' + m.secondUrl : ''}: ended ${r.ended}\n${r.text.replace(/^/gm, '        ')}`); return r; }; let r = await run();
+    // It failed: that stays a failure of this run. What a person does next, run it again, shows whether the rest can be asked.
+    if (!r.settings) { stopped++; say('SETUP SCRIPT FAILED on', m.id); await m.show("systemctl --failed --no-legend; pveum user list --output-format json; tail -15 /var/log/pveproxy/access.log; journalctl -n 40 --no-pager -u pveproxy -u pvedaemon -u pve-cluster -u pvestatd; uptime"); r = await run(); }
+    if (!r.settings) throw Error('no connection block, twice'); hide(r.settings.secret); const stored = validateProxmox(r.settings); S[m.id + (pin ? '-pin' : '')] = stored; keep();
     say(`stored: ${stored.endpoint} ${stored.tokenId} until ${stored.expiresAt}, CA ${stored.ca ? new X509Certificate(stored.ca).subject.replaceAll('\n', ', ') : 'none'}, pin ${stored.fingerprint?.slice(0, 23) ?? 'none'}; its token may move to another address: ${tokenMoves(stored)}`);
     await client('tokenStatus', p => p.tokenStatus(stored)); await client('readRights', async p => { const rights = await readRights(p, stored); return { ...rights, access: accessOf(rights) }; }); await client('machineIndex', p => p.machineIndex(stored));
   }
+  // When does the token expire? Asked by the token itself; and the product's renewal, on the Proxmox that has it and on the wrong one.
+  const [user, name] = S.a.tokenId.split('!'), told = async () => say('Proxmox itself:', JSON.parse(await a.ssh(`pveum user token list ${user} --output-format json`)), JSON.parse(await a.ssh('pveum user list --output-format json')).filter(v => v.userid === user)), ends = async () => { for (const path of [`/access/users/${user}/token/${name}`, `/access/users/${user}/token`, `/access/users/${user}`, '/access/users', '/access/permissions']) await see(S.a, path, { name: 'the token about itself' }); };
+  await told(); await ends(); for (const m of [b, a]) { const r = await enroll(m, { args: `--renew '${S.a.tokenId}'` }); say(`renewal of a's token on ${m.id}: ended ${r.ended}\n${r.text.replace(/^/gm, '        ')}`); } await told(); await client('tokenStatus after the renewal', p => p.tokenStatus(S.a));
   await see({ ...S.a, ca: '' }, '/version', { name: 'without the CA' }); await see({ ...S.a, endpoint: a.secondUrl }, '/version', { name: 'the CA at an address its certificate does not name' }); await see({ ...S['a-pin'], endpoint: a.url }, '/version', { name: 'the pin at the other address' });
   await see({ ...S.a, endpoint: b.url }, '/version', { name: "a's settings at b" });
   for (const m of [a, b]) { const i = await create(m, 100); U[m.id === 'a' ? 100 : 'b100'] = i.smbios; say(`${m.id}: VM 100`, i); } U[101] = (await create(a, 101)).smbios; keep();
@@ -42,7 +47,7 @@ sections.power = async () => {
   await see(C, '/nodes/pve/qemu/100/status/current', { name: 'running' });
   const again = await see(C, '/nodes/pve/qemu/100/status/start', { method: 'POST', name: 'start, past our own look' }); if (again.status === 200) await follow(C, { node: 'pve', task: again.data, action: 'start again' });
   await client('consoleIdentity', p => p.consoleIdentity(C, 100, target(100))); const shot = await client('consoleSnapshot', p => p.consoleSnapshot(C, 100, target(100))); await client('agentPing', p => p.agentPing(C, 'pve', 100));
-  if (shot.value) { const r = await client('openConsole', async p => { const { socket, password } = await p.openConsole(C, shot.value); const first = await new Promise((resolve, reject) => { socket.once('message', d => resolve(Buffer.from(d).toString('latin1'))); socket.once('error', reject); setTimeout(() => reject(Error('silent')), 8000); }); socket.terminate(); return { first, password: password.length + ' characters' }; }); void r; }
+  if (shot.value) await client('openConsole', async p => { const { socket, password } = await p.openConsole(C, shot.value); const first = await new Promise((resolve, reject) => { socket.once('message', d => resolve(Buffer.from(d).toString('latin1'))); socket.once('error', reject); setTimeout(() => reject(Error('silent')), 8000); }); socket.terminate(); return { first, password: password.length + ' characters' }; });
   // No operating system: nobody hears the power button.
   const off = await client('shutdown 100 (no operating system)', p => p.power(C, 100, 'shutdown', target(100)));
   if (off.value) { await sleep(3000); await client('a second shutdown while the first waits', p => p.power(C, 100, 'shutdown', target(100))).then(r => r.value && follow(C, r.value, { limit: 20_000 })); await client('a reboot while it waits', p => p.power(C, 100, 'reboot', target(100))).then(r => r.value && follow(C, r.value, { limit: 20_000 })); await follow(C, off.value, { limit: 400_000, every: 500 }); await status(C, 'pve', 100); }
@@ -120,6 +125,14 @@ sections.tokens = async () => {
   const looks = await fresh('looks', 'VM.Audit'); await ask('no VM.PowerMgmt', looks); await client('no VM.Console', p => p.consoleSnapshot(looks, 100, target(100))); await client('no guest agent right', p => p.agentPing(looks, 'pve', 100)); const acts = await fresh('acts', 'VM.PowerMgmt'); await ask('no VM.Audit', acts); await see(acts, '/nodes/pve/qemu/100/status/start', { method: 'POST', name: 'no VM.Audit: start on the wire' }).then(r => r.status === 200 && follow(S.a, { node: 'pve', task: r.data, action: 'start' })); await a.ssh('qm stop 100', { allow: true });
 };
 
+// ---- the datacenter's rule about tokens, new in 9.3: ours lasts 365 days
+sections.policy = async () => {
+  const before = await b.ssh('cat /etc/pve/datacenter.cfg'), rule = async text => { await b.ssh('cat > /etc/pve/datacenter.cfg', { input: before.trimEnd() + '\n' + text }); return (await b.show('pvesh get /cluster/options --output-format json')).includes('token-policy'); }, short = r => r.text.trim().split('\n').slice(-8).map(t => t.trim()).join(' | ');
+  if (!await rule('token-policy: max-lifetime=2592000\n')) { say('this version has no such rule'); await rule(''); return; }
+  let r = await enroll(b); say('setup script where a token lasts 30 days at most: ended', r.ended, short(r)); r = await enroll(b, { args: `--renew '${S.b.tokenId}'` }); say('renewal there: ended', r.ended, short(r)); await see(S.b, '/version', { name: 'the token made before the rule' });
+  await rule('token-policy: disallow-expiry-extension=1\n'); r = await enroll(b, { args: `--renew '${S.b.tokenId}'` }); say('renewal where no token may be extended: ended', r.ended, short(r)); await b.show('pveum user list --output-format json; pveum user token list ' + S.b.tokenId.split('!')[0] + ' --output-format json'); await rule('');
+};
+
 // ---- one that does not answer: how long until we know, and until it is back
 sections.silence = async () => {
   const C = S.b, path = '/nodes/pve/qemu/100/status/current', two = async name => { await see(C, path, { name }); await client(name, p => p.vmStatus(C, 'pve', 100)); await see(C, path, { name: name + ', again' }); };
@@ -151,7 +164,7 @@ sections.cluster = async () => {
   stop = gaps('a while c joins', S.a); const stopC = gaps('c while it joins', { ...S.c }); await join(); await until('two nodes', async () => /Quorate:\s+Yes/.test(await c.ssh('pvecm status', { allow: true })) && /Nodes:\s+2/.test(await c.ssh('pvecm status', { allow: true })), { limit: 90_000 }); await sleep(8000); await stop(); await stopC();
   await a.show('pvecm status; pvecm nodes'); const joined = await faces('joined'); say('a: certificate', joined.a === before.a ? 'the same' : 'ANOTHER', ', CA', joined.aca === before.aca ? 'the same' : 'ANOTHER', '; c: certificate', joined.c === before.c ? 'the same' : 'ANOTHER', ', CA', joined.cca === before.cca ? 'the same' : joined.cca === joined.aca ? "a's" : 'ANOTHER');
   await look('joined'); await across('joined'); await c.show('pveum user list --output-format json; pveum user token list part@pve 2>&1 | tail -5; ls /etc/pve/nodes /etc/pve/nodes/*/qemu-server');
-  for (const m of [a]) { const r = await enroll(c); say('setup script on c inside the cluster: ended', r.ended, r.settings?.endpoint); S.c2 = validateProxmox(r.settings); keep(); await see({ ...S.c2, endpoint: a.url }, '/cluster/resources?type=vm', { name: "c's new token at a's address", pick: d => d.map(v => `${v.node}/${v.vmid}`) }); void m; }
+  const inside = await enroll(c); say('setup script on c inside the cluster: ended', inside.ended, inside.settings?.endpoint, inside.settings ? '' : inside.text); if (inside.settings) { hide(inside.settings.secret); S.c2 = validateProxmox(inside.settings); keep(); await see({ ...S.c2, endpoint: a.url }, '/cluster/resources?type=vm', { name: "c's new token at a's address", pick: d => d.map(v => `${v.node}/${v.vmid}`) }); }
   // A VM on the other node.
   U[301] = (await c.ssh('qm create 301 --name over-there --memory 64 --kvm 0 && cat /etc/pve/qemu-server/301.conf').then(t => smbiosUuid(/^smbios1: (.*)$/m.exec(t)[1]))); U[103] = (await create(a, 103, { disk: false })).smbios; keep();
   for (const path of ['/nodes/pve-c/qemu/301/config?current=1', '/nodes/pve-c/qemu/301/status/current', '/nodes/pve/qemu/301/config?current=1', '/nodes/pve/qemu/301/status/current', '/nodes/pve-c/qemu/100/config?current=1']) await see(S.a, path, { name: 'asked of a' });
@@ -171,9 +184,9 @@ sections.cluster = async () => {
   await c.show('rm -r /etc/pve/nodes/pve'); await a.show('rm -r /etc/pve/nodes/pve-c'); await sleep(12_000); await look('apart and tidied'); await across('apart and tidied'); await a.show('pveversion; qm list'); await c.show('qm list');
 };
 
-let stopped = 0;
 for (const [name, run] of Object.entries(sections)) {
   if (wanted.length && !wanted.includes(name)) continue; logTo(name); const start = performance.now(); say(`==== ${name}`);
-  try { await run(); say(`==== ${name} over after ${((performance.now() - start) / 1000).toFixed(0)} s`); } catch (error) { stopped++; say(`==== ${name} STOPPED after ${((performance.now() - start) / 1000).toFixed(0)} s: ${error.stack}`); } keep(); if (stopped && name === 'setup') break;
+  try { await run(); say(`==== ${name} over after ${((performance.now() - start) / 1000).toFixed(0)} s`); } catch (error) { stopped++; say(`==== ${name} STOPPED after ${((performance.now() - start) / 1000).toFixed(0)} s: ${error.stack}`); } keep(); if (name === 'setup' && !S['c-pin']) break;
 }
+logTo('rig'); for (const m of [a, b, c]) { await m.show('systemctl --failed --no-legend; uptime').catch(e => say(m.id, e.message)); writeFileSync(join(out, m.id + '-journal.log'), await m.ssh('journalctl --no-pager -o short-precise -u pveproxy -u pvedaemon -u pve-cluster -u pvestatd -u corosync -p info | tail -1500', { allow: true }).catch(e => e.message)); }
 process.exit(stopped);
