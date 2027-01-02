@@ -161,7 +161,7 @@ internal class TouchpadWait {
  * [unitsPerMmX], [unitsPerMmY]: how many of its units are a millimetre, as the
  * pad itself says (InputDevice.MotionRange.resolution). A pad that does not say
  * cannot be read this way; the glue gives the pointer back then (TouchpadWait).
- * [turn]: how its axes lie (PadFrame).
+ * [turn]: how its axes lie (PadFrame.kt).
  */
 internal class HeldTouchpad(private val unitsPerMmX: Float, private val unitsPerMmY: Float, private val turn: PadTurn = PadTurn.NONE) {
     class Finger(val id: Int, val x: Float, val y: Float)

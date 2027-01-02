@@ -1,11 +1,9 @@
 package me.totb.multitap_client
 
-import android.content.Context
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.SystemClock
-import android.util.Log
 import android.view.Display
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -118,14 +116,9 @@ class AndroidGameMouse internal constructor(
     private var askedDevice = 0
     private var askedIsPad = false
     private var capturedButtons = 0
-    // pad-frame-v1: how the axes of each touchpad lie on each side the screen can be on, what strokes showed otherwise than the rule
-    // at an earlier time, and the last one asked for.
-    private val frames = HashMap<String, PadFrame>()
-    private val framesKept by lazy { activity.getSharedPreferences("multitap.pad-frames", Context.MODE_PRIVATE) }
-    private var frame: PadFrame? = null
-    private var frameKey = ""
-    private var frameDevice = 0
-    private var frameRotation = 0
+    // pad-frame-v1: the touchpad that was asked last whether its axes lie as the panel does, and whether they do.
+    private var turnDevice = 0
+    private var turns = false
     private val panel by lazy { activity.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY) }
     private val gesture = OneGesture()
     // The last event of a finger or a pen that the window got, to cancel its gesture with.
@@ -398,13 +391,10 @@ class AndroidGameMouse internal constructor(
         val pad = event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
         if (pad && !padIsRead(Build.VERSION.SDK_INT) || !pad && event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE) return
         if (event.actionMasked != MotionEvent.ACTION_HOVER_MOVE || event.buttonState != 0) return
-        // Which way a touchpad's finger goes, to compare with what the capture says of it. Until one stroke has borne out how its axes
-        // lie, the pointer is asked for as soon as that way is plain.
-        var plain = true
-        if (pad) { padSeen = event.deviceId; padFrame(event.deviceId).let { it.ordinary(event.x, event.y, event.eventTime); plain = it.sure || it.plain } }
+        if (pad) padSeen = event.deviceId
         keepX = event.x
         keepY = event.y
-        if (!plain || keepAsked != null || !free() || event.eventTime < keepNotBefore || !mayKeep()) return
+        if (keepAsked != null || !free() || event.eventTime < keepNotBefore || !mayKeep()) return
         val target = flutterView(activity.window.decorView) ?: return
         if (!target.hasFocus()) target.requestFocus()
         heldStray = null
@@ -486,8 +476,7 @@ class AndroidGameMouse internal constructor(
         // Where a touchpad says only its fingers, its gestures are Android's; and once the sign-in ended nothing goes on.
         if (fromPad || !keep || !ClientAuthActivity.check()) { unkeep(); return true }
         if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
-        val pad = isPad(event.deviceId)
-        kept.input(event, mice.all, pad, if (pad) padTurn(event) ?: return true else PadTurn.NONE)
+        kept.input(event, mice.all, isPad(event.deviceId), turnOf(event))
         kept.x?.let { keepX = it }
         kept.y?.let { keepY = it }
         return true
@@ -503,39 +492,18 @@ class AndroidGameMouse internal constructor(
         return askedIsPad
     }
 
-    /** How this touchpad's axes lie, as the panel is turned now (the app may be on another screen). An update of Android may change what strokes showed. */
-    private fun padFrame(device: Int): PadFrame {
-        val rotation = panel?.rotation ?: 0
-        frame?.let { if (device == frameDevice && rotation == frameRotation) return it }
-        val pad = InputDevice.getDevice(device)
-        frameKey = "${pad?.descriptor}/$rotation/${Build.VERSION.INCREMENTAL}"
-        frameDevice = device
-        frameRotation = rotation
-        return frames.getOrPut(frameKey) {
-            val lies = PadFrame.lies(Build.MANUFACTURER, Build.VERSION.SDK_INT < 29 || pad?.isExternal != false, pad?.name.orEmpty())
-            val known = framesKept.getString(frameKey, null)?.let { name -> PadTurn.entries.find { it.name == name } }
-            PadFrame(if (lies) PadTurn.of(rotation) else PadTurn.NONE, known, PLAIN_DP * activity.resources.displayMetrics.density)
-        }.also { frame = it }
+    /** How this touchpad's axes lie, as the panel is turned now (the app may be on another screen). */
+    private fun padTurn(device: Int): PadTurn {
+        if (device != turnDevice) {
+            val pad = InputDevice.getDevice(device)
+            turnDevice = device
+            turns = PadTurn.lies(Build.MANUFACTURER, Build.VERSION.SDK_INT < 29 || pad?.isExternal != false, pad?.name.orEmpty())
+        }
+        return (if (turns) PadTurn.of(panel?.rotation ?: 0) else PadTurn.NONE).also { media.padTurn = it.ordinal + 1 }
     }
 
-    /** How the axes of the touchpad lie that says [event], which is compared with what went before it. Null: the pointer is Android's again. */
-    private fun padTurn(event: MotionEvent): PadTurn? {
-        val frame = padFrame(event.deviceId)
-        var back = false
-        if (event.buttonState == 0 && (event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE)) {
-            var dx = event.x; var dy = event.y
-            for (i in 0 until event.historySize) { dx += event.getHistoricalX(i); dy += event.getHistoricalY(i) }
-            val turn = frame.turn; val said = frame.said
-            back = frame.captured(dx, dy, event.eventTime)
-            if (frame.said !== said) Log.i("Multitap", "touchpad: ${frame.said}")
-            if (frame.turn != turn) framesKept.edit().putString(frameKey, frame.turn.name).apply()
-        }
-        media.padTurn = frame.code
-        if (!back) return frame.turn
-        unkeep()
-        keepNotBefore = SystemClock.uptimeMillis() + PAD_REST_MS
-        return null
-    }
+    /** The same of an event under a capture. A mouse goes as it says. */
+    private fun turnOf(event: MotionEvent) = if (isPad(event.deviceId)) padTurn(event.deviceId) else PadTurn.NONE
 
     /** The source a mouse's side button has as a key: a mouse's, while the app's own pointer stands for Android's. */
     fun keySource(event: KeyEvent) = if (kept.shown && event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) InputDevice.SOURCE_MOUSE else event.source
@@ -550,9 +518,6 @@ class AndroidGameMouse internal constructor(
         heldChannel.invokeMethod("lost", reason)
     }
 
-    /** The same under a game's capture, where nothing is compared. Null: it is no touchpad. */
-    private fun padKnown(event: MotionEvent) = if (isPad(event.deviceId)) padFrame(event.deviceId).turn else null
-
     private fun heldInput(held: HeldMouseCapture, event: MotionEvent): Boolean {
         if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
             touchpad(held, event)
@@ -562,17 +527,15 @@ class AndroidGameMouse internal constructor(
         // Android cancels what goes on as it takes the pointer back: that says nothing of the buttons.
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) return true
         var dx = 0f; var dy = 0f; var wheel = 0f
+        val turn = turnOf(event)
         when (event.actionMasked) {
             // As in captured(): only the motion event's counts.
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {
-                dx = event.x; dy = event.y
-                for (i in 0 until event.historySize) { dx += event.getHistoricalX(i); dy += event.getHistoricalY(i) }
-                padKnown(event)?.let { turn -> val x = turn.x(dx, dy); dy = turn.y(dx, dy); dx = x }
+                var x = event.x; var y = event.y
+                for (i in 0 until event.historySize) { x += event.getHistoricalX(i); y += event.getHistoricalY(i) }
+                dx = turn.x(x, y); dy = turn.y(x, y)
             }
-            MotionEvent.ACTION_SCROLL -> {
-                wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                padKnown(event)?.let { wheel = it.y(event.getAxisValue(MotionEvent.AXIS_HSCROLL), wheel) }
-            }
+            MotionEvent.ACTION_SCROLL -> wheel = turn.y(event.getAxisValue(MotionEvent.AXIS_HSCROLL), event.getAxisValue(MotionEvent.AXIS_VSCROLL))
         }
         held.input(mice.all or padButtons, dx, dy, wheel, nowUs())
         schedule()
@@ -582,7 +545,7 @@ class AndroidGameMouse internal constructor(
     /** A touchpad under the held capture: where its fingers are, as the mouse a game takes (HeldTouchpad). */
     private fun touchpad(held: HeldMouseCapture, event: MotionEvent) {
         var pad = pad
-        val turn = padFrame(event.deviceId).turn
+        val turn = padTurn(event.deviceId)
         if (pad == null || padDevice != event.deviceId || padLies != turn) {
             val device = event.device
             val x = device?.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD)
@@ -617,18 +580,18 @@ class AndroidGameMouse internal constructor(
         // Under capture a mouse reports movement; a touchpad before Android 17 positions, which move nothing here.
         if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
         var dx = 0f; var dy = 0f; var wheel = 0f; var pan = 0f
+        val turn = turnOf(event)
         when (event.actionMasked) {
             // The press, release and scroll events of one report carry its
             // movement again: only the motion event's counts.
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {
-                dx = event.x; dy = event.y
-                for (i in 0 until event.historySize) { dx += event.getHistoricalX(i); dy += event.getHistoricalY(i) }
-                padKnown(event)?.let { turn -> val x = turn.x(dx, dy); dy = turn.y(dx, dy); dx = x }
+                var x = event.x; var y = event.y
+                for (i in 0 until event.historySize) { x += event.getHistoricalX(i); y += event.getHistoricalY(i) }
+                dx = turn.x(x, y); dy = turn.y(x, y)
             }
             MotionEvent.ACTION_SCROLL -> {
-                wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                pan = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                padKnown(event)?.let { turn -> val x = turn.x(pan, wheel); wheel = turn.y(pan, wheel); pan = x }
+                val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL); val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                wheel = turn.y(h, v); pan = turn.x(h, v)
             }
         }
         capture.input(mice.all, dx, dy, wheel, pan, nowUs())
@@ -693,7 +656,7 @@ class AndroidGameMouse internal constructor(
         val devices = InputDevice.getDeviceIds().toSet()
         if (padSeen !in devices) padSeen = 0
         askedDevice = 0
-        frame = null
+        turnDevice = 0
         if (!now && padSeen == 0) unkeep()
         released(devices)
     }
@@ -756,10 +719,5 @@ class AndroidGameMouse internal constructor(
         const val KEEP_REST_MS = 1000L
         /** How often the arrow is set right by what Flutter shows under a mouse that rests. */
         const val LOOK_MS = 100L
-
-        // pad-frame-v1: so far Android's own pointer has to go to show which way a finger does; and how long it stays Android's after
-        // strokes that said another way than the rule.
-        const val PLAIN_DP = 8f
-        const val PAD_REST_MS = 200L
     }
 }
