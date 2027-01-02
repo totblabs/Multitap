@@ -96,6 +96,8 @@ struct Canvas {
   void fill(int left, int top, int right, int bottom, uint32_t colour) { for (int y = std::max(top, int(picture.origin.y)); y < std::min<int>(bottom, picture.origin.y + picture.height); ++y) for (int x = std::max(left, int(picture.origin.x)); x < std::min<int>(right, picture.origin.x + picture.width); ++x) picture.pixels[size_t(y - picture.origin.y) * size_t(picture.width) + size_t(x - picture.origin.x)] = colour; }
   void text(int left, int top, int right, int bottom) { for (int y = top; y < bottom; y += 18) for (int x = left; x + 6 < right; x += 7) { fill(x, y, x + 1, y + 9, 0x202020); fill(x + 1, y + (x / 7 % 3) * 4, x + 5, y + (x / 7 % 3) * 4 + 1, 0x404040); if (x / 7 % 2) fill(x + 4, y, x + 5, y + 9, 0x303030); } }
 };
+// VS Code's side bar at 125 %, pixel for pixel: its list's scroll bar (423 to 432) stands right beside the line, which can be dragged from 435 to 439.
+void besideScrollBar(Canvas& canvas) { canvas.fill(0, 0, 4000, 4000, 0x191a1b); canvas.fill(423, 0, 433, 4000, 0x646465); canvas.fill(434, 0, 435, 4000, 0x242526); canvas.fill(440, 0, 441, 4000, 0x242526); canvas.fill(441, 0, 4000, 4000, 0x121314); }
 bool shows(const std::vector<edge::Shown>& lines, edge::Way way, int from, int to, size_t within = 2) {
   size_t asked = 0;
   for (const auto& line : lines) for (const int at : line.tries) { if (line.way == way && at >= from && at <= to) return asked < within; ++asked; }
@@ -131,6 +133,11 @@ void pictures() {
     Canvas canvas(origin, 400, 400, 0xffffff); canvas.fill(1180, 500, 1197, 900, 0xf0f0f0); canvas.fill(1200, 500, 1201, 900, 0xd0d0d0);
     const auto lines = edge::shownLines(canvas.picture, {1204, 700}, 30, 8, 1);
     require(shows(lines, Way::upright, 1199, 1201, 3), "beside a scroll bar");
+  }
+  // Nor where every edge is near the next one.
+  for (const int finger : {451, 428}) {
+    Canvas canvas({250, 500}, 400, 400, 0); besideScrollBar(canvas); const auto lines = edge::shownLines(canvas.picture, {finger, 700}, 30, 20, 1.25);
+    require(shows(lines, Way::upright, 435, 439, finger == 451 ? 1 : 2), "right beside a scroll bar, from " + std::to_string(finger));
   }
   // The short line between two headings of a list, with their names beside it.
   {
@@ -187,14 +194,16 @@ struct Desk {
   bool across = false, stuck = false; int only = 0, deaf = 0;
   // Chromium: the cursor is put away until the mouse moves.
   bool away = false;
+  // ... and it sets none that it believes to stand already: there nothing shows at all.
+  bool quiet = false, showing = false; edge::Way believed = edge::Way::none; double scale = 1;
   edge::Way shown = edge::Way::none, former = edge::Way::none; POINT mouse{50, 50}; int waited = 0;
   bool resting = true, closed = false; int endsAfter = -1, backs = 0; std::vector<std::vector<POINT>> hovers; std::vector<bool> early; std::vector<edge::Line> windows; Canvas canvas{{1000, 500}, 400, 400, 0xffffff}; int pictures = 0; int otherWindowFrom = 1 << 30, borderAt = -1;
   edge::Env env() {
     edge::Env env;
-    env.scale = [](POINT) { return 1.0; }; env.closed = [this](POINT) { return closed; }; env.borders = [this](const edge::Asked&, double) { return windows; }; env.border = [this](const edge::Under&, POINT at) { return at.x == borderAt; };
+    env.scale = [this](POINT) { return scale; }; env.closed = [this](POINT) { return closed; }; env.borders = [this](const edge::Asked&, double) { return windows; }; env.border = [this](const edge::Under&, POINT at) { return at.x == borderAt; };
     env.picture = [this](const RECT&) { ++pictures; return std::optional{canvas.picture}; };
     env.under = [this](POINT at) { edge::Under under; under.window = under.root = at.x >= otherWindowFrom ? HWND(2) : HWND(1); under.chromium = chromium; under.browser = browser; return under; };
-    env.cursor = [this] { look(); return shown; }; env.last = [this] { look(); return away && hovers.empty() ? edge::Way::none : shown; }; env.shows = [this] { return !hovers.empty(); };
+    env.cursor = [this] { look(); return quiet && !showing ? edge::Way::none : shown; }; env.last = [this] { look(); return away && hovers.empty() ? edge::Way::none : shown; }; env.shows = [this] { return !hovers.empty() && (!quiet || showing); };
     env.resting = [this](uint64_t token) { return resting && token == 5; };
     env.hover = [this](uint64_t token, const std::vector<POINT>& moves, bool before) { if (!resting || token != 5) return false; hovers.push_back(moves); early.push_back(before); mouse = moves.back(); waited = 0; if (endsAfter >= 0 && int(hovers.size()) > endsAfter) resting = false; return true; };
     env.back = [this](uint64_t) { ++backs; };
@@ -207,7 +216,9 @@ struct Desk {
     if (int(hovers.size()) <= deaf) return;
     if (across && only && std::abs(mouse.y - only) > 1) { shown = edge::Way::none; return; }
     if (++waited < after) return;
-    const int at = way == edge::Way::upright ? mouse.x : mouse.y; shown = at >= from && at <= to ? way : edge::Way::none;
+    const int at = way == edge::Way::upright ? mouse.x : mouse.y; const edge::Way next = at >= from && at <= to ? way : edge::Way::none;
+    if (quiet) { if (next == believed) return; believed = next; showing = true; }
+    shown = next;
   }
 };
 edge::Asked ask(POINT finger) { return {5, 3, finger, 12, 8, RECT{0, 0, 1920, 1080}, session}; }
@@ -251,6 +262,13 @@ void looks() {
   // ... and where there is one it is found all the same: asked, beside it, asked again.
   for (const int after : {1, 2, 5, 9}) for (const int x : {1207, 1200}) { Desk desk; thin(desk); desk.chromium = desk.browser = desk.away = true; desk.former = Way::upright; desk.after = after; edge::Look look(desk.env()); const auto line = look.look(ask({x, 700}));
     require(line && line->way == Way::upright && line->press.x == 1200 && desk.hovers.size() == 3 && std::abs(desk.hovers[1].back().x - 1200) >= 6, "the line of a page after another one"); }
+  // The line that was dragged last: nothing shows there, then the arrow does beside it, and after that the line's own cursor.
+  for (const int x : {451, 428}) for (const int after : {1, 3}) { Desk desk; desk.canvas = Canvas({250, 500}, 400, 400, 0); besideScrollBar(desk.canvas); desk.scale = 1.25; desk.from = 435; desk.to = 439; desk.after = after; desk.chromium = desk.quiet = true; desk.believed = Way::upright;
+    edge::Look look(desk.env()); auto asked = ask({x, 700}); asked.reachX = 30; asked.reachY = 20; const auto line = look.look(asked); require(line && line->way == Way::upright && line->press.x >= 435 && line->press.x <= 439 && desk.backs == 1, "the line dragged last, from " + std::to_string(x)); }
+  // Where it is the arrow that stands already, every place is asked once.
+  { Desk desk; desk.canvas = Canvas({250, 500}, 400, 400, 0); besideScrollBar(desk.canvas); desk.scale = 1.25; desk.from = 5000; desk.to = 5001; desk.chromium = desk.quiet = true;
+    edge::Look look(desk.env()); auto asked = ask({451, 700}); asked.reachX = 30; asked.reachY = 20; require(!look.look(asked), "no line"); std::vector<LONG> places; for (const auto& moves : desk.hovers) if (std::find(places.begin(), places.end(), moves.back().x) == places.end()) places.push_back(moves.back().x);
+    require(places.size() >= 2 && look.counts().hovers == places.size(), "asked once at each place"); }
   // The very first cursor is a line's, and nothing is known from before: the same.
   { Desk desk; thin(desk); desk.chromium = desk.browser = desk.away = true; edge::Look look(desk.env()); require(look.look(ask({1207, 700})).has_value() && desk.hovers.size() == 3, "a page that answers at once"); }
   // A page that never answers. But one that drags the line under the finger by itself shows that line's cursor everywhere: it is the line that is seen there.

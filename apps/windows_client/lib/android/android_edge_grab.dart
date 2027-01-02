@@ -73,6 +73,9 @@ class AndroidEdgeGrab {
   /// Faster is a swipe, logical pixels a second (90 mm/s).
   static const fastest = 90 * millimetre;
 
+  /// A step that long is one of a finger on its way, no tremble (0.3 mm).
+  static const _moving = 0.3 * millimetre;
+
   /// The angle to straight across a line that still is across it: 35 degrees.
   static final _across = math.tan(35 * math.pi / 180);
 
@@ -177,7 +180,12 @@ class AndroidEdgeGrab {
           _owed = true;
           return true;
         }
-        if (_acrossLine(moved) && _speed() < fastest) {
+        final swipe = !_acrossLine(moved) ? true : _swipes();
+        if (swipe == null) {
+          _owed = true;
+          return true;
+        }
+        if (!swipe) {
           _state = _Grab.taken;
           _timer?.cancel();
           _sink!.takeEdge(_pointer!);
@@ -200,17 +208,26 @@ class AndroidEdgeGrab {
     RemoteEdgeWay.corner => true,
   };
 
-  /// Logical pixels a second over the last steps. A finger that rested says
-  /// nothing meanwhile: its first step is no longer than any other.
-  double _speed() {
-    var time = 0, distance = 0.0;
-    for (var i = _trail.length - 1; i > 0 && time < 6000; i--) {
+  /// Whether the last steps are a swipe; null: they do not say yet.
+  ///
+  /// A finger that rests says nothing, so a step after a pause may have been
+  /// as short as any other. And a phone that was busy for a moment hands over
+  /// several steps as one, which took all of that pause. A finger that was on
+  /// its way already is the latter; otherwise, where only the former would be
+  /// a swipe, the next step tells.
+  bool? _swipes() {
+    var least = 0, most = 0, distance = 0.0;
+    for (var i = _trail.length - 1; i > 0 && least < 6000; i--) {
       final (at, place) = _trail[i];
       final (before, from) = _trail[i - 1];
-      time += (at - before).inMicroseconds.clamp(0, 12000);
+      final took = math.max(0, (at - before).inMicroseconds);
+      final going = i > 1 && (from - _trail[i - 2].$2).distance >= _moving;
+      least += going ? took : math.min(took, 12000);
+      most += took;
       distance += (place - from).distance;
     }
-    return time <= 0 ? double.infinity : distance * 1000000 / time;
+    final fast = distance * 1000000 / fastest;
+    return fast <= least ? false : (most > 0 && fast > most ? true : null);
   }
 
   void _show() {

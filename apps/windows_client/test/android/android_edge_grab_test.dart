@@ -232,6 +232,52 @@ void main() {
     rig.input.reset();
   });
 
+  testWidgets('a busy phone hands several steps over as one', (tester) async {
+    // A finger that has rested beside the line, then these steps: after how
+    // many ms, and how many mm across.
+    Future<_Rig> go(List<(int, double)> steps) async {
+      final rig = _Rig(answer: (RemoteEdgeWay.upright, 400));
+      rig.input.down(1, _from, rig.now);
+      await tester.wait(rig, 300);
+      expect(rig.input.edge.mark.value, isNotNull);
+      var at = _from;
+      for (final (ms, mm) in steps) {
+        await tester.wait(rig, ms);
+        rig.input.move(1, at = at.translate(mm * _mm, 0), rig.now);
+      }
+      return rig;
+    }
+
+    bool took(_Rig rig) => rig.log.contains('1 take');
+    bool passed(_Rig rig) => rig.cues.contains(AndroidTouchCue.edgePass);
+
+    // 40 mm a second, seven steps of it at once: no faster than the others.
+    var rig = await go([(100, .4), (8, .32), (8, .32), (56, 2.24)]);
+    expect((took(rig), passed(rig)), (true, false));
+    // The first step of all is such a one, or the start of a flick: nothing
+    // is decided and nothing said to the desktop before the next one.
+    rig = await go([(100, 2.5)]);
+    expect(rig.log, ['1 down 412,250', '1 ask']);
+    expect(rig.input.edge.mark.value!.held, isFalse);
+    rig = await go([(100, 2.5), (8, .32)]);
+    expect((took(rig), passed(rig)), (true, false));
+    rig = await go([(100, 2.5), (8, 2.5)]);
+    expect((took(rig), passed(rig)), (false, true));
+    expect(rig.log.last, startsWith('1 move '));
+    // It stands where it went, and only presses a little harder.
+    rig = await go([(100, 2.5), (20, 0)]);
+    expect((took(rig), passed(rig)), (true, false));
+    // Lifted before anything was decided: the desktop hears where it was.
+    rig = await go([(100, 2.5)]);
+    rig.input.up(1, _from.translate(2.5 * _mm, 0), rig.now);
+    expect(took(rig), isFalse);
+    expect(rig.log.last, startsWith('1 up 428,'));
+    // A screen that reports 60 times a second, 70 mm a second.
+    rig = await go([(100, 1.17), (17, 1.17)]);
+    expect((took(rig), passed(rig)), (true, false));
+    await tester.wait(rig, 2000);
+  });
+
   testWidgets('a level line and a corner', (tester) async {
     var rig = _Rig(answer: (RemoteEdgeWay.level, 244));
     rig.input.down(1, _from, rig.now);
@@ -328,10 +374,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: buildAppTheme(brightness: Brightness.dark),
-        home: AndroidEdgeLight(
-          mark: rig.input.edge.mark,
-          view: () => rig.view,
-        ),
+        home: AndroidEdgeLight(mark: rig.input.edge.mark, view: () => rig.view),
       ),
     );
     const light = Key('android-edge-light');

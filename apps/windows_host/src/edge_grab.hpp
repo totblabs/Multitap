@@ -249,6 +249,10 @@ inline std::vector<Shown> shownLines(const Picture& picture, POINT finger, int r
     for (const auto* edges : {&longer, &brief}) for (size_t i = 0; i < edges->size();) {
       size_t end = i;
       while (end + 1 < edges->size() && (*edges)[end + 1].at - (*edges)[end].at <= join && (*edges)[end + 1].at - (*edges)[i].at <= widest) ++end;
+      // More than any divider is wide, and no end yet: something else stands right beside it, such as a list's scroll bar. Apart where the
+      // space is widest.
+      const auto space = [&](size_t n) { return (*edges)[n + 1].at - (*edges)[n].at; };
+      if (end + 1 < edges->size() && space(end) <= join) for (size_t n = end; n-- > i;) if (space(n) > space(end)) end = n;
       Shown shown; shown.way = upright ? Way::upright : Way::level; shown.brief = edges == &brief;
       shown.from = std::numeric_limits<int>::max(); shown.to = std::numeric_limits<int>::min();
       for (size_t n = i; n <= end; ++n) { shown.from = std::min(shown.from, int((*edges)[n].from + originAlong)); shown.to = std::max(shown.to, int((*edges)[n].to + originAlong)); }
@@ -446,11 +450,18 @@ class Look {
       return false;
     };
     if (!places.empty() && env_.last() != Way::none && !clear()) places.clear();
+    // Chromium sets no cursor that it believes to stand already, and under a finger that one is hidden: at the line dragged last nothing
+    // shows at all. Once another place has shown a cursor, the first of those is asked again.
+    std::optional<Place> unseen; bool again = false;
     for (size_t n = 0; n < places.size() && !late() && env_.resting(asked.token); ++n) {
-      const auto& place = places[n]; Way said = Way::none; const Patience& patience = place.under.browser ? browserPatience : plainPatience;
+      const Place place = places[n]; Way said = Way::none; const Patience& patience = place.under.browser ? browserPatience : plainPatience;
       const auto here = [&](int longest) { return ask(place.at, place.shown->way, place.under, longest, [&](Way now) { said = now; return now != Way::none; }); };
       const bool lastPlace = n + 1 == places.size() && !best;
-      if (!here(lastPlace ? patience.last : n ? patience.next : patience.first)) continue;
+      if (!here(lastPlace ? patience.last : n ? patience.next : patience.first)) {
+        if (!env_.shows()) { if (place.under.chromium && !unseen && !again) unseen = place; }
+        else if (unseen) { places.insert(places.begin() + ptrdiff_t(n) + 1, *unseen); unseen.reset(); again = true; }
+        continue;
+      }
       // Chromium, and this is the first cursor of all: it may be the one from before (see above). Then the same once more. A page that
       // itself has begun to drag the line under the finger says so wherever the mouse goes: that is no other line's cursor.
       if (place.under.chromium && !answered) {

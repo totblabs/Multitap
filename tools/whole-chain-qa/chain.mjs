@@ -128,16 +128,19 @@ if (ready) {
       // Where a place on the glass is there: from two taps, which have to come as a finger's.
       const places = async (name, tapped) => { const g = [[gw * 0.5, gh * 0.4], [gw * 0.66, gh * 0.62]], c = [await tapped(g[0]), await tapped(g[1])]; seen[name] = { g, c }; const sx = (g[1][0] - g[0][0]) / (c[1][0] - c[0][0]), sy = (g[1][1] - g[0][1]) / (c[1][1] - c[0][1]); return (x, y) => [g[0][0] + (x - c[0][0]) * sx, g[0][1] + (y - c[0][1]) * sy]; };
       const tap = at => glass.send(on(at), 60, off, 500);
-      // The finger comes down there, rests, goes that far across (4 pixels in 10 ms: 25 cm a second on a tablet would be a swipe, this is a third of it) and is lifted.
-      const drag = (to, x, y, dx, dy = 0) => { const n = Math.ceil(Math.hypot(dx, dy) / 4); return glass.send(on(to(x, y)), 700, ...Array.from({ length: n }, (_, i) => go(to(x + dx * (i + 1) / n, y + dy * (i + 1) / n), i)), 150, off, 900); };
+      // The finger comes down there, rests, goes that far across (4 pixels in 10 ms: 25 cm a second on a tablet would be a swipe, this is a third of it), stands there a moment as a real one does, pressing a little
+      // more and a little less, and is lifted.
+      const drag = (to, x, y, dx, dy = 0) => { const n = Math.ceil(Math.hypot(dx, dy) / 4); return glass.send(on(to(x, y)), 700, ...Array.from({ length: n }, (_, i) => go(to(x + dx * (i + 1) / n, y + dy * (i + 1) / n), i)), ...Array.from({ length: 15 }, (_, i) => go(to(x + dx, y + dy), i)), off, 900); };
+      // A slow machine is still at it by then: what it says twice, 400 ms apart.
+      const rested = async read => { let was = await read(); for (const over = Date.now() + 8000; Date.now() < over;) { await sleep(400); const is = await read(); if (is === was) break; was = is; } return was; };
       const check = (name, went, wanted) => { (seen[name] ??= []).push(went); if (Math.abs(went - wanted) > 2) wrong.push(`${name}: ${went} of ${wanted}`); };
       const onPanes = await places('panes', async at => { const n = panes().presses; await tap(at); return (await until('the finger at the window', 15_000, () => { const p = panes(); return p && p.presses > n && p; })).value.pressed; });
       if (!seen.panes.c.every(([, , finger]) => finger)) wrong.push('a tap is not a finger');
       let p = panes(); const y = (p.top + p.bottom) >> 1; { const held = glass.send(on(onPanes(p.line + 10, y)), 1000, off, 800); await sleep(450); phoneShot('lines-lit'); await held; } if (panes().line !== p.line) wrong.push('the line moved under a finger that rested');
-      for (const [beside, by] of [[8, 60], [-6, -60], [1, 80], [0, -80]]) { p = panes(); await drag(onPanes, p.line + 2 + beside, y, by); check('the line between the panes', panes().line - p.line, by); }
-      for (const [beside, by] of [[-7, -50], [6, 50]]) { p = panes(); await drag(onPanes, p.window[2] + beside, y, by); check("the window's right border", panes().window[2] - p.window[2], by); }
+      for (const [beside, by] of [[8, 60], [-6, -60], [1, 80], [0, -80]]) { p = panes(); await drag(onPanes, p.line + 2 + beside, y, by); check('the line between the panes', await rested(() => panes().line) - p.line, by); }
+      for (const [beside, by] of [[-7, -50], [6, 50]]) { p = panes(); await drag(onPanes, p.window[2] + beside, y, by); check("the window's right border", await rested(() => panes().window[2]) - p.window[2], by); }
       // Beside the line but along it: a finger that scrolls, as ever.
-      p = panes(); await drag(onPanes, p.line - 9, y + 60, 2, -90); if (panes().line !== p.line) wrong.push('a swipe along the line moved it'); phoneShot('lines-panes'); program.kill();
+      p = panes(); await drag(onPanes, p.line - 9, y + 60, 2, -90); if (await rested(() => panes().line) !== p.line) wrong.push('a swipe along the line moved it'); phoneShot('lines-panes'); program.kill();
 
       const html = `<!doctype html><meta charset="utf-8"><title>lines</title><body style="margin:0;height:100vh;overflow:hidden;font:16px sans-serif;background:#fff"><div id="left" style="position:absolute;left:0;top:0;bottom:0;width:300px;background:#eee">left</div><div id="bar" style="position:absolute;left:300px;top:0;bottom:0;width:5px;background:#999;cursor:col-resize;touch-action:none"></div><script>
 const bar = document.getElementById('bar'), left = document.getElementById('left'); let at = 300, hold = null, presses = 0, pressed = null, seen = [];
@@ -149,7 +152,7 @@ setInterval(() => fetch('/state', { method: 'POST', body: JSON.stringify({ at, h
       browser = spawn(`${process.env['ProgramFiles(x86)']}\\Microsoft\\Edge\\Application\\msedge.exe`, ['--no-first-run', '--no-default-browser-check', '--user-data-dir=' + join(out, '..', 'edge-lines'), '--window-position=20,10', '--window-size=900,420', '--app=http://127.0.0.1:8187/'], { stdio: 'ignore' });
       const now = async () => { const n = heard; await until('the page', 20_000, () => heard > n + 1); return page; }; await until('the page', 60_000, () => page); await sleep(3000);
       const onPage = await places('page', async at => { const n = (await now()).presses; await tap(at); return (await until('the finger at the page', 15_000, async () => { const v = await now(); return v.presses > n && v; })).value.pressed; });
-      for (let n = 0; n < 8; n++) { const v = await now(), by = n & 1 ? -70 : 70, h = Math.round(v.inner[1] * 0.45); await drag(onPage, v.at + 2 + [9, -7, 0, 2][n & 3], h, by); const then = await now(); check('the divider in the page', then.at - v.at, by); if (then.holds) wrong.push('the page still holds the divider'); seen.page.last = then.seen; }
+      for (let n = 0; n < 8; n++) { const v = await now(), by = n & 1 ? -70 : 70, h = Math.round(v.inner[1] * 0.45); await drag(onPage, v.at + 2 + [9, -7, 0, 2][n & 3], h, by); await rested(async () => (await now()).at); const then = await now(); check('the divider in the page', then.at - v.at, by); if (then.holds) wrong.push('the page still holds the divider'); seen.page.last = then.seen; }
       phoneShot('lines-page'); await press(/^Now touch|^Touch$/); await see(/^Now pointer|^Pointer$/); if (wrong.length) throw Error(JSON.stringify({ wrong, ...seen })); return seen;
     } finally { program.kill(); server?.close(); if (browser) { try { execFileSync('taskkill', ['/IM', 'msedge.exe', '/T', '/F'], { stdio: 'ignore' }); } catch { /* it had ended */ } browser.unref(); } }
   });
