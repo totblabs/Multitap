@@ -176,15 +176,21 @@ export function proxmoxAdmin({ store, vault, proxmox, proxmoxReadMs, relay, powe
     return { ...told(), onboarding: store.onboarding(user), ...(found ? { found: found.places.length, total: targets.length } : {}) };
   }
 
-  // The names an added connection needs, as the list is now: its own, and one for the only connection there is when nobody has
-  // called it anything yet. From two on, a desktop is told by the name of its Proxmox.
-  function namesFor(input) {
+  // The names of an added connection and of the only one there is, as the list is now. From two on, a desktop is told by the name
+  // of its Proxmox. What nobody has typed is the name of its node (`nodes`: what each one said of itself); without one, or where
+  // both are called the same, it stays without a name and is shown by its address.
+  function namesFor(input, nodes = { own: null, first: null }) {
     const list = connectionList(store);
     if (!list.length) return { name: input.name === undefined ? null : connectionName(input.name), first: null };
     const unnamed = list.length === 1 && list[0].name === null;
-    if (input.name === undefined || (unnamed && input.firstName === undefined)) throw new HttpError(400, 'proxmox_name_required');
-    const name = connectionName(input.name), first = unnamed ? connectionName(input.firstName) : null;
-    if ([first, ...list.map(connection => connection.name)].some(other => other !== null && other.toLowerCase() === name.toLowerCase())) throw new HttpError(409, 'proxmox_name_taken');
+    const typed = value => value === undefined ? null : connectionName(value), same = (a, b) => a !== null && b !== null && a.toLowerCase() === b.toLowerCase();
+    const said = value => { try { return connectionName(value); } catch { return null; } };
+    let name = typed(input.name), first = unnamed ? typed(input.firstName) : null;
+    const taken = (value, other) => same(value, other) || list.some(connection => same(connection.name, value));
+    if (name !== null && taken(name, first)) throw new HttpError(409, 'proxmox_name_taken');
+    const own = said(nodes.own), old = unnamed ? said(nodes.first) : null, alike = same(own, old);
+    if (unnamed && first === null && old !== null && !alike && !same(old, name)) first = old;
+    if (name === null && own !== null && !alike && !taken(own, first)) name = own;
     return { name, first: first && { n: list[0].n, name: first } };
   }
   // The first look at an added Proxmox: what its token may do, and which VMs it shows, to tell whether it is one that is there
@@ -198,14 +204,16 @@ export function proxmoxAdmin({ store, vault, proxmox, proxmoxReadMs, relay, powe
       if (access.audit === 'none') throw new HttpError(502, 'proxmox_audit_missing');
     } catch (error) { return { rights, access, errorCode: error instanceof HttpError ? connectionCode(error.code, proxmox, value) : 'proxmox_invalid_response', same: [] }; }
     if (!others.length) return { rights, access, errorCode: null, same: [] };
+    const node = (config, limit) => Promise.resolve().then(() => proxmox.onlyNode(config, { signal: limit })).catch(() => null);
     const index = (config, limit) => Promise.resolve().then(() => proxmox.machineIndex(config, { signal: limit })).catch(() => null);
     const nearby = AbortSignal.any([signal, AbortSignal.timeout(compareMs)]);
-    const [shown, known] = await Promise.all([index(value, signal), Promise.all(others.map(async ({ n, name, off }) => {
+    const only = others.length === 1 && others[0].name === null ? opened(others[0].n)?.value : null;
+    const [own, first, shown, known] = await Promise.all([node(value, nearby), only ? node(only, nearby) : null, index(value, signal), Promise.all(others.map(async ({ n, name, off }) => {
       // One that is not used is not read, and one that is known to be away would only be waited for.
       const config = opened(n)?.value, ask = config && !off && !power?.connectionError?.(n);
       return { n, name, ca: config?.ca ?? '', targets: store.registeredVmTargets(n), index: ask ? await index(config, nearby) : null };
     }))]);
-    return { rights, access, errorCode: null, same: sameProxmox(shown, value.ca, known) };
+    return { rights, access, errorCode: null, same: sameProxmox(shown, value.ca, known), nodes: { own, first } };
   }
   async function add(input, { user, actor, currentAdmin }) {
     if (input.confirmSame !== undefined && !token32(input.confirmSame)) throw new HttpError(400, 'invalid_proxmox_confirmation');
@@ -213,7 +221,7 @@ export function proxmoxAdmin({ store, vault, proxmox, proxmoxReadMs, relay, powe
     namesFor(input);
     const value = settingsFrom(input, null); assertAddressFree(value.endpoint);
     if (connectionList(store).length >= maxConnections) throw new HttpError(409, 'proxmox_connections_full');
-    const { rights, access, errorCode, same } = await lookAt(value);
+    const { rights, access, errorCode, same, nodes } = await lookAt(value);
     if (same.length) {
       const confirm = sameConfirmation(value.endpoint, same);
       if (input.confirmSame !== confirm) { currentAdmin(); throw new HttpError(409, 'proxmox_same_machines', undefined, { ...same[0], confirm }); }
@@ -221,7 +229,7 @@ export function proxmoxAdmin({ store, vault, proxmox, proxmoxReadMs, relay, powe
     const n = store.transaction(() => {
       currentAdmin();
       // Another administrator may have added one meanwhile: both stay, unless it is the same address or name.
-      const { name, first } = namesFor(input); assertAddressFree(value.endpoint);
+      const { name, first } = namesFor(input, nodes); assertAddressFree(value.endpoint);
       if (first) { renameConnection(store, first.n, first.name); record('proxmox_connection_renamed', first.n, first.name, endpointOf(first.n), actor); }
       const added = addConnection(store, { name, sealed: vault.seal(value) });
       record('proxmox_connection_added', added, name, value.endpoint, actor);

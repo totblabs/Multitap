@@ -48,7 +48,7 @@ export const messages = {
   proxmox_address_no_desktops: t('labels.messages.proxmox_address_no_desktops'), proxmox_address_some_missing: t('labels.messages.proxmox_address_some_missing'),
   proxmox_settings_changed: t('labels.messages.proxmox_settings_changed'),
   // Several Proxmox servers (server/src/admin-proxmox.mjs), and a desktop that is linked with its VM or taken from it (js/vm-link.js).
-  proxmox_name_required: t('labels.messages.proxmox_name_required'), invalid_proxmox_name: t('labels.messages.invalid_proxmox_name'), proxmox_name_taken: t('labels.messages.proxmox_name_taken'),
+  invalid_proxmox_name: t('labels.messages.invalid_proxmox_name'), proxmox_name_taken: t('labels.messages.proxmox_name_taken'),
   proxmox_already_connected: t('labels.messages.proxmox_already_connected'), proxmox_same_machines: t('labels.messages.proxmox_same_machines'), proxmox_connections_full: t('labels.messages.proxmox_connections_full'),
   proxmox_connection_busy: t('labels.messages.proxmox_connection_busy'), proxmox_connection_in_use: t('labels.messages.proxmox_connection_in_use'), proxmox_last_connection: t('labels.messages.proxmox_last_connection'),
   proxmox_connection_required: t('labels.messages.proxmox_connection_required'), proxmox_connection_not_found: t('labels.messages.proxmox_connection_not_found'),

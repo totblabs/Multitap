@@ -20,6 +20,8 @@ namespace soundfixture {
 struct State {
   std::atomic<bool> device{false};  // Windows has a default render endpoint
   std::atomic<unsigned> asked{0};   // how often it was asked for one
+  // The next packet handed out lies in memory that is given back already, as Windows does it while a device goes.
+  std::atomic<bool> takesBack{false};
   // What plays counts: every 10 ms since `made` has its own number, which is the value of all its samples (numberOf). A
   // capture that is opened again goes on with the number of that moment, so a number that is missing was not captured.
   std::atomic<bool> counts{false}; const std::chrono::steady_clock::time_point made = std::chrono::steady_clock::now();
@@ -50,6 +52,7 @@ class Capture final : public Object<IAudioCaptureClient> {
     if (!state_->device) return AUDCLNT_E_DEVICE_INVALIDATED;
     if (state_->counts) std::fill(samples_.begin(), samples_.end(), (float(((*began_ - state_->made) / std::chrono::milliseconds(10) + taken_) % State::numbers * State::steps) + 1.5f) / 32767.0f);
     *data = reinterpret_cast<BYTE*>(samples_.data()); *frames = 480; *flags = 0;
+    if (state_->takesBack.exchange(false)) { static void* const gone = VirtualAlloc(nullptr, 4096, MEM_RESERVE, PAGE_NOACCESS); *data = static_cast<BYTE*>(gone); }
     if (device) *device = 0;
     if (position) *position = 0;
     return S_OK;

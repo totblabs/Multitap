@@ -307,6 +307,11 @@ export class Proxmox {
   // the caller's deadline) and never used for a registered Host: those keep
   // their exact targets above. It decides nothing; approval re-reads the one
   // VM through machineIdentity.
+  // The name of the only node behind this address; null for a cluster, whose nodes have one each.
+  async onlyNode(config, { signal } = {}) {
+    const nodes = await this.call(config, '/nodes', 'GET', '', { signal });
+    return Array.isArray(nodes) && nodes.length === 1 && typeof nodes[0]?.node === 'string' ? nodes[0].node : null;
+  }
   async machineIndex(config, { signal, maxVms = 1000 } = {}) {
     // Proxmox leaves out the VMs the token may not see, without a word: whether it sees all of them is asked beside.
     const [resources, whole] = await Promise.all([this.call(config, '/cluster/resources?type=vm', 'GET', '', { signal }),

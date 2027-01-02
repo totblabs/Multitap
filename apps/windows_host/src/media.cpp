@@ -3,6 +3,7 @@
 #include "audio_capture_control.hpp"
 #include "virtual_speaker.hpp"
 #include "opus_audio.hpp"
+#include "sound_copy.hpp"
 #include "stream_sound.hpp"
 #include "gpu_h264.hpp"
 #include "render_adapter_choice.hpp"
@@ -1511,6 +1512,8 @@ void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::
   int channels = 0, bytesPerSample = 0, blockAlign = 0; uint32_t rate = 48000; bool floating = false;
   double next = 0, step = 1; uint64_t sourceFrame = 0; float previousLeft = 0, previousRight = 0;
   uint32_t eventsSeen = 0; bool discontinuity = true;
+  // One packet, out of the memory Windows lent (sound_copy.hpp).
+  std::vector<BYTE> taken;
   // Process loopback only (audio_capture_control.hpp): its silence leaves for a moment, then pauses.
   AudioSilenceGate silence;
   const auto sendFrame = [&output](uint64_t ptsUs, std::vector<uint8_t> payload) { output(mediaPacket(2, ptsUs, payload)); };
@@ -1604,10 +1607,15 @@ void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::
       if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) position = 0;
       if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) discontinuity = true;
       try {
+        if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+          taken.resize(size_t(frames) * blockAlign);
+          // Gone while its device goes: the capture is opened again like after any other failure of it.
+          if (!copySound(taken.data(), data, taken.size())) { broke(AudioCaptureStep::buffer, HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS)); failed = true; break; }
+        }
         std::vector<uint8_t> pcm; pcm.reserve(size_t(frames) * 4 * 48000 / rate + 16); bool sound = false;
         for (UINT32 i = 0; i < frames; i++, sourceFrame++) {
           float left = 0, right = 0;
-          if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) { const BYTE* sample = data + size_t(i) * blockAlign; left = value(sample); right = channels > 1 ? value(sample + bytesPerSample) : left; if (channels > 2) { const float center = value(sample + 2 * bytesPerSample) * 0.7071f; left += center; right += center; } }
+          if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) { const BYTE* sample = taken.data() + size_t(i) * blockAlign; left = value(sample); right = channels > 1 ? value(sample + bytesPerSample) : left; if (channels > 2) { const float center = value(sample + 2 * bytesPerSample) * 0.7071f; left += center; right += center; } }
           while (next <= double(sourceFrame)) {
             const float fraction = sourceFrame == 0 ? 1.0f : float(std::clamp(next - double(sourceFrame - 1), 0.0, 1.0));
             const int16_t l = int16_t(std::clamp(previousLeft + (left - previousLeft) * fraction, -1.0f, 1.0f) * 32767);

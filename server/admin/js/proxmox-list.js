@@ -120,21 +120,21 @@ function useButton(ctx, row) {
 export const addProxmoxButton = (ctx, cls = 'secondary') => Array.isArray(ctx.state.data.proxmoxConnections) ? button(t('proxmoxes.add'), () => addProxmox(ctx), cls, 'plus', { 'data-focus': 'proxmox-add' }) : null;
 function addProxmox(ctx) {
   if (ctx.state.pveBusy) { ctx.notice(t('system.65'), true); return; }
-  const rows = proxmoxes(ctx.state.data), first = rows.length === 1 && !rows[0].name ? rows[0] : null, plainHttp = globalThis.location.protocol === 'http:';
+  const plainHttp = globalThis.location.protocol === 'http:';
   let command;
   try { command = enrollmentCommand(globalThis.location.origin, { allowInsecureHttp: plainHttp, sha256: scriptSha(ctx.state.data) }); } catch (error) { ctx.notice(error.message, true); return; }
   const raw = (label, name, attrs = {}) => el('label', {}, label, el(name === 'ca' ? 'textarea' : 'input', { name, type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: 200, ...attrs }));
   // The names start with "secret" or are private by their type: a sign-in that ends keeps none of it (app.js privateField).
   ctx.modal(t('proxmoxes.add'), [
-    ...(first ? [nameField('firstName', t('proxmoxes.firstName'), '', first.endpoint)] : []), { ...nameField('name', t('proxmoxes.newName')), placeholder: t('proxmoxes.newNamePlaceholder') },
     { label: t('proxmoxes.step1'), value: command, command: true, hint: t('proxmoxes.step1Hint') },
     { name: 'secretBlock', label: t('proxmoxes.step2'), multiline: true, required: false, max: 32768, placeholder: t('shell.10'), ...(plainHttp ? { hint: t('shell.39') } : {}) },
+    { ...nameField('name', t('proxmoxes.newName'), '', t('proxmoxes.newNameHint')), required: false },
     { node: el('details', { class: 'disclosure pve-add-raw' }, el('summary', {}, t('system.134')), el('div', { class: 'disclosure-body' },
       raw(t('system.124'), 'secretEndpoint', { placeholder: 'https://pve.example.com:8006' }), raw(t('system.125'), 'secretTokenId', { placeholder: 'multitap@pve!broker' }),
       raw(t('system.126'), 'secretValue', { type: 'password', autocomplete: 'new-password', maxlength: 256 }), raw(t('system.130'), 'secretFingerprint', { maxlength: 95, placeholder: t('system.131') }),
       el('label', {}, t('system.129'), el('textarea', { name: 'secretCa', placeholder: '-----BEGIN CERTIFICATE-----', maxlength: 16000 })))) },
   ], async input => {
-    const names = { ...(first ? { firstName: nameFrom(input.firstName) } : {}), name: nameFrom(input.name) };
+    const names = String(input.name ?? '').trim() ? { name: nameFrom(input.name) } : {};
     const typed = cleanInput({ endpoint: String(input.secretEndpoint ?? '').trim(), tokenId: String(input.secretTokenId ?? '').trim(), secret: input.secretValue ?? '', ca: input.secretCa ?? '', fingerprint: input.secretFingerprint ?? '' });
     const block = String(input.secretBlock ?? '').trim();
     if (!block && !typed.endpoint) throw new Error(t('proxmoxes.pasteFirst'));

@@ -60,10 +60,25 @@ test('P2: a second Proxmox: a new number, a newer database, and nothing of the f
   assert.equal((await call('/inventory')).body.proxmox.endpoint, first.settings().endpoint);
   assert.ok(!JSON.stringify(answer.body).includes(second.secret));
 });
-test('P2: the second one needs its own name and one for the first; names are told apart', async t => {
+test('P2: names nobody types: each Proxmox goes by its only node, and by its address where that says nothing', async t => {
+  for (const [nodes, body, names] of [
+    [[['pve-main'], ['pve-annex']], {}, ['pve-main', 'pve-annex']], [[['pve-main'], ['pve-annex']], { name: '지점' }, ['pve-main', '지점']],
+    // Both called the same (a fresh Proxmox is often "pve"), a cluster, one that does not say, a name that is taken by then.
+    [[['pve'], ['PVE']], {}, [null, null]], [[['a', 'b'], ['pve-annex']], {}, [null, 'pve-annex']], [[null, null], {}, [null, null]], [[['pve-main'], ['x']], { name: 'PVE-Main' }, [null, 'PVE-Main']],
+    [[['n'.repeat(41)], ['pve-annex']], {}, [null, 'pve-annex']], [[['pve-main'], ['본사']], { firstName: '본사' }, ['본사', null]]]) {
+    const world = await several(t, { connected: 1 }); world.fakes.forEach((fake, i) => { fake.nodes = nodes[i]; });
+    const answer = await world.call('/proxmox/connections', 'POST', pasted(world.fakes[1], body)); assert.equal(answer.status, 201, JSON.stringify(answer.body));
+    assert.deepEqual([1, 2].map(n => answer.body.proxmoxConnections.find(row => row.connection === n).name), names, JSON.stringify([nodes, body]));
+    assert.equal(world.version(), 20);
+  }
+  // A name somebody gave stays, whatever the node is called; and the third one is asked for no more than the second.
+  const world = await several(t, { count: 3, connected: 2 }); world.fakes.forEach((fake, i) => { fake.nodes = ['node-' + i]; }); const before = (await world.list()).map(row => row.name);
+  const third = await world.call('/proxmox/connections', 'POST', pasted(world.fakes[2])); assert.equal(third.status, 201, JSON.stringify(third.body));
+  assert.deepEqual((await world.list()).map(row => row.name).sort(), [...before, 'node-2'].sort());
+});
+test('P2: names that are typed are told apart', async t => {
   const { call, fakes, unchanged } = await several(t, { connected: 1 }), ask = extra => unchanged(() => call('/proxmox/connections', 'POST', pasted(fakes[1], extra)));
   const asked = fakes[1].requests.length;
-  for (const extra of [{}, { name: '지점' }, { firstName: '본사' }]) assert.deepEqual(refused(await ask(extra)), [400, 'proxmox_name_required'], JSON.stringify(extra));
   for (const extra of [{ name: '지점', firstName: '지점' }, { name: 'Main', firstName: 'MAIN' }]) assert.deepEqual(refused(await ask(extra)), [409, 'proxmox_name_taken'], JSON.stringify(extra));
   for (const extra of [{ name: '', firstName: '본사' }, { name: 'a\nb', firstName: '본사' }, { name: '지점', firstName: 5 }, { name: 'x'.repeat(41), firstName: '본사' }]) assert.deepEqual(refused(await ask(extra)), [400, 'invalid_proxmox_name'], JSON.stringify(extra));
   assert.deepEqual(refused(await ask({ name: '지점', firstName: '본사', secret: '' })), [400, 'proxmox_secret_required'], 'its token is never taken from another connection');

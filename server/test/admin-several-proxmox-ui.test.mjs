@@ -79,21 +79,22 @@ test('certificates and tokens in the banner: by name, and more than one in one l
   assert.match(two.banner(), /Proxmox 인증서 확인 필요: 본사, 지점/); assert.match(two.banner(), /Proxmox 토큰 갱신 필요: 본사, 지점/); assert.doesNotMatch(two.banner(), /일 전/);
 });
 
-test('adding the second: both names, and then its own window', async t => {
+test('adding the second: nothing is asked about the one that is there, and then its own window', async t => {
   const f = await open(t, 'add', { connections: [link(1, null)], routes: (path, method, body, state) => {
     if (path !== '/proxmox/connections' || method !== 'POST') return null;
-    state.connections = [link(1, body.firstName), link(2, body.name, { endpoint: body.endpoint, desktopCount: 0 })];
+    state.connections = [link(1, 'pve-main'), link(2, body.name ?? 'pve-annex', { endpoint: body.endpoint, desktopCount: 0 })];
     return answer(201, { connection: 2, checked: true, errorCode: null, proxmoxConnections: state.connections });
   } });
   await f.press(f.content, 'Proxmox 서버 추가');
   assert.match(f.dialog.textContent, /setup\/proxmox\.py/); assert.match(f.dialog.textContent, /클러스터는 노드 하나만/);
-  f.type('name', '지점'); f.type('secretBlock', block(pasted)); await f.submit();
-  assert.match(f.error(), /Proxmox 이름을/, 'the one that is there needs a name as well'); assert.equal(f.calls.some(([, path]) => path === '/proxmox/connections'), false);
-  f.type('firstName', '본사'); f.type('secretBlock', ''); await f.submit(); assert.match(f.error(), /연결 설정을 붙여넣으세요/);
+  // The order somebody does it in: the command, what it printed, a name if one is wanted.
+  assert.deepEqual([...f.dialog.querySelectorAll('[name]')].map(field => field.getAttribute('name')).slice(0, 2), ['secretBlock', 'name']); assert.equal(f.dialog.querySelector('[name=firstName]'), null);
+  assert.equal(f.dialog.querySelector('[name=name]').hasAttribute('required'), false); assert.match(f.dialog.textContent, /비워 두면 노드 이름이나 주소로/); assert.doesNotMatch(f.dialog.textContent, /지금 연결된/);
+  await f.submit(); assert.match(f.error(), /연결 설정을 붙여넣으세요/); assert.equal(f.calls.some(([, path]) => path === '/proxmox/connections'), false);
   f.type('secretBlock', block(pasted)); await f.submit();
   const sent = f.calls.find(([, path]) => path === '/proxmox/connections')[2];
-  assert.deepEqual({ ...sent }, { firstName: '본사', name: '지점', ...pasted });
-  assert.equal(f.dialog.open, false); assert.match(f.detail.textContent, /지점/); assert.ok(f.asked('/proxmox/connections/2/sync') > 0, 'and its VMs are read'); assert.equal(f.rows().length, 2);
+  assert.deepEqual({ ...sent }, pasted);
+  assert.equal(f.dialog.open, false); assert.match(f.detail.textContent, /pve-annex/); assert.ok(f.asked('/proxmox/connections/2/sync') > 0, 'and its VMs are read'); assert.equal(f.rows().length, 2);
 });
 test('adding: probably the same Proxmox is asked about, and added when that is wanted', async t => {
   const confirm = 'cd'.repeat(16);

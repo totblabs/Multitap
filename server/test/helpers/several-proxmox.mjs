@@ -50,6 +50,7 @@ export async function fakeProxmox(t, { k = 1, vmids = [100, 101], node = 'pve', 
     const vm = seen.vmid === undefined ? undefined : f.vms.get(seen.vmid), here = vm && vm.node === seen.node ? vm : undefined, no = (code = 500) => ({ code, data: null });
     switch (seen.what) {
       case 'version': return { data: { version: '9.0.3' } };
+      case 'nodes': if (!f.nodes) break; return { data: f.nodes.map(node => ({ type: 'node', node, status: 'online' })) };
       case 'cluster/resources': return { data: [...f.vms].map(([vmid, value]) => ({ type: 'qemu', vmid, node: value.node, name: value.name, status: value.status, ...(value.template ? { template: 1 } : {}) })) };
       case 'access/permissions': {
         const path = seen.query.get('path');

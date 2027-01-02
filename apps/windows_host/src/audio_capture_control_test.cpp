@@ -13,6 +13,7 @@
 #include "audio_capture_control.hpp"
 #include "stream_prepare_diagnostics.hpp"
 #include "media.hpp"
+#include "sound_copy.hpp"
 #include "sound_device_fixture.hpp"
 #include <atomic>
 #include <chrono>
@@ -231,6 +232,12 @@ void laterDevice() {
   // It comes back and Windows says nothing: the next attempt finds it.
   const size_t sent = packets; windows.device = true;
   require(until([&] { return packets >= sent + 5; }) && journal() == std::vector<uint32_t>{started}, "a device that came back unannounced was not opened");
+  // Windows takes a packet back that it has just handed out: the capture is opened again, and the process lives.
+  const size_t reached = packets; windows.takesBack = true;
+  require(until([&] { return !windows.takesBack && packets >= reached + 10; }) && !ended, "the sound did not go on after a packet that was taken back");
+  const auto taken = journal();
+  require(taken.size() == 3 && taken[0] == audioCaptureFailed(AudioCaptureStep::buffer, HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS)) && audioCaptureJournal(taken[1]).stage == uint32_t(AudioCaptureEvent::restarting) && taken[2] == started,
+          "the journal of a packet that was taken back: " + std::to_string(taken.size()));
   const auto stopped = Clock::now(); stop = true; runner.join();
   require(Clock::now() - stopped < 200ms, "the capture stops promptly");
   ++checks;
@@ -350,9 +357,26 @@ void liveProcess() {
 }
 }
 
+// A packet whose memory Windows gave back: told, not the end of the process; and nothing else is caught.
+bool copyFaults(void* to, const void* from, size_t bytes) { __try { (void)host::copySound(to, from, bytes); return false; } __except (EXCEPTION_EXECUTE_HANDLER) { return true; } }
+void lentPacket() {
+  constexpr size_t page = 4096, packet = 3840;
+  auto* lent = static_cast<uint8_t*>(VirtualAlloc(nullptr, 3 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)); require(lent != nullptr, "memory of its own");
+  for (size_t i = 0; i < 3 * page; ++i) lent[i] = uint8_t(i * 7);
+  std::vector<uint8_t> taken(packet); const size_t across = page - 1000;
+  require(host::copySound(taken.data(), lent + across, packet) && std::memcmp(taken.data(), lent + across, packet) == 0, "a packet that is there");
+  require(VirtualFree(lent + page, page, MEM_DECOMMIT), "its second page goes");
+  require(!host::copySound(taken.data(), lent + across, packet), "a packet that is half gone");
+  require(!host::copySound(taken.data(), lent + page, packet), "a packet that is gone");
+  require(host::copySound(taken.data(), lent, packet), "what stands before it is still read");
+  // The fault of a place to write to is not the packet's.
+  require(copyFaults(lent + page, lent, 100), "a fault that is not a read of the packet goes on");
+  VirtualFree(lent, 0, MEM_RELEASE); ++checks;
+}
+
 int main() {
   try {
-    records(); restart(); cadence(); ptsClock(); processRules(); laterDevice(); live(); liveProcess();
+    lentPacket(); records(); restart(); cadence(); ptsClock(); processRules(); laterDevice(); live(); liveProcess();
     std::cout << "{\"kind\":\"audio-capture-control\",\"passed\":" << checks << "}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "audio capture control check failed: " << error.what() << "\n"; return 1; }

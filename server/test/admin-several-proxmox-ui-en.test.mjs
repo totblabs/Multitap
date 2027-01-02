@@ -27,7 +27,7 @@ test('the list, the window of one, and the questions of it', async t => {
 test('adding, and what may come back', async t => {
   const say = async (name, given, text) => { const f = await start(t, 'add-' + name, { connections: [link(1, null)], routes: (path, method) => path === '/proxmox/connections' && method === 'POST' ? given : null });
     await f.press(f.content, 'Add Proxmox server'); clean(f); assert.match(f.dialog.textContent, /For a cluster, one node is enough/);
-    f.type('name', 'Annex'); f.type('firstName', 'Head office'); f.type('secretBlock', block(pasted)); await f.submit(); clean(f); assert.match(f.dialog.textContent, text); return f; };
+    f.type('name', 'Annex'); f.type('secretBlock', block(pasted)); await f.submit(); clean(f); assert.match(f.dialog.textContent, text); return f; };
   const same = await say('same', refused(409, 'proxmox_same_machines', { connection: 1, name: 'Head office', same: 12, of: 30, confirm: 'cd'.repeat(16) }), /Probably connected already: Head office.*Of its 30 VMs, 12 are here as well/s); assert.ok(same.buttons(same.dialog).includes('Add anyway'));
   const there = await say('there', refused(409, 'proxmox_already_connected', { connection: 1, name: null }), /already connected|connected already/i); assert.ok(there.buttons(there.dialog).includes('Replace token'));
 });

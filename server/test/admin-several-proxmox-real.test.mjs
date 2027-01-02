@@ -51,7 +51,7 @@ function pcOf(store, name, uuid) {
 test('one connection, a second one through the page, its name, not used and used again, a new token, and away', async t => {
   const world = await several(t, { connected: 1 }), { fakes } = world, f = await page(t, 'life', world);
   assert.ok(f.content.querySelector('.pve-connection-card')); await f.press(f.content, 'Proxmox 서버 추가');
-  f.type('firstName', '본사'); f.type('name', '지점'); f.type('secretBlock', codeOf(fakes[1])); await f.submit();
+  fakes[0].nodes = ['본사']; f.type('name', '지점'); f.type('secretBlock', codeOf(fakes[1])); await f.submit();
   assert.equal(f.error(), ''); assert.equal(f.dialog.open, false); assert.deepEqual(world.numbers(), [1, 2]); assert.match(f.detail().textContent, /지점/);
   assert.deepEqual(f.rows().map(row => [row[1], row[3]]), fakes.map(fake => ['연결됨', fake.settings().endpoint]));
   // The same address once more: its token, over the one that was shown.
@@ -67,7 +67,7 @@ test('one connection, a second one through the page, its name, not used and used
 });
 test('the same Proxmox behind another address is asked about; one that does not answer is kept and named', async t => {
   const world = await several(t, { count: 3, connected: 1 }), { fakes } = world; for (const [vmid, vm] of fakes[0].vms) fakes[1].vms.set(vmid, { ...vm });
-  const f = await page(t, 'same', world); await f.press(f.content, 'Proxmox 서버 추가'); f.type('firstName', '본사'); f.type('name', '별관'); f.type('secretBlock', codeOf(fakes[1])); await f.submit();
+  fakes[0].nodes = ['본사']; const f = await page(t, 'same', world); await f.press(f.content, 'Proxmox 서버 추가'); f.type('name', '별관'); f.type('secretBlock', codeOf(fakes[1])); await f.submit();
   assert.match(f.dialog.textContent, /이미 연결한 Proxmox 같아요/); assert.match(f.dialog.textContent, /VM 2개 가운데 2개/); await f.press(f.dialog, '그래도 추가'); if (f.dialog.open) await f.submit(); assert.deepEqual(world.numbers(), [1, 2], f.error());
   await fakes[2].set('refused'); await f.press(f.content, 'Proxmox 서버 추가'); f.type('name', '창고'); f.type('secretBlock', codeOf(fakes[2])); await f.submit();
   assert.deepEqual(world.numbers(), [1, 2, 3], f.error()); assert.match(f.notice(), /저장했지만 확인하지 못했어요: 창고/); assert.equal(f.rows()[2][1], '연결 오류'); await f.go('overview'); assert.match(f.content.textContent, /창고 · Proxmox 연결 오류/);
