@@ -153,6 +153,24 @@ class HeldMouseTest {
         assertEquals(listOf(step(dx = -1 * mm)), said(pad.next(MotionEvent.ACTION_MOVE, 0, 1050, 0, listOf(at(3, 39f, 40f)))))
     }
 
+    @Test fun aPadThatLiesAsThePanelDoesMovesAndScrollsAsTheFingerGoes() {
+        // A Galaxy Tab in its cover (PadFrame): to the right it says down, downwards it says left.
+        val pad = HeldTouchpad(20f, 20f, PadTurn.of(1))
+        pad.next(MotionEvent.ACTION_DOWN, 0, 0, 0, listOf(at(0, 30f, 10f)))
+        assertEquals(listOf(step(dx = 2 * mm)), said(pad.next(MotionEvent.ACTION_MOVE, 0, 50, 0, listOf(at(0, 30f, 12f)))))
+        assertEquals(listOf(step(dy = 3 * mm)), said(pad.next(MotionEvent.ACTION_MOVE, 0, 100, 0, listOf(at(0, 27f, 12f)))))
+        pad.next(MotionEvent.ACTION_UP, 0, 150, 0, listOf(at(0, 27f, 12f)))
+        // Two fingers beside each other go down: the wheel turns as it does on any pad.
+        fun turned(pad: HeldTouchpad, one: (Float) -> HeldTouchpad.Finger, two: (Float) -> HeldTouchpad.Finger): Float {
+            pad.next(MotionEvent.ACTION_DOWN, 0, 1000, 0, listOf(one(0f)))
+            pad.next(MotionEvent.ACTION_POINTER_DOWN, 1, 1010, 0, listOf(one(0f), two(0f)))
+            return (1..10).flatMap { pad.next(MotionEvent.ACTION_MOVE, 0, 1010L + it * 10, 0, listOf(one(it.toFloat()), two(it.toFloat()))) }.map { it.wheel }.sum()
+        }
+        val wheel = turned(pad(), { at(1, 30f, 10f + it) }, { at(2, 45f, 10f + it) })
+        assertTrue(wheel > 0f)
+        assertEquals(wheel, turned(pad, { at(1, 40f - it, 30f) }, { at(2, 40f - it, 45f) }), 0.001f)
+    }
+
     @Test fun aShortTouchIsAClick() {
         val pad = pad()
         pad.next(MotionEvent.ACTION_DOWN, 0, 0, 0, listOf(at(0, 10f, 10f)))

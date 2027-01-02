@@ -89,8 +89,8 @@ internal class AndroidKeptPointer(
         return if (box.intersect(0, 0, window.width, window.height)) box else Rect(0, 0, window.width, window.height)
     }
 
-    /** One event of the captured mouse; [buttons]: what the mice hold down now, together (MiceButtons); [pad]: it is a touchpad's. */
-    fun input(event: MotionEvent, buttons: Int, pad: Boolean) {
+    /** One event of the captured mouse; [buttons]: what the mice hold down now, together (MiceButtons); [pad]: it is a touchpad's, and [turn] how its axes lie. */
+    fun input(event: MotionEvent, buttons: Int, pad: Boolean, turn: PadTurn = PadTurn.NONE) {
         val pointer = pointer ?: return
         val box = box()
         pointer.box(box.left, box.top, box.right, box.bottom)
@@ -102,7 +102,7 @@ internal class AndroidKeptPointer(
                 fun add(x: Float, y: Float, at: Long) {
                     if (x == 0f && y == 0f) return
                     val ratio = if (pad) PadSpeed.pointer(padMoved.at(x, y, at)) else speed.pointer(moved.at(x, y, at))
-                    dx += x * ratio; dy += y * ratio
+                    dx += turn.x(x, y) * ratio; dy += turn.y(x, y) * ratio
                 }
                 for (i in 0 until event.historySize) add(event.getHistoricalX(i), event.getHistoricalY(i), event.getHistoricalEventTime(i))
                 add(event.x, event.y, event.eventTime)
@@ -115,7 +115,8 @@ internal class AndroidKeptPointer(
             MotionEvent.ACTION_CANCEL -> pointer.interrupt()?.let { give(it, event.eventTime, event.metaState) }
             MotionEvent.ACTION_SCROLL -> {
                 // Notch for notch, as on the PC: a game changes its weapon with each. Android would make up to four of one that is turned fast.
-                val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL); val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                val saidV = event.getAxisValue(MotionEvent.AXIS_VSCROLL); val saidH = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                val v = turn.y(saidH, saidV); val h = turn.x(saidH, saidV)
                 if (!pad) { give(pointer.wheel(v, h), event.eventTime, event.metaState); return look() }
                 // Two fingers on a touchpad: the page goes as far as it does with Android's own pointer, and one way at a time.
                 val ratio = PadSpeed.wheel(padTurned.at(h * PadSpeed.UNITS_PER_NOTCH, v * PadSpeed.UNITS_PER_NOTCH, event.eventTime), activity.resources.displayMetrics.density)

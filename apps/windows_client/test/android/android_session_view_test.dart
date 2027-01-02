@@ -7986,6 +7986,7 @@ void main() {
         'systemKeys': 1,
         'boardKeys': 12,
         'boardKeysLeft': 3,
+        'padTurn': 2,
       };
       await h.session.capture(true);
       final at = tester.getCenter(_penPicture);
@@ -8031,6 +8032,8 @@ void main() {
       // A real keyboard's keys, how many: what the desktop got and what stayed.
       expect(row['boardKeys'], 12);
       expect(row['boardKeysLeft'], 3);
+      // How the touchpad's axes lie (pad-frame-v1).
+      expect(row['padTurn'], 2);
       expect(row.values.every((v) => v is int || v is bool), true);
       await _close(tester);
     });

@@ -121,6 +121,8 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     var onCapture: ((Boolean) -> Unit)? = null
     /** Any thread. AndroidSystemKeys.code, for the diagnostics. */
     @Volatile var systemKeys: (() -> Int)? = null
+    /** PadFrame.code of the touchpad that the app's own pointer followed last, null before one did, for the diagnostics. */
+    @Volatile var padTurn: Int? = null
     /** A real keyboard's keys with a desktop open, since the app started (keys-first-v1). */
     private val keyCount = AndroidKeyCount()
     /** Main thread. */
@@ -938,7 +940,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     private fun environmentStats(): Map<String, Any?> {
         val lock = wifi ?: return emptyMap()
         return mapOf("wifiLock" to lock.stat, "wifiLockRefused" to lock.refused, "systemKeys" to systemKeys?.invoke(),
-            "boardKeys" to keyCount.taken, "boardKeysLeft" to keyCount.left,
+            "boardKeys" to keyCount.taken, "boardKeysLeft" to keyCount.left, "padTurn" to padTurn,
             "thermalStatus" to thermal?.watch?.status, "thermalStatusMax" to thermal?.watch?.highest) +
             // 선명하게 (SharpPicture.kt): what was planned and how often the automatic size was used instead.
             SharpPictures.stats.values()

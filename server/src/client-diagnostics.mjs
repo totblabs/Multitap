@@ -151,6 +151,9 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   'systemKeys',
   // A real keyboard at an Android device: keys the desktop got in the window, and keys that stayed with Android and the app (counts only).
   'boardKeys', 'boardKeysLeft',
+  // How an Android device's touchpad says its movement while the app has the pointer: 1 as the person goes, 2 to 4 turned; and, up to nine
+  // each, how many strokes of Android's own pointer said the same (tens) and how many another way (hundreds). Never where a finger went.
+  'padTurn',
   // stream-size-v1 sessions: the encoded picture's scale of the source (per
   // mille), why it is below 1000 (0 none, 1 decoder size, 2 decoder rate,
   // 3 measured client decode load, 4 measured Host encoder load, 5

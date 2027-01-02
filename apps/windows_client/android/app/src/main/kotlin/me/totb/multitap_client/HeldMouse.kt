@@ -161,8 +161,9 @@ internal class TouchpadWait {
  * [unitsPerMmX], [unitsPerMmY]: how many of its units are a millimetre, as the
  * pad itself says (InputDevice.MotionRange.resolution). A pad that does not say
  * cannot be read this way; the glue gives the pointer back then (TouchpadWait).
+ * [turn]: how its axes lie (PadFrame).
  */
-internal class HeldTouchpad(private val unitsPerMmX: Float, private val unitsPerMmY: Float) {
+internal class HeldTouchpad(private val unitsPerMmX: Float, private val unitsPerMmY: Float, private val turn: PadTurn = PadTurn.NONE) {
     class Finger(val id: Int, val x: Float, val y: Float)
 
     /** What the mouse says in the event's place: counts, wheel notches, its buttons now. */
@@ -210,7 +211,8 @@ internal class HeldTouchpad(private val unitsPerMmX: Float, private val unitsPer
         var sumY = 0f; var known = 0
         val before = seen.size
         for (finger in fingers) {
-            val x = finger.x / unitsPerMmX; val y = finger.y / unitsPerMmY
+            val padX = finger.x / unitsPerMmX; val padY = finger.y / unitsPerMmY
+            val x = turn.x(padX, padY); val y = turn.y(padX, padY)
             val was = seen[finger.id]
             if (was == null) {
                 seen[finger.id] = Seen(x, y)

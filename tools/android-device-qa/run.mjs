@@ -998,6 +998,48 @@ const steps = {
     } finally { await mouse?.unplug(); await pad?.unplug(); await act('nopointer'); if (!seen.noCutout) sh('cmd', 'overlay', 'disable', '--user', '0', CUTOUT); }
     return seen;
   },
+  // pad-frame-v1: which way a held touchpad goes. Android's own, upright and with the device on its side; and one whose axes the maker has
+  // turned, as that of the owner's Galaxy Tab in its cover. That one is known by its maker (PadFrameTest); here, where nothing tells it, the app
+  // has to see it from the strokes: Android's pointer goes the person's way (the first millimetres), and what the capture says after that is
+  // turned. It has to know it after it was started anew, too.
+  async padFrame() {
+    if (!since('1.1.88') && !only) return 'from 1.1.88'; if (Number(device.api) < 37) return "before Android 17 a touchpad's pointer is Android's";
+    const open = async () => { sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running()); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); await sleep(1500); };
+    const WAYS = { right: [1, 0], down: [0, 1], left: [-1, 0], up: [0, -1] }, seen = {}, last = async () => (await state()).taps.filter(t => t.event === 'move').at(-1);
+    const log = () => sh('logcat', '-d', '-s', 'Multitap:I').split('\n').map(l => l.split('touchpad: ')[1]?.trim()).filter(Boolean), before = log().length, heard = () => log().slice(before);
+    const fail = (what, more) => Error(`${what}: ${JSON.stringify({ ...seen, ...more, log: heard() })}`);
+    const taken = async what => { const modes = [...sh('dumpsys', 'input').matchAll(/Pointer capture mode: (\w+)/g)].map(m => m[1]); if (!modes.includes('RELATIVE')) throw fail(`${what}: the app does not have the pointer (${modes})`); };
+    const stroke = (from, to, ms) => [down(1, from), 30, ...slide(1, from, to, ms), 100, up(1), 400];
+    // How far the desktop's cursor goes for a finger's 16 mm, in points of the screen: the other way first, so that there is room. raw: what the pad says for a way.
+    const goes = async (pad, raw) => { const p = picture(), found = {}; if (!p) throw Error('no picture'); for (const [way, v] of Object.entries(WAYS)) {
+      const at = raw(v).map(n => n * 8), back = at.map(n => -n); await pad.send(...stroke(at, back, 160)); const a = await last(); await pad.send(...stroke(back, at, 160)); const b = await last();
+      const dx = Math.round((b.x - a.x) * p.width), dy = Math.round((b.y - a.y) * p.height), along = dx * v[0] + dy * v[1]; found[way] = [dx, dy];
+      if (!(along > 60) || Math.abs(dx * v[1] + dy * v[0]) > along / 3) throw fail(`a finger that goes ${way} took the desktop's cursor ${dx}, ${dy}`, { found });
+    } return found; };
+    let pad = null; const same = v => v, warm = () => hears('move', 1, () => pad.send(...stroke([-9, 0], [9, 0], 180), ...stroke([0, -9], [0, 9], 180), ...stroke([9, 0], [-9, 0], 180), 300));
+    try {
+      await act('pointer'); sh('settings', 'put', 'system', 'touchpad_tap_to_click', '1'); sh('settings', 'put', 'system', 'accelerometer_rotation', '0'); await open();
+      pad = await plug('Multitap touchpad', ...PAD); await warm(); seen.upright = await goes(pad, same); await taken('upright');
+      sh('settings', 'put', 'system', 'user_rotation', '1'); await until('the picture on its side', 15_000, () => { const p = picture(); return p && p.screen[0] > p.screen[1] ? p : null; }); await sleep(1500);
+      await warm(); seen.onItsSide = await goes(pad, same); await taken('on its side'); writeFileSync(join(out, 'pad-on-its-side.png'), adb('exec-out', 'screencap', '-p'));
+      seen.own = heard(); if (seen.own.some(l => !/: NONE,/.test(l))) throw fail("Android's own pad was taken for a turned one");
+      await pad.unplug(); pad = await plug('Multitap turned touchpad', ...PAD); sh('settings', 'put', 'system', 'user_rotation', '0'); await sleep(2500); await open();
+      // To the right is down for this pad, and down is to the left. A finger goes lead mm as Android's pointer, rests while the pointer changes
+      // hands (Android's touchpad code says nothing for 0.2 s after it), and goes on.
+      const raw = ([x, y]) => [-y, x], turned = (way, lead) => { const r = raw(way), a = way.map((v, i) => -(v * lead + r[i] * 14) / 2), b = a.map((v, i) => v + way[i] * lead), c = b.map((v, i) => v + r[i] * 14);
+        return [down(1, a), 30, ...slide(1, a, b, Math.max(30, Math.round(lead * 1.6) * 10)), 260, ...slide(1, b, c, 200), 100, up(1), 600]; };
+      const found = lines => lines.some(l => /: LEFT,/.test(l)); let lead = 4; seen.strokes = [];
+      for (let i = 0; i < 20 && !found(seen.strokes.flat().map(String)); i++) { const n = log().length; await pad.send(...turned(Object.values(WAYS)[i % 4], lead)); const said = log().slice(n); seen.strokes.push([+lead.toFixed(1), ...said]); if (!said.length) lead = lead >= 7 ? 3 : lead + 0.5; }
+      if (!found(seen.strokes.flat().map(String))) throw fail('how the turned pad lies was not found');
+      seen.turned = await goes(pad, raw); await taken('the turned pad');
+      // Two fingers that go up on it, which it calls to the right.
+      const from = (await state()).wheel.y; await pad.send(down(2, [-9, 0]), 120, ...slide(2, [-9, 0], [9, 0], 300), 150, up(2), 600); seen.twoFingersUp = +(((await state()).wheel.y - from) / 120).toFixed(2); if (!(seen.twoFingersUp < 0)) throw fail('two fingers up on the turned pad turned the wheel the other way');
+      // Known after the app was started anew, from the first stroke on.
+      await open(); const n = log().length; await pad.send(...turned(WAYS.right, lead)); seen.remembered = await goes(pad, raw); await taken('after the app was started anew');
+      seen.again = log().slice(n); if (seen.again.some(l => !/: LEFT,/.test(l))) throw fail('the turned pad was not known any more');
+    } finally { await pad?.unplug(); sh('settings', 'put', 'system', 'user_rotation', '0'); await act('nopointer'); }
+    return seen;
+  },
   // The same beginning, and a little later UDP goes through on the same network: the server's next grant, 30 s after the first, finds it.
   async udpAgain() {
     if (!since('1.1.68')) return 'from 1.1.68';

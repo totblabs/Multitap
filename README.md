@@ -60,7 +60,7 @@ Everything is in Korean and English.
 | Proxmox VE | Version 8 or 9, with its API reachable from the server (port 8006 by default) |
 | Desktop (Host) | Windows 10 or 11, x64, as a Proxmox VM or a physical PC |
 | Clients | Windows 10 or 11, x64. Android 8.0 (API 26) or later |
-| Video and sound | H.264 at 30 or 60 fps and 4 to 100 Mbps (automatic by default), Opus sound. The resolution follows the client window |
+| Video and sound | H.264 at 4 to 100 Mbps (automatic by default), Opus sound. The frame rate goes as high as the viewing screen and the desktop's graphics card allow, up to 60 fps without one. The resolution follows the client window |
 | Screens | One or two for a connection. Two need the Windows app and two monitors |
 | Connections | One at a time for each desktop |
 | Ports | TCP 18480 (console, apps, Hosts) and UDP 18481 (media; without it, connections stay on TCP) |

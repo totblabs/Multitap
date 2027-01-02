@@ -2292,6 +2292,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       // system-keys-v1: how this device lets the desktop have Alt+Tab and the
       // Windows key (AndroidSystemKeys.code).
       if (_media?.diagnostics['systemKeys'] case final int way) 'systemKeys': way,
+      // pad-frame-v1: how the axes of this device's touchpad lie (PadFrame.code).
+      if (_media?.diagnostics['padTurn'] case final int turn) 'padTurn': turn,
       ..._counters.board(
         _media?.diagnostics['boardKeys'],
         _media?.diagnostics['boardKeysLeft'],
