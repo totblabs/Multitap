@@ -4,6 +4,7 @@
 //
 //   client -> service     {"type":"pointer.hold","on":bool}
 //   service -> injector   {"type":"system.hold","on":bool,"device":bool}, on the injector's input pipe
+//                         {"type":"system.finger"}: a finger is used that the stream's worker has (HeldPointer::finger)
 //   injector -> service   records of 64 bytes, on a pipe of their own: a report for the Host's USB mouse (only the service
 //                         has that device), how the pointer stands, and at the end counts, also of each window in front
 //   service -> client     {"type":"pointer.held", ...}: how the pointer stands, in shares of the picture
@@ -26,6 +27,7 @@ namespace host::held {
 inline constexpr const char* pointerHoldProtocol = "pointer-hold-v1";
 inline constexpr char clientHold[] = "pointer.hold";
 inline constexpr char injectorHold[] = "system.hold";
+inline constexpr char injectorFinger[] = "system.finger";
 
 // session.start of an ordinary stream whose broker granted it. It stands on two others: the client draws the cursor
 // (cursor-v1), and movement goes on where a game takes no place (relative-mouse-v1).
@@ -57,6 +59,7 @@ struct HoldMessage { bool on = false, device = false; };
 inline std::string holdJson(const HoldMessage& hold) {
   return std::string("{\"type\":\"") + injectorHold + "\",\"on\":" + (hold.on ? "true" : "false") + ",\"device\":" + (hold.device ? "true" : "false") + '}';
 }
+inline std::string fingerJson() { return std::string("{\"type\":\"") + injectorFinger + "\"}"; }
 inline std::optional<HoldMessage> parseHold(const Json& message) {
   const auto* on = std::get_if<bool>(&message.get("on").value);
   const auto* device = std::get_if<bool>(&message.get("device").value);

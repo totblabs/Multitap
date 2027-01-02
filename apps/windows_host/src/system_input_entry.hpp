@@ -194,8 +194,9 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
         return injector.apply(message);
       };
       io.text = [&](const Json& message) { pointer->behind(); return injector.text(message); };
-      io.touch = [&](const Json& message) { pointer->behind(); return injector.touch(message); };
-      io.pen = [&](const Json& message) { pointer->behind(); return injector.pen(message); };
+      io.touch = [&](const Json& message) { pointer->behind(); pointer->finger(); return injector.touch(message); };
+      io.pen = [&](const Json& message) { pointer->behind(); pointer->finger(); return injector.pen(message); };
+      io.finger = [&] { pointer->finger(); };
       io.area = [&](const Json& message) {
         const auto area = parseArea(message);
         if (!area) return false;

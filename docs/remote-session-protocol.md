@@ -1799,11 +1799,11 @@ mouse captured or confined, or the cursor is hidden by a program.
    goes to a place with no line, until another cursor is seen.
 
 Chromium passes over mouse messages for 500 ms after a finger's last word when
-they name the place where the cursor is at that moment. So there the mouse goes
-to and fro by one pixel along the line, 60 times in a call, and again every
-20 ms until the page answers; in a drag four times to a movement. A button goes
-down and up with a movement in the same call, and the last movement comes with
-the release. Chromium and Firefox take a touch that Windows took back for one
+they name the place where the cursor is at that moment, unless they are older
+than that word. So over a browser the mouse's words carry the time just before
+the finger came down (`MOUSEINPUT.time`), in the look and for 560 ms after the
+touch has been taken back; a page that has not answered after 20 ms is told once
+more, by a pixel along the line and back. Chromium and Firefox take a touch that Windows took back for one
 that was lifted, and click below the finger. So over a browser the contact
 first goes 40 pixels (at 100 %) aside, where it is no tap any more, stands there
 for 45 ms, so that it throws no page either, and is cancelled then; the button
@@ -1819,6 +1819,12 @@ WinForms, Edge, Whale and VS Code let their lines be taken, and the borders of
 their windows, Firefox's too. Firefox's pages are left out (beside a list they
 see no mouse while a finger is down), and WPF gives no cursor then: there a
 finger is what it was.
+
+The look and the drag are the work of the stream's worker, also while the
+client holds the mouse. Where the SYSTEM injector has the fingers
+([system-input.md](system-input.md#which-stream-gets-it): a standard user's
+stream, and one that has met a window of Windows itself) nothing is answered, and
+a finger is what it was.
 
 Journal: hostAction 315 at the end of a stream whose client asked.
 `expected` questions, `items` borders of windows and `width` other lines

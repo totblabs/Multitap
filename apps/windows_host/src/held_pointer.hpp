@@ -405,6 +405,8 @@ class HeldPointer {
   static constexpr uint64_t behindUs = 2000;      // a button or the wheel has reached the application by then
   static constexpr uint64_t goneUs = 200000;      // what the mouse was told so shortly before it went may not have reached it
   static constexpr uint64_t looseUs = 100000;     // movement that nobody waits for has come by then
+  // So long after the last word of a finger or a pen the pointer may still go with it.
+  static constexpr uint64_t fingerUs = 1000000;
   // A place and the pixels beside it, the nearest first.
   static constexpr std::array<Spot, 9> around{{{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}}};
 
@@ -473,6 +475,10 @@ class HeldPointer {
     while (pressedAtUs_ && os_.pause && os_.nowUs() - pressedAtUs_ < behindUs) os_.pause(100);
     pressedAtUs_ = 0;
   }
+
+  // A finger or a pen is used beside the mouse: Windows brings the pointer to it, and a finger that drags a line (edge_grab.hpp) does so with the
+  // pointer. Said again while it goes on. What moves the pointer for a while is that, and no application with a pointer of its own.
+  void finger() { fingerUntilUs_ = os_.nowUs() + fingerUs; }
 
   Do event(const Event& e) {
     const bool held = on_;
@@ -868,7 +874,7 @@ class HeldPointer {
     }
     raced_ = true; ballistics_.doubt();
     if (nearTo(from, to)) return;
-    if (movement_ || (rest_ && restAtUs_) || now - looseAtUs_ < looseUs) return;
+    if (movement_ || (rest_ && restAtUs_) || now - looseAtUs_ < looseUs || now < fingerUntilUs_) return;
     ++here().of[Stay::strays];
     pull(to);
     // From where the mouse has just brought it, and to another spot than the last time: the same again and again is that spot (pulled_).
@@ -1074,7 +1080,7 @@ class HeldPointer {
         // Something else takes the pointer away. From where the mouse brought it, see() has seen that. An injected place may never
         // have been there, for some games drop those: that says nothing while the mouse may still give its first answer, nor where
         // there is no mouse yet and Windows' history has nothing of the place.
-        if (restAtUs_ && !(device_ ? works_ && !alive_ && now < answerUntilUs_ : restGone_)) pull(*at);
+        if (restAtUs_ && now >= fingerUntilUs_ && !(device_ ? works_ && !alive_ && now < answerUntilUs_ : restGone_)) pull(*at);
         rest_ = *at;
       }
     }
@@ -1184,7 +1190,7 @@ class HeldPointer {
   // movedAtUs_: since when the pointer is where the history does not have it; 0: it is not. behindAtUs_: since when it lags.
   // cameAtUs_: when the last report came. answerUntilUs_: so long the mouse's first answer may still come.
   uint64_t comingAtUs_ = 0, movedAtUs_ = 0, behindAtUs_ = 0, cameAtUs_ = 0, lookedAtUs_ = 0, askAtUs_ = 0, looseAtUs_ = 0;
-  uint64_t raisedAtUs_ = 0, answerUntilUs_ = 0, muteUntilUs_ = 0, mutedUs_ = muteUs, listedAtUs_ = 0, settingsAtUs_ = 0, movementAtUs_ = 0, roomAtUs_ = 0, pulledAtUs_ = 0, restAtUs_ = 0, pressedAtUs_ = 0;
+  uint64_t raisedAtUs_ = 0, answerUntilUs_ = 0, muteUntilUs_ = 0, mutedUs_ = muteUs, listedAtUs_ = 0, settingsAtUs_ = 0, movementAtUs_ = 0, roomAtUs_ = 0, pulledAtUs_ = 0, restAtUs_ = 0, pressedAtUs_ = 0, fingerUntilUs_ = 0;
   Room room_;
   // The client's last place; where the pointer was left (restAtUs_: when a place was injected; 0: the mouse brought
   // it there); where an application puts it back; where Windows has it, by the last look, and where programs may still see it.

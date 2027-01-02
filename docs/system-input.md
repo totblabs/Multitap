@@ -43,7 +43,7 @@ When the stream's relay starts (`sysinput::systemInputNeed`):
 | High (administrator) | `PromptOnSecureDesktop = 0` and `ConsentPromptBehaviorAdmin != 0` | yes, all input of the stream |
 | High (administrator) | secure desktop on (Windows default), or prompts off | not yet: the worker injects until it meets a window it cannot reach |
 | any | independent outputs (모든 모니터) | decided by the two rows above, like one stream |
-| any | the client holds the mouse (pointer-hold-v1) | yes, from the first `pointer.hold` on, all input of the stream |
+| any | the client holds the mouse (pointer-hold-v1) | yes, from the first `pointer.hold` on, all input of the stream but the fingers |
 
 A worker without an injector looks ten times a second at the window in front and
 at the one where the client last pointed (`input_reach.hpp`; Windows also drops a
@@ -59,8 +59,19 @@ the worker ends there. The
 worker asks again every 2 s while the input still comes to it unmarked; the
 service starts at most eight injectors for one stream.
 
-All input of a stream with an injector goes through it. Switching back when the
-window is gone was not chosen: a prompt can appear between two events.
+All input of a stream with an injector goes through it, with one exception. One
+that is there only because the client holds the mouse leaves the fingers to the
+worker: `touch`, and `edge` and `edgeTake`, the words about them. The worker
+finds the lines a finger may drag ([edge-grab-v1](remote-session-protocol.md#edges-by-finger-edge-grab-v1)),
+and the mouse of a tablet's keyboard must not end that. When that worker meets a
+window it cannot reach (with a client that has fingers it looks for one whatever
+the last input was), the injector takes the fingers too for the rest of the
+stream, and so does every later injector of it. Where the injector has the
+fingers no line is named: a standard user's stream, and one that has met such a
+window.
+
+Switching back when the window is gone was not chosen: a prompt can appear
+between two events.
 
 The two policy values are only read. No policy or registry value is written.
 
@@ -114,10 +125,17 @@ client -> broker -> service -> the injector's pipe -> HeldPointer (held_pointer.
 * The service tells the injector `{"type":"system.hold", on, device}`: whether the
   client holds the mouse, and whether Windows reads the USB mouse. A client's
   message of that type is refused.
-* Keys, text and touch are injected as ever, in the client's order: a button that
+* Keys and text are injected as ever, in the client's order: a button that
   waits for its place keeps the keys behind it waiting too, and what is injected
   right behind a button waits until its report has reached Windows (2 ms), so a
   Ctrl+click stays one.
+* A finger or a pen brings Windows' pointer to it, and a finger that drags a line
+  does so with the pointer. The injector must not take that for an application
+  with a pointer of its own (the client would be told movement). It knows of the
+  pens and fingers it injects; of those the worker has the service tells it,
+  `{"type":"system.finger"}`, at every word about one and five times a second while
+  one moves. For a second after that nothing is concluded from what moves the
+  pointer.
 * A button that is down when the hold ends comes up by the client's own release.
   Whatever else ends (the injector, the stream, the client's connection), the
   service lets go of the mouse's buttons.

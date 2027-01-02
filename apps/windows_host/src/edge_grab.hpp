@@ -14,11 +14,13 @@
 // - Explorer, regedit and WinForms show their cursor 0 to 6 ms after one movement of the mouse, also while a finger rests.
 //   WPF does not answer while a finger is down, nor for half a second after it: not found.
 // - Firefox's pages are left out: beside a list they never saw the mouse while a finger was down. They keep the plain touch.
-// - Chromium (Edge, Whale, VS Code) passes over the mouse for 500 ms after a finger's last word, but only what stands at the
-//   cursor's own place when the program reads it. Many movements in one call, one pixel to and fro, get through: the line
-//   was found 36 times of 36, after 3 to 37 ms. In a drag four to a movement are enough, and a button must be followed by a
-//   movement in the same call.
-// - Taps and swipes do the same with such a look as without.
+// - Chromium (Edge, Whale, VS Code) passes over the mouse for 500 ms after a finger's last word: over what stands at the cursor's
+//   own place when the program reads it, unless it is older than that word. Every word of a mouse has a time, so the mouse's here
+//   carry the one just before the finger came down (earlier), and one movement is heard at once: 160 times of 160 after 2 to 4 ms, in
+//   windows of every size, at 100 and at 150 %. Before, sixty movements to and fro in one call were to get through by chance; they
+//   did on a small desktop, and hardly half of them on a large one at 150 %.
+// - Taps and swipes do the same with such a look as without. So does a long press: a finger that rests for about a second in a page has
+//   a word chosen by the browser before it drags the line (which goes right), and Edge then opens its small menu for that word.
 // - Chromium puts the cursor away while a finger is down. With the first movement the one from before stands there again, until the
 //   page has answered (up to 55 ms): in VS Code the line dragged a moment ago was "found" 12 pixels beside it.
 // - Chromium and Firefox take a touch that is taken back for one that was lifted: whatever is below a finger that did not move
@@ -339,8 +341,8 @@ struct Env {
   std::function<bool()> shows;  // some cursor stands on the screen, whatever it says
   // The injector. False: the finger no longer rests there, and nothing was done.
   std::function<bool(uint64_t token)> resting;
-  std::function<bool(uint64_t token, const std::vector<POINT>&)> hover;
-  std::function<void(uint64_t token, const std::vector<POINT>&)> back;
+  std::function<bool(uint64_t token, const std::vector<POINT>&, bool chromium)> hover;
+  std::function<void(uint64_t token)> back;
   std::function<bool(uint64_t token, const Line&)> found;
   std::function<void(const Asked&, const Line&)> answer;
   std::function<void(int ms)> pause = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
@@ -353,15 +355,9 @@ inline POINT besideAlong(POINT at, Way way, int by, const RECT& area) {
   moved = moved + by > high || moved + by < low ? moved - by : moved + by;
   return at;
 }
-// Movements that end at a place. More than one goes to and fro by a pixel along the line (Chromium, see above).
-inline std::vector<POINT> movesTo(POINT at, Way way, int count, const RECT& area) {
-  std::vector<POINT> moves(size_t(std::max(1, count)), at);
-  for (size_t n = 0; n + 1 < moves.size(); ++n) if ((moves.size() - 1 - n) & 1) moves[n] = besideAlong(at, way, 1, area);
-  return moves;
-}
-
-inline constexpr int chromiumHover = 60, chromiumMove = 4, chromiumLast = 24;
-// Chromium may read all movements of one call as the last of them, which it passes over: after so many ms they come again.
+// The time of the mouse's words beside a finger over Chromium (see above): before the finger came down. 0 would mean now.
+inline DWORD earlier(DWORD fingerCame) { const DWORD time = fingerCame - 1; return time ? time : time - 1; }
+// A page that has not answered after so many ms is told once more, by a pixel along the line and back.
 inline constexpr int chromiumAgain = 20;
 inline constexpr std::chrono::milliseconds lookLongest{300};
 inline constexpr int lookTries = 8;
@@ -409,7 +405,7 @@ class Look {
     const auto picture = env_.picture(seen);
     if (!picture || !env_.resting(asked.token)) return best;
     // answered: after a movement of this look a cursor was seen that is no line's, so what a line's cursor says from then on is new.
-    bool hovered = false, chromium = false, answered = false;
+    bool hovered = false, answered = false;
     const auto late = [&] { return std::chrono::steady_clock::now() - began > lookLongest; };
     // Where to ask, the nearest line first.
     const auto lines = home.root ? shownLines(*picture, asked.finger, asked.reachX, asked.reachY, scale) : std::vector<Shown>{};
@@ -424,16 +420,15 @@ class Look {
     }
     // Goes there and waits for what the program makes of it. `until`: what is waited for.
     const auto ask = [&](POINT at, Way way, const Under& under, int patience, const std::function<bool(Way)>& until) {
-      const auto moves = movesTo(at, way, under.chromium ? chromiumHover : 1, asked.area);
-      if (!env_.hover(asked.token, moves)) return false;
-      hovered = true; chromium = under.chromium; { std::lock_guard lock(mutex_); ++counts_.hovers; }
+      if (!env_.hover(asked.token, {at}, under.chromium)) return false;
+      hovered = true; { std::lock_guard lock(mutex_); ++counts_.hovers; }
       for (auto from = std::chrono::steady_clock::now(), sent = from;;) {
         const Way now_ = env_.cursor();
         if (now_ == Way::none && env_.shows()) answered = true;
         if (until(now_)) return true;
         const auto now = std::chrono::steady_clock::now();
         if (now - from >= std::chrono::milliseconds(patience) || !env_.resting(asked.token)) return false;
-        if (under.chromium && now - sent >= std::chrono::milliseconds(chromiumAgain)) { if (!env_.hover(asked.token, moves)) return false; sent = now; }
+        if (under.chromium && now - sent >= std::chrono::milliseconds(chromiumAgain)) { if (!env_.hover(asked.token, {besideAlong(at, way, 1, asked.area), at}, true)) return false; sent = now; }
         env_.pause(1);
       }
     };
@@ -454,12 +449,17 @@ class Look {
     for (size_t n = 0; n < places.size() && !late() && env_.resting(asked.token); ++n) {
       const auto& place = places[n]; Way said = Way::none; const Patience& patience = place.under.browser ? browserPatience : plainPatience;
       const auto here = [&](int longest) { return ask(place.at, place.shown->way, place.under, longest, [&](Way now) { said = now; return now != Way::none; }); };
-      if (!here(n + 1 == places.size() && !best ? patience.last : n ? patience.next : patience.first)) continue;
+      const bool lastPlace = n + 1 == places.size() && !best;
+      if (!here(lastPlace ? patience.last : n ? patience.next : patience.first)) continue;
       // Chromium, and this is the first cursor of all: it may be the one from before (see above). Then the same once more. A page that
       // itself has begun to drag the line under the finger says so wherever the mouse goes: that is no other line's cursor.
       if (place.under.chromium && !answered) {
         const bool mine = place.shown->away <= 4 * scale && said == place.shown->way;
-        if ((!clear() && !mine) || !env_.resting(asked.token) || !here(patience.last)) continue;
+        // How fast it answers it has just shown, so the same place gets no more than that: 120 ms more at the edge of a marked row of
+        // VS Code's list had left no time for the line behind it.
+        const auto asking = std::chrono::steady_clock::now(); const bool other = clear();
+        const int took = int(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asking).count());
+        if ((!other && !mine) || !env_.resting(asked.token) || !here(lastPlace || !other ? patience.last : std::clamp(30 + 2 * took, patience.next, patience.last))) continue;
       }
       // The program knows better than the picture how the line stands: between two headings of a list the mouse was asked about
       // the lower edge of the heading.
@@ -472,9 +472,9 @@ class Look {
       best = line;
       break;
     }
-    // The mouse goes back to where it was; a page of Chromium is shown it leave the line. It is not waited for: a page that is
-    // made to see the mouse beside the line keeps it there, and VS Code opens a bubble there half a second later, over the line.
-    if (hovered) env_.back(asked.token, chromium ? movesTo(asked.finger, Way::upright, chromiumHover, asked.area) : std::vector<POINT>{});
+    // The mouse goes straight back to where it was: a page that is made to see it beside the line keeps it there, and VS Code opens a
+    // bubble there half a second later, over the line.
+    if (hovered) env_.back(asked.token);
     return best;
   }
 
@@ -492,7 +492,7 @@ class Look {
       }
       const auto from = std::chrono::steady_clock::now();
       std::optional<Line> line;
-      try { line = look(asked); } catch (...) { env_.back(asked.token, {}); }
+      try { line = look(asked); } catch (...) { env_.back(asked.token); }
       const bool told = line && env_.found(asked.token, *line), rested = told || env_.resting(asked.token);
       const auto ms = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count());
       if (told) try { env_.answer(asked, *line); } catch (...) { }
@@ -635,15 +635,16 @@ inline std::array<POINT, 2> aside(const Line& line, POINT finger, const RECT& ar
 }
 struct Drag {
   uint32_t id = 0; Line line; POINT rest{}, mouse{};
-  // Until then Chromium takes the mouse for the finger's.
-  std::chrono::steady_clock::time_point listens{};
+  // Over a browser: until then Chromium takes the mouse for the finger's, unless its words carry this time (earlier).
+  std::chrono::steady_clock::time_point listens{}; DWORD early = 0;
+  DWORD time() const { return std::chrono::steady_clock::now() < listens ? early : 0; }
 };
-// A movement to a desktop pixel (as planRemotePointerInput makes them), or a button where the mouse is.
-inline INPUT mouseTo(POINT at, const RECT& desktop) {
+// A movement to a desktop pixel (as planRemotePointerInput makes them), or a button where the mouse is. time 0: now.
+inline INPUT mouseTo(POINT at, const RECT& desktop, DWORD time = 0) {
   const auto share = [](int64_t pixel, int64_t size) { return LONG((pixel * 65536 + 32768) / std::max<int64_t>(1, size)); };
   INPUT input{}; input.type = INPUT_MOUSE; input.mi.dx = share(int64_t(at.x) - desktop.left, int64_t(desktop.right) - desktop.left); input.mi.dy = share(int64_t(at.y) - desktop.top, int64_t(desktop.bottom) - desktop.top);
-  input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+  input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK; input.mi.time = time;
   return input;
 }
-inline INPUT leftButton(bool down) { INPUT input{}; input.type = INPUT_MOUSE; input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; return input; }
+inline INPUT leftButton(bool down, DWORD time = 0) { INPUT input{}; input.type = INPUT_MOUSE; input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; input.mi.time = time; return input; }
 }  // namespace host::edge

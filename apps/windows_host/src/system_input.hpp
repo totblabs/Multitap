@@ -9,7 +9,9 @@
 // the same wall at consent.exe. For such a stream the SERVICE writes the
 // client's input to a SYSTEM injector it started in the stream's own console
 // session, for the whole stream (no switching per window: nothing to race when a
-// prompt appears, no key held across a hand-over).
+// prompt appears, no key held across a hand-over). An injector that is there only
+// because the client holds the mouse (pointer-hold-v1) leaves the fingers to the
+// worker, until that one meets a window it cannot reach.
 //
 // The boundary:
 //   * input comes only from the service's control path, which carries the
@@ -222,6 +224,7 @@ struct InjectorIo {
   std::function<void(Note)> note;                // counts only
   // The client holds the mouse (held_input.hpp). All optional: without them nothing is held.
   std::function<bool(const Json&)> hold;         // system.hold
+  std::function<void()> finger;                  // system.finger: the stream's worker has a finger, which may move the pointer
   std::function<uint32_t()> tick;                // the held pointer's own work between two inputs; the microseconds until it wants the next
   std::function<void()> away;                    // another desktop takes the input: nothing of the held pointer stays pressed
 };
@@ -271,6 +274,7 @@ inline InjectorExit runSystemInput(const InjectorConfig& config, const InjectorI
       const auto type = message->get("type").string();
       if (type == injectorArea) (void)io.area(*message);
       else if (type == held::injectorHold) { if (io.hold) (void)io.hold(*message); }
+      else if (type == held::injectorFinger) { if (io.finger) io.finger(); }
       else note(Note::offDesktop);
       continue;
     }
@@ -286,6 +290,7 @@ inline InjectorExit runSystemInput(const InjectorConfig& config, const InjectorI
     const auto type = message->get("type").string();
     if (type == injectorArea) { (void)io.area(*message); continue; }
     if (type == held::injectorHold) { if (io.hold) (void)io.hold(*message); continue; }
+    if (type == held::injectorFinger) { if (io.finger) io.finger(); continue; }
     note(Note::received);
     if (!secure::inputTypeAllowed(type)) { note(Note::dropped); continue; }
     if (type == "input.reset") { io.release(); continue; }
@@ -314,6 +319,7 @@ class ServiceSystemInput {
   static constexpr size_t pendingLimit = 512;                       // inputs waiting for the worker's placement
   static constexpr auto pendingAge = std::chrono::milliseconds(2000);  // a placement that takes longer is not waited for
   static constexpr auto holdLongest = std::chrono::milliseconds(2500);  // as RemoteInput's own hold of the pointer
+  static constexpr auto fingerAgain = std::chrono::milliseconds(200);   // a finger of the worker's is said again so often (held::HeldPointer::fingerUs)
 
   ServiceSystemInput() = default;
   ~ServiceSystemInput() { (void)close(); }
@@ -338,11 +344,14 @@ class ServiceSystemInput {
   };
   void secureSink(SecureSink sink) { std::lock_guard<std::mutex> lock(mutex_); secure_ = std::move(sink); }
 
-  // Relay thread: the injector the service launched for this stream.
-  void attach(std::shared_ptr<secure::ServiceHelper> helper) {
+  // Relay thread: the injector the service launched for this stream. fingers: it takes them too. One that is there only because the
+  // client holds the mouse leaves them to the worker, which finds the lines they may drag (edge_grab.hpp), until the worker meets a
+  // window it cannot reach (consume). From then on every injector of this stream takes them.
+  void attach(std::shared_ptr<secure::ServiceHelper> helper, bool fingers = true) {
     std::shared_ptr<secure::ServiceHelper> old;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      fingers_ = fingers_ || fingers;
       if (closed_) { old = std::move(helper); }
       else { old = std::move(helper_); helper_ = std::move(helper); broken_ = false; wanted_ = true; if (helper_ && !area_.empty()) (void)helper_->send(area_); if (helper_ && !hold_.empty()) (void)helper_->send(hold_); }
     }
@@ -374,7 +383,9 @@ class ServiceSystemInput {
       if (!secure::detail::wholeNumber(value.get("worker"), 0, 15, worker) || !secure::detail::wholeNumber(value.get("window"), 0, 15, window) ||
           !secure::inputUnreachable(uint32_t(worker), uint32_t(window))) return true;
       std::lock_guard<std::mutex> lock(mutex_);
-      if (!closed_ && !(helper_ && !broken_ && helper_->alive()) && asks_ < askLimit) { ++asks_; ask_ = Reach{uint32_t(worker), uint32_t(window)}; }
+      if (closed_) return true;
+      if (helper_ && !broken_ && helper_->alive()) { if (!std::exchange(fingers_, true)) ask_ = Reach{uint32_t(worker), uint32_t(window), false}; }
+      else if (asks_ < askLimit) { ++asks_; ask_ = Reach{uint32_t(worker), uint32_t(window), true}; }
       return true;
     }
     if (type != controlArea) return true;
@@ -394,8 +405,9 @@ class ServiceSystemInput {
     return true;
   }
 
-  // Relay thread, after consume(): the worker met a window it cannot reach and no injector is alive.
-  struct Reach { uint32_t worker, window; };
+  // Relay thread, after consume(): the worker met a window it cannot reach. start: no injector is alive; otherwise the one there is
+  // takes the fingers from now on.
+  struct Reach { uint32_t worker, window; bool start; };
   std::optional<Reach> takeAsk() { std::lock_guard<std::mutex> lock(mutex_); return std::exchange(ask_, std::nullopt); }
 
   // lock-stream-v1, the desktop as it is: the picture shows the area's display with bars beside it. The client's places are of the
@@ -428,11 +440,17 @@ class ServiceSystemInput {
     if (!secure::inputTypeAllowed(type)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!wanted_ || tracks_ || heldPointer(command, Clock::now())) return false;
-    if (!helper_ || broken_ || !helper_->alive()) { ++counts_.fellBack; return false; }
-    const auto text = jsonObject(command);
-    if (text.size() > secure::ServiceSecure::inputLimit) { ++counts_.fellBack; return false; }
-    if (!helper_->send(text)) { gone(); ++counts_.writeFailed; return false; }
-    ++counts_.routed;
+    // edge-grab-v1: two words about a finger. An injector looks for no line, so with its fingers they are nobody's: marked, not sent.
+    const auto event = command.get("event").string();
+    const bool word = event == "edge" || event == "edgeTake";
+    if (!fingers_ && (word || event == "touch")) { finger(word); return false; }
+    if (!helper_ || broken_ || !helper_->alive()) { counts_.fellBack += !word; return false; }
+    if (!word) {
+      const auto text = jsonObject(command);
+      if (text.size() > secure::ServiceSecure::inputLimit) { ++counts_.fellBack; return false; }
+      if (!helper_->send(text)) { gone(); ++counts_.writeFailed; return false; }
+      ++counts_.routed;
+    }
     Json marker; marker.value = true;
     (*fields)[workerMarker] = std::move(marker);
     return true;
@@ -522,6 +540,13 @@ class ServiceSystemInput {
     const auto event = command.get("event").string();
     return moves(event) || event == "button" || event == "wheel";
   }
+  // A finger the worker has moves the pointer too: the injector that holds the client's mouse does not take it for an application's.
+  void finger(bool word) {
+    const auto now = Clock::now();
+    if (!injects() || (!word && now - fingerAt_ < fingerAgain)) return;
+    fingerAt_ = now;
+    if (!helper_->send(held::fingerJson())) gone();
+  }
   bool secureShown() const { return secure_.routing && secure_.send && secure_.routing(); }
   bool injects() const { return wanted_ && helper_ && !broken_ && helper_->alive(); }
   // Its pipe takes nothing more: it lets go of what it holds and ends (a client that holds the mouse gets another one).
@@ -599,8 +624,8 @@ class ServiceSystemInput {
   ServiceCounts counts_;
   std::set<std::string> buttons_;  // pressed through here and not let go of
   uint32_t seq_ = 0, asks_ = 0, lateSeq_ = 0;
-  Clock::time_point lateAt_{}, holdUntil_{};
+  Clock::time_point lateAt_{}, holdUntil_{}, fingerAt_{};
   std::optional<Reach> ask_;
-  bool broken_ = false, closed_ = false, wanted_ = false, tracks_ = false;
+  bool broken_ = false, closed_ = false, wanted_ = false, tracks_ = false, fingers_ = false;
 };
 }  // namespace host::sysinput

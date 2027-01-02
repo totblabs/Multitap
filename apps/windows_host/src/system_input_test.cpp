@@ -217,8 +217,8 @@ void injectorLoop() {
   // The client holds the mouse (held_input.hpp): the held pointer's own work goes on between two inputs, as often as it
   // wants; the service's word about it is no input; and nothing of it goes on under another desktop.
   {
-    World w; int holds = 0, ticks = 0, aways = 0, atAway = 0; std::vector<uint32_t> waits; uint32_t wants = 700;
-    w.inbox = {JsonParser::parse(R"({"type":"system.hold","on":true,"device":true})"), input("move", ",\"x\":0.1,\"y\":0.1")};
+    World w; int holds = 0, ticks = 0, aways = 0, atAway = 0, fingers = 0; std::vector<uint32_t> waits; uint32_t wants = 700;
+    w.inbox = {JsonParser::parse(R"({"type":"system.hold","on":true,"device":true})"), JsonParser::parse(held::fingerJson()), input("move", ",\"x\":0.1,\"y\":0.1")};
     int idle = 0;
     auto io = w.io();
     io.next = [&](uint32_t wait) -> std::optional<Json> {
@@ -231,9 +231,10 @@ void injectorLoop() {
       return {};
     };
     io.hold = [&](const Json& message) { ++holds; return held::parseHold(message).has_value(); };
+    io.finger = [&] { ++fingers; };
     io.tick = [&] { ++ticks; if (!w.self.inputDefault) ++atAway; return wants; };
     io.away = [&] { ++aways; };
-    expect(runSystemInput(w.config, io) == InjectorExit::transportClosed && holds == 2 && w.received == 1 && w.done == 1 && w.offDesktop == 0, "the service's word is taken on both desktops and is no input");
+    expect(runSystemInput(w.config, io) == InjectorExit::transportClosed && holds == 2 && fingers == 1 && w.received == 1 && w.done == 1 && w.offDesktop == 0, "the service's word is taken on both desktops and is no input");
     expect(waits.size() > 8 && waits[0] == 0 && waits[1] == 700 && waits[2] == 700, "the held pointer says when it wants to go on, from the moment the thread is on the user's desktop");
     expect(aways == 1 && atAway <= 1 && w.releases == 2, "another desktop takes the input: said once, and no work for the pointer meanwhile");
     expect(waits.back() == idleWaitUs && ticks >= 10, "however long it wants to rest, the scope is looked at as often as ever");
@@ -376,6 +377,40 @@ void serviceRouting() {
     auto during = JsonParser::parse(move); expect(!service.routeTrack(during) && !hasMarker(during), "a movement during the hold goes to the worker");
     (void)service.consume(JsonParser::parse(R"({"type":"worker.input.hold","sessionId":"s1","on":false})"), "s1");
     auto after = JsonParser::parse(move); expect(service.routeTrack(after) && marked(after), "and through the injector again afterwards");
+  }
+  // An injector that came because the client holds the mouse (pointer-hold-v1): the fingers stay with the worker, and the words about them too
+  // (edge-grab-v1), until the worker meets a window it cannot reach. From then on every injector of the stream takes them, and the words are
+  // nobody's: the worker gets them marked, the injector not at all.
+  {
+    ServiceSystemInput service; auto helper = std::make_shared<FakeHelper>(); service.attach(helper, false);
+    const char* fingers[] = {R"({"type":"input","sessionId":"s1","event":"touch","contacts":[{"id":1,"phase":"down","x":0.5,"y":0.5}]})", R"({"type":"input","sessionId":"s1","event":"edge","id":1,"x":0.5,"y":0.5,"w":0.01,"h":0.01})",
+                             R"({"type":"input","sessionId":"s1","event":"edgeTake","id":1})"};
+    const auto toWorker = [&] { size_t n = 0; for (const char* text : fingers) { auto command = JsonParser::parse(text); n += !service.route(command) && !hasMarker(command); } return n; };
+    const auto reach = JsonParser::parse(inputreach::askJson("s1", 3, secure::integrityUnknown));
+    const auto told = [](const FakeHelper& to) { return std::count(to.sent.begin(), to.sent.end(), held::fingerJson()); };
+    expect(toWorker() == 3 && helper->sent.size() == 3 && told(*helper) == 3, "a held mouse: the fingers stay with the worker, and the injector only hears that there is one");
+    for (const char* text : {R"({"type":"input","sessionId":"s1","event":"move","x":0.5,"y":0.5})", R"({"type":"input","sessionId":"s1","event":"text","text":"a"})", R"({"type":"input","sessionId":"s1","event":"pen","phase":"down","x":0.5,"y":0.5})", key.c_str(), R"({"type":"input.reset","sessionId":"s1"})"}) {
+      auto command = JsonParser::parse(text); expect(service.route(command) && marked(command), "everything else goes through the injector");
+    }
+    expect(helper->sent.size() == 8 && toWorker() == 3 && helper->sent.size() == 10 && told(*helper) == 5, "and the fingers stay after that; a touch is not said each time, a word about one is");
+    std::this_thread::sleep_for(ServiceSystemInput::fingerAgain + std::chrono::milliseconds(20)); auto later = JsonParser::parse(fingers[0]);
+    expect(!service.route(later) && told(*helper) == 6, "a touch that goes on is said again");
+    expect(service.consume(reach, "s1"), "the worker meets a window it cannot reach"); const auto asked = service.takeAsk();
+    expect(asked && !asked->start && asked->worker == 3 && asked->window == secure::integrityUnknown, "no second injector is started for it");
+    expect(toWorker() == 0 && helper->sent.size() == 12 && helper->sent[11].find("\"touch\"") != std::string::npos, "the one there is takes the fingers now, and no word about them");
+    expect(service.consume(reach, "s1") && !service.takeAsk(), "told once");
+    auto next = std::make_shared<FakeHelper>(); service.attach(next, false);
+    expect(toWorker() == 0 && next->sent.size() == 1, "the next injector of this stream takes them too");
+    next->running = false; expect(toWorker() == 3, "without a live injector the worker has them again");
+    (void)service.consume(reach, "s1"); const auto again = service.takeAsk(); expect(again && again->start, "and a window out of its reach starts one");
+    const auto counts = service.close(); expect(counts.fellBack == 1 && counts.routed == 7, "a word about a finger is no input of its own");
+  }
+  // After a lock screen the next injector has what the one before had; one for an unreachable window takes the fingers whatever was before.
+  {
+    ServiceSystemInput service; service.attach(std::make_shared<FakeHelper>(), false); auto helper = std::make_shared<FakeHelper>(); service.attach(helper, false);
+    const char* touch = R"({"type":"input","sessionId":"s1","event":"touch","contacts":[{"id":1,"phase":"down","x":0.5,"y":0.5}]})";
+    auto before = JsonParser::parse(touch); expect(!service.route(before) && !hasMarker(before), "still the worker's");
+    service.attach(helper = std::make_shared<FakeHelper>(), true); auto after = JsonParser::parse(touch); expect(service.route(after) && marked(after) && helper->sent.size() == 1, "the injector's");
   }
   // Whether the client holds the mouse is said to the injector there is, and to every later one after the picture's rectangle.
   {
@@ -581,7 +616,7 @@ void outOfReach() {
     expect(service.consume(JsonParser::parse(bad), "s1") && !service.takeAsk(), "a window in reach or a malformed report asks for nothing");
   expect(service.consume(JsonParser::parse(text), "s1"), "the report never goes on to the server");
   const auto asked = service.takeAsk();
-  expect(asked && asked->worker == 3 && asked->window == integrityUnknown && !service.takeAsk(), "the relay sees it once, with both levels");
+  expect(asked && asked->start && asked->worker == 3 && asked->window == integrityUnknown && !service.takeAsk(), "the relay sees it once, with both levels");
   const auto helper = std::make_shared<FakeHelper>();
   service.attach(helper);
   auto after = input();

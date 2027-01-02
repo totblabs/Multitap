@@ -16,13 +16,14 @@ int main() {
   std::mutex mutex; std::optional<edge::Line> found; std::string tries;  // where the mouse asked, and what the cursor said there
   edge::Env env = edge::native::env();
   env.resting = [&](uint64_t token) { return input.edgeResting(token); };
-  env.hover = [&](uint64_t token, const std::vector<POINT>& moves) { tries += " " + std::to_string(moves.back().x) + "," + std::to_string(moves.back().y); return input.edgeHover(token, moves); };
+  std::chrono::steady_clock::time_point began; const auto since = [&] { return "@" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()); };
+  env.hover = [&](uint64_t token, const std::vector<POINT>& moves, bool chromium) { tries += " " + std::to_string(moves.back().x) + "," + std::to_string(moves.back().y) + since(); return input.edgeHover(token, moves, chromium); };
   env.cursor = [&, last = HCURSOR{}]() mutable {
     const auto way = edge::native::cursorOf(true); CURSORINFO info{sizeof(CURSORINFO)};
-    if (GetCursorInfo(&info) && info.hCursor != last) { last = info.hCursor; ICONINFOEXW icon{sizeof(ICONINFOEXW)}; std::ostringstream said; said << "=" << info.flags << "/" << std::hex << uintptr_t(last) << std::dec; if (last && GetIconInfoExW(last, &icon)) { said << "#" << icon.wResID; DeleteObject(icon.hbmMask); if (icon.hbmColor) DeleteObject(icon.hbmColor); } said << "(" << int(edge::cursorWay(last)) << ")"; tries += said.str(); }
+    if (GetCursorInfo(&info) && info.hCursor != last) { last = info.hCursor; ICONINFOEXW icon{sizeof(ICONINFOEXW)}; std::ostringstream said; said << "=" << info.flags << "/" << std::hex << uintptr_t(last) << std::dec; if (last && GetIconInfoExW(last, &icon)) { said << "#" << icon.wResID; DeleteObject(icon.hbmMask); if (icon.hbmColor) DeleteObject(icon.hbmColor); } said << "(" << int(edge::cursorWay(last)) << ")"; tries += said.str() + since(); }
     return way;
   };
-  env.back = [&](uint64_t token, const std::vector<POINT>& leave) { if (!there) input.edgeBack(token, leave); };
+  env.back = [&](uint64_t token) { if (!there) input.edgeBack(token); };
   env.found = [&](uint64_t token, const edge::Line& line) { auto mine = line; if (wait >= 0) mine.wait = wait; if (aside >= 0) mine.aside = aside; return input.edgeFound(token, mine); };
   env.answer = [&](const edge::Asked&, const edge::Line& line) { std::lock_guard lock(mutex); found = line; };
   edge::Look look(env);
@@ -48,14 +49,14 @@ int main() {
     question << "{\"type\":\"input\",\"event\":\"edge\",\"id\":3," << share(x, y) << ",\"w\":" << w / (area.right - 1) << ",\"h\":" << h / (area.bottom - 1) << '}';
     auto asked = input.edgeAsked(JsonParser::parse(question.str()));
     if (!asked) { std::cout << "no question" << std::endl; continue; }
-    const auto from = std::chrono::steady_clock::now(); look.ask(*asked); edge::Counts after;
+    const auto from = std::chrono::steady_clock::now(); began = from; look.ask(*asked); edge::Counts after;
     const auto done = [](const edge::Counts& c) { return c.borders + c.lines + c.none + c.ended; };
     do { std::this_thread::sleep_for(std::chrono::milliseconds(1)); after = look.counts(); } while (done(after) == done(before) && std::chrono::steady_clock::now() - from < std::chrono::seconds(3));
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
     std::lock_guard lock(mutex);
     if (!found) { std::cout << "none ms " << ms << " hovers " << after.hovers - before.hovers << (after.ended != before.ended ? " ended" : "") << " tries" << tries << std::endl; continue; }
     std::cout << (found->way == edge::Way::upright ? "upright" : found->way == edge::Way::level ? "level" : "corner") << " press " << found->press.x << " " << found->press.y << " shown " << found->shown.left << " " << found->shown.top << " " << found->shown.right << " " << found->shown.bottom
-              << " ms " << ms << " hovers " << after.hovers - before.hovers << (found->border ? " border" : "") << (found->chromium ? " chromium" : "") << (found->aside ? " aside" : "") << std::endl;
+              << " ms " << ms << " hovers " << after.hovers - before.hovers << (found->border ? " border" : "") << (found->chromium ? " chromium" : "") << (found->aside ? " aside" : "") << " tries" << tries << std::endl;
   }
   input.reset();
   return 0;

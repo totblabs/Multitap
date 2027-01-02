@@ -52,7 +52,8 @@ struct Windows {
   // over before the pointer moves.
   int writes = 0; bool nothing = false; uint64_t writtenAt = 0;
   bool frozen = false;                                       // nothing new gets into it
-  void keep(const Spot& left) { if (frozen) return; past.push_front({left, uint32_t(now / 15625)}); if (past.size() > 65) past.pop_back(); writes = int(moment() % 4 == 0 ? 1 + moment() % 3 : 0); nothing = moment() % 2 == 0; writtenAt = now + 60; }
+  uint32_t stamp = 0;                                        // the time what is injected carries; 0: now
+  void keep(const Spot& left) { if (frozen) return; past.push_front({left, stamp ? stamp : uint32_t(now / 15625)}); if (past.size() > 65) past.pop_back(); writes = int(moment() % 4 == 0 ? 1 + moment() % 3 : 0); nothing = moment() % 2 == 0; writtenAt = now + 60; }
   void ask(const Trail::Mark& mark, std::vector<Trail::Mark>& out) {
     if (now >= writtenAt) writes = 0;
     const size_t newest = writes ? 1 : 0, end = std::min(past.size(), newest + 64);
@@ -1412,6 +1413,44 @@ void cursorRule() {
   }
 }
 
+// Fingers beside the held mouse (edge-grab-v1): the stream's worker asks for lines with the same pointer, brings it back, and drags them with it.
+// That is no application's pointer: the client is told nothing of it, and its mouse goes on to its places. With the USB mouse and without it.
+void fingers() {
+  for (const bool device : {true, false}) for (const bool enhanced : {false, true}) for (const bool browser : {false, true}) for (const int32_t pace : {1, 3, 14}) {
+    Windows w; w.enhanced = enhanced; HeldPointer p(w.os()); p.hold(true, device); Client hand(w, p);
+    const std::string which = std::string(device ? "" : "no USB mouse, ") + (enhanced ? "precision on" : "precision off") + (browser ? ", a browser" : ", a window") + ", pace " + std::to_string(pace);
+    // The service says so at each question, and five times a second while the finger moves (ServiceSystemInput::finger).
+    uint64_t said = 0; const auto say = [&](bool word) { if (word || w.now - said >= 200000) { said = w.now; p.finger(); } };
+    // Over a browser all of it carries the time just before the finger came down (edge::earlier), and a place is told again by a pixel along the line and back.
+    const auto go = [&](int32_t x, int32_t y, bool again = false) { if (browser && again) w.inject(x, y + 1); w.inject(x, y); };
+    const auto rounds = [&](int count) { for (int i = 0; i < count; ++i) (void)hand.step(9 * std::cos(i * 0.1), 7 * std::sin(i * 0.13)); wait(w, p, 30000); require(off(w.at(), hand.place()) <= finest(w), "the mouse is " + std::to_string(off(w.at(), hand.place())) + " px from its place: " + which + ", " + std::to_string(count) + " steps, movement " + std::to_string(p.movement()) + "/" + std::to_string(hand.movement) + ", switches " + std::to_string(p.counts().switches) + ", told " + std::to_string(w.told.size()) + ", at " + std::to_string(w.now / 1000) + " ms"); };
+    rounds(120);
+    const size_t told = w.told.size();
+    for (int round = 0; round < 8; ++round) {
+      const Spot finger{900 + round * 40, 500 + round * 11}; w.stamp = browser ? uint32_t(w.now / 15625) - 1 : 0;
+      // Two looks at the same lines, a moment apart; the finger rests in both.
+      for (int looks = 0; looks < 2; ++looks) {
+        const Spot was = w.at(); say(true);
+        for (const int32_t beside : {0, -6, 0, -6, 9}) for (int n = 0; n < (browser ? 4 : 1); ++n) { go(finger.x + beside, finger.y, n > 0); wait(w, p, browser ? 20000 : 50000); }
+        w.inject(was.x, was.y); wait(w, p, 40000);
+        require(off(w.at(), was) <= 1, "the pointer did not stay where the look had brought it back: " + which);
+      }
+      // The line: there and back, and a finger that trembles at the end.
+      say(true); go(finger.x - 6, finger.y); const uint64_t listens = w.now + 560000;  // from then on the time is now
+      for (const int32_t way : {1, -1}) for (int i = 0; i < 40; ++i) { say(false); if (w.now >= listens) w.stamp = 0; go(w.at().x + way * pace, finger.y); wait(w, p, 8000); }
+      for (int i = 0; i < 20; ++i) { say(false); if (w.now >= listens) w.stamp = 0; go(finger.x - 6 + (i & 1) * 3, finger.y); wait(w, p, 16000); }
+      w.stamp = 0;
+      const Spot end = w.at(); wait(w, p, 100000); require(off(w.at(), end) <= 1, "the pointer did not stay where the finger had left it: " + which);
+      rounds(round % 2 ? 40 : 3);
+    }
+    require(w.told.size() == told && p.counts().switches == 0 && !p.movement(), "the finger's work was taken for an application's: " + which + ", " + std::to_string(w.told.size() - told) + " told, " + std::to_string(p.counts().switches) + " switches");
+    // A game that begins right after that is seen as ever, once the finger has been gone for a while.
+    const uint64_t gone = w.now; Spot spot{1280, 720}; w.game = [&] { if (w.now % 7000 < 25 && !(w.at() == spot)) w.put(spot.x, spot.y); };
+    while (!hand.movement && w.now - gone < 4000000) (void)hand.step(4, 3);
+    require(hand.movement && p.movement(), "a game that puts the pointer back was not seen after a finger: " + which);
+  }
+}
+
 void bytes() {
   require(reportBytes({5, -2, 300, -1, 2}) == std::array<uint8_t, 7>{5, 0xFE, 0xFF, 0x2C, 0x01, 0xFF, 2}, "a report's bytes are wrong");
   require(reportBytes({0, 99999, -99999, 999, -999}) == std::array<uint8_t, 7>{0, 0xFF, 0x7F, 0x01, 0x80, 127, uint8_t(-127)}, "a report out of reach was not cut");
@@ -1426,7 +1465,7 @@ void bytes() {
 
 int main() {
   try {
-    bytes(); cursorRule(); places(); curve(); clicks(); wheels(); hidden(); prompt(); putBack(); rooms(); without(); deaf(); starting(); order(); slow(); stalls(); busy(); overload(); asked(); unknownWay(); trembles(); standstill(); unread(); back(); dropped(); again(); watched(); dropsInjected(); ownPointer(); lockedIn(); mixed(); fineWheel(); records(); history(); taken(); ends(); blind();
+    bytes(); cursorRule(); fingers(); places(); curve(); clicks(); wheels(); hidden(); prompt(); putBack(); rooms(); without(); deaf(); starting(); order(); slow(); stalls(); busy(); overload(); asked(); unknownWay(); trembles(); standstill(); unread(); back(); dropped(); again(); watched(); dropsInjected(); ownPointer(); lockedIn(); mixed(); fineWheel(); records(); history(); taken(); ends(); blind();
     std::cout << "held pointer: " << checks << " checks passed\n";
     return 0;
   } catch (const std::exception& error) {

@@ -1641,10 +1641,10 @@ class ServiceBridge final : public AgentBridge {
           const uint32_t grants=trackSession?(relativeMouseTrackSessionRequested(command)?1u:0u):(relativeMouseSessionRequested(command)?1u:0u)|(textInputSessionRequested(command)?2u:0u)|(touchInputSessionRequested(command)?4u:0u)|(pointerHold?8u:0u)|(penInputSessionRequested(command)?16u:0u);
           return [image=executablePath(),console=session_.load(),worker=child.process.value,sid=secure::processUserSid(child.process.value),grants]{return sid?secure::launchSystemInput(image,console,worker,*sid,grants):std::nullopt;};
         };
-        // why: record 246/18.
+        // why: record 246/18. The fingers stay with the worker where the client only holds the mouse (4), and after a lock screen (5) as before it.
         const auto injectorLaunched=[&](std::optional<secure::SystemInputLaunch> launch,uint32_t workerLevel,uint32_t why){
           const uint32_t detail=(workerLevel&15u)|(why<<4);
-          if(launch){systemInputCounts=launch->counts;systemInput->attach(launch->helper);if(pointerHold)pointerHold->attach(std::exchange(launch->reports.value,nullptr));inputRecord(sysinput::record246Started,detail);}
+          if(launch){systemInputCounts=launch->counts;systemInput->attach(launch->helper,why<4);if(pointerHold)pointerHold->attach(std::exchange(launch->reports.value,nullptr));inputRecord(sysinput::record246Started,detail);}
           else{inputRecord(sysinput::record246StartFailed,detail);if(pointerHold)pointerHold->failed();}
         };
         const auto startSystemInput=[&](uint32_t workerLevel,uint32_t why){if(const auto launch=injectorLaunch())injectorLaunched(launch(),workerLevel,why);};
@@ -1662,7 +1662,7 @@ class ServiceBridge final : public AgentBridge {
           if(auto launch=std::exchange(heldLaunch.launch,std::nullopt);!launch||!pointerHold->served())try{injectorLaunched(std::move(launch),workerLevel,4);}catch(...){ }
         };
         // A worker that met a window it cannot reach (input_reach.hpp): an administrator's, and a window Windows shows.
-        const auto systemInputAsked=[&]{const auto ask=systemInput->takeAsk();if(!ask)return;try{inputRecord(secure::input246Unreachable,(ask->worker&15u)|((ask->window&15u)<<4));startSystemInput(ask->worker,3);}catch(...){ }};
+        const auto systemInputAsked=[&]{const auto ask=systemInput->takeAsk();if(!ask)return;try{inputRecord(secure::input246Unreachable,(ask->worker&15u)|((ask->window&15u)<<4));if(ask->start)startSystemInput(ask->worker,3);}catch(...){ }};
         uint32_t workerLevel=secure::integrityUnknown;
         // lock-stream-v1: the injector went by itself when Windows locked. The stream that had one gets the next with the desktop.
         const auto lockOver=[&]{if(systemInput->held())try{startSystemInput(workerLevel,5);}catch(...){ }};

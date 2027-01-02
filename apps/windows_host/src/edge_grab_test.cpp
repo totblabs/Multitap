@@ -188,7 +188,7 @@ struct Desk {
   // Chromium: the cursor is put away until the mouse moves.
   bool away = false;
   edge::Way shown = edge::Way::none, former = edge::Way::none; POINT mouse{50, 50}; int waited = 0;
-  bool resting = true, closed = false; int endsAfter = -1; std::vector<std::vector<POINT>> hovers, backs; std::vector<edge::Line> windows; Canvas canvas{{1000, 500}, 400, 400, 0xffffff}; int pictures = 0; int otherWindowFrom = 1 << 30, borderAt = -1;
+  bool resting = true, closed = false; int endsAfter = -1, backs = 0; std::vector<std::vector<POINT>> hovers; std::vector<bool> early; std::vector<edge::Line> windows; Canvas canvas{{1000, 500}, 400, 400, 0xffffff}; int pictures = 0; int otherWindowFrom = 1 << 30, borderAt = -1;
   edge::Env env() {
     edge::Env env;
     env.scale = [](POINT) { return 1.0; }; env.closed = [this](POINT) { return closed; }; env.borders = [this](const edge::Asked&, double) { return windows; }; env.border = [this](const edge::Under&, POINT at) { return at.x == borderAt; };
@@ -196,8 +196,8 @@ struct Desk {
     env.under = [this](POINT at) { edge::Under under; under.window = under.root = at.x >= otherWindowFrom ? HWND(2) : HWND(1); under.chromium = chromium; under.browser = browser; return under; };
     env.cursor = [this] { look(); return shown; }; env.last = [this] { look(); return away && hovers.empty() ? edge::Way::none : shown; }; env.shows = [this] { return !hovers.empty(); };
     env.resting = [this](uint64_t token) { return resting && token == 5; };
-    env.hover = [this](uint64_t token, const std::vector<POINT>& moves) { if (!resting || token != 5) return false; hovers.push_back(moves); mouse = moves.back(); waited = 0; if (endsAfter >= 0 && int(hovers.size()) > endsAfter) resting = false; return true; };
-    env.back = [this](uint64_t, const std::vector<POINT>& leave) { backs.push_back(leave); };
+    env.hover = [this](uint64_t token, const std::vector<POINT>& moves, bool before) { if (!resting || token != 5) return false; hovers.push_back(moves); early.push_back(before); mouse = moves.back(); waited = 0; if (endsAfter >= 0 && int(hovers.size()) > endsAfter) resting = false; return true; };
+    env.back = [this](uint64_t) { ++backs; };
     env.found = [](uint64_t, const edge::Line&) { return true; }; env.answer = [](const edge::Asked&, const edge::Line&) {};
     env.pause = [](int) {};
     return env;
@@ -217,19 +217,17 @@ void looks() {
   { Desk desk; thin(desk); edge::Look look(desk.env()); const auto line = look.look(ask({1207, 700}));
     require(line && line->way == Way::upright && !line->border && line->press.x == 1200 && line->press.y == 700 && line->shown.left == 1200 && line->shown.right == 1200 && line->shown.top == 500 && line->shown.bottom == 899 && line->away == 7, "a divider is found");
     require(desk.hovers.size() == 1 && desk.hovers[0].size() == 1 && desk.hovers[0][0].x == 1200 && desk.hovers[0][0].y == 700, "one movement for it");
-    require(desk.backs.size() == 1 && desk.backs[0].empty(), "and the mouse goes back"); }
+    require(desk.backs == 1 && !desk.early[0], "and the mouse goes back"); }
   { Desk desk; thin(desk); desk.chromium = true; desk.after = 2; edge::Look look(desk.env()); const auto line = look.look(ask({1207, 700}));
-    require(line && line->chromium && desk.hovers.size() == 1 && desk.hovers[0].size() == size_t(edge::chromiumHover) && desk.hovers[0].back().x == 1200 && desk.hovers[0].back().y == 700, "Chromium: many movements in one call");
-    for (size_t n = 0; n < desk.hovers[0].size(); ++n) require(desk.hovers[0][n].x == 1200 && std::abs(desk.hovers[0][n].y - 700) <= 1 && (!n || desk.hovers[0][n].y != desk.hovers[0][n - 1].y), "to and fro along the line, never across it");
-    require(desk.backs.size() == 1 && desk.backs[0].size() == size_t(edge::chromiumHover) && desk.backs[0].back().x == 1207, "and the page sees the mouse leave the line for the finger's place"); }
+    require(line && line->chromium && desk.hovers.size() == 1 && desk.hovers[0].size() == 1 && desk.hovers[0][0].x == 1200 && desk.hovers[0][0].y == 700 && desk.early[0] && desk.backs == 1, "Chromium: one movement, from before the finger"); }
   for (const bool browser : {false, true}) { Desk desk; thin(desk); desk.browser = desk.chromium = browser; desk.after = 2; edge::Look look(desk.env()); const auto line = look.look(ask({1207, 700})); require(line && line->aside == (browser ? 40 : 0) && line->wait == (browser ? edge::touchEnded : 0), "the finger is over a browser"); }
-  { Desk desk; thin(desk); desk.from = 5000; desk.to = 5001; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && !desk.hovers.empty() && desk.hovers.size() <= size_t(edge::lookTries) && desk.backs.size() == 1, "a line that cannot be dragged"); }
+  { Desk desk; thin(desk); desk.from = 5000; desk.to = 5001; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && !desk.hovers.empty() && desk.hovers.size() <= size_t(edge::lookTries) && desk.backs == 1, "a line that cannot be dragged"); }
   // The line between two headings of a list: asked about at the heading's lower edge, and the cursor there says how the line really stands.
   { Desk desk; desk.canvas.fill(1000, 704, 1400, 705, 0xcccccc); desk.from = 1205; desk.to = 1209; desk.across = true; edge::Look look(desk.env()); const auto line = look.look(ask({1207, 700}));
     require(line && line->way == Way::upright && line->press.x == 1207 && std::abs(line->press.y - 704) <= 1 && line->shown.left == 1207 && line->shown.right == 1207 && line->shown.top == line->press.y - 12 && line->shown.bottom == line->press.y + 12 && !line->away, "a cursor for the other way: a line that stands that way"); }
   { Desk desk; desk.canvas.fill(1000, 704, 1400, 705, 0xcccccc); desk.canvas.fill(1208, 680, 1209, 720, 0xcccccc); desk.from = 1205; desk.to = 1209; desk.across = true; desk.only = 704; edge::Look look(desk.env()); const auto line = look.look(ask({1207, 701}));
     require(line && line->way == Way::upright && line->shown.top < line->shown.bottom, "the line itself is in the picture too"); }
-  { Desk desk; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && desk.hovers.empty() && desk.backs.empty() && desk.pictures == 1, "no line in the picture: the mouse stays where it is"); }
+  { Desk desk; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && desk.hovers.empty() && !desk.backs && desk.pictures == 1, "no line in the picture: the mouse stays where it is"); }
   { Desk desk; thin(desk); desk.closed = true; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && !desk.pictures && desk.hovers.empty(), "a menu is open"); }
   { Desk desk; thin(desk); desk.resting = false; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && !desk.pictures, "the finger is gone already"); }
   { Desk desk; thin(desk); desk.otherWindowFrom = 1201; desk.from = 1200; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})), "never into another window"); for (const auto& moves : desk.hovers) require(moves.back().x >= 1201, "never into another window"); }
@@ -246,6 +244,10 @@ void looks() {
   // answered. Where there is no line it must not be taken for one (a level edge 4 pixels below the finger, the line far away) ...
   for (const int after : {2, 5, 9}) { Desk desk; desk.canvas.fill(1000, 704, 1400, 705, 0xcccccc); desk.chromium = desk.browser = desk.away = true; desk.former = Way::upright; desk.from = 1300; desk.to = 1302; desk.after = after; edge::Look look(desk.env());
     require(!look.look(ask({1207, 700})) && desk.hovers.size() >= 3 && desk.hovers[0].back().y == desk.hovers[2].back().y && std::abs(desk.hovers[1].back().y - 704) >= 6, "the cursor of the line before is no answer of a page"); }
+  // That place is asked about again no longer than the page has just taken to answer, when there are others: they need the time.
+  { Desk desk; desk.canvas.fill(1000, 704, 1400, 705, 0xcccccc); desk.canvas.fill(1214, 500, 1215, 900, 0xcccccc); desk.chromium = desk.browser = desk.away = true; desk.former = Way::upright; desk.from = 1300; desk.to = 1302; edge::Look look(desk.env());
+    require(!look.look(ask({1207, 700})).has_value(), "no line at all"); const auto there = std::count_if(desk.hovers.begin(), desk.hovers.end(), [](const auto& moves) { return moves.back().x == 1207 && std::abs(moves.back().y - 704) <= 1; });
+    require(there >= 2 && there <= 5, "a marked row beside the finger leaves time for the line, asked " + std::to_string(there) + " times"); }
   // ... and where there is one it is found all the same: asked, beside it, asked again.
   for (const int after : {1, 2, 5, 9}) for (const int x : {1207, 1200}) { Desk desk; thin(desk); desk.chromium = desk.browser = desk.away = true; desk.former = Way::upright; desk.after = after; edge::Look look(desk.env()); const auto line = look.look(ask({x, 700}));
     require(line && line->way == Way::upright && line->press.x == 1200 && desk.hovers.size() == 3 && std::abs(desk.hovers[1].back().x - 1200) >= 6, "the line of a page after another one"); }
@@ -255,11 +257,12 @@ void looks() {
   { Desk desk; thin(desk); desk.chromium = desk.browser = desk.away = desk.stuck = true; desk.former = Way::upright; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && desk.hovers.size() >= 2, "a page that says nothing"); }
   for (const Way says : {Way::upright, Way::level}) { Desk desk; thin(desk); desk.chromium = desk.browser = desk.away = desk.stuck = true; desk.former = says; edge::Look look(desk.env()); const auto line = look.look(ask({1202, 700})); require(says == Way::upright ? line && line->press.x == 1200 : !line, "the line under the finger"); }
   // Firefox: the lines of its pages are left to the touch; a window's border is not.
-  { Desk desk; thin(desk); desk.browser = true; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && !desk.pictures && desk.hovers.empty() && desk.backs.empty(), "Firefox's page"); }
+  { Desk desk; thin(desk); desk.browser = true; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && !desk.pictures && desk.hovers.empty() && !desk.backs, "Firefox's page"); }
   { Desk desk; thin(desk); desk.browser = true; edge::Line side; side.way = Way::upright; side.border = true; side.press = {1215, 700}; side.shown = {1212, 500, 1212, 900}; side.away = 9; desk.windows = {side}; edge::Look look(desk.env()); const auto line = look.look(ask({1203, 700})); require(line && line->border && line->aside == 40 && line->wait == edge::touchEnded && !desk.pictures, "Firefox's window"); }
-  // Chromium that read the first movements as one: they come again.
+  // A page that does not answer at first is told again: a pixel along the line and back, never across it.
   { Desk desk; thin(desk); desk.chromium = true; desk.deaf = 2; edge::Look look(desk.env()); const auto line = look.look(ask({1207, 700}));
-    require(line && line->press.x == 1200 && desk.hovers.size() == 3 && desk.hovers[2].back().x == 1200 && look.counts().hovers == 1, "asked again at the same place"); }
+    require(line && line->press.x == 1200 && desk.hovers.size() == 3 && look.counts().hovers == 1, "asked again at the same place");
+    for (const size_t n : {1, 2}) require(desk.hovers[n].size() == 2 && desk.hovers[n][0].x == 1200 && desk.hovers[n][0].y == 701 && desk.hovers[n][1].x == 1200 && desk.hovers[n][1].y == 700 && desk.early[n], "to and fro along the line"); }
   // The finger goes in the middle of it.
   { Desk desk; thin(desk); desk.canvas.fill(1210, 500, 1211, 900, 0x777777); desk.from = 5000; desk.to = 5001; desk.endsAfter = 1; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && desk.hovers.size() == 2, "the finger is lifted: no further place is asked at"); }
   // Borders of windows: nearer than anything else, they are the answer without a picture; farther, the line in between is asked first.
@@ -282,9 +285,9 @@ void looks() {
 void drags() {
   using edge::Way;
   const RECT area{0, 0, 1000, 800};
-  const auto moves = edge::movesTo({300, 200}, Way::level, 4, area);
-  require(moves.size() == 4 && moves[0].x == 301 && moves[1].x == 300 && moves[2].x == 301 && moves[3].x == 300 && moves[2].y == 200, "to and fro along a level line, the last one on the place");
-  require(edge::movesTo({300, 200}, Way::upright, 1, area).size() == 1 && edge::besideAlong({300, 799}, Way::upright, 2, area).y == 797, "one movement; never beyond the picture");
+  require(edge::besideAlong({300, 200}, Way::level, 1, area).x == 301 && edge::besideAlong({300, 200}, Way::level, 1, area).y == 200 && edge::besideAlong({300, 799}, Way::upright, 2, area).y == 797, "along the line; never beyond the picture");
+  // Before the finger came, and never 0, which would be now.
+  require(edge::earlier(5000) == 4999 && edge::earlier(1) == DWORD(-1) && edge::earlier(0) == DWORD(-1) && edge::mouseTo({1, 1}, area, 4999).mi.time == 4999 && edge::leftButton(true, 4999).mi.time == 4999 && !edge::mouseTo({1, 1}, area).mi.time, "the time of the mouse's words");
   edge::Line line; line.way = Way::upright; line.press = {500, 400};
   auto at = edge::dragged(line, {510, 405}, {610, 300}, area); require(at.x == 600 && at.y == 400, "across an upright line only");
   at = edge::dragged(line, {510, 405}, {5, 300}, area); require(at.x == 0, "not beyond the picture");
@@ -333,8 +336,8 @@ struct Hands {
   Injected injected; std::unique_ptr<RemoteInput> input;
   Hands() {
     input = std::make_unique<RemoteInput>([this](INPUT& value) -> UINT {
-      const auto flags = value.mi.dwFlags;
-      injected.note(flags & MOUSEEVENTF_LEFTDOWN ? "press" : flags & MOUSEEVENTF_LEFTUP ? "release" : "mouse " + place(value.mi)); return 1; }, false, [] { return screen; },
+      const auto flags = value.mi.dwFlags; const DWORD age = GetTickCount() - value.mi.time; if (value.mi.time && (age < 1 || age > 30000)) return 0;
+      injected.note((value.mi.time ? "earlier " : "") + (flags & MOUSEEVENTF_LEFTDOWN ? "press" : flags & MOUSEEVENTF_LEFTUP ? "release" : "mouse " + place(value.mi))); return 1; }, false, [] { return screen; },
       TouchInjectionBackend{[] { return true; }, [this](const std::vector<POINTER_TOUCH_INFO>& frame) -> DWORD {
         for (const auto& contact : frame) { const auto flags = contact.pointerInfo.pointerFlags; injected.note(flags & POINTER_FLAG_DOWN ? "finger down" : flags & POINTER_FLAG_CANCELED ? "finger back" : flags & POINTER_FLAG_UP ? "finger up" : "finger " + std::to_string(contact.pointerInfo.ptPixelLocation.x) + "," + std::to_string(contact.pointerInfo.ptPixelLocation.y)); }
         return 0; }});
@@ -355,9 +358,11 @@ void hands() {
   // The whole of it: a look, the line, the taking, the drag, the end.
   {
     Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); (void)h.log();
-    require(h.input->edgeHover(asked->token, {{952, 540}}) && h.log() == "mouse 952,540", "the mouse beside the finger");
-    h.input->edgeBack(asked->token, {}); const auto back = h.log(); require(back.rfind("mouse ", 0) == 0, "and back: " + back);
-    h.input->edgeBack(asked->token, {}); require(h.log().empty(), "once");
+    require(h.input->edgeHover(asked->token, {{952, 540}}, false) && h.log() == "mouse 952,540", "the mouse beside the finger");
+    h.input->edgeBack(asked->token); const auto back = h.log(); require(back.rfind("mouse ", 0) == 0, "and back: " + back);
+    h.input->edgeBack(asked->token); require(h.log().empty(), "once");
+    require(h.input->edgeHover(asked->token, {{952, 540}}, true) && h.log() == "earlier mouse 952,540", "over Chromium as if from before the finger");
+    h.input->edgeBack(asked->token); const auto early = h.log(); require(early.rfind("earlier mouse ", 0) == 0, "and back the same way: " + early);
     require(!h.takes(), "nothing was found yet");
     require(h.input->edgeFound(asked->token, upright(952, 540)), "found"); (void)h.touch("move", 961, 540); (void)h.log(); require(!h.takes(4), "another finger's");
     require(h.takes() && h.input->edgeHeld() && h.log() == "finger back | mouse 952,540 | press", "the finger's touch is taken back, and the button goes down on the line");
@@ -376,28 +381,37 @@ void hands() {
   // Chromium, while it takes the mouse for the finger's, and after that.
   {
     Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); (void)h.input->edgeFound(asked->token, upright(952, 540, true)); (void)h.log();
-    require(h.takes() && h.log() == "finger back | mouse 952,540 | press | mouse 952,542", "a movement right behind the press");
-    (void)h.touch("move", 970, 540); require(h.log() == "mouse 962,541 | mouse 962,540 | mouse 962,541 | mouse 962,540", "every movement four times, to and fro along the line");
-    std::this_thread::sleep_for(penMouseRest + std::chrono::milliseconds(30)); (void)h.touch("move", 980, 540); require(h.log() == "mouse 972,540", "once it listens one is enough");
-    (void)h.touch("up", 990, 540); const auto log = h.injected.take();
-    require(log.size() == size_t(edge::chromiumLast) + 4 && log[log.size() - 4] == "mouse 982,541" && log[log.size() - 3] == "mouse 982,540" && log[log.size() - 2] == "release" && log.back() == "mouse 982,542", "the end: " + joined(log));
+    require(h.takes() && h.log() == "finger back | earlier mouse 952,540 | earlier press", "the button as if from before the finger");
+    (void)h.touch("move", 970, 540); require(h.log() == "earlier mouse 962,540", "so the movements");
+    std::this_thread::sleep_for(penMouseRest + std::chrono::milliseconds(30)); (void)h.touch("move", 980, 540); require(h.log() == "mouse 972,540", "once it listens as ever");
+    (void)h.touch("up", 990, 540); require(h.log() == "mouse 982,540 | release", "to the end");
   }
+  { Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); (void)h.input->edgeFound(asked->token, upright(952, 540, true)); (void)h.takes(); (void)h.touch("move", 970, 540); (void)h.log(); (void)h.touch("up", 980, 540); require(h.log() == "earlier mouse 972,540 | earlier release", "a fast drag ends before it listens"); }
   // A browser clicks below a finger whose touch is taken back: it goes aside first and stands still there, and only then is taken back.
   {
     Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); auto line = upright(940, 540, true); line.aside = 40; line.wait = edge::touchEnded; (void)h.input->edgeFound(asked->token, line); (void)h.log();
     const auto from = std::chrono::steady_clock::now(); require(h.takes(), "taken"); const auto took = std::chrono::steady_clock::now() - from;
     auto log = h.injected.take(); log.erase(std::unique(log.begin(), log.end()), log.end());  // a held finger is said again every 50 ms
-    require(joined(log) == "finger 1000,540 | finger 999,540 | finger back | mouse 940,540 | press | mouse 940,542", "the order: " + joined(log));
+    require(joined(log) == "finger 1000,540 | finger 999,540 | finger back | earlier mouse 940,540 | earlier press", "the order: " + joined(log));
     require(took >= std::chrono::milliseconds(edge::touchStill + edge::touchEnded - 4), "it stands still in between, and the button waits for its end");
     (void)h.touch("move", 980, 540); require(h.log().ends_with("mouse 960,540"), "the line goes with the finger from where that was");
   }
   // What ends a look: the finger moves off, is lifted (the mouse is back before Windows hears of it), a second finger, a mouse.
-  { Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); (void)h.input->edgeHover(asked->token, {{952, 540}}); (void)h.log(); (void)h.touch("up", 960, 540); const auto log = h.injected.take();
-    require(log.size() == 2 && log[0].rfind("mouse ", 0) == 0 && log[1] == "finger up", "the mouse is back before the finger goes up: " + joined(log)); require(!h.input->edgeHover(asked->token, {{952, 540}}) && !h.input->edgeFound(asked->token, upright(952, 540)) && h.log().empty(), "and the look does nothing more"); }
+  { Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); (void)h.input->edgeHover(asked->token, {{952, 540}}, false); (void)h.log(); (void)h.touch("up", 960, 540); const auto log = h.injected.take();
+    require(log.size() == 2 && log[0].rfind("mouse ", 0) == 0 && log[1] == "finger up", "the mouse is back before the finger goes up: " + joined(log)); require(!h.input->edgeHover(asked->token, {{952, 540}}, false) && !h.input->edgeFound(asked->token, upright(952, 540)) && h.log().empty(), "and the look does nothing more"); }
   { Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); (void)h.touch("move", 963, 541); require(h.input->edgeResting(asked->token), "a finger is never quite still"); (void)h.touch("move", 966, 541); require(!h.input->edgeResting(asked->token), "it moves off"); }
   { Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); (void)h.touch("down", 100, 540, 4); require(!h.input->edgeResting(asked->token) && !h.asks(960, 540), "a second finger"); }
   { Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); (void)h.input->apply(parsed(R"({"type":"input","event":"move","x":0.1,"y":0.1})")); require(!h.input->edgeResting(asked->token), "a mouse"); }
   { Hands h; (void)h.touch("down", 960, 540); (void)h.input->apply(parsed(R"({"type":"input","event":"button","button":"left","down":true})")); require(!h.asks(960, 540), "a button is held"); }
+  // The mouse of a client that holds it is moved by another process (system_input.hpp): the look is over, and the mouse stays where that has put it.
+  for (const char* mouse : {R"({"type":"input","event":"move","x":0.1,"y":0.1,"systemInput":true})", R"({"type":"input","event":"moveRelative","dx":1,"dy":1,"systemInput":true})", R"({"type":"input","event":"button","button":"left","down":true,"systemInput":true})",
+                            R"({"type":"input","event":"button","button":"left","down":false,"systemInput":true})", R"({"type":"input","event":"wheel","delta":120,"systemInput":true})"}) {
+    Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); (void)h.input->edgeHover(asked->token, {{952, 540}}, false); (void)h.log();
+    h.input->injectedElsewhere(parsed(mouse)); require(h.log().empty() && !h.input->edgeResting(asked->token) && !h.input->edgeFound(asked->token, upright(952, 540)) && !h.takes(), "the client's mouse, moved elsewhere");
+    h.input->edgeBack(asked->token); require(h.log().empty() && h.input->touchHeld() == 1, "and the finger stays one"); (void)h.touch("up", 960, 540); require(h.log() == "finger up", "to its end");
+    (void)h.touch("down", 500, 500); require(h.asks(500, 500).has_value(), "the next finger may ask again");
+  }
+  { Hands h; (void)h.touch("down", 960, 540); const auto asked = h.asks(960, 540); h.input->injectedElsewhere(parsed(R"({"type":"input","event":"key","vk":65,"down":true,"systemInput":true})")); require(h.input->edgeResting(asked->token), "a key ends no look"); }
 }
 void worker() {
   {
@@ -408,6 +422,19 @@ void worker() {
     w.touch("up", 960, 540); require(joined(w.injected.take()) == "finger up", "the finger is what it was");
   }
   { Worker w(""); require(!w.agent->edgeGrabTestEnabled(), "not granted"); }
+  // The client holds the mouse: all but the fingers goes through the SYSTEM injector, marked. The finger stays this worker's, and its words are heard;
+  // not while a button of that mouse is down, and that ends with the button however its release comes.
+  {
+    Worker w(",\"edgeGrabProtocol\":\"edge-grab-v1\""); int looks = 0; w.agent->edgeGrabTestLook = [&](const edge::Asked& asked) { looks += asked.id == 3 && asked.session == session; };
+    const auto asks = [&] { looks = 0; w.say(R"({"type":"input","event":"edge","id":3,"x":0.5,"y":0.5,"w":0.00625,"h":0.0075})"); return looks; };
+    w.say(R"({"type":"input","event":"move","x":0.2,"y":0.2,"systemInput":true})"); w.touch("down", 960, 540); require(joined(w.injected.take()) == "finger down" && asks() == 1, "a finger beside a held mouse");
+    w.say(R"({"type":"input","event":"edge","id":3,"x":0.5,"y":0.5,"w":0.00625,"h":0.0075,"systemInput":true})"); require(looks == 1, "a marked word is nobody's");
+    for (const char* mark : {",\"systemInput\":true", ""}) {
+      w.say(R"({"type":"input","event":"button","button":"left","down":true,"systemInput":true})"); require(asks() == 0, "a button of the held mouse is down");
+      w.say(std::string(R"({"type":"input","event":"button","button":"left","down":false)") + mark + '}'); require(asks() == 1, "and up");
+    }
+    w.say(R"({"type":"input","event":"button","button":"left","down":true,"systemInput":true})"); w.say(R"({"type":"input.reset"})"); w.touch("down", 960, 540); require(asks() == 1, "a reset forgets it");
+  }
 }
 }  // namespace
 int main() {
