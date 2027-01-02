@@ -8,7 +8,7 @@ What changed for the people who install and use Multitap. A release is numbered 
 
 Server 1.3.2, Windows app 1.1.119, Android app 1.1.87 and Host 1.1.126.
 
-- **The sound goes on while the screen changes its size (Windows app 1.1.119, Android app 1.1.87, Host 1.1.126)** Every change of the window's size, and every turn of a tablet, silenced the desktop for about half a second. Now the sound is sent on while the picture changes, and the app goes on playing it. Both the app and the Host have to be new
+- **The sound goes on while the screen changes its size (Windows app 1.1.119, Android app 1.1.87, Host 1.1.126)** Every change of the window's size, and every turn of a tablet, silenced the desktop for about half a second. Now the sound is sent on while the picture changes, and the app goes on playing it. Both the app and the Host have to be new. With two monitors, and on networks where UDP does not get through, there is still a short gap
 - **A touchpad's pointer stays inside the desktop, too (Android app 1.1.87)** On an Android tablet the mouse stayed inside the desktop, but the pointer of a keyboard cover's touchpad went out of it and called up Android's status or navigation bar. From Android 17 on, the touchpad's stays inside like the mouse's. Moving, clicking, dragging, scrolling with two fingers and the two-finger right click are as before. While a desktop is shown, pinching and three-finger swipes do nothing on the touchpad
 
 ## [1.3.1](https://github.com/totblabs/Multitap/releases/tag/v1.3.1)

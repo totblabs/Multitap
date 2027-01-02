@@ -453,7 +453,7 @@ change: it plays what came of the old epoch to its end and goes on with the
 new one, as after a short gap. A Host whose capture ends with the picture, or
 a client that opens its player anew, only makes the silence longer. No
 capability tells them apart. Independent outputs (`tracks-v1`) begin their
-sound anew with every topology.
+sound anew with every topology (silent for about 0.6 seconds).
 
 A rejection before dispatch, and a Host refusal with `unchanged:true` before
 its acceptance, reach the client as `stream.resize.failed` with
