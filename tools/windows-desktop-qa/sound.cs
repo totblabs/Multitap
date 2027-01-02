@@ -10,8 +10,11 @@
 //                                                   what the records of a real PC show as its stream begins. n has to end with the device there
 //   sound.exe load <seconds> <percent>              keeps the processors busy, as another program of this desktop does. Below 100 as a game: half of its threads (one for each processor)
 //                                                   never rest, the others work a part of every 10 ms
+//   sound.exe record <file> <stop file>             what the default output is given to play: 16 bit, one channel, the output's own rate, zeros where nothing played, so that a place in the file is a time. One line
+//                                                   at the end: when the first sample was played ("from"), the rate, and every place where Windows gave nothing
 //   sound.exe card <instance id> <0|1>              0 switches a device off as Device Manager does, 1 on again
 //   sound.exe choose <device id>                    makes an output device the default, as a person does on the sound page
+// TONE_SWEEP=1: instead of 440 Hz a tone that rises from 1 to 5 kHz within four seconds, again and again: each moment of it says which moment of the program it is (size-sound.mjs).
 // Times ("at") are milliseconds since 1970. The left side plays at a quarter of full scale, the right side at an eighth.
 using System;
 using System.Collections.Generic;
@@ -171,7 +174,7 @@ static class Desk {
   static int Tone(string file, double seconds, double limit, bool once) {
     timeBeginPeriod(1); Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; Thread.CurrentThread.Priority = ThreadPriority.Highest;
     var lines = new Lines(file); var watch = new Watch(lines); var all = (IEnumerator)new Enumerator(); int hr = all.RegisterEndpointNotificationCallback(watch); lines.Say("start", "seconds", seconds, "limit", limit, "once", once, "registered", Hex(hr));
-    var began = Stopwatch.StartNew(); double phase = 0, played = 0; bool told = false; int late = 0;
+    var began = Stopwatch.StartNew(); double phase = 0, played = 0; bool told = false, sweep = Environment.GetEnvironmentVariable("TONE_SWEEP") == "1"; long given = 0; int late = 0;
     while (played < seconds - 0.0005) {
       if (began.Elapsed.TotalSeconds > limit) { lines.Say("gaveUp", "played", played); return 3; }
       var device = Default(all); object made; var kind = typeof(IClient).GUID;
@@ -190,7 +193,7 @@ static class Desk {
         uint room = (uint)Math.Min(size - padding, wanted - written);
         if (room > 0) {
           IntPtr data; if ((hr = render.GetBuffer(room, out data)) < 0) break; var bytes = new byte[room * wave.Align]; int width = wave.Bits / 8;
-          for (int i = 0, o = 0; i < room; i++, o += wave.Align) { double s = Math.Sin(phase); phase += step440; if (phase > 2 * Math.PI) phase -= 2 * Math.PI;
+          for (int i = 0, o = 0; i < room; i++, o += wave.Align) { double s = Math.Sin(phase); phase += sweep ? 2 * Math.PI * (1000 + 1000 * (given++ / rate % 4)) / rate : step440; if (phase > 2 * Math.PI) phase -= 2 * Math.PI;
             for (int c = 0; c < Math.Min((int)wave.Channels, 2); c++) { double v = s * (c == 0 ? 0.25 : 0.125); if (width == 4) Buffer.BlockCopy(BitConverter.GetBytes((float)v), 0, bytes, o + c * 4, 4); else Buffer.BlockCopy(BitConverter.GetBytes((short)Math.Round(v * 32767)), 0, bytes, o + c * 2, 2); } }
           Marshal.Copy(bytes, 0, data, bytes.Length); if ((hr = render.ReleaseBuffer(room, 0)) < 0) break; written += room;
           if (!started) { if ((hr = client.Start()) < 0) { step = "start"; break; } started = true; lines.Say("plays", "id", id); }
@@ -238,6 +241,30 @@ static class Desk {
     lines.Say("end", "error", hr < 0 ? Hex(hr) : null); client.Stop(); return 0;
   }
 
+  static int Record(string file, string stop) {
+    timeBeginPeriod(1); Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; Thread.CurrentThread.Priority = ThreadPriority.Highest;
+    var all = (IEnumerator)new Enumerator(); var device = Default(all); object made = null, service = null; var kind = typeof(IClient).GUID; IntPtr format = IntPtr.Zero; IClient client = null; int hr = device == null ? -1 : device.Activate(ref kind, 23, IntPtr.Zero, out made);
+    if (hr >= 0) { client = (IClient)made; hr = client.GetMixFormat(out format); } if (hr >= 0) hr = client.Initialize(0, 0x20000, 10000000, 0, format, IntPtr.Zero); kind = typeof(ICapture).GUID; if (hr >= 0) hr = client.GetService(ref kind, out service); if (hr >= 0) hr = client.Start();
+    if (hr < 0) { Console.WriteLine(Lines.Row("error", Hex(hr)).Json); return 1; } var capture = (ICapture)service; var wave = (Wave)Marshal.PtrToStructure(format, typeof(Wave)); int channels = wave.Channels; double rate = wave.Rate; if (wave.Bits != 32) { Console.WriteLine(Lines.Row("error", "bits", "bits", (int)wave.Bits).Json); return 1; }
+    bool any = false; ulong began = 0, next = 0; double from = 0; long written = 0; var holes = new List<object>(); var samples = new float[0]; var bytes = new byte[0];
+    using (var f = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20)) {
+      for (int n = 1; hr >= 0 && (n % 50 != 0 || !File.Exists(stop)); n++) {
+        Thread.Sleep(5); uint size; if ((hr = capture.GetNextPacketSize(out size)) < 0) break;
+        while (size > 0) {
+          IntPtr data; uint count, flags; ulong position, counter; if ((hr = capture.GetBuffer(out data, out count, out flags, out position, out counter)) < 0) break;
+          if (!any) { any = true; began = counter; next = position; from = Lines.Now() - (Stopwatch.GetTimestamp() * 1e7 / Stopwatch.Frequency - counter) / 1e4; }
+          // Nothing comes while no program plays, and after that the time goes on where it is. The two clocks run apart a little: only a jump of the position, or 20 ms, is a hole.
+          long missing = (flags & 4) != 0 ? 0 : (long)Math.Round(((double)counter - began) * rate / 1e7) - written;
+          if (missing > (position != next ? rate / 1000 : rate / 50)) { holes.Add(Lines.Row("at", written / rate * 1000, "ms", missing / rate * 1000, "jumped", position != next)); f.Write(new byte[missing * 2], 0, (int)missing * 2); written += missing; }
+          next = position + count; if (samples.Length < count * channels) { samples = new float[count * channels]; bytes = new byte[count * 2]; } if ((flags & 2) == 0) Marshal.Copy(data, samples, 0, (int)count * channels); else Array.Clear(samples, 0, samples.Length);
+          for (int i = 0; i < count; i++) { int v = (int)Math.Round(Math.Max(-1, Math.Min(1, samples[i * channels])) * 32767); bytes[i * 2] = (byte)v; bytes[i * 2 + 1] = (byte)(v >> 8); } f.Write(bytes, 0, (int)count * 2); written += count;
+          if ((hr = capture.ReleaseBuffer(count)) < 0 || (hr = capture.GetNextPacketSize(out size)) < 0) break;
+        }
+      }
+    }
+    client.Stop(); Console.WriteLine(Lines.Row("from", from, "rate", rate, "samples", written, "name", Name(device), "holes", holes, "error", hr < 0 ? Hex(hr) : null).Json); return hr < 0 ? 1 : 0;
+  }
+
   [DllImport("kernel32")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
   static int Work(string[] names) {
     long idle, kernel, user; GetSystemTimes(out idle, out kernel, out user); var rows = new List<object>();
@@ -251,13 +278,13 @@ static class Desk {
   }
   static int Main(string[] a) {
     try {
-      if (a.Length == 1 && a[0] == "list") return List(); if (a.Length == 3 && a[0] == "watch") return WatchIt(a[1], a[2]); if (a.Length == 3 && a[0] == "turn") return Turn(a[1], a[2]); if (a.Length >= 3 && a[0] == "listen") return Listen(a[1], a[2], a.Length > 3); if (a.Length >= 2 && a[0] == "work") return Work(a); if (a.Length == 4 && a[0] == "hold") return Hold(a[1], a[2], double.Parse(a[3], CultureInfo.InvariantCulture));
+      if (a.Length == 1 && a[0] == "list") return List(); if (a.Length == 3 && a[0] == "watch") return WatchIt(a[1], a[2]); if (a.Length == 3 && a[0] == "turn") return Turn(a[1], a[2]); if (a.Length >= 3 && a[0] == "listen") return Listen(a[1], a[2], a.Length > 3); if (a.Length == 3 && a[0] == "record") return Record(a[1], a[2]); if (a.Length >= 2 && a[0] == "work") return Work(a); if (a.Length == 4 && a[0] == "hold") return Hold(a[1], a[2], double.Parse(a[3], CultureInfo.InvariantCulture));
       if (a.Length >= 4 && a[0] == "tone") return Tone(a[1], double.Parse(a[2], CultureInfo.InvariantCulture), double.Parse(a[3], CultureInfo.InvariantCulture), a.Length > 4 && a[4] == "once");
       if (a.Length == 3 && a[0] == "show") { int hr = ((IPolicy)new Policy()).SetEndpointVisibility(a[1], int.Parse(a[2])); Console.WriteLine(Lines.Row("at", Lines.Now(), "answer", Hex(hr)).Json); return hr < 0 ? 1 : 0; }
       if (a.Length == 5 && a[0] == "flap") return Flap(a[1], a[2] == "1", int.Parse(a[3]), int.Parse(a[4]));
       if (a.Length == 3 && a[0] == "load") return Load(double.Parse(a[1], CultureInfo.InvariantCulture), int.Parse(a[2]));
       if (a.Length == 3 && a[0] == "card") return Card(a[1], a[2] == "1"); if (a.Length == 2 && a[0] == "choose") return Choose(a[1]);
-      Console.Error.WriteLine("list | watch | tone | work | show | flap | load | card | choose"); return 2;
+      Console.Error.WriteLine("list | watch | tone | record | work | show | flap | load | card | choose"); return 2;
     } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
   }
 }

@@ -141,8 +141,8 @@ Played play(const std::vector<Packet>& packets, const std::vector<Arrival>& in, 
     bool pushed = false;
     for (; next < in.size() && in[next].at <= now; ++next, pushed = true) {
       const Packet& p = packets[in[next].packet]; const auto before = decoder.counters();
-      if (!decoder.Stale(p.payload.data(), p.payload.size())) buffer.Arrived(p.pts, now);
-      require(decoder.Decode(p.pts, p.payload.data(), p.payload.size(), [&](uint64_t pts, const uint8_t* bytes, size_t size) { out.timeline.push_back(pts); buffer.Push(pts, bytes, size, now); }), "A packet was refused");
+      const bool onTime = !decoder.Stale(p.payload.data(), p.payload.size()) && OpusAudioDecoder::OnTime(buffer.Arrived(p.pts, now));
+      require(decoder.Decode(p.pts, p.payload.data(), p.payload.size(), [&](uint64_t pts, const uint8_t* bytes, size_t size) { out.timeline.push_back(pts); buffer.Push(pts, bytes, size, now); }, onTime), "A packet was refused");
       if (decoder.counters().late_concealed != before.late_concealed) buffer.NoteLate();
       if (decoder.counters().pauses != before.pauses) buffer.NotePause();
     }
@@ -316,6 +316,24 @@ int main() {
       require(d.pauses == 1 && d.late == 0 && d.unfilled == 0 && d.ahead >= 1 && d.ahead <= OpusAudioDecoder::kMaxRun, std::to_string(pauseMs) + " ms pause: pauses " + std::to_string(d.pauses) + ", late " + std::to_string(d.late) + ", concealed ahead " + std::to_string(d.ahead));
       require(b.underruns == 0 && b.late_concealments == 0 && played.targetMs == 40 && b.silences == 1,std::to_string(pauseMs) + " ms pause was read as loss: underruns " + std::to_string(b.underruns) + ", silences " + std::to_string(b.silences) + ", target " + std::to_string(played.targetMs));
       note(pauseMs == 500 ? "concealedTailBefore500msPause" : "concealedTailBefore40msPause", double(d.ahead)); checks += 3;
+    }
+
+    // Windows loses a part of the sound while a display changes: the capture's numbers go on without a gap and its
+    // times jump, 22 and 25 ms here with the level at the floor and 50 ms with a deep one (70 ms; the two packets before
+    // the hole late and the rest up to 4 ms apart, as in a recording of 2027-01-02). Each leaves the level so low that a
+    // packet is concealed right before it comes, on time. Dropped as late, they left it there: eight of nine packets
+    // that came were made up, fading to silence, until the slow correction had lifted the level (up to 2 s). Few are
+    // made up now and every packet is played.
+    for (const int holeMs : {22, 25, 50}) {
+      const bool deep = holeMs == 50; const size_t at = deep ? 600 : 100; const std::string name = "After a hole of " + std::to_string(holeMs) + " ms in the captured sound ";
+      auto holed = deep ? encode(speechLike(8 * kRate)) : speechPackets; for (size_t k = at; k < holed.size(); ++k) holed[k].pts += uint64_t(holeMs) * 1000;
+      const auto played = play(holed, arrivals(holed, {}, [&](size_t k) { return uint64_t(!deep ? 0 : k == 20 ? 38 : k == at - 2 || k == at - 1 ? 30 : k * 7 % 5); }), true);
+      const auto& d = played.decoder; const auto& b = played.buffer; const uint64_t before = deep ? 2 : 0;  // the late one at 20
+      size_t after = 0; for (const uint64_t ms : played.aheadAt) after += ms * 1000 > holed[at].pts;
+      require(after >= 1 && after <= 3 && d.refills == after, name + std::to_string(after) + " frames were made up, " + std::to_string(d.refills) + " packets played after all, target " + std::to_string(played.targetMs));
+      require(d.late <= before && d.packets + d.late == holed.size() && d.pauses == 0, name + std::to_string(d.late) + " packets were dropped, pauses " + std::to_string(d.pauses));
+      require(b.underruns == 0 && b.overruns == 0 && b.silences == 0 && played.dryAt.empty(), name + "underruns " + std::to_string(b.underruns) + ", dry " + std::to_string(played.dryAt.size()) + " ms");
+      note(("madeUpAfter" + std::to_string(holeMs) + "msHole").c_str(), double(after)); checks += 3;
     }
 
     // Measured, not required: 0-25 ms of uniform arrival jitter with

@@ -4,9 +4,10 @@
 // Every step is written to result.json as passed or failed with a screenshot; nothing is tried again to pass.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { everyKey, keypad, numLock } from './keys.mjs';
+import { heard } from './desktop-sound.mjs';
 
 const [apk, out, ...rest] = process.argv.slice(2), app = 'me.totb.multitap_client', control = 'http://127.0.0.1:8081';
 const only = rest.find(a => a.startsWith('--only='))?.slice(7).split(',');
@@ -559,6 +560,37 @@ const steps = {
     return { ...p, attachedWhileAway: away.attached, startsWhileAway: away.starts };
   },
   async long() { sh('input', 'keyevent', '3'); await sleep(75_000); const away = await state(); start(); const p = await moving('back after 75 s', 25_000); return { ...p, attachedWhileAway: away.attached }; },
+  // What is heard of the desktop over a new size of the picture, in the file the emulator writes its sound into as it plays it (emulator.sh,
+  // SOUND): 24 turns of the phone, five seconds apart. Runs only there.
+  async sizeSound() {
+    const file = process.env.SOUND_FILE; if (!file) return 'only where the sound is recorded';
+    for (const set of ['cmd media_session volume --stream 3 --set 15', 'cmd audio set-volume 3 15']) try { sh(...set.split(' ')); } catch { /* one of them is this Android's */ }
+    // A quarter of the screen's dots: the emulator draws them on the processor, and its sound broke up by itself beside that (01-02).
+    sh('wm', 'size', '540x1200'); sh('wm', 'density', '210'); await sleep(8000);
+    // `cmd` is a small program; `settings` starts a whole Java one, which alone leaves gaps in an emulator's sound.
+    const turn = async n => { sh('cmd', 'window', 'user-rotation', 'lock', String(n % 2)); };
+    sh('settings', 'put', 'system', 'accelerometer_rotation', '0');
+    // Both sizes once before: their test pictures are made then.
+    for (const n of [1, 2]) { const { sizes } = await state(); await turn(n); await until('the new size', 20_000, async () => (await state()).sizes.length > sizes.length); await sleep(6000); }
+    // The file's own clock (bytes) beside this one.
+    const clock = [], look = () => clock.push([Date.now(), statSync(file).size]), watch = setInterval(look, 50); look();
+    await sleep(15_000); const before = (await state()).sizes.length;
+    for (let n = 1; n <= 24; n++) { await turn(n); await sleep(5000); }
+    clearInterval(watch); look(); const { sizes } = await state(), mine = sizes.slice(before), wav = readFileSync(file);
+    const head = { format: wav.readUInt16LE(20), channels: wav.readUInt16LE(22), rate: wav.readUInt32LE(24), bits: wav.readUInt16LE(34) };
+    if (head.rate !== 48000 || head.bits !== 16) throw Error('another sound file: ' + JSON.stringify(head));
+    const wide = 2 * head.channels, place = bytes => Math.floor((bytes - 44) / wide), from = place(clock[0][1]), samples = new Int16Array(place(clock.at(-1)[1]) - from);
+    for (let i = 0; i < samples.length; i++) samples[i] = wav.readInt16LE(44 + (from + i) * wide);
+    // Where in the sound (ms) a moment of this clock lies.
+    const at = ms => { const n = Math.max(1, clock.findIndex(([t]) => t >= ms)), [[t0, b0], [t1, b1]] = [clock[n - 1], clock[n]]; return (place(b0 + (b1 - b0) * (ms - t0) / Math.max(1, t1 - t0)) - from) / 48; };
+    writeFileSync(join(out, 'heard.s16'), Buffer.from(samples.buffer)); writeFileSync(join(out, 'sizes.json'), JSON.stringify({ head, clock, sizes: mine }));
+    const said = { head, soundMs: Math.round(samples.length / 48), tookMs: clock.at(-1)[0] - clock[0][0], ...heard(samples, 0, mine.map(s => at(s.at))) };
+    // The emulator writes nothing while it stands still itself: what its sound fell behind this clock by within 1.5 s of each turn, and in a quiet stretch after it.
+    said.behindMs = mine.map(s => [Math.round(1500 - at(s.at + 1500) + at(s.at)), Math.round(1500 - at(s.at + 3500) + at(s.at + 2000))]);
+    writeFileSync(join(out, 'size-sound.json'), JSON.stringify(said, null, 1)); const { rows, ...sum } = said;
+    if (!(sum.level > 60)) throw Error('the recording has no sound: ' + JSON.stringify(sum)); if (mine.length < 24) throw Error(`only ${mine.length} new sizes`);
+    sh('wm', 'size', 'reset'); sh('wm', 'density', 'reset'); return sum;
+  },
   async rotate() {
     sh('settings', 'put', 'system', 'accelerometer_rotation', '0'); const seen = [];
     for (const r of ['1', '0']) { sh('settings', 'put', 'system', 'user_rotation', r); const wide = r === '1';
@@ -864,6 +896,8 @@ const steps = {
   // used with it. The desktop's cursor is drawn by the app here (host.mjs, `pointer`) and the screen has a camera cutout, where Android can
   // make one up: the cursor reaches the desktop's last row and column on every side, and no arrow of the phone's shows, beside the picture
   // neither. An app before 1.1.77 fails here, at the end: with the bars that came, and with how far Android's own pointer went.
+  // A touchpad the same from Android 17 on, where Android goes on reading it for an app that has the pointer: at each edge, and then what it
+  // does in the picture. An app before 1.1.87 fails there (asked for by name), with the bars that came. Before 17 the pointer is Android's.
   async edges() {
     if (!since('1.1.77') && !only) return 'from 1.1.77'; if (!canPlug()) return 'Android has no such command before 12';
     sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running()); await act('pointer');
@@ -882,7 +916,7 @@ const steps = {
     // Android's own word on its bars: the windows that are on the screen now.
     const bars = () => sh('dumpsys', 'window', 'windows').split(/\n(?=  Window #\d+ )/).filter(w => /^  Window #\d+ Window\{\S+ \S+ (StatusBar|NavigationBar\d*|Taskbar)\}/.test(w) && /isOnScreen=true/.test(w) && /isVisible=true/.test(w)).map(w => w.match(/\{\S+ \S+ (\w+)\}/)[1]);
     const inSession = async what => { const all = []; for (const end = Date.now() + 2500; Date.now() < end;) { for (const b of bars()) if (!all.includes(b)) all.push(b); await sleep(200); } if (!all.length) return true; const came = `${what}: ${all.join(' and ')} came out`; if (since('1.1.77')) throw Error(said(came)); (seen.cameOut ??= []).push(came); };
-    let mouse = null;
+    let mouse = null, pad = null;
     try {
       start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); await sleep(1500);
       const p = picture(); if (!p) throw Error('no picture'); seen.before = bars(); if (seen.before.length) throw Error('the bars are on the screen without a mouse: ' + seen.before);
@@ -940,7 +974,28 @@ const steps = {
       const back = Date.now(); sh('input', 'keyevent', '4'); await until('the question gone after Back', 10_000, () => !nodes().some(n => n.enabled && /^Cancel$/.test(n.label))); seen.questionGoneMs = Date.now() - back;
       const after = await state(); if (after.stops !== stops || after.starts !== starts) throw Error('the stream ended');
       try { await hears('move', 1, () => mouse.send(...move(4, 4, 30), 300)); } catch (error) { writeFileSync(join(out, 'edges-after-question.png'), adb('exec-out', 'screencap', '-p')); throw error; } seen.taken = sh('dumpsys', 'input').match(/Pointer ?Capture[^\n]*/i)?.[0]?.trim();
-    } finally { await mouse?.unplug(); await act('nopointer'); if (!seen.noCutout) sh('cmd', 'overlay', 'disable', '--user', '0', CUTOUT); }
+      if (Number(device.api) < 37) seen.pad = "before Android 17 a touchpad's pointer is Android's"; else if (since('1.1.87') || only) {
+        await mouse.unplug(); mouse = null; if (Number(device.api) >= 34) sh('settings', 'put', 'system', 'touchpad_tap_to_click', '1');
+        pad = await plug('Multitap touchpad', ...PAD); const of = seen.pad = { ends: {}, arrows: {}, cameOut: [] }, stroke = (from, to, ms) => [down(1, from), 30, ...slide(1, from, to, ms), 100, up(1), 200];
+        await hears('move', 1, () => pad.send(...stroke([0, -4], [0, 4], 200), ...stroke([0, 4], [0, -4], 200), ...stroke([0, -4], [0, 4], 200), 600));
+        for (const [edge, from, to] of [['top', [0, 20], [0, -20]], ['bottom', [0, -20], [0, 20]], ['left', [30, 0], [-30, 0]], ['right', [-30, 0], [30, 0]]]) {
+          for (let i = 0; i < 4; i++) await pad.send(...stroke(from, to, 150)); const came = []; for (const end = Date.now() + 2500; Date.now() < end;) { for (const b of bars()) if (!came.includes(b)) came.push(b); await sleep(200); }
+          if (came.length) of.cameOut.push(`${edge}: ${came.join(' and ')}`); const { x, y } = await last(), side = edge === 'left' || edge === 'right', end = { top: y, bottom: 1 - y, left: x, right: 1 - x }[edge]; of.ends[edge] = +(side ? x : y).toFixed(5);
+          writeFileSync(join(out, `edges-pad-${edge}.png`), adb('exec-out', 'screencap', '-p'));
+          const over = [Math.round(p.x + x * p.width), Math.round(p.y + y * p.height)], beside = { top: [over[0], 0], bottom: [over[0], h - 1], left: [0, over[1]], right: [w - 1, over[1]] }[edge]; of.arrows[edge] = arrow({ ...p, at: over }).length + arrow({ ...p, at: beside }).length;
+          if (!came.length && (end > 0.0005 || of.arrows[edge])) throw Error(said(`the touchpad at the ${edge}: the desktop's cursor is at ${x}, ${y}, and ${of.arrows[edge]} points of an arrow show: ${JSON.stringify(seen)}`));
+          await pad.send(...stroke(to, from, 400), 200);
+        }
+        // How far a millimetre of the pad goes, at a hand's pace and slowly, in pixels; Android's own pointer is measured by an app that leaves it alone.
+        for (const [pace, mm, ms] of [['slow', 10, 500], ['hand', 20, 200]]) { for (let i = 0; i < 3; i++) await pad.send(...stroke([30, 0], [-30, 0], 150)); await pad.send(...stroke([0, 0], [10, 0], 200)); const a = await last(); await pad.send(...stroke([0, 0], [mm, 0], ms)); const b = await last(); (of.travel ??= {})[pace] = { mm, pixels: Math.round((b.x - a.x) * p.width) }; }
+        // The same way five times, there and back: a machine that stands still for a moment makes one of them another hand's pace.
+        of.hands = []; for (let i = 0; i < 5; i++) { await pad.send(...stroke([10, 0], [-10, 0], 200)); const a = await last(); await pad.send(...stroke([-10, 0], [10, 0], 200)); of.hands.push(Math.round(((await last()).x - a.x) * p.width)); }
+        if (of.cameOut.length) throw Error(said('with a touchpad came out: ' + JSON.stringify(of)));
+        of.tap = await click('left', () => pad.send(down(1), 60, up(1), 500)); of.twoFingerTap = await click('right', () => pad.send(down(2), 60, up(2), 500));
+        for (const [way, y] of [['up', -9], ['down', 9]]) { const from = (await state()).wheel.y; await pad.send(down(2, [0, -y]), 120, ...slide(2, [0, -y], [0, y], 300), 150, up(2), 600); of[way] = +(((await state()).wheel.y - from) / 120).toFixed(2); if (Math.sign(of[way]) !== Math.sign(y)) throw Error(said(`two fingers ${way} came as ${of[way]}`)); }
+        of.drag = await buttons(() => pad.send(down(1, [0, 5]), 150, [1, 272, 1], ...tremble(1, [0, 5], 200), ...slide(1, [0, 5], [0, -5], 300), 100, [1, 272, 0], 200, up(1), 300)); if (of.drag !== 'left down, left up') throw Error(said('the pressed pad that moves came as: ' + of.drag));
+      }
+    } finally { await mouse?.unplug(); await pad?.unplug(); await act('nopointer'); if (!seen.noCutout) sh('cmd', 'overlay', 'disable', '--user', '0', CUTOUT); }
     return seen;
   },
   // The same beginning, and a little later UDP goes through on the same network: the server's next grant, 30 s after the first, finds it.

@@ -32,6 +32,7 @@
 #include "still_repaint.hpp"
 #include "capture_loop_stats.hpp"
 #include "audio_capture_control.hpp"
+#include "stream_sound.hpp"
 #include "speaker_mute_native.hpp"
 #include "virtual_speaker_native.hpp"
 #include "capture_topology_watch.hpp"
@@ -872,6 +873,8 @@ class Agent {
     });
   }
   void suspendStreaming() { stopStream(); }
+  // sound-over-size-v1 (stream_sound.hpp): the same for a new size of the single picture; its sound goes on meanwhile.
+  void suspendForSize() { sound_.keep(); stopStream(true, true); }
   // lock-stream-v1 (lock_stream.hpp): the lock screen instead of the capture of `command`, the stream's own start. Nothing
   // where it shows already, or where the stream is not one that may.
   void lockScreen(const Json& command) { if (!bridge_ && local_ && lockstream::requested(command) && !(lockShown_ && !streamStop_ && sessionId_ == command.get("sessionId").string())) stream(command, lockstream::Show::lockScreen); }
@@ -1029,6 +1032,8 @@ class Agent {
   std::mutex queueMutex_; std::condition_variable queueCondition_; HostSendQueue queue_; bool queueClosed_ = true, sending_ = false; const char* firstClose_ = nullptr;
   // audio-stats-v1 (audio_stats.hpp): the worker's capture window, the service's send window.
   AudioCaptureWindow audioCapture_; AudioSendWindow audioSend_;
+  // sound-over-size-v1: the single picture's sound. Its thread uses this Agent: stopStream() ends it, like the capture's.
+  StreamSound sound_{[this](std::vector<uint8_t> packet) { enqueue({false, std::move(packet)}, true); }};
   // A video drop asks the encoder owner for an IDR (bridge, or this Agent's
   // own capture loop), at most every 500 ms; drops are recorded at most every 30 s
   // (the broker keeps only the newest eight Host events).
@@ -1280,8 +1285,14 @@ class Agent {
   // empties before anything of it goes (an answer on its way is waited for; enqueue never blocks for long).
   struct LateSend{explicit LateSend(Agent* owner):agent(owner){}std::mutex mutex;Agent* agent;};
   std::shared_ptr<LateSend> lateSend_=std::make_shared<LateSend>(this);
-  void enqueue(Outgoing packet) {
-    if (!bridge_ && !packet.text) stampMediaEpoch(packet.bytes,mediaEpoch_.load());
+  // `stamped`: the packet has its epoch already (stream_sound.hpp: sound of the epoch the client still has).
+  void enqueue(Outgoing packet, bool stamped = false) {
+    if (bridge_ || packet.text || stamped) { enqueueNow(std::move(packet)); return; }
+    const auto epoch = mediaEpoch_.load(); stampMediaEpoch(packet.bytes, epoch);
+    const bool key = packet.bytes.size() >= 12 && packet.bytes[0] == 1 && (packet.bytes[1] & 1);
+    enqueueNow(std::move(packet)); if (key) sound_.keyFrame(epoch);
+  }
+  void enqueueNow(Outgoing packet) {
     if (local_) { const auto began=Clock::now(); if(!bridge_&&!packet.capabilities)local_(packet.text,std::move(packet.bytes));else (void)publishOutgoing(packet,[this](bool text,const std::vector<uint8_t>& bytes){local_(text,bytes);return true;}); if(!bridge_)pipeWriteMax_.observe(Clock::now()-began); return; }
     // An adaptive session observes what enters the send queue and its depth.
     const bool adaptive = adaptive_.active();
@@ -1414,10 +1425,12 @@ class Agent {
     backgroundGranted_=granted;backgroundSession_=granted?sessionId_:std::string();
   }
   void backgroundEnd(){streamBackground_=false;backgroundGranted_=false;backgroundSession_.clear();}
-  void stopStream(bool stopBridge=true) {
-    resume_.clear();udpProbeEnd();active_ = false; streamStop_ = true;lockShown_=false;reachWatch_.stop();endRest();if(auto input=trackInput_.exchange({}))input->close();input_.reset();adaptive_.stop();inputLatency_.stop();observability_.reset();observedWriteKnown_=false;cursorSeparated_=false;cursorInput_.reset();
+  // keepSound: the sound that was kept for this session's next stream goes on (stream_sound.hpp).
+  void stopStream(bool stopBridge=true, bool keepSound=false) {
+    resume_.clear();udpProbeEnd();active_ = false; streamStop_ = true;if(!keepSound)sound_.hush();lockShown_=false;reachWatch_.stop();endRest();if(auto input=trackInput_.exchange({}))input->close();input_.reset();adaptive_.stop();inputLatency_.stop();observability_.reset();observedWriteKnown_=false;cursorSeparated_=false;cursorInput_.reset();
     if (bridge_&&stopBridge) bridge_->stop();
     if (capture_.joinable()) capture_.join();
+    if (!keepSound) sound_.stop();
     finishHostObservationLog(sessionId_);
     { std::lock_guard lock(queueMutex_); queue_.clear(); }
     { std::lock_guard lock(dropMutex_); dropReported_ = false; droppedVideo_ = droppedOther_ = 0; }
@@ -1441,7 +1454,7 @@ class Agent {
     try {
       const auto session = control.get("sessionId").string();
       if (session.empty() || session.size() > 80 || session.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos) return false;
-      streamStop_ = true; active_ = false; input_.reset();
+      streamStop_ = true; active_ = false; input_.reset(); sound_.stop();
       // lock-stream-v1: Windows locked before the capture thread ran, or its desktop is not all there after an unlock.
       if (show != lockstream::Show::lockScreen && lockstream::requested(control) && lockGivesWay(session, streamStartCheckStage, what)) return true;
       try { if (captureDiagnostic_) captureDiagnostic_(streamStartCheckStage, streamCaptureFailureCode(what)); } catch (...) { }
@@ -1460,7 +1473,7 @@ class Agent {
   // when the desktop is back (worker.lock.back) and keeps the last picture until it is stopped for that.
   // asItIs: the same loop over the desktop (desktopAsItIs), which it draws itself until Windows is locked again.
   struct LockView { const std::string& session; const std::string& epochFields; const std::string& scale; RECT source; int width, height, fps, bitrate, floorBitrate; const AdaptiveBitrateRequest& rate; bool cursorSeparated, asItIs, pc; Clock::time_point beginning; };
-  void lockLoop(const LockView& view, const std::function<std::string()>& audioInfo, std::atomic<bool>& audioGo, const char*& failureReason, uint32_t& captureStage, bool& announced) {
+  void lockLoop(const LockView& view, const std::function<std::string()>& audioInfo, const std::function<void()>& audioGo, const char*& failureReason, uint32_t& captureStage, bool& announced) {
     if (view.asItIs) lockBase_.entered = true; else lockReturning_ = true;
     const auto asked = Clock::now();
     const int width = view.width, height = view.height;
@@ -1485,9 +1498,10 @@ class Agent {
     // Said with the first picture: until then the client keeps the one it has.
     const auto announce = [&] {
       captureStage = 5;
+      const auto sound = audioInfo(); if (lockBase_.entered) audioGo();
       text("{\"type\":\"stream.info\",\"codec\":\"h264\",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) + ",\"sourceWidth\":" + std::to_string(view.source.right - view.source.left) + ",\"sourceHeight\":" + std::to_string(view.source.bottom - view.source.top) +
-        ",\"captureBackend\":\"gdi\",\"fpsTarget\":" + std::to_string(view.fps) + ",\"bitrate\":" + std::to_string(applied) + (view.rate.adaptive ? ",\"bitrateMode\":\"auto\",\"bitrateMax\":" + std::to_string(view.rate.maximum) : std::string()) + ",\"audio\":" + audioInfo() + view.scale + view.epochFields + '}');
-      announced = lockBase_.announced = true; if (lockBase_.entered) audioGo = true;
+        ",\"captureBackend\":\"gdi\",\"fpsTarget\":" + std::to_string(view.fps) + ",\"bitrate\":" + std::to_string(applied) + (view.rate.adaptive ? ",\"bitrateMode\":\"auto\",\"bitrateMax\":" + std::to_string(view.rate.maximum) : std::string()) + ",\"audio\":" + sound + view.scale + view.epochFields + '}');
+      announced = lockBase_.announced = true;
     };
     bool answerLoss = false, said = false;
     const auto emit = [&](Frame frame) {
@@ -1594,7 +1608,7 @@ class Agent {
   }
   void startStream(const Json& control, lockstream::Show show = lockstream::Show::desktop) {
     const auto startBegan = std::chrono::steady_clock::now();
-    stopStream(); sessionId_ = control.get("sessionId").string();
+    stopStream(true, sound_.offer(control.get("sessionId").string())); sessionId_ = control.get("sessionId").string();
     const bool epochProtocol=control.get("resizeProtocol").string()=="epoch-v1";const auto requestedEpoch=control.get("epoch").number(0);if(requestedEpoch<0||requestedEpoch>65535||std::floor(requestedEpoch)!=requestedEpoch)throw std::runtime_error("Invalid stream epoch");mediaEpoch_=epochProtocol?uint16_t(requestedEpoch):0;
     std::string epochFields=epochProtocol?",\"sessionId\":"+jsonQuote(sessionId_)+",\"epoch\":"+std::to_string(mediaEpoch_.load()):"";
     const bool resized=epochProtocol&&!control.get("resizeId").string().empty();if(resized)epochFields+=",\"requestId\":"+jsonQuote(control.get("requestId").string())+",\"resizeId\":"+jsonQuote(control.get("resizeId").string());
@@ -1646,7 +1660,6 @@ class Agent {
     const bool lockMarked=local_&&!bridge_&&lockstream::requested(control),noConsole=lockMarked&&!lockstream::hasConsole(control);lockShown_=show==lockstream::Show::lockScreen;
     streamStop_ = false; active_ = true; if (local_) stopped_ = false;
     capture_ = std::thread([this, lockMarked, noConsole, show, maximumWidth, maximumHeight, fps, bitrate,source,sourceWidth,sourceHeight,device,audioRequested,audioOpusRequested,selectedCapture,epochFields,resized,session=sessionId_,rate,resumeBitrate,cursorSeparated,cursorEchoAllowed,viewportLimits,sizesV2,pixelBudget,sizeLimits,pixelCap,resizeStages,startBegan,speakerMute] {
-      std::thread audio; std::atomic<bool> audioGo{false};
       speakerMuteFlush();
       const char* failureReason="encoder_failed";uint32_t captureStage=1;
       // The first stream.info completes a resize restart (the service then
@@ -1665,7 +1678,7 @@ class Agent {
         // at all: what takes its place goes on in this session, and "stream.unavailable" would end that.
         if(lockMarked&&(streamStop_||stopped_))return;
         if(lockMarked&&show!=lockstream::Show::lockScreen&&lockGivesWay(session,captureStage,what))return;
-        streamStop_ = true; active_ = false; input_.reset();try{if(captureDiagnostic_)captureDiagnostic_(captureStage,streamCaptureFailureCode(what));}catch(...){ }report(L"화면 전송 중단: " + wide(what));failureReason=streamCapturePublicFailure(what,failureReason,sizesV2);if(!interactiveDesktopAvailable())failureReason="no_interactive_session";
+        streamStop_ = true; active_ = false; sound_.hush(); input_.reset();try{if(captureDiagnostic_)captureDiagnostic_(captureStage,streamCaptureFailureCode(what));}catch(...){ }report(L"화면 전송 중단: " + wide(what));failureReason=streamCapturePublicFailure(what,failureReason,sizesV2);if(!interactiveDesktopAvailable())failureReason="no_interactive_session";
         if (local_) text(captureFailureNotice(resized,announced,epochFields,session,failureReason)); else closeTransport();
       };
       try {
@@ -1720,27 +1733,33 @@ class Agent {
         }
         // Windows is locked already: no capture, no sound device; the lock screen first (failed()).
         if(lockMarked&&show!=lockstream::Show::lockScreen&&!lockLook_.unlocked())throw std::runtime_error(secureDesktopUnavailable);
-        std::promise<bool> audioReady; auto ready = audioReady.get_future();
         (void)audioCapture_.takeJson();  // an earlier stream's leftovers
-        // audio-opus-v1 (opus_audio.hpp): Opus where the broker granted it and
-        // the encoder starts; stream.info states the format either way.
-        std::optional<OpusAudioEncoder> opusEncoder; if (audioRequested && audioOpusRequested) opusEncoder = OpusAudioEncoder::create();
-        const bool audioOpus = opusEncoder.has_value();
-        if(audioRequested)audio = std::thread([this, session, beginning, &audioGo, promise = std::move(audioReady), opus = std::move(opusEncoder), speakerMute]() mutable {
-          const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED); bool announced = false;
-          // audio_capture_control.hpp: the capture opens again after any error or default device change until the
-          // stream stops; each start, failure, restart and change is a fixed record (hostAction 297 in the service).
-          // speaker_mute.hpp: with the marker the capture is process loopback where Windows has it, and only that
-          // capture lets this worker's session mute the PC's default endpoint (hostAction 298).
-          // The stream.info says whether there is a device now; the sound of one that comes later goes out all the same.
-          const AudioProcessCapture speaker = speakerMute_.hooks();
-          // virtual_speaker.hpp: a desktop without a sound device is told to the service, which brings one.
-          std::optional<OutputWatch> outputs; if (local_) outputs.emplace(soundOutputAccess(session));
-          try { check(com, "Audio COM startup"); Loopback loopback(speakerMute ? &speaker : nullptr); const bool available = loopback.available(); promise.set_value(available); announced = true; if (!available) audioCaptureRecord(loopback.failureRecord()); while (!audioGo && !streamStop_) std::this_thread::sleep_for(std::chrono::milliseconds(2)); if (!streamStop_) loopback.run(streamStop_, beginning, [this](std::vector<uint8_t> bytes) { enqueue({false, std::move(bytes)}); }, &audioCapture_, opus ? &*opus : nullptr, [this](uint32_t value) { audioCaptureRecord(value); }, outputs ? &*outputs : nullptr); }
-          catch (...) { if (!announced) promise.set_value(false); report(L"소리 캡처를 사용할 수 없습니다. 화면 연결은 유지합니다."); }
-          if (SUCCEEDED(com)) CoUninitialize();
-        });
-        const auto audioAnswer=[&]{return audioRequested&&ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready && ready.get();};
+        // sound-over-size-v1 (stream_sound.hpp): the sound of the same session that went on over a change of the size, else a new one.
+        if(!audioRequested)sound_.stop();
+        else if(const StreamSound::Form form{session,audioOpusRequested,speakerMute};!sound_.adopt(form)){
+          // audio-opus-v1 (opus_audio.hpp): Opus where the broker granted it and
+          // the encoder starts; stream.info states the format either way.
+          std::optional<OpusAudioEncoder> opusEncoder; if (audioOpusRequested) opusEncoder = OpusAudioEncoder::create();
+          const bool opusStarted = opusEncoder.has_value();
+          sound_.start(form, opusStarted, beginning, [this, session, beginning, opus = std::move(opusEncoder), speakerMute](StreamSound::Line& line) mutable {
+            const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            // audio_capture_control.hpp: the capture opens again after any error or default device change until the
+            // stream stops; each start, failure, restart and change is a fixed record (hostAction 297 in the service).
+            // speaker_mute.hpp: with the marker the capture is process loopback where Windows has it, and only that
+            // capture lets this worker's session mute the PC's default endpoint (hostAction 298).
+            // The stream.info says whether there is a device now; the sound of one that comes later goes out all the same.
+            const AudioProcessCapture speaker = speakerMute_.hooks();
+            // virtual_speaker.hpp: a desktop without a sound device is told to the service, which brings one.
+            std::optional<OutputWatch> outputs; if (local_) outputs.emplace(soundOutputAccess(session));
+            try { check(com, "Audio COM startup"); Loopback loopback(speakerMute ? &speaker : nullptr); const bool available = loopback.available(); line.opened(available); if (!available) audioCaptureRecord(loopback.failureRecord()); if (line.begins()) loopback.run(line.stopping(), beginning, [&line](std::vector<uint8_t> bytes) { line.out(std::move(bytes)); }, &audioCapture_, opus ? &*opus : nullptr, [this](uint32_t value) { audioCaptureRecord(value); }, outputs ? &*outputs : nullptr, &line); }
+            catch (...) { report(L"소리 캡처를 사용할 수 없습니다. 화면 연결은 유지합니다."); }
+            if (SUCCEEDED(com)) CoUninitialize();
+          });
+        }
+        const bool audioOpus = audioRequested && sound_.opus();
+        const auto audioAnswer=[&]{return audioRequested&&sound_.available(std::chrono::seconds(3));};
+        // Right before the stream.info of this epoch: from here on the sound counts from this stream's beginning.
+        const auto audioGo=[this,epoch,beginning]{sound_.turn(epoch,beginning);};
         if(show!=lockstream::Show::desktop){
           const std::string scale=scaler?",\"encodeScale\":"+std::to_string(scaler->scalePermille())+",\"encodeLimit\":\""+encodeLimitName(scaler->reason())+'"':std::string();
           lockLoop({session,epochFields,scale,source,width,height,fps,applied,floorBitrate,rate,cursorSeparated,show==lockstream::Show::asItIs,noConsole,beginning},
@@ -1882,7 +1901,7 @@ class Agent {
         const auto announce = [&] { std::ostringstream info; info << "{\"type\":\"stream.info\",\"codec\":\"h264\",\"width\":" << width << ",\"height\":" << height << ",\"sourceWidth\":" << sourceWidth << ",\"sourceHeight\":" << sourceHeight << ",\"captureBackend\":"<<jsonQuote(capture.backend())<<",\"fpsTarget\":" << fps << (pathRate ? ",\"fpsFloor\":" + std::to_string(pathRate->lowest()) : std::string()) << ",\"bitrate\":" << applied << (rate.adaptive ? ",\"bitrateMode\":\"auto\",\"bitrateMax\":" + std::to_string(rate.maximum) : std::string()) << ",\"audio\":" << streamAudioInfoJson(audioAvailable, audioOpus) << (scaler ? ",\"encodeScale\":" + std::to_string(scaler->scalePermille()) + ",\"encodeLimit\":\"" + encodeLimitName(scaler->reason()) + '"' : std::string()) <<epochFields;
           if(resizeStages&&!announced){stages.startMs=resizeStageMs(startBegan,std::chrono::steady_clock::now());info<<",\"resizeStages\":"<<resizeStagesJson(stages);}
           info<<'}'; text(info.str()); };
-        announce(); announced = true; if(lockMarked)lockBase_.announced=lockBase_.entered=true; audioGo = true;
+        audioGo(); announce(); announced = true; if(lockMarked)lockBase_.announced=lockBase_.entered=true;
         uint64_t captured = 0, encoded = 0, bytes = 0; auto measured = Clock::now(), next = measured;
         StreamMetricsWindow metrics; EncodeHostWindow scaleWindow;
         std::optional<FrameEncodePolicy> policySlot(std::in_place, size_t(width)*height*3/2,FrameRefinement::forCbr(applied,fps)); FrameEncodePolicy& encodePolicy=*policySlot;
@@ -2411,7 +2430,7 @@ class Agent {
         }catch(const std::exception& error){failed(error.what());}
       } catch (const CaptureStopped&) { }  // told to stop while its output settled: no failure, nobody waits for a word
       catch (const std::exception& error) { failed(error.what()); }
-      streamStop_ = true; audioGo = true; if (audio.joinable()) audio.join(); active_ = false;
+      streamStop_ = true; sound_.streamEnded(); active_ = false;
     });
   }
   void control(const std::string& bytes,HINTERNET actualMain=nullptr) {

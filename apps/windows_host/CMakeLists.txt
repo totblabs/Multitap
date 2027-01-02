@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.125 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.126 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -791,6 +791,16 @@ target_compile_options(MultitapHostOpusAudioTest PRIVATE /W4 /WX /permissive- /E
 add_executable(MultitapHostAudioCaptureControlTest EXCLUDE_FROM_ALL src/audio_capture_control_test.cpp)
 target_link_libraries(MultitapHostAudioCaptureControlTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 wtsapi32 userenv bcrypt ws2_32 iphlpapi)
 target_compile_options(MultitapHostAudioCaptureControlTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# sound-over-size-v1 (stream_sound.hpp): the sound of a session over a new size of its picture. The rules alone, then the real
+# capture's loop and the real Agent over substituted sound devices: nothing of this PC is captured or heard.
+add_executable(MultitapHostStreamSoundTest EXCLUDE_FROM_ALL src/stream_sound_test.cpp)
+target_link_libraries(MultitapHostStreamSoundTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32 gdi32 user32)
+target_compile_options(MultitapHostStreamSoundTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_compile_definitions(MultitapHostStreamSoundTest PRIVATE MULTITAP_INPUT_LATENCY_TEST "MULTITAP_SERVICE_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/service.hpp\"")
+# What a person hears of a trace of tools/windows-desktop-qa/size-sound.mjs, through the Windows app's own buffer and decoder.
+add_executable(MultitapSizeSoundHeard EXCLUDE_FROM_ALL ../../tools/windows-desktop-qa/size-sound-heard.cpp)
+target_link_libraries(MultitapSizeSoundHeard PRIVATE opus)
+target_compile_options(MultitapSizeSoundHeard PRIVATE /permissive- /EHsc /utf-8)
 # speaker-mute-v1 (speaker_mute.hpp): a physical PC's speakers while it is streamed. The grant, the journal
 # record, the record text and the rules with substituted endpoints, record and processes, then the session
 # thread with the same substitutes, the worker's call sites, and one read of the default endpoint's mute.

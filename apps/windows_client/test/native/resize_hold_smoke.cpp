@@ -2,7 +2,8 @@
 // `hold`, tuning backlog #1): the real RemoteMediaSession, RemoteEngine and
 // Windows CPU H.264 decoder on the recorded native fixtures (argv[1]); the
 // Flutter registrar is a fixture. Also times the new engine's start and its
-// first picture. It does not prove a VM resize, the relay or a session
+// first picture. The sound over such a resize is played for real, as digital
+// silence. It does not prove a VM resize, the relay or a session
 // window's lifecycle, and the times are this PC's, under its current load.
 #include "remote_media_session.h"
 #include "remote_track_configuration.h"
@@ -11,10 +12,12 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <opus.h>
 #include <stdexcept>
+#include <string>
 
 namespace {
-void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+void require(bool value, const std::string& message) { if (!value) throw std::runtime_error(message); }
 using Size = std::pair<size_t, size_t>;
 
 struct Registrar final : flutter::TextureRegistrar {
@@ -107,6 +110,56 @@ void await(multitap::RemoteMediaSession& owner, int64_t lease, int64_t frames) {
 double ms(std::chrono::steady_clock::time_point from) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
 }
+
+// Digital silence as the Host sends its sound: 10 ms of Opus with its number, in the media envelope.
+struct Sound {
+  OpusEncoder* encoder = nullptr; uint16_t number = 0; uint64_t pts = 0;
+  Sound() { int error = 0; encoder = opus_encoder_create(48000, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error); require(error == OPUS_OK, "Encoder"); }
+  ~Sound() { opus_encoder_destroy(encoder); }
+  Sound(const Sound&) = delete;
+  Sound& operator=(const Sound&) = delete;
+  std::vector<uint8_t> next() {
+    const std::vector<int16_t> pcm(480 * 2); std::vector<uint8_t> media(12 + 2 + 1143);
+    const int length = opus_encode(encoder, pcm.data(), 480, media.data() + 14, 1143); require(length > 0, "Encode");
+    media[0] = 2; media[12] = uint8_t(number); media[13] = uint8_t(number >> 8); multitap::tracks::write64(media.data() + 4, pts);
+    media.resize(14 + size_t(length)); ++number; pts += 10000; return media;
+  }
+  void anew() { opus_encoder_ctl(encoder, OPUS_RESET_STATE); number = 0; pts = 40000; }
+};
+flutter::EncodableValue stat(multitap::RemoteMediaSession& owner, int64_t lease, const char* name) {
+  flutter::EncodableMap stats; require(owner.Stats(lease, stats) == S_OK, "Stats rejected"); return stats.at(flutter::EncodableValue(name));
+}
+int64_t count(multitap::RemoteMediaSession& owner, int64_t lease, const char* name) {
+  const auto value = stat(owner, lease, name); return std::holds_alternative<int32_t>(value) ? std::get<int32_t>(value) : std::get<int64_t>(value);
+}
+// sound-over-size-v1: the sound goes on over a held start, on the same device, in the new stream's numbers and PTS. The
+// real player on this PC's default device; it plays digital silence.
+std::string soundOverSize() {
+  Registrar registrar; multitap::RemoteMediaSession owner(&registrar); Sound sound; int64_t texture = -1, next = -1; std::string out;
+  require(owner.Start(1, 640, 360, true, texture, {}, false, 60, 0, 0, false, true) == S_OK, "The start with sound"); std::this_thread::sleep_for(std::chrono::milliseconds(800));
+  if (count(owner, 1, "audioError") < 0) { owner.Close(); registrar.Release(); return "\"skipped: no sound device\""; }
+  int64_t lease = 1; auto due = std::chrono::steady_clock::now();
+  const auto play = [&](int packets) { for (int n = 0; n < packets; ++n) { std::this_thread::sleep_until(due); due += std::chrono::milliseconds(10); require(owner.Push(lease, sound.next()) == S_OK, "Sound rejected"); } };
+  const auto playing = [&](int64_t of) { return std::get<bool>(stat(owner, of, "audioPlaying")); };
+  play(60); require(playing(1), "The sound does not play"); int64_t longest = 0;
+  for (int size = 0; size < 6; ++size) {
+    const auto began = std::chrono::steady_clock::now(); require(owner.Start(++lease, size % 2 ? 640 : 800, size % 2 ? 360 : 600, true, next, {}, false, 60, 0, 0, true, true) == S_OK, "The held start");
+    // What is heard now came before the change. A player that was made anew has nothing yet.
+    require(playing(lease), "The sound ended with the old size"); longest = std::max(longest, int64_t(ms(began)));
+    // The Host's capture went on: what it took meanwhile, 40 ms at most, waited for the new size's first picture and comes at once behind it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(size % 3 ? 10 : 60)); due = std::max(due, std::chrono::steady_clock::now() - std::chrono::milliseconds(40)); sound.anew(); play(size == 3 ? 5 : 50);
+    require(playing(lease) && count(owner, lease, "audioReceivedFrames") == (size == 3 ? 5 : 50) * 480, "The sound of the new size");
+    // (After the longer wait the concealed end of the old sound and the 40 ms together may be more than is let stand: it is cut once.)
+    const auto under = count(owner, lease, "audioUnderruns"), over = count(owner, lease, "audioOverruns"); const double target = std::get<double>(stat(owner, lease, "audioTargetMs"));
+    require(under == 0 && over <= (size % 3 ? 0 : 1) && target <= 60, "A new size was read as a late network: size " + std::to_string(size) + ", underruns " + std::to_string(under) + ", overruns " + std::to_string(over) + ", target " + std::to_string(target) + " ms, longest start " + std::to_string(longest) + " ms");
+    if (size != 3) require(count(owner, lease, "audioPlayedFrames") >= 44 * 480, "The sound did not go on at once: " + std::to_string(count(owner, lease, "audioPlayedFrames") / 48) + " ms of 500 played");
+  }
+  out = "{\"sizes\":6,\"startMsMost\":" + std::to_string(longest);
+  // Another format begins a player of its own, and sound that is not wanted any more ends.
+  require(owner.Start(++lease, 640, 360, true, next, {}, false, 60, 0, 0, true, false) == S_OK && !playing(lease), "Opus went on as PCM");
+  require(owner.Start(++lease, 640, 360, false, next, {}, false, 60, 0, 0, true, false) == S_OK && count(owner, lease, "audioPlayedFrames") == 0, "Sound that was not asked for");
+  require(owner.Stop(lease) == S_OK, "Stop"); owner.Close(); registrar.Release(); return out + "}";
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -154,7 +207,8 @@ int main(int argc, char** argv) {
     owner.Close();
     require(registrar.textures.empty(), "Window close kept a texture");
     registrar.Release();
-    std::cout << "{\"kind\":\"resize-hold\",\"heldPreviousPicture\":true,\"heldReleasedOnce\":true,\"laterStartStopCloseRelease\":true"
+    const std::string sound = soundOverSize();
+    std::cout << "{\"kind\":\"resize-hold\",\"soundOverSize\":" << sound << ",\"heldPreviousPicture\":true,\"heldReleasedOnce\":true,\"laterStartStopCloseRelease\":true"
               << ",\"newEngineStartMs\":" << startMs << ",\"firstNewPictureMs\":" << firstPictureMs
               << ",\"actualWindowsCpuDecoder\":true,\"flutterRegistrarFixture\":true,\"actualVmResize\":false}" << std::endl;
   } catch (const std::exception& error) {

@@ -28,12 +28,18 @@ grep -H '^target=' "$ANDROID_AVD_HOME/probe.ini" "$ANDROID_AVD_HOME/probe.avd/co
 for f in "$ANDROID_AVD_HOME/probe.ini" "$ANDROID_AVD_HOME/probe.avd/config.ini"; do sed -i '/^target=/d' "$f"; echo "target=android-$api" >> "$f"; done
 # From Android 36.1 on nothing can be installed in the space an emulator gets by itself ("not enough space", 12-31).
 echo 'disk.dataPartition.size=8G' >> "$ANDROID_AVD_HOME/probe.avd/config.ini"
+# SOUND=keeps|ends: the desktop sounds all the time (host.mjs, PROBE_SOUND), and what the emulator plays goes into a file as it is played
+# (run.mjs, `sizeSound`). Needs PROBE_OPUS, the folder in which npm put opusscript. Its output to a PulseAudio server did not start on
+# GitHub's machines, whatever that server allowed (01-02, "Failed to initialize PA context").
+quiet=-no-audio
+if [ -n "${SOUND:-}" ]; then export PROBE_SOUND=$SOUND SOUND_FILE=$out/played.wav QEMU_AUDIO_DRV=wav QEMU_WAV_PATH=$out/played.wav QEMU_WAV_FREQUENCY=48000; quiet=; fi
 ulimit -c unlimited; sudo sysctl -q -w kernel.core_pattern=/tmp/core.%e.%p || true
-emulator -avd probe -no-window -no-audio -no-boot-anim -no-snapshot -gpu "$GPU" $args -memory 4096 -cores 4 > "$out/emulator.log" 2>&1 &
+emulator -avd probe -no-window $quiet -no-boot-anim -no-snapshot -gpu "$GPU" $args -memory 4096 -cores 4 > "$out/emulator.log" 2>&1 &
 emulator=$!
 trap 'kill $emulator ${host:-} ${screen:-} 2>/dev/null || true' EXIT
 sleep 5; kill -0 $emulator 2>/dev/null || { echo 'the emulator ended:'; cat "$out/emulator.log"; exit 1; }
 timeout 300 adb wait-for-device
+if [ -n "${SOUND:-}" ] && grep "audio driver" "$out/emulator.log"; then echo 'the emulator has no sound'; exit 1; fi
 for _ in $(seq 1 150); do [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break; kill -0 $emulator || { tail -30 "$out/emulator.log"; exit 1; }; sleep 2; done
 [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] || { echo 'the emulator did not start'; exit 1; }
 for a in window_animation_scale transition_animation_scale animator_duration_scale; do adb shell settings put global $a 0; done

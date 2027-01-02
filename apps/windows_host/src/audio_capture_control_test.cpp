@@ -187,6 +187,14 @@ void ptsClock() {
   require(gap.stamp(100000, false) == 100000 && gap.restarts() == 4, "a measurement far behind restarts the stamps");
   gap.reset(); require(gap.stamp(777, false) == 777, "reset");
   ++checks;
+  // sound-over-size-v1: the stream's time begins anew while the capture goes on. The stamps are on the new time at once, 10 ms apart
+  // and with their drift; nothing starts over.
+  AudioPtsClock moved; int64_t last = 0;
+  for (int k = 0; k < 400; ++k) { last = moved.stamp(5000000 + int64_t(k) * 10000 + (k % 3) * 400, false); moved.advance(480); }
+  moved.shift(-4990000);
+  for (int k = 400; k < 800; ++k) { const int64_t pts = moved.stamp(10000 + int64_t(k) * 10000 + (k % 3) * 400, false); moved.advance(480); require(std::llabs(pts - (k == 400 ? last - 4990000 : last) - 10000) <= 20, "the stamps after a new beginning"); last = pts; }
+  require(moved.restarts() == 1, "a new beginning is no gap");
+  ++checks;
 }
 
 // A stream that begins while Windows has no sound device: a desktop that has just started, or a PC whose only speakers are in the

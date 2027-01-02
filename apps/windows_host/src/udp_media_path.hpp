@@ -151,7 +151,10 @@ class UdpMediaPath {
       if(!udpcore::fragmentCount(size)){route_=Route::wss;changes_.push_back({false,udpPathTooLarge,false});return false;}
       route_=Route::udp;changes_.push_back({true,udpPathProven,false});
     }
-    if(route_!=Route::udp)return false;
+    // sound-over-size-v1 (stream_sound.hpp): while the picture changes its size the sound goes on in the epoch the client
+    // still has, and only UDP takes it there (the relay lets nothing of a stream pass that is being changed). Changes that
+    // follow each other find the picture on WebSocket still: where this leg works and only waits for its key frame, the sound needs none.
+    if(route_!=Route::udp&&(video||!resizing_||!soundReady_||ended_))return false;
     // A key frame too large for UDP makes WebSocket active by itself; a P-frame needs one.
     if(video&&!udpcore::fragmentCount(size)){route_=Route::wss;changes_.push_back({false,udpPathTooLarge,!envelope.key});return false;}
     if(!video&&udpcore::fragmentCount(size)>udpcore::maxAudioFragments)return false;
@@ -284,9 +287,11 @@ class UdpMediaPath {
       // What stream.info says is sent (streamAudioInfoJson): Opus packets carry a number that
       // every client plays once, so they may be sent again; PCM may not.
       const bool opus=view.find(R"("format":"opus")")!=std::string_view::npos;
-      std::lock_guard lock(mutex_);firstKey_=firstKeyAsked_=false;audioOpus_=opus;
+      std::lock_guard lock(mutex_);firstKey_=firstKeyAsked_=false;audioOpus_=opus;resizing_=false;
       if(route_==Route::udp)changes_.push_back({false,udpPathNewStream,false});
       route_=Route::wss;
+    }else if(view.starts_with(R"({"type":"stream.resize.accepted")")){std::lock_guard lock(mutex_);resizing_=true;
+    }else if(view.starts_with(R"({"type":"stream.resize.failed")")){std::lock_guard lock(mutex_);resizing_=false;
     }else if(keyed_&&view.starts_with(R"({"type":"stream.stats")")&&view.back()=='}'){
       bool onUdp=false;{std::lock_guard lock(mutex_);onUdp=route_==Route::udp;}
       const auto extra=",\"udpPath\":"+std::to_string(onUdp?1:0)+",\"udpDatagrams\":"+std::to_string(datagrams_.load())+",\"udpRetransmits\":"+std::to_string(repairs_.load())+",\"udpFallbacks\":"+std::to_string(fallbacks_.load())+",\"udpRecoveries\":"+std::to_string(recoveries_.load())
@@ -377,6 +382,7 @@ class UdpMediaPath {
     const bool fresh=feedbackAt_&&nowUs-feedbackAt_<udpcore::feedbackSilenceUs;bool ask=false,hold=false;
     if(const uint32_t tiles=wssTiles_.load();tiles!=tilesSeen_){tilesSeen_=tiles;tilesAt_=nowUs;}
     {std::lock_guard lock(mutex_);
+      soundReady_=fresh&&!over_&&!ended_&&carriedSince_&&sender_->proven()&&backoff_.mayProbe(nowUs);
       if(route_==Route::armed){if(!fresh)route_=Route::wss;}
       else if(route_==Route::wss&&fresh&&!over_&&!ended_&&sender_->proven()&&backoff_.mayProbe(nowUs)){
         // The leg can start after the stream's first IDR went by unseen: that needs
@@ -408,6 +414,7 @@ class UdpMediaPath {
   std::atomic<uint32_t> wssTiles_{0};  // tiles-keep-v1: the sequence of the newest tile packet that stayed on WebSocket
   // Guarded by mutex_.
   std::mutex mutex_;Route route_=Route::wss;bool firstKey_=false,firstKeyAsked_=false,ended_=false,audioOpus_=false;uint16_t epoch_=0;int target_=0;
+  bool resizing_=false,soundReady_=false;  // between stream.resize.accepted and what ends it; UDP would take media now
   std::unique_ptr<udpcore::SessionKeys> keys_;std::deque<Item> inbox_;size_t inboxBytes_=0;std::vector<Change> changes_;
   // Leg thread. The Sender keeps running after a return to WebSocket: its TAILs are how
   // this grant's binding shows it works again, and message IDs and sequences go on.

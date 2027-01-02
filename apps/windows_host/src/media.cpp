@@ -3,6 +3,7 @@
 #include "audio_capture_control.hpp"
 #include "virtual_speaker.hpp"
 #include "opus_audio.hpp"
+#include "stream_sound.hpp"
 #include "gpu_h264.hpp"
 #include "render_adapter_choice.hpp"
 
@@ -1485,7 +1486,7 @@ Loopback::~Loopback() = default;
 bool Loopback::available() const { return impl_->ready; }
 bool Loopback::processCapture() const { return impl_->ready && impl_->process; }
 uint32_t Loopback::failureRecord() const { return impl_->ready || impl_->failedStep == AudioCaptureStep::none ? 0 : audioCaptureFailed(impl_->failedStep, impl_->failedResult); }
-void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::function<void(std::vector<uint8_t>)>& output, AudioCaptureWindow* window, OpusAudioEncoder* opus, const std::function<void(uint32_t)>& record, OutputWatch* outputs) {
+void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::function<void(std::vector<uint8_t>)>& output, AudioCaptureWindow* window, OpusAudioEncoder* opus, const std::function<void(uint32_t)>& record, OutputWatch* outputs, SoundTurns* turns) {
   Impl& impl = *impl_;
   AudioCaptureRestart restart; AudioCaptureUnopened unopened(failureRecord()); AudioPtsClock pts;
   const auto journal = [&](uint32_t value) { if (record && restart.record(Clock::now())) { try { record(value); } catch (...) {} } };
@@ -1524,6 +1525,14 @@ void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::
     std::memcpy(&n, pointer, 4); return float(double(n) / 2147483648.0);
   };
   const auto flushHeld = [&] { if (opus && opus->held()) { try { opus->flush(sendFrame); } catch (...) {} } };
+  // sound-over-size-v1: the stream starts anew with a new size. The samples go on without a gap; their times count from
+  // the new stream's beginning, and its Opus decoder is a new one.
+  const auto turn = [&] {
+    if (!turns) return;
+    const auto next = turns->take(); if (!next) return;
+    const int64_t by = std::chrono::duration_cast<std::chrono::microseconds>(start - *next).count();
+    start = *next; pts.shift(by); if (opus) opus->restart(by);
+  };
   // The client went (an error, a changed default device): what was held leaves, the client closes, and
   // the next open waits for the backoff.
   const auto broke = [&](AudioCaptureStep where, HRESULT result) {
@@ -1561,6 +1570,7 @@ void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::
   // Without a device (yet) it is opened again like one that went away.
   if (impl.ready) (void)startCapture(); else restart.failed(Clock::now());
   while (!stop) {
+    turn(); if (turns) turns->device(impl.ready);
     if (watch->changed.exchange(false)) {
       if (outputs) outputs->changed();
       journal(audioCaptureDeviceChanged(impl.ready));
@@ -1586,6 +1596,7 @@ void Loopback::run(std::atomic<bool>& stop, Clock::time_point start, const std::
     if (byEvent && eventsSeen < audioEventsProven) ++eventsSeen;
     bool failed = false;
     while (pending && !stop) {
+      turn();
       lastPacket = Clock::now();
       BYTE* data = nullptr; UINT32 frames = 0; DWORD flags = 0; UINT64 position = 0;
       result = impl.capture->GetBuffer(&data, &frames, &flags, nullptr, &position);

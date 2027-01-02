@@ -178,6 +178,57 @@ class AudioJitterBufferTest {
         assertNull("A play head before any audio", AudioJitterBuffer().playingPtsUs(0))
     }
 
+    /**
+     * A new size of the picture (sound-over-size-v1): the Host's stream begins anew [hole] ms after its last
+     * packet, with the newest 40 ms of its sound at once and PTS that count from there.
+     */
+    private fun sized(hole: Long, told: Boolean): Sim {
+        val sim = Sim(); sim.schedule(300, 0.0, none, all); sim.run(3000)
+        assertTrue("The sound before the change", sim.buffer.playing && sim.dryMs == 0L)
+        if (told) { sim.buffer.newStream(); assertNull("The old stream's PTS for the new one's pictures", sim.buffer.playingPtsUs(sim.now)) }
+        for (n in 0L until 400L) {
+            val made = 3000 + (n + 1) * 10; val left = 3000 + hole
+            if (made < left - 40) continue  // what the Host let go
+            sim.arrivals.add(longArrayOf(max(made, left) * 1000, 5000 + n * 10000))
+        }
+        return sim
+    }
+
+    @Test fun newSize() {
+        for (hole in longArrayOf(10, 30, 100, 600)) {
+            val sim = sized(hole, told = true); var firstPts = 0L
+            sim.run(6900) { s ->
+                val pts = s.buffer.playingPtsUs(s.now) ?: return@run
+                if (firstPts == 0L) firstPts = s.now
+                else if (s.now > firstPts + 200_000) assertTrue("The play head of the new stream after $hole ms",
+                    abs(pts - (s.now - 3_000_000 + 5000 - s.buffer.level * 1_000_000L / 48000)) <= 16_000)
+            }
+            val c = sim.buffer.counters
+            assertTrue("A new size was read as a late network after $hole ms: ${c.underruns} underruns, target ${sim.targetMs}",
+                c.underruns == 0L && c.overruns == 0L && sim.targetMs == 40.0)
+            assertTrue("The sound over a new size after $hole ms: silent ${sim.dryMs} ms, ${c.silences} silences",
+                if (hole > 30) c.silences == 1L && sim.dryMs <= hole else c.silences == 0L && sim.dryMs == 0L)
+            assertTrue("No play head in the new stream after $hole ms", firstPts in 3_000_000L until 3_000_000L + hole * 1000 + 60_000)
+        }
+        // Without being told, the same pause is an underrun, and the sound later than it need be for two minutes.
+        val untold = sized(100, told = false); untold.run(6900)
+        assertTrue("The pause this is about is not there: target ${untold.targetMs}", untold.buffer.counters.underruns == 1L && untold.targetMs > 50)
+        // The track ran dry while sound of the old stream waited here (its thread came late meanwhile): the change's as well.
+        for (told in listOf(true, false)) {
+            val late = AudioJitterBuffer(); val sound = ByteArray(1920) { 1 }; val into = ByteArray(4800 * 4)
+            for (n in 0L until 4L) late.push(n * 10000, sound, 0, sound.size, 1000)
+            assertTrue("The sound before the change", late.pull(into, 4800, 0, 1000) == ms.ms(40))
+            late.push(40_000, sound, 0, sound.size, 45_000); if (told) late.newStream(); late.pull(into, 4800, 0, 50_000)
+            assertTrue("A late thread over a new size: ${late.counters.underruns} underruns, ${late.counters.silences} silences",
+                late.counters.underruns == (if (told) 0L else 1L) && late.counters.silences == (if (told) 1L else 0L))
+        }
+        // Cleared (another desktop): nothing of it is left.
+        val buffer = AudioJitterBuffer(); buffer.newStream(); buffer.clear(); val packet = ByteArray(1920) { 1 }
+        for (n in 0L until 4L) buffer.push(n * 10000, packet, 0, packet.size, 1000)
+        assertTrue("A cleared buffer still waits for a new stream",
+            buffer.pull(ByteArray(4800 * 4), 4800, 0, 1000) == ms.ms(40) && buffer.playingPtsUs(1000) == 0L)
+    }
+
     @Test fun malformed() {
         val buffer = AudioJitterBuffer(); val bytes = ByteArray(AudioJitterBuffer.MAX_PACKET_BYTES + 4)
         for (bad in intArrayOf(0, 3, 6, AudioJitterBuffer.MAX_PACKET_BYTES + 4)) assertFalse("Malformed PCM accepted", buffer.push(0, bytes, 0, bad, 0))

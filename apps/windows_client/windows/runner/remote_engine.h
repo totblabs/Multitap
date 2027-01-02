@@ -48,6 +48,9 @@ class RemoteEngine {
     // one appear alone. Negative: one picture time of `fps`. 0: at once unless
     // the video is queued already, as before (tests compare).
     int tile_hold_ms = -1;
+    // sound-over-size-v1: the player of the engine before this one (QuiesceKeepingSound). Start
+    // lets it go on with this stream's sound, or ends it where it cannot.
+    std::shared_ptr<RemoteAudio> sound;
   };
   explicit RemoteEngine(flutter::TextureRegistrar* registrar, Options options = {}) : registrar_(registrar), options_(std::move(options)) {}
   ~RemoteEngine() { Stop(); }
@@ -59,6 +62,8 @@ class RemoteEngine {
   // A resize's held picture: decoding and audio stop, the texture stays
   // registered and keeps showing the newest frame until Stop.
   void Quiesce();
+  // The same, but the sound plays on: its player, for the next engine (Options::sound). Whoever drops it ends it.
+  std::shared_ptr<RemoteAudio> QuiesceKeepingSound();
   // Hidden windows (backlog #62): the window shows nothing of this stream
   // (minimized, cloaked, covered). Decoding and audio go on; Flutter is asked
   // for nothing and a CPU picture is converted at most every kHiddenPicture
@@ -271,6 +276,7 @@ class RemoteEngine {
     RemoteDecoder* decoder = nullptr;
   };
   void Run(uint32_t width, uint32_t height);
+  void EndDecoding();
   // Flutter's take, shared by both texture kinds: the next frame to show (see
   // kPresentQueue) or the newest again; null before the first frame.
   // Its first half: the next waiting frame by the queue's rules, null when none waits. `remark`: another one waits.
@@ -352,7 +358,7 @@ class RemoteEngine {
   std::chrono::steady_clock::time_point depth_checked_{};  // worker only: when the screen's rate was last read
   PartClock parts_;  // worker only: where its time went since the last decoded picture
   bool audio_enabled_ = true;
-  RemoteAudio audio_;
+  std::shared_ptr<RemoteAudio> audio_ = std::make_shared<RemoteAudio>();
 };
 }
 #endif

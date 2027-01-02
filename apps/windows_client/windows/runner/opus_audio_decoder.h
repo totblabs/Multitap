@@ -25,7 +25,13 @@ namespace multitap {
 //       and dropped, in order, like any late packet;
 //     - its PTS later: the VM was silent meanwhile (the Host numbers sent
 //       frames only, so a pause leaves no gap in them): new sound, decoded
-//       from that number on.
+//       from that number on;
+//     - it came on time (`on_time`, which the caller measures): not it is late
+//       but the level too low, because sound is missing that was never
+//       captured (Windows loses some while a display changes). It is played
+//       after what was concealed, and the level is a packet higher. Dropped,
+//       it would leave the level as low as it was, and every packet after it
+//       would be concealed and dropped in the same way while all of them came.
 //  - Concealment in a row, at the next packet and ahead of it alike, is
 //    bounded: kFullRun frames at PLC's own level, then a fade to silence by
 //    the end of frame kMaxRun; no more after that until a packet comes. The
@@ -54,8 +60,9 @@ class OpusAudioDecoder {
   struct Counters {
     uint64_t packets = 0, concealed = 0, unfilled = 0, late = 0, restarts = 0;
     // Concealed ahead of the packet (Conceal); late packets whose time was so
-    // concealed (in `late` too); pauses found among concealed numbers.
-    uint64_t ahead = 0, late_concealed = 0, pauses = 0;
+    // concealed (in `late` too); pauses found among concealed numbers; packets
+    // on time that were played after what was concealed for them.
+    uint64_t ahead = 0, late_concealed = 0, pauses = 0, refills = 0;
   };
   OpusAudioDecoder() = default;
   OpusAudioDecoder(const OpusAudioDecoder&) = delete;
@@ -70,8 +77,9 @@ class OpusAudioDecoder {
   }
   bool ready() const { return decoder_ != nullptr; }
   // `emit(pts_us, pcm, bytes)` for every 10 ms produced, in order. False for a
-  // malformed packet.
-  template <class Emit> bool Decode(uint64_t pts_us, const uint8_t* payload, size_t size, Emit&& emit) {
+  // malformed packet. `on_time`: it came less than a packet later than the
+  // earliest ones do (AudioJitterBuffer::Arrived, OnTime).
+  template <class Emit> bool Decode(uint64_t pts_us, const uint8_t* payload, size_t size, Emit&& emit, bool on_time = false) {
     if (!decoder_ || size < 3 || size > 2 + 1275) return false;
     const uint16_t sequence = uint16_t(payload[0] | (payload[1] << 8));
     const unsigned char* packet = payload + 2; const opus_int32 length = opus_int32(size - 2);
@@ -79,6 +87,7 @@ class OpusAudioDecoder {
     if (started_ && uint16_t(sequence - expected_) >= 0x8000) {
       const uint16_t behind = uint16_t(expected_ - sequence);
       if (behind <= ahead_ && pts_us > next_pts_ - behind * kFrameUs + kPauseUs) { expected_ = sequence; ahead_ = 0; ++counters_.pauses; }
+      else if (behind <= ahead_ && on_time) { expected_ = sequence; ahead_ = 0; ++counters_.refills; }
       else if (behind <= kLateWindow) { ++counters_.late; if (behind <= ahead_) ++counters_.late_concealed; return true; }
       else { opus_decoder_ctl(decoder_, OPUS_RESET_STATE); started_ = false; ahead_ = 0; run_ = 0; ++counters_.restarts; }
     }
@@ -99,6 +108,7 @@ class OpusAudioDecoder {
     emit(pts_us, reinterpret_cast<const uint8_t*>(pcm_.data()), kFrameBytes); next_pts_ = pts_us + kFrameUs;
     return true;
   }
+  static constexpr bool OnTime(uint64_t late_us) { return late_us < kFrameUs; }
   // Whether Decode will drop this packet as a number already played from a
   // received packet or filled at the next one: a repeat, or one out of order.
   bool Stale(const uint8_t* payload, size_t size) const {

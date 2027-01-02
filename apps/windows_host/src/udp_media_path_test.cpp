@@ -516,6 +516,33 @@ void soundAgain(){
     for(uint64_t n=1;n<=5;++n){require(route(link,media(2,false,pts+n,160)),"Sound stayed on WebSocket");link.step(10);}
     require(sounds(link)==std::vector<uint64_t>({pts+1,pts+2,pts+3,pts+4,pts+5}),"Sound that is not Opus was sent again");++passed;}
 }
+// sound-over-size-v1: the picture changes its size. Its sound goes on over UDP until the new stream.info, also where changes follow
+// each other so fast that the picture is on WebSocket still; nothing else of the path moves, and without a change all is as it was.
+void soundOverSize(){
+  const auto info=textBytes(R"({"type":"stream.info","codec":"h264","audio":{"sampleRate":48000,"channels":2,"format":"opus","available":true},"epoch":1})"),accepted=textBytes(R"({"type":"stream.resize.accepted","sessionId":"s","epoch":2})"),failed=textBytes(R"({"type":"stream.resize.failed","sessionId":"s","epoch":2})");
+  const auto say=[](Link& link,const Bytes& text){auto copy=text;require(!link.path.outgoing(true,copy)&&copy==text,"A word of the stream was changed or taken");};
+  const auto sounds=[](const Link& link){std::map<uint64_t,int> out;for(const auto& message:link.client.delivered)if(!message.video)++out[message.pts];return out;};
+  {Link link;say(link,info);auto pts=onUdp(link);play(link,2000,pts);
+    // The first change: the path is UDP.
+    say(link,accepted);link.client.delivered.clear();for(uint64_t n=1;n<=30;++n){require(route(link,media(2,false,pts+n,160)),"Sound of the epoch the client has left UDP during a change");link.step(10);}
+    require(sounds(link).size()==30,"Sound during a change did not arrive");
+    say(link,info);require(!route(link,media(2,false,pts+40,160)),"Sound after the new stream.info went ahead of its first key frame");
+    // Its first key frame is the WebSocket's, and the sound follows it there as ever; then the next change comes, before the path is back.
+    require(!route(link,video(pts+41,true)),"The first key frame left WebSocket");require(!route(link,media(2,false,pts+42,160)),"Without a change sound went on UDP before the picture");link.step(20);
+    say(link,accepted);const int keys=link.keyFrames;const auto paths=link.paths.size();link.client.delivered.clear();
+    for(uint64_t n=1;n<=30;++n){require(route(link,media(2,false,pts+50+n,160)),"Sound of a change that follows at once stayed on WebSocket, where the relay drops it");link.step(10);}
+    {const auto came=sounds(link);require(std::distance(came.lower_bound(pts+51),came.end())==30,"Sound during the second change did not arrive");};require(!route(link,video(pts+90)),"A picture went on UDP without a key frame");
+    require(link.paths.size()==paths&&link.keyFrames<=keys+1,"Sound moved the picture's path");
+    // A change that failed: as before it.
+    say(link,failed);require(!route(link,media(2,false,pts+91,160)),"Sound stayed on UDP after a change that failed");
+    require(link.stat("udpFallbacks")==0,"A change of the size counted as a failure");}
+  // A path that does not work, or one that was never proven, takes no sound either.
+  {Link link;say(link,info);require(!route(link,video(1,true)),"First IDR");say(link,accepted);require(!route(link,media(2,false,2,160)),"Sound went on a path without keys");
+    link.handshake();link.step(5);require(!route(link,media(2,false,3,160)),"Sound went on a path that nothing has come over yet");}
+  {Link link;say(link,info);auto pts=onUdp(link);play(link,1000,pts);link.upCut=link.downCut=true;link.step(3000);require(link.hasRecord(udpPathOnWss,udpPathSilent),"The path did not fall back");
+    say(link,accepted);require(!route(link,media(2,false,pts+1,160)),"Sound went on a path that is cut");}
+  ++passed;
+}
 void stalledLeg(){
   // The leg stops pumping: the pipe reader never waits, and asks for the IDR itself.
   Link link;auto pts=onUdp(link);const int before=link.keyFrames;size_t taken=0;
@@ -853,7 +880,7 @@ void legLate(){
 int main(){
   try{
     socketRefusals();legLate();
-    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,returnLate,retry,goodMinutes,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesFirst,tilesKept,bitrate,resting,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
+    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,returnLate,retry,goodMinutes,legEnds,tooLarge,soundAgain,soundOverSize,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesFirst,tilesKept,bitrate,resting,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}
 }

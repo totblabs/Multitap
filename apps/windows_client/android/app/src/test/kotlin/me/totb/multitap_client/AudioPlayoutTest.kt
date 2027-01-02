@@ -154,6 +154,22 @@ class AudioPlayoutTest {
             }
         }
 
+        /**
+         * The picture changes its size every [everyUs], [times] times (sound-over-size-v1), from a start on: each time nothing
+         * arrives for [holeUs], then the newest 40 ms at once, and the PTS count anew. The app's start comes 2 ms before it.
+         */
+        fun sizes(times: Int, everyUs: Long, holeUs: Long) {
+            val changes = (1..times).map { it * everyUs }
+            for (n in 0L until (times + 1) * everyUs / 10_000) {
+                val made = (n + 1) * 10_000; val began = changes.lastOrNull { it <= made } ?: 0L
+                val left = if (began == 0L) 0L else began + holeUs
+                if (made < left - 40_000) continue
+                arrivals.add(longArrayOf(max(made, left), n * 10_000 - began + 5_000, n))
+            }
+            for (at in changes) { run(at + holeUs - 2_000); synchronized(playout) { playout.newStream() } }
+            run((times + 1) * everyUs)
+        }
+
         fun run(untilUs: Long, onTick: (Rig) -> Unit = {}) {
             var nextMix = now + track.periodUs
             while (true) {
@@ -413,5 +429,31 @@ class AudioPlayoutTest {
         rig.run(10 * SECOND)
         assertEquals("plays without gaps", 0, rig.eventsAfter(rig.firstSound + 1))
         assertEquals(rig.track.buffer, rig.playout.target)
+    }
+
+    @Test fun theSoundGoesOnOverEachNewSizeOfThePicture() {
+        // Twenty sizes, 1.5 s apart, as a window that is pulled or a phone that is turned: 20, 80 and 150 ms without sound.
+        for (hole in longArrayOf(20_000, 80_000, 150_000)) for ((name, rig) in listOf(
+            "fast path" to Rig(fastTrack(record = true), follows = false) { it.toInt() + 1 },
+            "normal path, Android 8-11" to Rig(normalTrack(record = true), follows = true) { it.toInt() + 1 })) {
+            rig.sizes(20, 1_500_000, hole)
+            val at = "$name, ${hole / 1000} ms"; val c = rig.playout.counters
+            assertEquals("$at: a size was taken for a late network", 0L, c.underruns)
+            assertEquals("$at: target", AudioJitterBuffer.ms(40), rig.playout.target)
+            assertEquals("$at: sound thrown away", 0L, c.overrunFrames)
+            assertTrue("$at: ${c.silences} silences", if (hole > 20_000) c.silences == 20L else c.silences <= 20L)
+            // What was heard as it was sent (the fades apart, and the drift correction's single repeated or dropped frame
+            // passed over), in order: nothing twice, nothing late.
+            var last = 0; var heard = 0; var k = 0
+            while (k < rig.track.outSize) {
+                var end = k + 1
+                while (end < rig.track.outSize && rig.track.out[end - 1] > 0 && rig.track.out[end] - rig.track.out[end - 1] in 0..2) end++
+                if (rig.track.out[k] > 0 && end - k >= 240) { assertTrue("$at: frame ${rig.track.out[k]} after $last", rig.track.out[k] > last); last = rig.track.out[end - 1]; heard += end - k }
+                k = end
+            }
+            // Each size costs what it took beyond the 40 ms that wait on both sides, and the fade after it; no more.
+            val lost = (rig.track.outSize - heard) / 48.0 / 20
+            assertTrue("$at: $lost ms without sound for each size", lost <= hole / 1000.0 + 45)
+        }
     }
 }

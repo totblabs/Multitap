@@ -16,6 +16,9 @@
 //  - Encoder: RESTRICTED_LOWDELAY (CELT only, 2.5 ms lookahead), 128 kbps VBR,
 //    DTX off. Opus in-band FEC exists only for SILK/hybrid frames, so it cannot
 //    apply here and stays off; the client conceals a loss with Opus PLC.
+//  - The first half second of a stream: every frame stands on its own (OPUS_SET_PREDICTION_DISABLED). An app takes no
+//    sound before its first picture, so the first frame its new decoder gets is not the first one that was made, and a
+//    frame that builds on others it never got comes out far too quiet, for a tenth of a second and more at a steady tone.
 //  - Size: an Opus packet is capped so that the whole media packet always
 //    fits one udp-media-v1 datagram (udp_media.hpp fragmentPayload).
 #include "../../../native/windows_video/udp_media.hpp"
@@ -53,6 +56,7 @@ class OpusAudioEncoder {
  public:
   static constexpr int kRate = 48000, kChannels = 2, kFrameSamples = 480, kBitrate = 128000;
   static constexpr uint64_t kFrameUs = 10000;
+  static constexpr int kAloneFrames = 50;
   // Media envelope (12) + sequence (2) + Opus packet <= one udp-media-v1
   // fragment (1157 bytes). Typical 128 kbps frames are about 160 bytes.
   static constexpr size_t kEnvelopeBytes = 12, kSequenceBytes = 2, kMaxOpusBytes = multitap::udp::fragmentPayload - kEnvelopeBytes - kSequenceBytes;
@@ -65,7 +69,8 @@ class OpusAudioEncoder {
     if (opus_encoder_ctl(encoder.get(), OPUS_SET_BITRATE(kBitrate)) != OPUS_OK ||
         opus_encoder_ctl(encoder.get(), OPUS_SET_VBR(1)) != OPUS_OK ||
         opus_encoder_ctl(encoder.get(), OPUS_SET_DTX(0)) != OPUS_OK ||
-        opus_encoder_ctl(encoder.get(), OPUS_SET_INBAND_FEC(0)) != OPUS_OK) return std::nullopt;
+        opus_encoder_ctl(encoder.get(), OPUS_SET_INBAND_FEC(0)) != OPUS_OK ||
+        opus_encoder_ctl(encoder.get(), OPUS_SET_PREDICTION_DISABLED(1)) != OPUS_OK) return std::nullopt;
     return OpusAudioEncoder(std::move(encoder));
   }
 
@@ -87,6 +92,13 @@ class OpusAudioEncoder {
     std::fill(pcm_.begin() + held_ * kChannels, pcm_.end(), int16_t(0));
     held_ = kFrameSamples; encode(emit);
   }
+  // A new stream run on a time base `byUs` away (stream_sound.hpp): its client's decoder is new, so the encoder and
+  // its numbers begin anew as well. What is held of the next frame goes on in it.
+  void restart(int64_t byUs) {
+    opus_encoder_ctl(encoder_.get(), OPUS_RESET_STATE); sequence_ = 0;
+    opus_encoder_ctl(encoder_.get(), OPUS_SET_PREDICTION_DISABLED(1)); alone_ = kAloneFrames;
+    heldPts_ = uint64_t(std::max<int64_t>(0, int64_t(heldPts_) + byUs));
+  }
   size_t held() const { return held_; }  // samples per channel waiting for a whole frame
   uint16_t nextSequence() const { return sequence_; }
   int lookahead() const { opus_int32 value = 0; return opus_encoder_ctl(encoder_.get(), OPUS_GET_LOOKAHEAD(&value)) == OPUS_OK ? int(value) : -1; }
@@ -98,6 +110,7 @@ class OpusAudioEncoder {
   template<class Emit> void encode(Emit& emit) {
     std::vector<uint8_t> payload(kSequenceBytes + kMaxOpusBytes);
     const int length = opus_encode(encoder_.get(), pcm_.data(), kFrameSamples, payload.data() + kSequenceBytes, opus_int32(kMaxOpusBytes));
+    if (alone_ && !--alone_) opus_encoder_ctl(encoder_.get(), OPUS_SET_PREDICTION_DISABLED(0));
     const uint16_t sequence = sequence_++;
     held_ = 0;
     // A frame libopus refused is not sent; its number stays a gap the client conceals.
@@ -111,5 +124,6 @@ class OpusAudioEncoder {
   size_t held_ = 0;
   uint64_t heldPts_ = 0;
   uint16_t sequence_ = 0;
+  int alone_ = kAloneFrames;  // frames still to come that stand on their own
 };
 }

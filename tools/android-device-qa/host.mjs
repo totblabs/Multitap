@@ -15,6 +15,9 @@
 // With PROBE_POINTER=yes the desktop has a mouse of its own (pointer-host.mjs); POST /do/<game|desktop>: a program hides the cursor and takes
 // movement, or shows it again at a quarter from the left and three quarters down. POST /do/<pointer|nopointer> gives the desktop that mouse,
 // or takes it away again, while this runs: for the connections made from then on.
+// With PROBE_SOUND=keeps|ends the desktop sounds all the time (desktop-sound.mjs), and a new size takes the time it took on a real Windows;
+// over it the sound goes on as from a Host with sound-over-size-v1, or ends as from one before it. PROBE_OPUS: where the package opusscript is.
+// POST /do/<soundkeeps|soundends>: the other of the two, for the sizes asked for from then on. POST /do/hole: 19 to 25 ms of the sound are lost at the capture. GET /state says the time here (now).
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
 import { createServer } from 'node:http';
@@ -34,12 +37,13 @@ import { UdpHost } from './udp-host.mjs';
 import { ClipboardHost } from './clipboard-host.mjs';
 import { DriveHost } from './drive-host.mjs';
 import { PointerHost, pointerCapabilities } from './pointer-host.mjs';
+import { DesktopSound, real } from './desktop-sound.mjs';
 import { OtherDevice } from './other-device.mjs';
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 
 const [folder, publicOrigin, port = '8080', controlPort = '8081', udpPort = '8082'] = process.argv.slice(2);
 const say = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
-setTimeout(() => { say('time is up'); process.exit(3); }, 40 * 60_000).unref();
+setTimeout(() => { say('time is up'); process.exit(3); }, Number(process.env.PROBE_MINUTES ?? 40) * 60_000).unref();
 
 // The picture in one size, made when it is first asked for.
 const FPS = 30, clips = new Map();
@@ -99,6 +103,11 @@ const capabilities = { service: true, interactiveSession: true, streaming: true,
   // The desktop takes a pen as a pen (pen-input-v1); PROBE_PEN=no is a Host that cannot, where the app's pen is a mouse.
   ...(process.env.PROBE_PEN === 'no' ? {} : { penInputProtocol: 'pen-input-v1' }),
   monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
+const desktop = process.env.PROBE_SOUND ? new DesktopSound(process.env.PROBE_SOUND === 'keeps', (of, pts, packet) => {
+  const b = Buffer.alloc(12 + packet.length); b[0] = 2; b.writeUInt16LE(of, 2); b.writeBigUInt64LE(pts, 4); packet.copy(b, 12);
+  if (state.path === 'udp') udp?.media(b); else if (desk.host.readyState === 1) desk.host.send(b);
+}) : null;
+if (desktop) { capabilities.audioCodecProtocol = 'audio-opus-v1'; state.sizes = []; state.holes = []; }
 // The runs that look at the monitoring: the Host's own word of its picture, and its screen as a small picture.
 const watched = process.env.PROBE_ROLE === 'admin', smallSize = [320, 180];
 if (watched) Object.assign(capabilities, { thumbnailCaptureProtocol: 'thumbnail-capture-v1', thumbnailPrivacy: { protocol: 'thumbnail-privacy-v1', epoch: randomBytes(8).toString('hex') + '0000000000000001', allowed: true } });
@@ -127,7 +136,7 @@ function dial(mine) {
 }
 setInterval(() => { for (const one of desks) tell(one, { type: 'host.heartbeat', capabilities }); }, 10_000);
 
-let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, drive = null, pointer = null, held = false, more = 0, sentAt = 0, sentBytes = 0;
+let clip = null, epoch = 0, lead = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, drive = null, pointer = null, held = false, more = 0, sentAt = 0, sentBytes = 0;
 function picture() {
   // A decoder may show a picture only when a few more have come. A picture that stands still is sent again every second, as the Host
   // does: the app ends a stream it has heard nothing of for 15 s.
@@ -137,9 +146,10 @@ function picture() {
     // The path changes with a key frame, as the Host's does; the first picture of a size is the WebSocket's.
     if (wantKey) { while (!clip[at].key) at = (at + 1) % clip.length; wantKey = opening && udpReady; state.path = udpReady && !udpOff && !opening ? 'udp' : 'websocket'; opening = false; }
     const { data, key } = clip[at], b = Buffer.alloc(12 + data.length);
-    b[0] = 1; b[1] = key ? 1 : 0; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(Math.round(sent * 1e6 / FPS)), 4); data.copy(b, 12);
+    b[0] = 1; b[1] = key ? 1 : 0; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(Math.round(lead * 1000 + sent * 1e6 / FPS)), 4); data.copy(b, 12);
     if (state.path === 'udp') udp.media(b); else if (desk.host.readyState === 1) desk.host.send(b);
     if (key && state.path !== 'udp') pointer?.picture(epoch);
+    if (key) desktop?.shown();
     at = (at + 1) % clip.length; sent++; sentAt = performance.now(); state.frames++; sentBytes += b.length; if (more) more--;
   }
 }
@@ -151,16 +161,20 @@ if (watched) { let frames = 0, bytes = 0, from = performance.now(); setInterval(
 }, 1000); }
 // What is asked for (a start's first size, or a later one) as a picture within the app's limits; then its frames.
 async function show(wanted, limits) {
-  const mine = ++turn, from = performance.now(); clearInterval(timer); timer = null;
+  const mine = ++turn, from = performance.now(), size = desktop && wanted.resizeId ? { at: Date.now(), plan: real[state.sizes.length % real.length] } : null; clearInterval(timer); timer = null;
+  if (size) { state.sizes.push(size); desktop.asked(); }
   const { width: w, height: h } = wanted, scale = Math.min(1, limits.maxWidth / w, limits.maxHeight / h, Math.sqrt((limits.maxPixels ?? Infinity) / (w * h)));
   const width = Math.floor(w * scale / 2) * 2, height = Math.floor(h * scale / 2) * 2, units = await clipOf(width, height);
+  if (size) await delay(Math.max(0, size.plan[0] - (performance.now() - from)));
   if (mine !== turn) return;
   const { requestId, resizeId } = wanted; clip = units; epoch = wanted.epoch ?? 0; at = 0; sent = 0; began = performance.now(); opening = wantKey = true;
+  lead = 0; if (desktop) { lead = size ? size.plan[1] - size.plan[0] : 20; began += lead; desktop.begins(epoch, began - lead); }
   state.source = [w, h]; state.encoded = [width, height]; capabilities.monitors[0] = { id: '0', width: w, height: h, primary: true, modes: [{ width: w, height: h, refreshRate: 60 }] };
   state.resizes = [...state.resizes.slice(-19), { w, h, width, height, ms: Math.round(performance.now() - from) }];
   send({ type: 'stream.info', sessionId, ...(resizeId ? { requestId, resizeId, epoch } : {}), codec: 'h264', width, height, sourceWidth: w, sourceHeight: h, fpsTarget: wanted.fps ?? FPS,
-    audio: { sampleRate: 48000, channels: 2, format: 's16le', available: true } });
-  timer = setInterval(picture, 10);
+    audio: { sampleRate: 48000, channels: 2, format: desktop ? 'opus' : 's16le', available: true } });
+  if (size) { size.infoMs = Math.round(performance.now() - from); size.width = width; }
+  timer = setInterval(picture, desktop ? 2 : 10);
 }
 // The desktop's sound: a tone, or (level 0) the silent packets of a program that holds its sound device open and plays nothing.
 let sounding = null;
@@ -175,7 +189,7 @@ function sound(ms, level) {
     if (n >= last) clearInterval(sounding);
   }, 10);
 }
-function stop() { turn++; clearInterval(timer); clearInterval(sounding); timer = null; clipboard?.close(); clipboard = null; drive?.close(); drive = null; pointer = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
+function stop() { turn++; desktop?.ends(); clearInterval(timer); clearInterval(sounding); timer = null; clipboard?.close(); clipboard = null; drive?.close(); drive = null; pointer = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
 function received(from, d, binary) {
   if (binary) return;
   const m = JSON.parse(d.toString());
@@ -254,6 +268,8 @@ const acts = {
   // What the Host can do goes with every heartbeat; the server takes the one that comes now as it takes the next.
   pointer() { Object.assign(capabilities, pointerCapabilities); for (const one of desks) tell(one, { type: 'host.heartbeat', capabilities }); },
   nopointer() { for (const name of Object.keys(pointerCapabilities)) delete capabilities[name]; for (const one of desks) tell(one, { type: 'host.heartbeat', capabilities }); },
+  soundkeeps() { if (desktop) desktop.keeps = true; }, soundends() { if (desktop) desktop.keeps = false; },
+  hole() { if (!desktop) return; const ms = [19, 21, 23, 25][state.holes.length % 4]; state.holes.push({ at: Date.now(), ms }); desktop.lose(ms); },
   tone() { sound(500, 8000); }, longtone() { sound(7000, 8000); }, silentsound() { sound(10_000, 0); },
   second() { if (!desks[1].on) { desks[1].on = true; dial(desks[1]); } }, secondaway() { desks[1].on = false; desks[1].host?.close(); },
   async restart(away = 3000) {
@@ -270,7 +286,7 @@ createServer((q, res) => {
   }
   const question = q.url.match(/^\/drive\/(stat|list)\/(.*)$/);
   if (question) { (drive?.ask(question[1], decodeURIComponent(question[2])) ?? Promise.resolve({ ok: false, error: 'no desktop is open' })).then(answer => res.end(JSON.stringify(answer))); return; }
-  if (q.url === '/state') { state.other = other.told; state.shares = drive?.shares ?? []; state.sessions = server.relay.sessions.size; state.attached = [...server.relay.sessions.values()].filter(s => s.ws).length; res.end(JSON.stringify(state)); return; }
+  if (q.url === '/state') { state.now = Date.now(); state.other = other.told; state.shares = drive?.shares ?? []; state.sessions = server.relay.sessions.size; state.attached = [...server.relay.sessions.values()].filter(s => s.ws).length; res.end(JSON.stringify(state)); return; }
   if (q.url === '/events') { res.end(JSON.stringify(events())); return; }
   res.statusCode = 404; res.end();
 // The test looks at the screen for seconds between two questions: the connection stays open meanwhile.

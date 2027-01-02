@@ -28,6 +28,8 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 /**
@@ -73,6 +75,12 @@ import kotlin.math.roundToInt
  * (AudioJitterBuffer, the Windows client's rules) and from there to the
  * AudioTrack on a thread of its own at audio priority (AndroidAudioOut): the
  * worker never writes to the track.
+ *
+ * sound-over-size-v1: while the picture changes its size the sound goes on. A
+ * `stop` with `keepSound: true` ends the picture alone: the lease stays, its
+ * sound plays on as it comes, and its video is no longer taken. The next `start`
+ * names that lease (`keepSound`): its sound goes on behind what is still to
+ * be played, in the same track. Any other start or stop ends the sound as before.
  *
  * While the app is not visible ([visible] false: the Activity stopped) the
  * decoder goes on (the H.264 reference chain needs every packet, and a client
@@ -146,6 +154,8 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     // The lease started with audio-opus-v1 audio (0: none); admission checks its packets as Opus.
     @Volatile private var opusLease = 0L
     @Volatile private var error = 0
+    // sound-over-size-v1: the lease whose picture has ended and whose sound goes on (0: none).
+    @Volatile private var pictureEnded = 0L
     private val pool = AndroidBufferPool()
     // Main thread: retired textures, released once a newer texture has shown
     // its first frame or after RETIRED_TEXTURE_MS; the display mode a stream
@@ -182,6 +192,12 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     private var audioEnabled = false
     private var audioOpus = false
     private var opus: AndroidOpusDecoder? = null
+    // sound-over-size-v1: the lease whose sound waits for the next start (0: none), and the decoder of that start's Opus,
+    // which begins anew, made ahead.
+    private var soundKept = 0L
+    private var nextOpus: AndroidOpusDecoder? = null
+    // A picture whose decoder is being stopped on the setup thread: waits for that and lets go of what it drew into.
+    private var closing: (() -> Unit)? = null
     // Opus frames concealed by earlier decoders of this engine (audio-stats-v1 counts for the app, as [playout]).
     private var concealedBefore = 0L
     // [playout]'s dropped frames (overrun cuts and drift trims) when this stream started: audioDroppedFrames is per stream.
@@ -338,6 +354,8 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     private inline fun offer(current: Long, watch: Boolean, video: Boolean, length: Int, copy: (ByteArray) -> Unit): Byte {
         if (disposed || !ownership.owns(current)) return AndroidMediaStatus.SESSION_REPLACED
         if (failedLease == current) return AndroidMediaStatus.DECODER_FAILED
+        // The last pictures of a size that is being changed: nobody waits for them.
+        if (video && pictureEnded == current) return AndroidMediaStatus.OK
         if (queue.full(video, length)) return AndroidMediaStatus.QUEUE_FULL
         val bytes = pool.take(length)
         copy(bytes)
@@ -455,6 +473,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
                 // A late old stop is idempotent and cannot release new input,
                 // clear KEEP_SCREEN_ON or enqueue closeEngine for a new owner.
                 if (!ownership.owns(current)) { result.success(null); return }
+                if (call.argument<Boolean>("keepSound") == true && trackState == null && !sizeStartPending) { endPicture(current, result); return }
                 closeTracks()
                 gate.attach(0, null)
                 releaseInput(); ownership.end(current); sizeObservation.changed()
@@ -463,6 +482,22 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
                 worker.post { closeEngine(); main.post { if (!disposed) result.success(null) } }
             }
             else -> result.notImplemented()
+        }
+    }
+
+    /**
+     * Main thread. The picture of [current] ends and its sound goes on (sound-over-size-v1). The gate stays as it is: the
+     * UDP leg's sound comes through it. So do the screen's refresh rate and the screen that stays on.
+     */
+    private fun endPicture(current: Long, result: MethodChannel.Result) {
+        pictureEnded = current
+        releaseInput(); sizeObservation.changed()
+        worker.post {
+            closePicture(apart = true) { main.post { if (!disposed) result.success(null) } }
+            if (lease == current && audioEnabled && audioOut.active) {
+                soundKept = current
+                if (audioOpus && nextOpus == null) nextOpus = AndroidOpusDecoder(worker, setup, ::opusFrame).also { it.prepare() }
+            }
         }
     }
 
@@ -668,13 +703,17 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
         entry.setOnFrameConsumedListener { val at = System.nanoTime(); worker.post { taken(entry, at) } }
         val nextAudioEnabled = call.argument<Boolean>("audioEnabled") == true
         val nextAudioOpus = call.argument<Any>("audioFormat") == "opus"
+        val keepSound = udpInteger(call.argument<Any>("keepSound")) ?: 0L
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         display = currentDisplay(); preferStreamRefresh(track.fps)
         val posted = worker.post {
             if (disposed || lease != next) {
                 nextSurface.release(); main.post { entry.release(); result.error("session_replaced", null, null) }; return@post
             }
-            closeEngine(); audioEnabled = nextAudioEnabled; audioOpus = nextAudioOpus
+            closePicture()
+            val kept = keepSound > 0 && soundKept == keepSound && nextAudioEnabled && nextAudioOpus == audioOpus && audioOut.newStream()
+            if (!kept) closeSound()
+            audioEnabled = nextAudioEnabled; audioOpus = nextAudioOpus
             texture = entry; surface = nextSurface; width = w; height = h; targetFps = track.fps; allowHardware = request.hardware; exactSizes = exact
             // tiles-v1 over this start's video, drawn at the video's own size
             // or, for a downscaled single start, at the source size its tiles
@@ -699,9 +738,14 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
             decodeRecent.reset(); arrivalRecent.reset(); presentRecent.reset()
             droppedBefore = synchronized(playout) { playout.counters.overrunFrames + playout.counters.trimmedFrames }
             underrunsBefore = synchronized(playout) { playout.counters.underruns }
-            if (audioEnabled) audioOut.open()
-            // Asked for, not made here: the start answer and the video decoder do not wait for it.
-            if (audioOpus && audioOut.active) opus = AndroidOpusDecoder(worker, setup, ::opusFrame).also { it.prepare() }
+            if (kept) {
+                // Its Opus begins anew, and its numbers: the decoder made ahead takes it.
+                soundKept = 0; closeOpus(); opus = nextOpus; nextOpus = null
+            } else {
+                if (audioEnabled) audioOut.open()
+                // Asked for, not made here: the start answer and the video decoder do not wait for it.
+                if (audioOpus && audioOut.active) opus = AndroidOpusDecoder(worker, setup, ::opusFrame).also { it.prepare() }
+            }
             main.post {
                 if (disposed || lease != next) result.error("session_replaced", null, null)
                 else {
@@ -934,6 +978,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
             done(packet)
             return
         }
+        if (pictureEnded == packet.lease) { done(packet); return }
         // tiles-v1 rides in ordinary non-key video packets (only after this
         // session opted in) and never reaches the H.264 decoder.
         if (LosslessTiles.isTilePayload(packet.bytes, 12, packet.length - 12)) {
@@ -1261,7 +1306,14 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
         retired.clear()
     }
 
-    private fun closeEngine() {
+    private fun closeEngine() { closePicture(); closeSound() }
+
+    /**
+     * Worker. The picture alone. [apart]: the decoder is stopped on the setup thread, for the sound goes on meanwhile and
+     * this thread has its packets to take. [closed] runs here once nothing of the picture is left.
+     */
+    private fun closePicture(apart: Boolean = false, closed: () -> Unit = {}) {
+        closing?.invoke()
         worker.removeCallbacks(pacingCheck)
         checkPosted = false
         pacer.reset()
@@ -1269,29 +1321,53 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
         inputs.clear()
         parameterSets = null
         awaitingKeyFrame = false
-        val codec = decoder
-        decoder = null
-        callbacks = null
-        try { codec?.stop() } catch (_: Exception) {}
-        try { codec?.release() } catch (_: Exception) {}
-        // The decoder no longer renders into it; its last picture stays in the Flutter texture.
         worker.removeCallbacks(republishCheck)
-        renderer?.release(); renderer = null; tiles = null
         tileOrder.clear(); republishDue = false; losslessComposite = false
         clock.clear()
         frameWatch.clear()
-        opus?.let { concealedBefore += it.stream.concealed; it.close() }; opus = null
+        val codec = decoder; val drawn = renderer; val shown = surface; val old = texture
+        decoder = null; callbacks = null; renderer = null; tiles = null; surface = null; texture = null
+        val stop = {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+        }
+        // The decoder no longer renders into it; its last picture stays in the Flutter texture.
+        val rest = {
+            drawn?.release()
+            shown?.release()
+            if (old != null) main.post { retire(old) }
+            closed()
+        }
+        if (!apart || codec == null) { stop(); rest(); return }
+        val stopped = CountDownLatch(1)
+        var over = false
+        val end = {
+            if (!over) {
+                over = true; closing = null
+                try { stopped.await(2, TimeUnit.SECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+                rest()
+            }
+        }
+        closing = end
+        if (!setup.post { stop(); stopped.countDown(); worker.post(end) }) { stop(); stopped.countDown(); end() }
+    }
+
+    /** Main thread. Its last frame stays visible until a newer texture has one. */
+    private fun retire(old: TextureRegistry.SurfaceTextureEntry) {
+        if (disposed) { try { old.release() } catch (_: Exception) {}; return }
+        retired.add(old)
+        if (retired.size > 4) { try { retired.removeAt(0).release() } catch (_: Exception) {} }
+        main.postDelayed({ if (retired.remove(old)) try { old.release() } catch (_: Exception) {} }, RETIRED_TEXTURE_MS)
+    }
+
+    /** Worker. */
+    private fun closeOpus() { opus?.let { concealedBefore += it.stream.concealed; it.close() }; opus = null }
+
+    /** Worker. */
+    private fun closeSound() {
+        closeOpus(); nextOpus?.close(); nextOpus = null; soundKept = 0
         if (audioOut.active) main.post { audioFocus.release() }
         audioOut.close()
-        surface?.release(); surface = null
-        val old = texture; texture = null
-        if (old != null) main.post {
-            if (disposed) { try { old.release() } catch (_: Exception) {}; return@post }
-            // Its last frame stays visible until a newer texture has one.
-            retired.add(old)
-            if (retired.size > 4) { try { retired.removeAt(0).release() } catch (_: Exception) {} }
-            main.postDelayed({ if (retired.remove(old)) try { old.release() } catch (_: Exception) {} }, RETIRED_TEXTURE_MS)
-        }
     }
 
     private fun currentDisplay(): Display? = try {

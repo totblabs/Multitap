@@ -8,6 +8,7 @@
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <wrl/implements.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -19,21 +20,35 @@ namespace soundfixture {
 struct State {
   std::atomic<bool> device{false};  // Windows has a default render endpoint
   std::atomic<unsigned> asked{0};   // how often it was asked for one
+  // What plays counts: every 10 ms since `made` has its own number, which is the value of all its samples (numberOf). A
+  // capture that is opened again goes on with the number of that moment, so a number that is missing was not captured.
+  std::atomic<bool> counts{false}; const std::chrono::steady_clock::time_point made = std::chrono::steady_clock::now();
+  static constexpr int steps = 4, numbers = 8000;  // s16 steps from one number to the next; 80 s until they begin again
   std::mutex mutex; IMMNotificationClient* watch = nullptr;
 };
 using Shared = std::shared_ptr<State>;
+// The number of a PCM packet (a media packet of the capture); -1 where its samples are not all of one.
+inline int numberOf(const std::vector<uint8_t>& packet) {
+  if (packet.size() < 16) return -1;
+  const auto at = [&](size_t i) { return int(int16_t(packet[i] | packet[i + 1] << 8)) / State::steps; }; const int first = at(packet.size() - 4);
+  for (size_t i = 12; i + 1 < packet.size(); i += 2) if (at(i) != first) return -1;
+  return first;
+}
 template <class Interface> using Object = Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, Interface>;
 
-// One packet of 10 ms for every 10 ms since it was made, all of the same sample, until the device goes.
+using Began = std::shared_ptr<std::chrono::steady_clock::time_point>;
+
+// One packet of 10 ms for every 10 ms since its client was started, all of the same sample, until the device goes.
 class Capture final : public Object<IAudioCaptureClient> {
  public:
-  explicit Capture(Shared state) : state_(std::move(state)) {}
+  Capture(Shared state, Began began) : state_(std::move(state)), began_(std::move(began)) {}
   HRESULT STDMETHODCALLTYPE GetNextPacketSize(UINT32* frames) override {
     if (!state_->device) return AUDCLNT_E_DEVICE_INVALIDATED;
-    *frames = std::chrono::steady_clock::now() - began_ >= std::chrono::milliseconds(10) * (taken_ + 1) ? 480 : 0; return S_OK;
+    *frames = std::chrono::steady_clock::now() - *began_ >= std::chrono::milliseconds(10) * (taken_ + 1) ? 480 : 0; return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetBuffer(BYTE** data, UINT32* frames, DWORD* flags, UINT64* device, UINT64* position) override {
     if (!state_->device) return AUDCLNT_E_DEVICE_INVALIDATED;
+    if (state_->counts) std::fill(samples_.begin(), samples_.end(), (float(((*began_ - state_->made) / std::chrono::milliseconds(10) + taken_) % State::numbers * State::steps) + 1.5f) / 32767.0f);
     *data = reinterpret_cast<BYTE*>(samples_.data()); *frames = 480; *flags = 0;
     if (device) *device = 0;
     if (position) *position = 0;
@@ -42,7 +57,7 @@ class Capture final : public Object<IAudioCaptureClient> {
   HRESULT STDMETHODCALLTYPE ReleaseBuffer(UINT32) override { ++taken_; return S_OK; }
  private:
   Shared state_; std::vector<float> samples_ = std::vector<float>(480 * 2, 0.25f);
-  std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now(); int64_t taken_ = 0;
+  const Began began_; int64_t taken_ = 0;
 };
 class Client final : public Object<IAudioClient> {
  public:
@@ -57,13 +72,13 @@ class Client final : public Object<IAudioClient> {
     **format = {WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0}; return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetDevicePeriod(REFERENCE_TIME*, REFERENCE_TIME*) override { return E_NOTIMPL; }
-  HRESULT STDMETHODCALLTYPE Start() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE Start() override { *began_ = std::chrono::steady_clock::now(); return S_OK; }
   HRESULT STDMETHODCALLTYPE Stop() override { return S_OK; }
   HRESULT STDMETHODCALLTYPE Reset() override { return S_OK; }
   HRESULT STDMETHODCALLTYPE SetEventHandle(HANDLE) override { return S_OK; }
-  HRESULT STDMETHODCALLTYPE GetService(REFIID iid, void** service) override { return Microsoft::WRL::Make<Capture>(state_)->QueryInterface(iid, service); }
+  HRESULT STDMETHODCALLTYPE GetService(REFIID iid, void** service) override { return Microsoft::WRL::Make<Capture>(state_, began_)->QueryInterface(iid, service); }
  private:
-  Shared state_;
+  Shared state_; const Began began_ = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
 };
 class Device final : public Object<IMMDevice> {
  public:

@@ -61,7 +61,9 @@ internal class AndroidAudioOut(
 
     private val feed = AudioFeed(playout, CAPACITY_FRAMES)
     val trackWritten get() = feed.trackWritten
-    val written get() = feed.written
+    /** Frames written since this stream began. */
+    val written get() = feed.written - writtenBefore
+    private var writtenBefore = 0L
     val follows get() = feed.follows
     val startLevel get() = feed.startLevel
 
@@ -81,12 +83,23 @@ internal class AndroidAudioOut(
     fun open() {
         close()
         synchronized(playout) { playout.clear() }
-        feed.newStream()
+        feed.newStream(); writtenBefore = 0
         restarts = 0; stuck = 0; forceFollow = false; error = 0
         limiter.reset(); guard.reset(); keeper.reset(); threadErrors = 0; threadRestarts = 0
         create()
         running = true; active = true
         thread = Thread({ loop() }, "Multitap audio").apply { start() }
+    }
+
+    /**
+     * The decoder worker, at the start of the same desktop's next stream (sound-over-size-v1): its sound goes on with this
+     * track and its thread, behind what they still hold. False: there is none to go on with ([open] makes one).
+     */
+    fun newStream(): Boolean {
+        if (!running || !active) return false
+        synchronized(playout) { playout.newStream() }
+        writtenBefore = feed.written; restarts = 0; stuck = 0
+        return true
     }
 
     /** The decoder worker: 48 kHz s16 stereo PCM ([bytes] at [offset]) with its Host PTS, for the feeding thread. */

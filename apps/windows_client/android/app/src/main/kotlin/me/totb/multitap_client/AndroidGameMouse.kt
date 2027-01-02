@@ -48,15 +48,19 @@ import io.flutter.plugin.common.MethodChannel
  * there, the app keeps Android's pointer captured from the mouse's
  * first movement on and moves one of its own, so that Android's bars and side
  * panels do not come out at the edges of the screen. Both captures above go on
- * from it and fall back to it. A mouse only: a touchpad's gestures are Android's,
- * so its first event gives the pointer back, and the next one of a mouse keeps it
- * again. Not kept in a split screen or a window of its own (the pointer has to
+ * from it and fall back to it. A touchpad too from Android 17 on, which goes on
+ * reading it while the pointer is captured and says movement, clicks, taps, drags
+ * and scrolling as a mouse does (what a pinch or three fingers mean is not said
+ * then, and Android itself does nothing of it either). Before that a captured
+ * touchpad says only where its fingers are, and its gestures are Android's: its
+ * first event gives the pointer back, and the next one of a mouse keeps it again.
+ * Not kept in a split screen or a window of its own (the pointer has to
  * reach the others), while Android's keyboard is on the screen (a window of its
  * own too), on a TV, and before Android 12: no mouse can be plugged into an
  * emulator there, so it has never been seen to work (tools/android-device-qa).
  *
  * Main thread only. Under 마우스 잠금 touchpads deliver absolute positions and
- * move nothing; a finger or a pen on the screen ends capture in Dart.
+ * move nothing before Android 17; a finger or a pen on the screen ends capture in Dart.
  */
 class AndroidGameMouse internal constructor(
     private val activity: MainActivity,
@@ -99,9 +103,15 @@ class AndroidGameMouse internal constructor(
     private var keepX = 0f
     private var keepY = 0f
     private var fromPad = false
+    // The touchpad that moved Android's pointer last, 0: none. It is there although no mouse is ([mousePresent] leaves out
+    // what is built in, as a keyboard cover's may be).
+    private var padSeen = 0
     private var giving = false
     // What a press that Android began while it was asked holds down, and what the mouse held down under the last capture.
     private var early = 0
+    // What [isPad] asked Android last: once for each device, not for each of its events.
+    private var askedDevice = 0
+    private var askedIsPad = false
     private var capturedButtons = 0
     private val gesture = OneGesture()
     // The last event of a finger or a pen that the window got, to cancel its gesture with.
@@ -356,7 +366,7 @@ class AndroidGameMouse internal constructor(
     /** Nobody has the pointer, and nobody asked for it. */
     private fun free() = held == null && heldPending == null && capture == null && pending == null && !kept.shown
 
-    private fun mayKeep() = keep && Build.VERSION.SDK_INT >= 31 && mouse != false && activity.hasWindowFocus() && !activity.isInMultiWindowMode &&
+    private fun mayKeep() = keep && Build.VERSION.SDK_INT >= 31 && (mouse != false || padSeen != 0) && activity.hasWindowFocus() && !activity.isInMultiWindowMode &&
         !activity.televisionMode && !keyboardShown()
 
     private fun keyboardShown(): Boolean {
@@ -365,12 +375,16 @@ class AndroidGameMouse internal constructor(
     }
 
     /**
-     * MainActivity: a pointer event as Android gave it, before anything reads it. The first movement of a mouse without a
-     * button down asks for the pointer: a press that has begun stays Android's to its end.
+     * MainActivity: a pointer event as Android gave it, before anything reads it. The first movement of a mouse or a
+     * touchpad without a button down asks for the pointer: a press that has begun stays Android's to its end.
      */
     fun ordinary(event: MotionEvent) {
-        if (giving || !keep || !event.isFromSource(InputDevice.SOURCE_MOUSE) || event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE) return
+        if (giving || !keep || !event.isFromSource(InputDevice.SOURCE_MOUSE)) return
+        // Android calls a touchpad's tool a finger (AndroidTouchpad.kt).
+        val pad = event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+        if (pad && !padIsRead(Build.VERSION.SDK_INT) || !pad && event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE) return
         if (event.actionMasked != MotionEvent.ACTION_HOVER_MOVE || event.buttonState != 0) return
+        if (pad) padSeen = event.deviceId
         keepX = event.x
         keepY = event.y
         if (keepAsked != null || !free() || event.eventTime < keepNotBefore || !mayKeep()) return
@@ -394,7 +408,7 @@ class AndroidGameMouse internal constructor(
         if (giving) return false
         val action = event.actionMasked
         // Cancelled as the pointer comes to the app: the button is still down then.
-        if (keepAsked != null && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE && action != MotionEvent.ACTION_CANCEL)
+        if (keepAsked != null && event.isFromSource(InputDevice.SOURCE_MOUSE) && action != MotionEvent.ACTION_CANCEL)
             early = if (action == MotionEvent.ACTION_UP) 0 else event.buttonState
         if (gesture.touch(action, kept.pressed)) return true
         drawn?.recycle()
@@ -452,13 +466,23 @@ class AndroidGameMouse internal constructor(
     }
 
     private fun keptInput(event: MotionEvent): Boolean {
-        // A touchpad's gestures are Android's; and once the sign-in ended nothing goes on.
+        // Where a touchpad says only its fingers, its gestures are Android's; and once the sign-in ended nothing goes on.
         if (fromPad || !keep || !ClientAuthActivity.check()) { unkeep(); return true }
         if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
-        kept.input(event, mice.all)
+        kept.input(event, mice.all, isPad(event.deviceId))
         kept.x?.let { keepX = it }
         kept.y?.let { keepY = it }
         return true
+    }
+
+    /**
+     * A touchpad says that it is one beside being a mouse, captured or not. Where Android does not read a captured one, what comes
+     * as movement is a mouse's, also of a keyboard that has both in one.
+     */
+    private fun isPad(device: Int): Boolean {
+        if (!padIsRead(Build.VERSION.SDK_INT)) return false
+        if (device != askedDevice) { askedDevice = device; askedIsPad = InputDevice.getDevice(device)?.supportsSource(InputDevice.SOURCE_TOUCHPAD) == true }
+        return askedIsPad
     }
 
     /** The source a mouse's side button has as a key: a mouse's, while the app's own pointer stands for Android's. */
@@ -529,7 +553,7 @@ class AndroidGameMouse internal constructor(
         held?.let { return heldInput(it, event) }
         if (kept.shown) return keptInput(event)
         val capture = capture ?: return true
-        // Under capture a mouse reports movement; a touchpad positions, which move nothing here.
+        // Under capture a mouse reports movement; a touchpad before Android 17 positions, which move nothing here.
         if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
         var dx = 0f; var dy = 0f; var wheel = 0f; var pan = 0f
         when (event.actionMasked) {
@@ -603,8 +627,11 @@ class AndroidGameMouse internal constructor(
         val now = mousePresent()
         if (mouse != null && mouse != now) relative.invokeMethod("mouse", now)
         mouse = now
-        if (!now) unkeep()
-        released(InputDevice.getDeviceIds().toSet())
+        val devices = InputDevice.getDeviceIds().toSet()
+        if (padSeen !in devices) padSeen = 0
+        askedDevice = 0
+        if (!now && padSeen == 0) unkeep()
+        released(devices)
     }
 
     /** Only [devices] are left: what one that went away in a press held down is let go of. */

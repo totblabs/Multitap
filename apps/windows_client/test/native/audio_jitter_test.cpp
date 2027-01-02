@@ -293,6 +293,48 @@ int clocks() {
   return 1;
 }
 
+// A new size of the picture (sound-over-size-v1): the Host's stream begins anew `hole` ms after its last
+// packet, with the newest 40 ms of its sound at once and PTS that count from there.
+Sim sized(double hole, bool told) {
+  Sim sim; sim.schedule(300, 0, none, all); sim.run(3000);
+  require(sim.buffer.playing() && sim.dryMs == 0, "The sound before the change");
+  if (told) { sim.buffer.NewStream(); require(!sim.buffer.PlayingPtsUs(sim.now), "The old stream's PTS for the new one's pictures"); }
+  for (uint64_t n = 0; n < 400; ++n) {
+    const double made = 3000 + double(n + 1) * 10, left = 3000 + hole;
+    if (made < left - 40) continue;  // what the Host let go
+    sim.arrivals.push_back({uint64_t(std::max(made, left) * 1000), 5000 + n * 10000});
+  }
+  return sim;
+}
+int newSize() {
+  for (const double hole : {10.0, 30.0, 100.0, 600.0}) {
+    Sim sim = sized(hole, true); const std::string at = " after " + std::to_string(int(hole)) + " ms"; uint64_t firstPts = 0;
+    sim.run(6900, [&](Sim& s) { if (const auto pts = s.buffer.PlayingPtsUs(s.now); pts && !firstPts) firstPts = s.now; else if (pts && s.now > firstPts + 200000) require(std::llabs(*pts - (int64_t(s.now) - 3000000 + 5000 - int64_t(s.buffer.level()) * 1000000 / 48000)) <= 16000, "The play head of the new stream" + at); });
+    const auto& c = sim.buffer.counters();
+    require(c.underruns == 0 && c.overruns == 0 && sim.targetMs() == 40, "A new size was read as a late network" + at + ": " + std::to_string(c.underruns) + " underruns, target " + std::to_string(sim.targetMs()));
+    require(hole > 30 ? c.silences == 1 && sim.dryMs <= uint64_t(hole) : c.silences == 0 && sim.dryMs == 0, "The sound over a new size" + at + ": silent " + std::to_string(sim.dryMs) + " ms, " + std::to_string(c.silences) + " silences");
+    require(firstPts >= 3000000 && firstPts < 3000000 + uint64_t(hole * 1000) + 60000, "No play head in the new stream" + at);
+    note("newSizeDryMs" + std::to_string(int(hole)), double(sim.dryMs));
+  }
+  // Without being told, the same pause is an underrun, and the sound later than it need be for two minutes.
+  Sim untold = sized(100, false); untold.run(6900); require(untold.buffer.counters().underruns == 1 && untold.targetMs() > 80, "The pause this is about is not there: target " + std::to_string(untold.targetMs()));
+  // It ran dry while concealed sound of the old stream waited here (this thread came late meanwhile): the change's as well.
+  for (const bool told2 : {true, false}) {
+    Sim late; late.schedule(300, 0, none, all); late.run(3000); auto& b = late.buffer; const std::vector<uint8_t> made(1920, 1); std::vector<uint8_t> into(4800 * 4);
+    if (told2) b.NewStream(); while (b.queued()) b.Pull(into.data(), 4800, 1, late.now);
+    require(b.PushConcealed(3005000, made.data(), made.size()) && b.Pull(into.data(), 4800, 0, late.now + 30000) == 0, "The late thread");
+    require(b.counters().underruns == (told2 ? 0u : 1u) && b.counters().silences == (told2 ? 1u : 0u), "A late thread over a new size: " + std::to_string(b.counters().underruns) + " underruns, " + std::to_string(b.counters().silences) + " silences");
+  }
+  // Cleared (the device went away): nothing of it is left.
+  AudioJitterBuffer buffer; buffer.NewStream(); buffer.Clear(); const std::vector<uint8_t> packet(1920, 1); std::vector<uint8_t> out(4800 * 4);
+  for (uint64_t n = 0; n < 4; ++n) buffer.Push(n * 10000, packet.data(), packet.size(), 1000);
+  require(buffer.Pull(out.data(), 4800, 0, 1000) == AudioJitterBuffer::Ms(40) && buffer.PlayingPtsUs(1000) == std::optional<int64_t>(0), "A cleared buffer still waits for a new stream");
+  // The new stream's first packets come in one burst, and the oldest of them, its very first, are cut.
+  AudioJitterBuffer burst; burst.NewStream(); for (uint64_t n = 0; n < 20; ++n) burst.Push(n * 10000, packet.data(), packet.size(), 1000);
+  require(burst.counters().overruns > 0 && burst.Pull(out.data(), 4800, 0, 1000) > 0 && burst.PlayingPtsUs(1000).value_or(0) >= 100000, "A new stream whose first sound was cut never began");
+  return 3;
+}
+
 int malformed() {
   AudioJitterBuffer buffer; const std::vector<uint8_t> bytes(AudioJitterBuffer::kMaxPacketBytes + 4, 0);
   for (const size_t bad : {size_t(0), size_t(3), size_t(6), AudioJitterBuffer::kMaxPacketBytes + 4}) require(!buffer.Push(0, bytes.data(), bad, 0), "Malformed PCM accepted");
@@ -309,7 +351,7 @@ int main() {
     cases += steady(); cases += stalls(); cases += episode(); cases += uncovered(); cases += remembered(); cases += silence(); cases += renderStall();
     cases += drift(0.003); cases += drift(-0.003);
     for (const double hz : {1000.0, 7000.0}) { cases += resampled(hz, 0.004); cases += resampled(hz, -0.004); }
-    cases += jitter(); cases += playingPts(); cases += clocks(); cases += malformed();
+    cases += jitter(); cases += playingPts(); cases += clocks(); cases += newSize(); cases += malformed();
     std::cout << "{\"kind\":\"audio-jitter\",\"cases\":" << cases << measured << ",\"audioDevice\":false,\"network\":false}" << std::endl;
     return 0;
   } catch (const std::exception& error) {

@@ -14,6 +14,7 @@ import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
 
 import '../remote_session_test.dart' show SessionSocket, flush;
+import '../viewport_session_test.dart' as resizing;
 
 const _remote = MethodChannel('multitap/remote');
 const _input = MethodChannel('multitap/remote/input');
@@ -32,8 +33,12 @@ class AndroidNativeFake {
   /// The first this many media packets find the native queue full.
   int fullAnswers;
   final methods = <String>[];
+
+  /// Every `start` and `stop`, with its arguments.
+  final runs = <Map<String, Object?>>[];
   final pushes = <Map<Object?, Object?>>[];
   final frames = <List<int>>[];
+  bool refuseStart = false;
   int lease = 0, decoded = 0, wirePackets = 0, fullAnswered = 0;
 
   /// The decoder of this lease stopped: AndroidMedia.kt answers its packets
@@ -91,8 +96,12 @@ class AndroidNativeFake {
     messenger.setMockMethodCallHandler(_remote, (call) async {
       methods.add(call.method);
       final args = (call.arguments as Map?) ?? const {};
+      if (call.method == 'start' || call.method == 'stop') {
+        runs.add({'method': call.method, ...args.cast<String, Object?>()});
+      }
       switch (call.method) {
         case 'start':
+          if (refuseStart) throw PlatformException(code: 'surface_failed');
           lease = args['lease'] as int;
           decoded = 0;
           return 7;
@@ -343,6 +352,124 @@ void main() {
     final (session, _) = await _started(media);
     expect(session.closed, isTrue);
     expect(session.diagnosticCode, 'media_platform_error');
+  });
+
+  // sound-over-size-v1 (AndroidMedia.kt): a `stop` with keepSound ends the
+  // picture alone, and the start that names its lease takes the sound over.
+  group('a new size of the picture', () {
+    Future<(RemoteSession, SessionSocket, AndroidNativeFake)> open() async {
+      final native = AndroidNativeFake()..install();
+      final media = AndroidRemoteMedia();
+      addTearDown(media.dispose);
+      final socket = SessionSocket();
+      final session = RemoteSession(
+        connection: resizing.connection,
+        token: 'fixture-only',
+        media: media,
+        dialer: (_, _) async => socket,
+      );
+      unawaited(session.start());
+      await flush();
+      socket.incoming.add(jsonEncode(resizing.startInfo));
+      await flush();
+      socket.incoming.add(_video(16667, key: true));
+      await flush();
+      for (var n = 0; n < 60 && !session.frameReady; n++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(session.frameReady, isTrue);
+      return (session, socket, native);
+    }
+
+    String asked(SessionSocket socket) =>
+        socket.sent.lastWhere((v) => v['type'] == 'stream.resize')['requestId']
+            as String;
+    Map<String, Object?> run(AndroidNativeFake native, int at) => {
+      for (final key in ['method', 'lease', 'keepSound'])
+        if (native.runs[at].containsKey(key)) key: native.runs[at][key],
+    };
+
+    test('ends the picture alone; the next start takes the sound', () async {
+      final (session, socket, native) = await open();
+      final first = native.lease;
+      expect(run(native, 0), {'method': 'start', 'lease': first});
+      final result = session.resizeViewport(1346, 812);
+      await flush();
+      final id = asked(socket);
+      socket.incoming.add(jsonEncode(resizing.resizeAck(id)));
+      await flush();
+      expect(native.runs, hasLength(2));
+      expect(run(native, 1), {
+        'method': 'stop',
+        'lease': first,
+        'keepSound': true,
+      });
+      expect(session.textureId, isNull);
+      expect(session.closed, isFalse);
+      socket.incoming.add(jsonEncode(resizing.applied(id)));
+      await flush();
+      final next = native.lease;
+      expect(next, greaterThan(first));
+      expect(native.runs, hasLength(3));
+      expect(run(native, 2), {
+        'method': 'start',
+        'lease': next,
+        'keepSound': first,
+      });
+      socket.incoming.add(
+        Uint8List.fromList(_video(16667, key: true))..[2] = 1,
+      );
+      expect(await result, isTrue);
+      await session.close();
+      expect(run(native, native.runs.length - 1), {
+        'method': 'stop',
+        'lease': next,
+      });
+    });
+
+    test('a session that ends meanwhile ends the sound too', () async {
+      final (session, socket, native) = await open();
+      final first = native.lease;
+      final result = session.resizeViewport(1346, 812);
+      await flush();
+      socket.incoming.add(jsonEncode(resizing.resizeAck(asked(socket))));
+      await flush();
+      await session.close();
+      expect(await result, isFalse);
+      expect(native.runs, hasLength(3));
+      expect(run(native, 2), {'method': 'stop', 'lease': first});
+      // The next session starts its own sound.
+      final media = AndroidRemoteMedia();
+      addTearDown(media.dispose);
+      await media.start(1280, 720);
+      expect(run(native, 3), {'method': 'start', 'lease': native.lease});
+      await media.stop();
+    });
+
+    test('a start that fails ends the kept sound', () async {
+      final native = AndroidNativeFake()..install();
+      final media = AndroidRemoteMedia();
+      addTearDown(media.dispose);
+      await media.start(1280, 720);
+      final first = native.lease;
+      await media.stopPicture();
+      native.refuseStart = true;
+      await expectLater(media.start(1346, 812), throwsA(anything));
+      await flush();
+      expect(
+        native.runs.where((v) => v['method'] == 'stop').map((v) => v['lease']),
+        containsAll([first, first + 1]),
+      );
+      expect(run(native, native.runs.length - 1).containsKey('keepSound'), isFalse);
+      // Nothing of it is left for a start after that.
+      native.refuseStart = false;
+      await media.start(1346, 812);
+      expect(run(native, native.runs.length - 1), {
+        'method': 'start',
+        'lease': native.lease,
+      });
+      await media.stop();
+    });
   });
 
   test('a packet of a replaced session is refused by its lease', () async {

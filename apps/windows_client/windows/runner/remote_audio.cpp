@@ -19,7 +19,7 @@ void RemoteAudio::Start(bool opus) {
   Stop(); error_ = S_OK; played_frames_ = 0; received_frames_ = 0;
   { std::lock_guard<std::mutex> lock(mutex_); buffer_.ResetCounters(); av_total_ms_ = 0; av_samples_ = 0; stream_latency_ms_ = 0; pushed_ = false; }
   {
-    std::lock_guard<std::mutex> decoding(decode_mutex_); opus_ = opus;
+    std::lock_guard<std::mutex> decoding(decode_mutex_); opus_ = opus; renew_ = false; concealed_before_ = 0;
     // Without a decoder the video goes on silent, as without an audio endpoint.
     if (opus_ && !decoder_.Open()) { error_ = E_FAIL; return; }
   }
@@ -31,19 +31,30 @@ void RemoteAudio::Start(bool opus) {
   }
   running_ = true; thread_ = std::thread([this] { Run(); });
 }
+bool RemoteAudio::Continue(bool opus) {
+  std::lock_guard<std::mutex> decoding(decode_mutex_);
+  if (!running_ || FAILED(error_.load()) || opus_ != opus || (opus && !decoder_.ready())) return false;
+  // The decoder begins anew with the first packet: until then it conceals the sound that ran out.
+  renew_ = opus; concealed_before_ += Concealed();
+  played_frames_ = 0; received_frames_ = 0;
+  std::lock_guard<std::mutex> lock(mutex_); buffer_.NewStream(); buffer_.ResetCounters(); av_total_ms_ = 0; av_samples_ = 0;
+  return true;
+}
 void RemoteAudio::Stop() {
   running_ = false; wake_.notify_all(); if (opus_wake_) SetEvent(opus_wake_); if (thread_.joinable()) thread_.join();
   std::lock_guard<std::mutex> lock(mutex_); buffer_.Clear();
 }
 bool RemoteAudio::Push(uint64_t pts_us, const uint8_t* bytes, size_t size) {
   std::lock_guard<std::mutex> decoding(decode_mutex_);
+  if (renew_) { renew_ = false; const int64_t made = Concealed(); decoder_.Open(); concealed_before_ = -made; }
   // How late it came is measured before it is decoded: one too late to play
   // counts too. Not a repeat of a packet that came (the Host sends each again).
-  if (running_ && SUCCEEDED(error_.load()) && (!opus_ || (decoder_.ready() && !decoder_.Stale(bytes, size)))) { std::lock_guard<std::mutex> lock(mutex_); buffer_.Arrived(pts_us, NowUs()); }
+  bool on_time = false;
+  if (running_ && SUCCEEDED(error_.load()) && (!opus_ || (decoder_.ready() && !decoder_.Stale(bytes, size)))) { std::lock_guard<std::mutex> lock(mutex_); on_time = OpusAudioDecoder::OnTime(buffer_.Arrived(pts_us, NowUs())); }
   if (opus_) {
     if (!decoder_.ready()) return true;  // Start reported the failure; video goes on.
     const auto before = decoder_.counters();
-    const bool ok = decoder_.Decode(pts_us, bytes, size, [this](uint64_t pts, const uint8_t* pcm, size_t pcm_size) { Accept(pts, pcm, pcm_size); });
+    const bool ok = decoder_.Decode(pts_us, bytes, size, [this](uint64_t pts, const uint8_t* pcm, size_t pcm_size) { Accept(pts, pcm, pcm_size); }, on_time);
     // A concealed number came: late (its time was played) or after a pause.
     const auto& after = decoder_.counters();
     if (running_ && (after.late_concealed != before.late_concealed || after.pauses != before.pauses)) {
@@ -80,7 +91,7 @@ void RemoteAudio::AppendStats(flutter::EncodableMap& stats) {
     // audio-opus-v1 only: 10 ms frames made up by Opus PLC, before a packet
     // that showed a gap and ahead of a device about to run dry.
     std::lock_guard<std::mutex> decoding(decode_mutex_);
-    if (opus_) stats[V("audioConcealed")] = V(int64_t(decoder_.counters().concealed + decoder_.counters().ahead));
+    if (opus_) stats[V("audioConcealed")] = V(Concealed());
   }
   std::lock_guard<std::mutex> lock(mutex_);
   const auto& c = buffer_.counters();

@@ -384,7 +384,7 @@ void sources() {
   require(files > 100 && constants == 1, "hostAction 313 has " + std::to_string(constants) + " names in " + std::to_string(files) + " files");
   const auto agent = code(folder / L"agent.hpp"), service = code(folder / L"service.hpp"), media = code(folder / L"media.cpp"), native = code(folder / L"virtual_speaker_native.cpp");
   // Both sound threads hand their watch to the capture, each with its stream's own id, and only the session worker has one.
-  require(count(agent, "if (local_) outputs.emplace(soundOutputAccess(session));") == 1 && count(agent, "if(local_)outputs.emplace(soundOutputAccess(session));") == 1 && count(agent, "outputs ? &*outputs : nullptr)") == 1 && count(agent, "outputs?&*outputs:nullptr)") == 1, "a sound thread without its watch");
+  require(count(agent, "if (local_) outputs.emplace(soundOutputAccess(session));") == 1 && count(agent, "if(local_)outputs.emplace(soundOutputAccess(session));") == 1 && count(agent, "outputs ? &*outputs : nullptr, &line)") == 1 && count(agent, "outputs?&*outputs:nullptr)") == 1, "a sound thread without its watch");
   // soundDevice: once, in the picture's own stats, for a stream that asked for sound. The stats of several pictures are checked exactly by released servers.
   require(count(agent, "soundOutputs_.statsField()") == 1 && count(agent, "if (audioRequested) stats << soundOutputs_.statsField();") == 1, "soundDevice");
   // A process capture is named as one: that it opened says nothing of a device.

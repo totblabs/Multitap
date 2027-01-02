@@ -150,6 +150,33 @@ int main() {
     require(speechSnr >= 15, "Speech-like round trip SNR " + std::to_string(speechSnr));
     require(misaligned < speechSnr - 3, "The SNR check does not notice a 2.5 ms shift"); checks += 3;
 
+    // sound-over-size-v1: the stream starts anew in the middle of a frame, on a time base 700 ms later. Numbers from 0, times on the
+    // new base, no sample left out, and a new decoder (the client's) hears the rest as well as a stream that began there.
+    {
+      auto over = OpusAudioEncoder::create(); const size_t cut = kRate + 200, total = speech.size() / 2; std::vector<Frame> before, after;
+      over->push(0, reinterpret_cast<const uint8_t*>(speech.data()), cut * 4, [&](uint64_t pts, std::vector<uint8_t> payload) { before.push_back({pts, std::move(payload)}); });
+      require(before.size() == 100 && over->held() == 200, "The part before the new beginning"); over->restart(-700000);
+      over->push(uint64_t(cut) * 1000000 / kRate - 700000, reinterpret_cast<const uint8_t*>(speech.data() + 2 * cut), (total - cut) * 4, [&](uint64_t pts, std::vector<uint8_t> payload) { after.push_back({pts, std::move(payload)}); });
+      require(after.size() == 100 && sequence(before.back()) == 99, "A new beginning left sound out");
+      for (size_t k = 0; k < after.size(); ++k) require(sequence(after[k]) == k && after[k].pts + 2 >= 300000 + k * 10000 && after[k].pts <= 300002 + k * 10000, "Number and time after the new beginning: " + std::to_string(sequence(after[k])) + " at " + std::to_string(after[k].pts));
+      const double rest = snr(std::vector<int16_t>(speech.begin() + 2 * kRate, speech.end()), decode(after), 120); require(rest >= 15, "Sound after the new beginning: SNR " + std::to_string(rest)); ++checks;
+    }
+
+    // An app takes no sound before its first picture, so its new decoder's first frame is not the first one made. Whichever it
+    // is, in a new stream and after a new beginning: as loud as it was played, from that frame on, at a steady tone as well.
+    for (const bool again : {false, true}) for (const size_t first : {size_t(1), size_t(4), size_t(30), size_t(49)}) for (const bool steady : {true, false}) {
+      const auto sound = steady ? tone(2 * kRate, 997, 0.5) : speechLike(2 * kRate); auto made = OpusAudioEncoder::create();
+      if (again) { encode(*made, sound); made->restart(-2000000); }
+      const auto all = encode(*made, sound); const std::vector<Frame> got(all.begin() + first, all.end()); const auto heard = decode(got);
+      const std::string where = std::string(again ? "a new beginning" : "a new stream") + ", first frame " + std::to_string(first) + (steady ? ", a tone" : ", speech");
+      for (size_t k = 0; k < 12; ++k) {
+        double is = 0, was = 0; for (size_t i = 0; i < OpusAudioEncoder::kFrameSamples * 2; ++i) { const double a = heard[k * 960 + i], b = sound[(first + k) * 960 - 240 + i]; is += a * a; was += b * b; }
+        require(std::sqrt(is) >= 0.8 * std::sqrt(was) && std::sqrt(is) <= 1.25 * std::sqrt(was), where + ": frame " + std::to_string(k) + " has " + std::to_string(std::sqrt(is / was)) + " of its level");
+      }
+      const double rest = snr(std::vector<int16_t>(sound.begin() + (first + 1) * 960, sound.end()), std::vector<int16_t>(heard.begin() + 960, heard.end()), 120);
+      require(rest >= (steady ? 25 : 15), where + ": SNR " + std::to_string(rest)); ++checks;
+    }
+
     // Wire bitrate (WebSocket: envelope + sequence + Opus; UDP: every datagram
     // with its header, tag and fragment header) against PCM's.
     const double opusWs = kbps(frames, 12), opusNoiseWs = kbps(noisy, 12);

@@ -164,6 +164,13 @@ abstract interface class HeldPictureMedia {
   Future<void> releaseHeld(int texture);
 }
 
+/// sound-over-size-v1: a media engine that ends the picture alone when the
+/// desktop changes its size. The sound goes on, and the next start of this
+/// engine takes it over; [RemoteMedia.stop] ends both.
+abstract interface class KeptSoundMedia {
+  Future<void> stopPicture();
+}
+
 /// viewportResult: the Host's stages from a resize's stream.info
 /// (resize_stages.hpp), under their diagnostic names.
 const _hostResizeStages = {
@@ -281,6 +288,9 @@ class NativeRemoteMedia
   int _generation = 0;
   static int _nextLease = 0, _activeLease = 0;
   int _lease = 0;
+
+  /// The lease whose picture [endPicture] ended and whose sound goes on.
+  int _soundLease = 0;
   static const _channel = MethodChannel('multitap/remote');
   static const _events = EventChannel('multitap/remote/input');
   static final _inputEvents = _events.receiveBroadcastStream().map(
@@ -446,6 +456,8 @@ class NativeRemoteMedia
   ) async {
     final generation = ++_generation;
     final previousLease = _lease;
+    final soundLease = _soundLease;
+    _soundLease = 0;
     final lease = _lease = ++_nextLease;
     _activeLease = lease;
     try {
@@ -457,6 +469,8 @@ class NativeRemoteMedia
       final response = await _channel.invokeMethod<Object?>(method, {
         'lease': lease,
         ...arguments,
+        if (soundLease > 0 && soundLease == previousLease)
+          'keepSound': soundLease,
         if (!card) 'hardwareDecode': false,
       });
       final decoded = decode(response);
@@ -727,7 +741,20 @@ class NativeRemoteMedia
     _generation++;
     _activeLease = 0;
     _lease = 0;
+    _soundLease = 0;
     await _channel.invokeMethod<void>('stop', {'lease': lease});
+  }
+
+  /// The picture ends and the sound goes on (KeptSoundMedia): the lease stays
+  /// until the next start, which names it, or [stop].
+  @protected
+  Future<void> endPicture() async {
+    if (_lease == 0 || _activeLease != _lease) return;
+    final lease = _soundLease = _lease;
+    await _channel.invokeMethod<void>('stop', {
+      'lease': lease,
+      'keepSound': true,
+    });
   }
 
   @override
@@ -3778,7 +3805,11 @@ class RemoteSession extends ChangeNotifier {
           // size's first frame; its engine receives nothing meanwhile.
           _holdPicture(pending);
         } else {
-          await _media.stop();
+          if (media case final KeptSoundMedia player) {
+            await player.stopPicture();
+          } else {
+            await media.stop();
+          }
           textureId = null;
         }
         status = l10n.changingRemoteScreenResolution;

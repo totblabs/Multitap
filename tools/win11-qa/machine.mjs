@@ -32,7 +32,7 @@ const vm = spawn('qemu-system-x86_64', ['-uuid', randomUUID(), '-machine', 'q35,
   '-drive', 'file=windows.iso,if=none,id=c,media=cdrom,readonly=on', '-device', 'ide-cd,drive=c,bus=ide.0,bootindex=2', '-drive', 'file=answer.iso,if=none,id=a,media=cdrom,readonly=on', '-device', 'ide-cd,drive=a,bus=ide.1',
   '-nic', 'user,model=e1000e', '-vga', 'std', '-device', 'intel-hda', '-device', 'hda-duplex,audiodev=s', '-audiodev', 'none,id=s', '-device', 'qemu-xhci,id=x', '-audiodev', 'none,id=u', '-display', 'none', '-rtc', 'base=utc', '-qmp', 'unix:qmp.sock,server=on,wait=off'], { stdio: ['ignore', 'inherit', 'inherit'] });
 vm.on('exit', c => { say('the machine ended', c); if (code === null) code = 90; });
-writeFileSync('serve/host.txt', readdirSync('serve').find(f => /^Multitap-Host-.*\.exe$/.test(f)) ?? '');
+writeFileSync('serve/host.txt', readdirSync('serve').find(f => /^Multitap-Host-.*\.exe$/.test(f)) ?? ''); writeFileSync('serve/client.txt', readdirSync('serve').find(f => /^Multitap-\d.*\.exe$/.test(f)) ?? '');
 const sleep = ms => new Promise(r => setTimeout(r, ms)); await sleep(1500);
 const line = connect('qmp.sock'); line.on('error', e => say('qmp', e.message)); line.setEncoding('utf8'); let rest = '';
 line.on('data', t => { const lines = (rest + t).split('\n'); rest = lines.pop(); for (const l of lines) { let m; try { m = JSON.parse(l); } catch { continue; } if (m.error) say('qmp', l.slice(0, 200)); if (m.event && !/RTC_CHANGE|NIC_RX|BLOCK/.test(m.event)) say('event', m.event, JSON.stringify(m.data ?? {}));

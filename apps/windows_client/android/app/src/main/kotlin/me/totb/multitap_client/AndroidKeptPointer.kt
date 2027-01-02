@@ -34,6 +34,9 @@ internal class AndroidKeptPointer(
     private var pointer: KeptPointer? = null
     private var speed = MouseSpeed(Build.VERSION.SDK_INT, 0)
     private val moved = Speedometer()
+    private val padMoved = Speedometer()
+    private val padTurned = Speedometer()
+    private val padAxis = PadAxis()
     private var arrow: Arrow? = null
     private var flutter: View? = null
     private var downTime = 0L
@@ -57,7 +60,7 @@ internal class AndroidKeptPointer(
         pointer = KeptPointer(x, y, box.left, box.top, box.right, box.bottom, ignored)
         // Read anew each time: the person may have changed it meanwhile.
         speed = MouseSpeed(Build.VERSION.SDK_INT, setting())
-        moved.reset()
+        rest()
         val arrow = arrow ?: Arrow(activity).also {
             arrow = it
             activity.addContentView(it, ViewGroup.LayoutParams(it.side, it.side))
@@ -73,8 +76,10 @@ internal class AndroidKeptPointer(
         pointer = null
         flutter = null
         arrow?.visibility = View.GONE
-        moved.reset()
+        rest()
     }
+
+    private fun rest() { moved.reset(); padMoved.reset(); padTurned.reset(); padAxis.reset() }
 
     /** [inside] in the window as it is now; all of the window while it is being turned and they do not meet. */
     private fun box(): Rect {
@@ -84,8 +89,8 @@ internal class AndroidKeptPointer(
         return if (box.intersect(0, 0, window.width, window.height)) box else Rect(0, 0, window.width, window.height)
     }
 
-    /** One event of the captured mouse; [buttons]: what the mice hold down now, together (MiceButtons). */
-    fun input(event: MotionEvent, buttons: Int) {
+    /** One event of the captured mouse; [buttons]: what the mice hold down now, together (MiceButtons); [pad]: it is a touchpad's. */
+    fun input(event: MotionEvent, buttons: Int, pad: Boolean) {
         val pointer = pointer ?: return
         val box = box()
         pointer.box(box.left, box.top, box.right, box.bottom)
@@ -96,7 +101,7 @@ internal class AndroidKeptPointer(
                 var dx = 0f; var dy = 0f
                 fun add(x: Float, y: Float, at: Long) {
                     if (x == 0f && y == 0f) return
-                    val ratio = speed.pointer(moved.at(x, y, at))
+                    val ratio = if (pad) PadSpeed.pointer(padMoved.at(x, y, at)) else speed.pointer(moved.at(x, y, at))
                     dx += x * ratio; dy += y * ratio
                 }
                 for (i in 0 until event.historySize) add(event.getHistoricalX(i), event.getHistoricalY(i), event.getHistoricalEventTime(i))
@@ -110,7 +115,12 @@ internal class AndroidKeptPointer(
             MotionEvent.ACTION_CANCEL -> pointer.interrupt()?.let { give(it, event.eventTime, event.metaState) }
             MotionEvent.ACTION_SCROLL -> {
                 // Notch for notch, as on the PC: a game changes its weapon with each. Android would make up to four of one that is turned fast.
-                give(pointer.wheel(event.getAxisValue(MotionEvent.AXIS_VSCROLL), event.getAxisValue(MotionEvent.AXIS_HSCROLL)), event.eventTime, event.metaState)
+                val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL); val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                if (!pad) { give(pointer.wheel(v, h), event.eventTime, event.metaState); return look() }
+                // Two fingers on a touchpad: the page goes as far as it does with Android's own pointer, and one way at a time.
+                val ratio = PadSpeed.wheel(padTurned.at(h * PadSpeed.UNITS_PER_NOTCH, v * PadSpeed.UNITS_PER_NOTCH, event.eventTime), activity.resources.displayMetrics.density)
+                val across = padAxis.across(v, h, event.eventTime)
+                give(pointer.wheel(if (across) 0f else v * ratio, if (across) h * ratio else 0f), event.eventTime, event.metaState)
             }
         }
         look()

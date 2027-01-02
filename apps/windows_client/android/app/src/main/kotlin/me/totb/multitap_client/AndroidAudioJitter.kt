@@ -83,6 +83,10 @@ internal data class AudioJitterConfig(
  *  - [restartDevice] (a new track: primed again, nothing counted),
  *    [raiseFloor] (the level the track waits for before it plays) and
  *    [followDevice] (a track whose buffer is the target).
+ *
+ * [newStream], on both platforms (sound-over-size-v1): the same desktop's next
+ * stream goes on in this buffer. What it holds is played to its end, and the
+ * pause until the new sound comes is a silence, never an underrun.
  */
 internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJitterConfig()) {
     companion object {
@@ -107,7 +111,7 @@ internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJi
         var tails = 0L
     }
 
-    private class Chunk(val ptsUs: Long, val bytes: ByteArray, val frames: Int, val concealed: Boolean)
+    private class Chunk(val ptsUs: Long, val bytes: ByteArray, val frames: Int, val concealed: Boolean, val first: Boolean = false)
 
     val counters = Counters()
     private val chunks = ArrayDeque<Chunk>()
@@ -154,11 +158,22 @@ internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJi
     private val cross = ByteArray(max(config.fadeFrames, 1) * FRAME_BYTES)
     private var crossFrames = 0
     private var crossDone = 0
+    // newStream: no sound of it was received yet; none of it was played yet.
+    private var renewed = false
+    private var before = false
 
     /** A received packet: its Host capture-clock PTS and this device's time (µs). */
     fun push(ptsUs: Long, bytes: ByteArray, offset: Int, size: Int, nowUs: Long): Boolean {
         if (!valid(size) || offset < 0 || offset + size > bytes.size) return false
         val frames = size / FRAME_BYTES
+        val first = renewed
+        if (renewed) {
+            // Its times start anew and say nothing about the pause: a size of the picture that took its time, not a late network.
+            renewed = false
+            if (stalled || awaitingResume) { counters.silences++; playing = false; fadePending = true }
+            else if (concealing) notePause()
+            stalled = false; awaitingResume = false; concealing = false
+        }
         if (stalled) {
             // The track went silent with some audio still in it (less than its mixer reads at once).
             stalled = false; concealing = false
@@ -173,7 +188,7 @@ internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJi
         concealing = false
         val copy = if (size == SPARE_BYTES) spare.removeLastOrNull() ?: ByteArray(size) else ByteArray(size)
         System.arraycopy(bytes, offset, copy, 0, size)
-        chunks.addLast(Chunk(ptsUs, copy, frames, false))
+        chunks.addLast(Chunk(ptsUs, copy, frames, false, first))
         queued += frames
         remember(bytes, offset, frames)
         receivedEndPts = ptsUs + framesUs(frames.toLong())
@@ -197,7 +212,8 @@ internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJi
         if (trackUnderruns >= 0) {
             val rose = lastTrackUnderruns in 0 until trackUnderruns
             lastTrackUnderruns = trackUnderruns
-            if (rose && playing && deviceFrames > 0) {
+            if (rose && playing && deviceFrames > 0 && before && queued > 0) notePause()
+            else if (rose && playing && deviceFrames > 0) {
                 // Audio was waiting here, or the track held half the target or more and still was
                 // not mixed: its mixer reads more at once than the target leaves. That is the
                 // device, not the network: the grown target is this stream's floor, or calm would
@@ -213,7 +229,9 @@ internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJi
             playing = false
             stalled = false
             fadePending = true
-            if (queued > 0) classify(chunks.first().ptsUs + framesUs(front.toLong()), nowUs) else awaitingResume = true
+            // A new size's: what waits is still older, or begins the new stream.
+            if (before && queued > 0) counters.silences++
+            else if (queued > 0) classify(chunks.first().ptsUs + framesUs(front.toLong()), nowUs) else awaitingResume = true
         }
         device = deviceFrames; pulledAt = nowUs
         if (!playing) {
@@ -279,13 +297,20 @@ internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJi
 
     /** The Host capture-clock PTS at the track's play head now, while playing. */
     fun playingPtsUs(nowUs: Long): Long? {
-        if (!playing || device == 0) return null
+        if (!playing || device == 0 || before) return null
         val elapsed = min(nowUs - pulledAt, framesUs(device.toLong()))
         return endedPts - framesUs(device.toLong()) + elapsed
     }
 
+    /**
+     * The next stream of the same desktop goes on here, with the device as it is (the picture changed its size): its
+     * times start anew with the next [push], and the pause until then is a silence.
+     */
+    fun newStream() { renewed = true; before = true }
+
     /** A new stream (the counters go on: they are the app's totals). */
     fun clear() {
+        renewed = false; before = false
         while (chunks.isNotEmpty()) recycle(chunks.removeFirst())
         queued = 0; front = 0; device = 0
         playing = false; awaitingResume = false; started = false; haveLast = false; concealing = false; lateNoted = false
@@ -336,6 +361,7 @@ internal class AudioJitterBuffer(private val config: AudioJitterConfig = AudioJi
             val step = min(left, frames - removed)
             removed += step; queued -= step
             if (!chunk.concealed) continuedPts = chunk.ptsUs + framesUs((front + step).toLong())
+            if (chunk.first) before = false
             if (step == left) { recycle(chunks.removeFirst()); front = 0 } else front += step
         }
         return removed

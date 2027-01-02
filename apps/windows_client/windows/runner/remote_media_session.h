@@ -29,7 +29,8 @@ class RemoteMediaSession {
   // decoding but its texture keeps showing its last picture until
   // ReleaseHeld, so the window shows that picture instead of nothing while
   // the new decoder waits for its first frame. One picture is held at most;
-  // any later start, stop or close releases it.
+  // any later start, stop or close releases it. Its sound plays on into the
+  // new stream's (sound-over-size-v1, RemoteAudio::Continue).
   // `audioOpus`: the stream's audio is audio-opus-v1 (stream.info format "opus").
   HRESULT Start(int64_t lease,uint32_t width,uint32_t height,bool audio,int64_t& texture,const std::function<void()>& reset={},bool hardware=false,uint32_t fps=60,uint32_t sourceWidth=0,uint32_t sourceHeight=0,bool hold=false,bool audioOpus=false){
     if(!ValidVideoSize(width,height))return E_INVALIDARG;
@@ -212,17 +213,18 @@ class RemoteMediaSession {
     auto prestarts=std::move(state->prestarts);state->prestarts.clear();
     // Kept until this start has run, which finds its devices made. One still at work stays for the next.
     std::shared_ptr<GpuPreparation> gpu;if(state->gpu&&state->gpu->Done()){gpu=std::move(state->gpu);state->gpuMs=gpu->Ms();}
+    std::shared_ptr<RemoteAudio> sound;
     try{
       state->highest=lease;state->lease=0;
       if(hold&&!tracks&&state->legacy&&!state->tracks){
         // No receive thread may be inside the engine that stops decoding.
         if(state->gate)state->gate->Attach({});
         if(state->retires)state->retires();
-        auto previous=std::move(state->legacy);Shutdown(*state);previous->Quiesce();state->held=std::move(previous);
+        auto previous=std::move(state->legacy);Shutdown(*state);sound=previous->QuiesceKeepingSound();state->held=std::move(previous);
       }else Shutdown(*state);
       if(state->closed)return E_ABORT;
       if(tracks){RemoteTrackEngine::FrameNotification notify;if(state->notification)notify=[callback=state->notification,lease](uint8_t id,uint32_t topology,uint32_t epoch){callback(lease,id,topology,epoch);};RemoteTrackEngine::Options options;options.fps=fps;options.hardware_decode=hardware;options.render_adapter=state->render_adapter;options.output_adapters=output_adapters;options.allow_software_render=state->allow_software_render;options.warp_render=state->warp_render;options.prestarts=prestarts;state->tracks=std::make_shared<RemoteTrackEngine>(state->registrar,std::move(notify),std::move(options));state->tracks->SetHidden(state->hidden);}
-      else{RemoteEngine::Options options;options.fps=fps;options.sourceWidth=sourceWidth;options.sourceHeight=sourceHeight;options.hardware_decode=options.gpu_present=hardware;options.render_adapter=state->render_adapter;options.allow_software_render=state->allow_software_render;options.warp_render=state->warp_render;if(!prestarts.empty())options.prestart=prestarts.front();state->legacy=std::make_shared<RemoteEngine>(state->registrar,std::move(options));state->legacy->SetHidden(state->hidden);}
+      else{RemoteEngine::Options options;options.fps=fps;options.sourceWidth=sourceWidth;options.sourceHeight=sourceHeight;options.hardware_decode=options.gpu_present=hardware;options.render_adapter=state->render_adapter;options.allow_software_render=state->allow_software_render;options.warp_render=state->warp_render;if(!prestarts.empty())options.prestart=prestarts.front();options.sound=std::move(sound);state->legacy=std::make_shared<RemoteEngine>(state->registrar,std::move(options));state->legacy->SetHidden(state->hidden);}
       state->lease=lease;
       // Pin the in-progress engine even if a native callback closes/deletes the
       // dispatcher. No subsequent use of the dispatcher object is required.

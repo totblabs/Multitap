@@ -243,6 +243,8 @@ class AudioPtsClock {
   }
   void advance(uint64_t samples) { sent_ += int64_t(samples); }
   void reset() { anchored_ = false; }
+  // The stream clock itself starts anew (stream_sound.hpp): the samples go on, and `byUs` is added to their times.
+  void shift(int64_t byUs) { anchorUs_ += byUs; }
   uint32_t restarts() const { return restarts_; }
  private:
   bool anchored_ = false;

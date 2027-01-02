@@ -188,4 +188,42 @@ class KeptPointerTest {
             last = now
         }
     }
+
+    // What Android 17's own pointer did with fingers of this speed on a touchpad, per millimetre: its steps while the finger went evenly
+    // (tools/android-device-qa, step `edges`, goes the same way with the app).
+    @Test fun aTouchpadsPointerGoesAsFarAsAndroids() {
+        for ((mmPerSecond, pixels) in listOf(25f to 10.69f, 40f to 11.68f, 80f to 16.54f, 110f to 18.70f, 160f to 26.64f, 240f to 34.71f)) {
+            val made = PadSpeed.pointer(mmPerSecond * PadSpeed.UNITS_PER_MM) * PadSpeed.UNITS_PER_MM
+            assertEquals("$mmPerSecond mm/s", pixels, made, pixels * .025f)
+        }
+        // No speed is known at the first word of a stroke: the slowest.
+        assertEquals(PadSpeed.pointer(1f), PadSpeed.pointer(0f), 0f)
+    }
+
+    // 20 mm of two fingers in half a second moved the page 222 pixels with Android's own pointer, on a screen of 2.625 pixels for one of
+    // Flutter's: 211 units of the desktop's wheel. Captured the same fingers said 2.82 notches, which would have been 338.
+    @Test fun aTouchpadsPageGoesAsFarAsBefore() {
+        assertEquals(211f, 2.82f * PadSpeed.wheel(40f * PadSpeed.UNITS_PER_MM, 2.625f) * 120f, 11f)
+        // Faster fingers go further for each millimetre, and a screen with finer pixels shows the same way in fewer of Flutter's.
+        assertTrue(PadSpeed.wheel(170f * PadSpeed.UNITS_PER_MM, 2f) > 2 * PadSpeed.wheel(40f * PadSpeed.UNITS_PER_MM, 2f))
+        assertEquals(PadSpeed.wheel(5000f, 2f) / 2, PadSpeed.wheel(5000f, 4f), 1e-5f)
+    }
+
+    @Test fun aTouchpadsPageGoesOneWayAtATime() {
+        val axis = PadAxis()
+        // Down the page, 10 ms apart, and the fingers waver and come to rest sideways: nothing goes across.
+        val down = listOf(.02f to 0f, .05f to .01f, .06f to .02f, .05f to .01f, .01f to .02f, .02f to .01f, 0f to .01f, .004f to .008f)
+        assertEquals(List(down.size) { false }, down.mapIndexed { i, (v, h) -> axis.across(v, h, 1000L + i * 10) })
+        // The next stroke goes across: from its first turn on after a pause, within three of them right behind the other.
+        assertTrue(axis.across(.01f, .05f, 1400))
+        assertEquals(listOf(true, true), (0..3).map { axis.across(.005f, .05f, 1410L + it * 10) }.takeLast(2))
+        val at = (0..9).first { !axis.across(.06f, 0f, 1450L + it * 10) }
+        assertTrue("turned after $at", at <= 3)
+        axis.reset()
+        assertTrue(axis.across(0f, .01f, 1460))
+    }
+
+    @Test fun androidReadsACapturedTouchpadFrom17On() {
+        assertEquals(listOf(false, false, true, true), listOf(31, 36, 37, 38).map(::padIsRead))
+    }
 }

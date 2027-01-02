@@ -9,6 +9,7 @@ on:
       release: { description: 'Release whose Host is tested (vX.Y.Z)', type: string, default: '' }
       draft: { description: Tag of a draft whose Host is tested instead, type: string, default: '' }
       host: { description: 'An unreleased Host of the draft dev-host to lay over it (host-<name>.zip)', type: string, default: '' }
+      app: { description: 'An unreleased Windows app of the draft dev-host, for the job app-sound (app-<name>.zip)', type: string, default: '' }
   push:
     branches: ['win11-*']
 permissions:
@@ -31,10 +32,12 @@ jobs:
           TAG: ${{ inputs.draft || inputs.release }}
           JOBS: ${{ inputs.jobs }}
           HOST: ${{ inputs.host }}
+          APP: ${{ inputs.app }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = push ]; then JOBS=$(jq -c .jobs tools/win11-qa/on-push.json); HOST=$(jq -r .host tools/win11-qa/on-push.json); TAG=$(jq -r '.draft // ""' tools/win11-qa/on-push.json); fi
-          [[ "$TAG" =~ ^[a-z0-9.-]{0,60}$ ]]; [[ "$HOST" =~ ^(host-[a-z0-9]{1,20}\.zip)?$ ]]; jq -ce 'all(.[]; test("^[a-z0-9-]{1,30}$"))' <<< "$JOBS"; echo "jobs=$(jq -c . <<< "$JOBS")" >> "$GITHUB_OUTPUT"; mkdir installer
+          if [ "$GITHUB_EVENT_NAME" = push ]; then JOBS=$(jq -c .jobs tools/win11-qa/on-push.json); HOST=$(jq -r .host tools/win11-qa/on-push.json); APP=$(jq -r '.app // ""' tools/win11-qa/on-push.json); TAG=$(jq -r '.draft // ""' tools/win11-qa/on-push.json); fi
+          [[ "$TAG" =~ ^[a-z0-9.-]{0,60}$ ]]; [[ "$HOST" =~ ^(host-[a-z0-9]{1,20}\.zip)?$ ]]; [[ "$APP" =~ ^(app-[a-z0-9]{1,20}\.zip)?$ ]]; jq -ce 'all(.[]; test("^[a-z0-9-]{1,30}$"))' <<< "$JOBS"; echo "jobs=$(jq -c . <<< "$JOBS")" >> "$GITHUB_OUTPUT"; mkdir installer
           gh release download ${TAG:+"$TAG"} --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
+          if [ -n "$APP" ]; then gh release download ${TAG:+"$TAG"} --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer; gh release download dev-host --repo "$GITHUB_REPOSITORY" --pattern "$APP" --dir installer; mv "installer/$APP" installer/app.zip; fi
           if [ -n "$HOST" ]; then gh release download dev-host --repo "$GITHUB_REPOSITORY" --pattern "$HOST" --dir installer; mv "installer/$HOST" installer/host.zip; fi; ls -l installer; sha256sum installer/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: candidate, path: installer, retention-days: 1 }
@@ -56,7 +59,7 @@ jobs:
         run: |
           sudo chmod 666 /dev/kvm; nproc; free -g | sed -n 2p; df -h / /mnt | cat
           (sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf genisoimage > /dev/null) & a=$!
-          curl -fL --retry 3 -sS -o windows.iso -w '%{size_download} bytes in %{time_total} s\n' "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso"
+          curl -fL --retry 5 --retry-all-errors -sS -o windows.iso -w '%{size_download} bytes in %{time_total} s\n' "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso"
           wait $a; qemu-system-x86_64 --version | head -1
           curl -fL --retry 3 -sS -o serve/node.zip https://nodejs.org/dist/v24.11.1/node-v24.11.1-win-x64.zip
           git archive --format=zip -o serve/repo.zip HEAD
@@ -67,6 +70,13 @@ jobs:
         run: |
           nohup setsid node tools/win11-qa/machine.mjs "$JOB" results > machine.out 2>&1 < /dev/null &
           node tools/win11-qa/part.mjs results 25 hello
+      # The desktop of the job that hears the Windows app: the stand-in Host and the server, out here.
+      - name: The app's desktop
+        if: matrix.job == 'app-sound'
+        run: |
+          sudo apt-get install -y -qq ffmpeg > /dev/null; (cd server && npm ci --ignore-scripts --no-audit --no-fund | tail -1); mkdir -p opus clips; npm install --prefix opus --ignore-scripts --no-audit --no-fund opusscript@0.1.1 | tail -1
+          PROBE_MINUTES=150 PROBE_SOUND=ends PROBE_OPUS="$PWD/opus" nohup setsid node tools/android-device-qa/host.mjs clips http://10.0.2.2:8080 > results/desktop.log 2>&1 < /dev/null &
+          for i in $(seq 30); do curl -fsS http://127.0.0.1:8081/state | head -c 200 && break; sleep 1; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with: { name: 'now0-${{ matrix.job }}', path: results-so-far, retention-days: 2, if-no-files-found: ignore }

@@ -3308,6 +3308,8 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   worker.captureDiagnostic(preparationFailure);
   const auto noteSession=[&,diagnosticSession](const std::string& id){*diagnosticSession=id;displayCalls.session(id);};
   const auto endCapture=[&]{displayCalls.in(DisplayCall::captureEnd,[&]{worker.suspendStreaming();});};
+  // sound-over-size-v1 (stream_sound.hpp): a new size ends the capture of the picture only.
+  const auto endPicture=[&]{displayCalls.in(DisplayCall::captureEnd,[&]{worker.suspendForSize();});};
   // speaker-mute-v1 (speaker_mute.hpp): endpoints an earlier worker of this user left muted (it crashed, was ended, the
   // PC lost power) get their sound back at every worker start, a stream's or a probe's. Without a record nothing is
   // touched. What was restored is journalled with the probe's reply, or with this worker's stream.
@@ -3864,7 +3866,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
         int64_t remaining=0;try{remaining=workerResizeDeadline(command,streamMonotonicMillis())-streamMonotonicMillis();}catch(...){remaining=0;}
         // resize_stages.hpp: where this resize spends its time (diagnostics).
         ResizeStages stages;const auto resizeBegan=std::chrono::steady_clock::now();std::chrono::steady_clock::duration confirming{};
-        endCapture();v2RpcTimeout=15000;const auto deferredBefore=backlog.deferred;
+        endPicture();v2RpcTimeout=15000;const auto deferredBefore=backlog.deferred;
         const auto suspended=std::chrono::steady_clock::now();stages.suspendMs=resizeStageMs(resizeBegan,suspended);
         DisplayV2Result result;DisplayState display;Json next;bool ok=false;
         try{
@@ -3910,7 +3912,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       if(streamProfile&&!streamProfile->reserveViewport(request)){const auto failed="{\"type\":\"stream.resize.failed\","+streamResizeFields(request)+",\"reason\":\"unsupported_display_mode\",\"unchanged\":true}";if(!pipePacket(pipe.value,true,{failed.begin(),failed.end()},stopped,writeMutex))break;continue;}
       if(streamResizeAcceptAsked(command)&&!reply(streamResizeAccepted(request)))break;
       StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&stopped]{return stopped.load();};profileCancelDeadline=budget.deadline;ProfileCancelDeadlineReset cancelDeadlineReset{profileCancelDeadline};
-      endCapture();
+      endPicture();
       DWORD ownSession=0xffffffff;ProcessIdToSessionId(GetCurrentProcessId(),&ownSession);
       WorkerViewportAccess access{[&stopped](DWORD timeout){return workerViewportProbe(timeout,[&stopped]{return stopped.load();});},currentCaptureMonitors,[ownSession]{return sameInteractiveConsole(ownSession)&&sessionUnlocked(ownSession)&&interactiveDesktopAvailable();},elevated,applyViewport};
       WorkerViewportResult result;bool driverChangePossible=true;

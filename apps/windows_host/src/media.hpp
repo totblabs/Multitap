@@ -563,6 +563,7 @@ std::vector<uint8_t> mediaPacket(uint8_t kind, uint64_t ptsUs, const std::vector
 class AudioCaptureWindow;
 class OpusAudioEncoder;
 class OutputWatch;
+class SoundTurns;
 struct AudioProcessCapture;
 class Loopback {
  public:
@@ -582,7 +583,8 @@ class Loopback {
   // `opus` (optional, audio-opus-v1): packets are 10 ms Opus frames instead of PCM.
   // `record` (optional): each fixed audio_capture_control.hpp record (started, failed, restarting, device changed).
   // `outputs` (optional, virtual-speaker-v1): hears on every turn what the capture reads, and each change of the default endpoint.
-  void run(std::atomic<bool>& stop, Clock::time_point start, const std::function<void(std::vector<uint8_t>)>& output, AudioCaptureWindow* window = nullptr, OpusAudioEncoder* opus = nullptr, const std::function<void(uint32_t)>& record = {}, OutputWatch* outputs = nullptr);
+  // `turns` (optional, sound-over-size-v1, stream_sound.hpp): asked before each packet for a new time base; the capture goes on in it.
+  void run(std::atomic<bool>& stop, Clock::time_point start, const std::function<void(std::vector<uint8_t>)>& output, AudioCaptureWindow* window = nullptr, OpusAudioEncoder* opus = nullptr, const std::function<void(uint32_t)>& record = {}, OutputWatch* outputs = nullptr, SoundTurns* turns = nullptr);
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

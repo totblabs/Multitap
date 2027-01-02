@@ -1,6 +1,8 @@
 package me.totb.multitap_client
 
 import android.view.MotionEvent
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.pow
 
 /*
@@ -155,8 +157,8 @@ internal class OneGesture {
  *
  * - up to Android 14, VelocityControl with InputReaderConfiguration's numbers:
  *   2^(speed / 4) up to 500 counts a second, three times that from 3000 on;
- * - from Android 15 on, AccelerationCurve.cpp: a curve over the mouse's speed in
- *   millimetres a second, taking it for one of 800 counts an inch.
+ * - from Android 15 on, AccelerationCurve.cpp ([curve]), taking the mouse for one
+ *   of 800 counts an inch.
  *
  * The wheel has none of it: a notch is a notch on the desktop, as with a mouse there.
  *
@@ -170,7 +172,7 @@ internal class MouseSpeed(private val sdk: Int, speed: Int) {
     fun pointer(velocity: Float): Float = when {
         sdk < ANDROID_13 -> 1f
         sdk < ANDROID_15 -> ramp(velocity, 2f.pow(this.speed / 4f), 500f, 3000f, 3f)
-        else -> curve(velocity)
+        else -> curve(velocity / 800f * 25.4f, speed)
     }
 
     private fun ramp(velocity: Float, scale: Float, low: Float, high: Float, most: Float): Float {
@@ -182,22 +184,74 @@ internal class MouseSpeed(private val sdk: Int, speed: Int) {
         }
     }
 
-    private fun curve(velocity: Float): Float {
-        val mm = velocity / 800f * 25.4f
-        val segment = CURVE.first { mm <= it[0] }
-        val gain = 0.64f * FACTORS[speed + 7] / 10f
-        return gain * (segment[1] + if (segment[2] == 0f) 0f else segment[2] / mm)
-    }
+    companion object {
+        private const val ANDROID_13 = 33
+        private const val ANDROID_15 = 35
 
-    private companion object {
-        const val ANDROID_13 = 33
-        const val ANDROID_15 = 35
+        /** AccelerationCurve.cpp at [mm] millimetres a second of the hand, for the person's [speed] of -7 to 7. */
+        fun curve(mm: Float, speed: Int): Float {
+            val segment = CURVE.first { mm <= it[0] }
+            val gain = 0.64f * FACTORS[speed + 7] / 10f
+            return gain * (segment[1] + if (segment[2] == 0f) 0f else segment[2] / mm)
+        }
+
         /** Up to so many mm/s: the gain, and what is added to it over the speed. */
-        val CURVE = listOf(
+        private val CURVE = listOf(
             floatArrayOf(32.002f, 3.19f, 0f),
             floatArrayOf(52.83f, 4.79f, -51.254f),
             floatArrayOf(119.124f, 7.28f, -182.737f),
             floatArrayOf(Float.POSITIVE_INFINITY, 15.04f, -1107.556f))
-        val FACTORS = intArrayOf(1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 18, 20)
+        private val FACTORS = intArrayOf(1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 18, 20)
     }
+}
+
+/**
+ * The same for a touchpad that Android reads for the app ([padIsRead]). Android's own pointer and the page under two fingers
+ * go by [MouseSpeed.curve] over the speed of the fingers, on a screen it takes for one of 133 pixels an inch; for an app that
+ * has the pointer it leaves the curve out and says 50 for each millimetre of one finger and 0.15 of a notch for each of two,
+ * whatever the pad's own units are (TouchpadInputMapper's properties "Pointer Accel Curve" and "Scroll Accel Curve", read on
+ * Android 17 and 17 QPR2 both ways, and how far its pointer went). The person's own speed for touchpads
+ * ("touchpad_pointer_speed") is not told to apps: Android's middle one stands for it.
+ */
+internal object PadSpeed {
+    /** What one finger says for a millimetre, and two fingers in the same measure for a notch: [pointer] and [wheel] take both as one speed. */
+    const val UNITS_PER_MM = 50f
+    const val UNITS_PER_NOTCH = UNITS_PER_MM / .15f
+    private const val PIXELS_PER_MM = 133f / 25.4f
+    /** lib/ui/trackpad_scroll.dart: the wheel's units on the desktop (120 are a notch) for each of Flutter's pixels that the page moves. */
+    private const val WHEEL_PER_PIXEL = 2.5f
+
+    /** The pixels of the pointer for each unit that one finger says, at [velocity] units a second. */
+    fun pointer(velocity: Float) = PIXELS_PER_MM * MouseSpeed.curve(velocity / UNITS_PER_MM, 0) / UNITS_PER_MM
+
+    /**
+     * What to make of the notches two fingers say at [velocity], so that the desktop's page goes as far as with Android's own
+     * pointer, where the app hears the page's way and not a wheel; [density]: the screen's pixels for one of Flutter's.
+     */
+    fun wheel(velocity: Float, density: Float) = pointer(velocity) * UNITS_PER_NOTCH / density * WHEEL_PER_PIXEL / 120f
+}
+
+/**
+ * Which way two fingers on a touchpad turn the page. Android's own pointer gives the app the whole stroke, and its first way counts
+ * to its end (TrackpadScroll); an app that has the pointer hears single turns, with no word about the stroke's end. Here the way most
+ * went in the last moment counts: fingers that waver, or come to rest sideways, do not move the page across, and a new
+ * stroke the other way does at once.
+ */
+internal class PadAxis {
+    private var vertical = 0f
+    private var horizontal = 0f
+    private var last = 0L
+
+    fun reset() { vertical = 0f; horizontal = 0f; last = 0 }
+
+    /** Whether this turn, at [time] in milliseconds, goes across. */
+    fun across(v: Float, h: Float, time: Long): Boolean {
+        val stays = exp(-(time - last).coerceIn(0, 10_000) / MOMENT)
+        last = time
+        vertical = vertical * stays + abs(v)
+        horizontal = horizontal * stays + abs(h)
+        return horizontal > vertical
+    }
+
+    private companion object { const val MOMENT = 60f }
 }

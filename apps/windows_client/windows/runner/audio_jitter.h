@@ -7,6 +7,7 @@
 #include <cstring>
 #include <deque>
 #include <optional>
+#include <utility>
 #include <vector>
 namespace multitap {
 // Received 48 kHz stereo s16 PCM and when to hand it to the render device (not
@@ -64,6 +65,11 @@ namespace multitap {
 //    the underrun/silence rule above still measures from the real sound. When
 //    it stood in for a pause of the VM's sound (NotePause), that is a silence
 //    and the new sound is primed again.
+//  - A new size of the picture (sound-over-size-v1): the Host's stream begins
+//    anew and its PTS count from another beginning, but the same sound goes on
+//    under it. NewStream says so: what waits here is played on, the new
+//    stream's first audio follows it, and the time between them, which is the
+//    change's and not the network's, is not measured.
 // Never a reason to end a session: malformed packets are refused, everything
 // else is played, dropped or resampled.
 class AudioJitterBuffer {
@@ -101,8 +107,9 @@ class AudioJitterBuffer {
   static bool Valid(size_t size) { return size && size % kFrameBytes == 0 && size <= kMaxPacketBytes; }
 
   // Every packet received, before it is decoded (one that comes too late to
-  // be played too): its Host capture-clock PTS and this PC's time (us).
-  void Arrived(uint64_t pts_us, uint64_t now_us) {
+  // be played too): its Host capture-clock PTS and this PC's time (us). Returns
+  // how late it came (us).
+  uint64_t Arrived(uint64_t pts_us, uint64_t now_us) {
     const int64_t offset = int64_t(now_us) - int64_t(pts_us);
     int64_t floor = offset;
     for (const auto& slot : floor_) if (slot.set && now_us - slot.at < config_.floor_us) floor = std::min(floor, slot.value);
@@ -112,17 +119,18 @@ class AudioJitterBuffer {
     if (!slot.set || now_us / kSlotUs != slot.at / kSlotUs) slot = {now_us, offset, true}; else slot.value = std::min(slot.value, offset);
     // Due before the last late packet came and no later than it was: held up behind it.
     const uint64_t late = uint64_t(offset - floor);
-    if (held_until_ <= now_us && now_us - late <= held_until_ && late <= held_late_) return;
+    if (held_until_ <= now_us && now_us - late <= held_until_ && late <= held_late_) return late;
     held_until_ = now_us; held_late_ = late;
     Need(late, now_us);
+    return late;
   }
 
   // A decoded packet: its Host capture-clock PTS and this PC's time (us).
   bool Push(uint64_t pts_us, const uint8_t* bytes, size_t size, uint64_t now_us) {
     if (!Valid(size)) return false;
-    if (awaiting_resume_) { awaiting_resume_ = false; Classify(pts_us, now_us); }
+    if (awaiting_resume_) { awaiting_resume_ = false; if (renewed_) ++counters_.silences; else Classify(pts_us, now_us); }
     concealing_ = false;
-    chunks_.push_back({pts_us, std::vector<uint8_t>(bytes, bytes + size), false});
+    chunks_.push_back({pts_us, std::vector<uint8_t>(bytes, bytes + size), false, std::exchange(renewed_, false)});
     queued_ += uint32_t(size / kFrameBytes);
     if (uint64_t(queued_) + device_ > uint64_t(target_) + config_.headroom) {
       const uint32_t keep = target_ > device_ ? target_ - device_ : 0;
@@ -136,7 +144,9 @@ class AudioJitterBuffer {
   uint32_t Pull(uint8_t* out, uint32_t room, uint32_t device_frames, uint64_t now_us) {
     if (playing_ && device_frames == 0) {
       playing_ = false; dry_at_ = std::min(now_us, pulled_at_ + FramesUs(device_)); slip_ = 0; take_ = 1;
-      if (queued_) Classify(chunks_.front().pts_us + FramesUs(front_), now_us); else awaiting_resume_ = true;
+      if (!queued_) awaiting_resume_ = true;
+      else if (before_) ++counters_.silences;  // the change's: what waits is still older, or begins the new stream
+      else Classify(chunks_.front().pts_us + FramesUs(front_), now_us);
     }
     Retarget(now_us);
     device_ = device_frames; pulled_at_ = now_us;
@@ -171,7 +181,7 @@ class AudioJitterBuffer {
   bool PushConcealed(uint64_t pts_us, const uint8_t* bytes, size_t size) {
     if (!Valid(size)) return false;
     if (!concealing_) { concealing_ = true; late_noted_ = false; }
-    chunks_.push_back({pts_us, std::vector<uint8_t>(bytes, bytes + size), true});
+    chunks_.push_back({pts_us, std::vector<uint8_t>(bytes, bytes + size), true, false});
     queued_ += uint32_t(size / kFrameBytes); counters_.concealed_frames += size / kFrameBytes;
     return true;
   }
@@ -189,14 +199,22 @@ class AudioJitterBuffer {
     ++counters_.silences; playing_ = false; slip_ = 0; take_ = 1;
   }
 
+  // The stream begins anew under the sound that plays: its next audio is the
+  // first of the new one. Nothing of the old one may be pushed any more.
+  void NewStream() {
+    for (auto& slot : floor_) slot.set = false;
+    held_until_ = held_late_ = 0; renewed_ = before_ = true;
+  }
+
   // The Host capture-clock PTS at the device's play head now, while playing.
+  // None while the stream before this one is still heard.
   std::optional<int64_t> PlayingPtsUs(uint64_t now_us) const {
-    if (!playing_ || !device_) return std::nullopt;
+    if (!playing_ || !device_ || before_) return std::nullopt;
     const int64_t elapsed = int64_t(std::min<uint64_t>(now_us - pulled_at_, FramesUs(device_)));
     return int64_t(ended_pts_) - int64_t(FramesUs(device_)) + elapsed;
   }
   void Clear() {
-    chunks_.clear(); queued_ = front_ = device_ = 0; playing_ = awaiting_resume_ = concealing_ = late_noted_ = far_ = false;
+    chunks_.clear(); queued_ = front_ = device_ = 0; playing_ = awaiting_resume_ = concealing_ = late_noted_ = far_ = renewed_ = before_ = false;
     correction_ = 0; slip_ = 0; take_ = 1; history_ = {}; newest_ = 0;
     for (auto& slot : floor_) slot.set = false;
     for (auto& slot : needs_) slot.set = false;
@@ -212,7 +230,7 @@ class AudioJitterBuffer {
   static uint64_t FramesUs(uint64_t frames) { return frames * 1000000 / kRate; }
 
  private:
-  struct Chunk { uint64_t pts_us; std::vector<uint8_t> bytes; bool concealed; };
+  struct Chunk { uint64_t pts_us; std::vector<uint8_t> bytes; bool concealed, first; };  // first: of a new stream
   // One slot of a measurement: when its span was first written, and its value.
   struct Slot { uint64_t at = 0; int64_t value = 0; bool set = false; };
   static constexpr uint64_t kSlotUs = 1000000, kCheapSlotUs = 8000000, kPacketUs = 10000;
@@ -259,6 +277,7 @@ class AudioJitterBuffer {
       const uint32_t step = std::min(left, frames - removed);
       removed += step; queued_ -= step;
       if (!chunks_.front().concealed) continued_pts_ = chunks_.front().pts_us + FramesUs(front_ + step);
+      if (chunks_.front().first) before_ = false;  // cut with a burst: what follows is the new stream as well
       if (step == left) { chunks_.pop_front(); front_ = 0; } else front_ += step;
     }
     return removed;
@@ -302,7 +321,7 @@ class AudioJitterBuffer {
     const auto& chunk = chunks_.front();
     newest_ = (newest_ + 1) % (kTaps / 2);
     std::memcpy(&history_[newest_], chunk.bytes.data() + size_t(front_) * kFrameBytes, kFrameBytes);
-    ended_pts_ = chunk.pts_us + FramesUs(front_ + 1);
+    ended_pts_ = chunk.pts_us + FramesUs(front_ + 1); if (chunk.first) before_ = false;
     Skip(1);
   }
   // Queued frame `index` (0 the next); Next keeps that many waiting in a slip.
@@ -348,6 +367,7 @@ class AudioJitterBuffer {
   bool far_ = false;
   bool playing_ = false, awaiting_resume_ = false;
   bool concealing_ = false, late_noted_ = false;  // concealed audio since the last received; NoteLate counted it
+  bool renewed_ = false, before_ = false;  // NewStream: its first audio has not come; what is taken is still older
   int32_t slip_ = 0;                  // the slip under way: +1 loses a frame, -1 gains one
   uint32_t span_ = 0, at_ = 0, take_ = 1;
   std::array<std::array<int16_t, 2>, kTaps / 2> history_{};  // the frames taken last, newest at newest_

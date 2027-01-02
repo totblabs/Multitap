@@ -73,6 +73,8 @@ if (-not $SkipTests) {
     # The stream's sound capture: opened again after any error or default device change, its journal record,
     # an even 10 ms cadence and PTS from the capture's position (then this PC's loopback for a moment, read only).
     'MultitapHostAudioCaptureControlTest',
+    # sound-over-size-v1: the sound goes on while the picture changes its size (substituted devices, the real capture loop and Agent).
+    'MultitapHostStreamSoundTest',
     # A physical PC's speakers while it is streamed: muted only after the record, the user's own mute left alone,
     # restored at the session's end and after a crashed worker (substituted endpoints; none is read or changed).
     'MultitapHostSpeakerMuteTest',

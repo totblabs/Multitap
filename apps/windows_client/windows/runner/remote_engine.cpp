@@ -213,15 +213,22 @@ int64_t RemoteEngine::Start(uint32_t width, uint32_t height, bool audio_enabled,
     since_={}; stalls_.clear(); stall_serial_=0; publishing_key_=false; depth_checked_={}; }
   ScreenRate::Instance().Hz();  // starts the readings: the first pictures already know the screen
   error_ = S_OK; running_ = true; audio_enabled_=audio_enabled;
-  if (audio_enabled_) audio_.Start(audio_opus);
+  auto sound = std::move(options_.sound);
+  if (audio_enabled_ && sound && sound->Continue(audio_opus)) audio_ = std::move(sound);
+  else { sound.reset(); if (audio_enabled_) audio_->Start(audio_opus); }
   worker_ = std::thread([this, width, height] { Run(width, height); });
   return texture_id_;
 }
-void RemoteEngine::Quiesce() {
+std::shared_ptr<RemoteAudio> RemoteEngine::QuiesceKeepingSound() {
+  EndDecoding();  // first: its thread tells the player of every picture
+  return audio_enabled_ ? std::exchange(audio_, std::make_shared<RemoteAudio>()) : nullptr;
+}
+void RemoteEngine::Quiesce() { EndDecoding(); audio_->Stop(); }
+void RemoteEngine::EndDecoding() {
   // Under the lock: a worker between its idle check and its wait would miss
   // a notification sent before it waits, and join would wait for ever.
   { std::lock_guard<std::mutex> lock(mutex_); running_ = false; }
-  wake_.notify_all(); if (worker_.joinable()) worker_.join(); audio_.Stop();
+  wake_.notify_all(); if (worker_.joinable()) worker_.join();
   { std::lock_guard<std::mutex> lock(mutex_); queue_.clear(); queued_bytes_ = 0; }
 }
 void RemoteEngine::SetHidden(bool hidden) {
@@ -273,7 +280,7 @@ MediaPushResult RemoteEngine::Offer(const std::vector<uint8_t>& packet, bool wat
       (packet[0] == 2 ? packet[1] != 0 : (packet[1] & ~1) != 0)) return MediaPushResult::invalid;
   if (packet[0] == 2) {
     uint64_t pts = 0; std::memcpy(&pts, packet.data() + 4, 8);
-    return audio_enabled_ && audio_.Push(pts, packet.data() + 12, packet.size() - 12) ? MediaPushResult::accepted : MediaPushResult::invalid;
+    return audio_enabled_ && audio_->Push(pts, packet.data() + 12, packet.size() - 12) ? MediaPushResult::accepted : MediaPushResult::invalid;
   }
   std::lock_guard<std::mutex> lock(mutex_);
   if (queue_.size() >= kQueuePackets || queued_bytes_ + packet.size() > kQueueBytes) { ++since_.full; return MediaPushResult::full; }
@@ -392,13 +399,13 @@ flutter::EncodableMap RemoteEngine::Stats() {
       {V("queuedPackets"), V(static_cast<int64_t>(queue_.size()))},
       {V("queueOldestMs"), V(queue_age)},
       {V("audioEnabled"), V(audio_enabled_)},
-      {V("audioPlayedFrames"), V(static_cast<int64_t>(audio_enabled_ ? audio_.played_frames() : 0))},
-      {V("audioReceivedFrames"), V(static_cast<int64_t>(audio_enabled_ ? audio_.received_frames() : 0))},
+      {V("audioPlayedFrames"), V(static_cast<int64_t>(audio_enabled_ ? audio_->played_frames() : 0))},
+      {V("audioReceivedFrames"), V(static_cast<int64_t>(audio_enabled_ ? audio_->received_frames() : 0))},
       // Oldest audio dropped to bound the latency (AudioJitterBuffer overruns).
-      {V("audioDroppedFrames"), V(static_cast<int64_t>(audio_enabled_ ? audio_.dropped_frames() : 0))},
+      {V("audioDroppedFrames"), V(static_cast<int64_t>(audio_enabled_ ? audio_->dropped_frames() : 0))},
       {V("queuedBytes"), V(static_cast<int64_t>(queued_bytes_))},
       {V("error"), V(static_cast<int64_t>(error_.load()))},
-      {V("audioError"), V(static_cast<int64_t>(audio_enabled_ ? audio_.error() : S_OK))},
+      {V("audioError"), V(static_cast<int64_t>(audio_enabled_ ? audio_->error() : S_OK))},
       // ToTBSeamless lossless tiles (zero unless the host sends tiles-v1).
       {V("losslessPackets"), V(static_cast<int64_t>(lossless_packets_))},
       {V("losslessRepublishes"), V(static_cast<int64_t>(lossless_republishes_))},
@@ -429,7 +436,7 @@ flutter::EncodableMap RemoteEngine::Stats() {
         if (frames_) { std::lock_guard<std::mutex> frame_lock(frames_->mutex); for (const auto& s : frames_->present_stalls) add(s); }
         return V(std::move(list));
       }()}};
-  if (audio_enabled_) audio_.AppendStats(stats);
+  if (audio_enabled_) audio_->AppendStats(stats);
   return stats;
 }
 void RemoteEngine::Run(uint32_t width, uint32_t height) {
@@ -546,7 +553,7 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
         const auto notifying = std::chrono::steady_clock::now();
         const uint64_t published_pts = frame.pts_us;
         Publish(std::move(frame));
-        if (audio_enabled_) audio_.NoteVideo(published_pts);
+        if (audio_enabled_) audio_->NoteVideo(published_pts);
         const auto published = std::chrono::steady_clock::now();
         const double elapsed=std::chrono::duration<double,std::milli>(published-notifying).count();
         texture_notify_ms+=elapsed;texture_notify_max_ms=std::max(texture_notify_max_ms,elapsed);++texture_notify_calls;

@@ -27,6 +27,13 @@ internal fun pointsOrIsCaptured(sources: Int) =
         sources and InputDevice.SOURCE_TOUCHPAD == InputDevice.SOURCE_TOUCHPAD
 
 /**
+ * Whether Android goes on reading a touchpad while an app has the pointer: from 17 on it says movement, clicks, taps and
+ * scrolling as a mouse's then (View.POINTER_CAPTURE_MODE_RELATIVE, what requestPointerCapture() asks for there), before
+ * that only where the fingers are.
+ */
+internal fun padIsRead(sdk: Int) = sdk >= 37
+
+/**
  * What all the mice hold down together. Each says only its own buttons: one that
  * is moved while a button of another is down (a mouse beside a trackball, or one
  * of the two mice that some receivers make of a single one) must not let go of it.

@@ -17,6 +17,13 @@ class RemoteAudio {
   // `opus`: the stream's packets are audio-opus-v1 (stream.info format
   // "opus"), decoded here to the PCM the jitter buffer holds.
   void Start(bool opus = false);
+  // sound-over-size-v1: a new size of the picture begins the stream anew (its
+  // numbers, its PTS, the counters here), and its sound goes on from the one
+  // that plays: the device and its thread stay, what waits is played, and the
+  // first packet of the new stream follows it. Between the last packet of the
+  // old stream and the first of the new one. False: nothing plays here that
+  // could go on (no device now, or the other format): Start.
+  bool Continue(bool opus);
   // The render thread's wait between packets. PCM keeps its condition
   // variable (5 ms, which Windows may stretch to ~16 ms). Opus waits on an
   // event and a 5 ms high-resolution timer, so concealment comes before the
@@ -41,12 +48,15 @@ class RemoteAudio {
  private:
   void Run();
   void Accept(uint64_t pts_us, const uint8_t* bytes, size_t size);
+  int64_t Concealed() const { return int64_t(decoder_.counters().concealed + decoder_.counters().ahead) - concealed_before_; }
   static uint64_t NowUs();
   // Push may come from the WebSocket and the UDP receive threads; the render
   // thread conceals with the decoder too. Always taken before mutex_.
   std::mutex decode_mutex_;
   bool opus_ = false;
   OpusAudioDecoder decoder_;
+  bool renew_ = false;             // Continue: the next packet is the first of a new Opus stream
+  int64_t concealed_before_ = 0;   // the decoder's count when this stream began
   std::atomic<bool> running_{false};
   std::atomic<HRESULT> error_{S_OK};
   std::atomic<uint64_t> played_frames_{0};

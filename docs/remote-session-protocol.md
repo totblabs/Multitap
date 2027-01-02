@@ -438,6 +438,23 @@ keeps only its latest wish, with one change in flight.
    client restarts its decoder at the new size and keeps mapping input against
    the real source.
 
+The sound goes on over a change of the size as far as the connection carries
+it. The Host's capture of the sound stays open: until right before the new
+`stream.info` it sends with the old epoch, then the same capture goes on with
+the new one, on the new stream's clock and with a new Opus stream and its
+numbers from 0, and nothing is captured twice or left out. What is captured
+between that `stream.info` and the new epoch's first key frame, the newest
+40 ms of it, leaves right behind that key frame. So the first packet a client
+gets is rarely number 0, and for the first half second of every stream each
+Opus packet can be decoded without the ones before it. Over UDP the old epoch's sound
+reaches the client until the new `stream.info`; over the WebSocket the broker
+drops it from the Host's acceptance on. A client keeps its player over the
+change: it plays what came of the old epoch to its end and goes on with the
+new one, as after a short gap. A Host whose capture ends with the picture, or
+a client that opens its player anew, only makes the silence longer. No
+capability tells them apart. Independent outputs (`tracks-v1`) begin their
+sound anew with every topology.
+
 A rejection before dispatch, and a Host refusal with `unchanged:true` before
 its acceptance, reach the client as `stream.resize.failed` with
 `unchanged:true` and no `resizeId` (the old decoder continues; after a
@@ -1417,11 +1434,16 @@ end of the session the app keeps Android's pointer captured and moves one of its
 own, as fast as Android's would go (`KeptPointer.kt`), and gives the mouse's
 events to itself as those of an ordinary mouse: places, buttons and wheel go to
 the desktop as before, and the app's own buttons and menus take the mouse too.
-Android's pointer stays for a touchpad (its gestures are Android's), while
-Android's on-screen keyboard is open, in a split screen or a window of its own,
-on a TV, before Android 12 and where Android does not give the pointer. A finger
-from the edge brings the bars as before; bars, notifications and other windows
-over the app are touched with a finger, as the app's pointer is not theirs.
+A touchpad the same from Android 17 on (app 1.1.87): there Android goes on
+reading it for an app that has the pointer, and says its movement, clicks, taps,
+drags and scrolling as a mouse's, without its own acceleration, which the app
+adds. A pinch and three or four fingers say nothing then and do nothing. Before
+Android 17 a captured touchpad says only where its fingers are, so its pointer
+stays Android's. So does a mouse's while Android's on-screen keyboard is open,
+in a split screen or a window of its own, on a TV, before Android 12 and where
+Android does not give the pointer. A finger from the edge brings the bars as
+before; bars, notifications and other windows over the app are touched with a
+finger, as the app's pointer is not theirs.
 
 The wheel is not accelerated, in either state: a notch of the mouse is a notch
 (120) on the desktop, however fast it is turned. (Android's own pointer makes up

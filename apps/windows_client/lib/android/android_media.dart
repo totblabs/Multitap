@@ -81,7 +81,7 @@ String? androidMediaReplyCode(ByteData? reply) {
 /// session would end at its first record (and the host leaves the cursor out
 /// of the video). Android presents the remote cursor in Flutter instead.
 class AndroidRemoteMedia extends NativeRemoteMedia
-    implements SharedAudioCounterMedia {
+    implements SharedAudioCounterMedia, KeptSoundMedia {
   AndroidRemoteMedia({super.audioEnabled});
 
   /// The jitter buffer's counters are the app's totals (one per AndroidMedia),
@@ -230,11 +230,22 @@ class AndroidRemoteMedia extends NativeRemoteMedia
 
   @override
   Future<void> stop() {
+    _pictureGone();
+    return super.stop();
+  }
+
+  /// The desktop changes its size: its sound goes on (AndroidMedia.kt).
+  @override
+  Future<void> stopPicture() {
+    _pictureGone();
+    return endPicture();
+  }
+
+  void _pictureGone() {
     cursorState.reset();
     _losslessComposite = false;
     _losslessMovesSlow = false;
     _sourceSizedTexture = null;
-    return super.stop();
   }
 
   void dispose() => cursorState.dispose();
