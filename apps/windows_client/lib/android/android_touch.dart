@@ -1032,7 +1032,7 @@ class AndroidTouchInput {
           if (sink is AndroidEdgeContacts &&
               sink.edges &&
               _native.contains(pointer)) {
-            edge.down(pointer, position, time, sink);
+            edge.down(pointer, position, sink);
           }
           return;
         }
@@ -1182,7 +1182,7 @@ class AndroidTouchInput {
     final moved = (position - _start).distance > slop;
     switch (_phase) {
       case _Phase.native:
-        if (edge.follows(pointer) && edge.move(position, time)) return;
+        if (edge.follows(pointer) && edge.move(position)) return;
         _contact(pointer, position, AndroidContactPhase.move);
       case _Phase.pending:
         if (!moved) return;

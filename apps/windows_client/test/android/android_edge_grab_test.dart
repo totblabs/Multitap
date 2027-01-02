@@ -196,15 +196,6 @@ void main() {
     expect(rig.input.edge.mark.value, isNull);
     rig.input.up(1, at, rig.now);
 
-    // A flick across it, fast from the first report on.
-    rig = _Rig(answer: (RemoteEdgeWay.upright, 400));
-    rig.input.down(1, _from, rig.now);
-    await tester.wait(rig, 300);
-    at = await tester.go(rig, 1, _from, _from.translate(80, 0), 40);
-    expect(rig.log.any((l) => l.endsWith('take')), isFalse);
-    expect(rig.log.last, '1 move 492,250');
-    rig.input.up(1, at, rig.now);
-
     // A long press: the light goes out, and Windows keeps its contact.
     rig = _Rig(answer: (RemoteEdgeWay.upright, 400));
     rig.input.down(1, _from, rig.now);
@@ -232,49 +223,183 @@ void main() {
     rig.input.reset();
   });
 
-  testWidgets('a busy phone hands several steps over as one', (tester) async {
-    // A finger that has rested beside the line, then these steps: after how
-    // many ms, and how many mm across.
-    Future<_Rig> go(List<(int, double)> steps) async {
-      final rig = _Rig(answer: (RemoteEdgeWay.upright, 400));
-      rig.input.down(1, _from, rig.now);
-      await tester.wait(rig, 300);
-      expect(rig.input.edge.mark.value, isNotNull);
-      var at = _from;
-      for (final (ms, mm) in steps) {
-        await tester.wait(rig, ms);
-        rig.input.move(1, at = at.translate(mm * _mm, 0), rig.now);
+  testWidgets('a lit line goes along however fast the finger is', (
+    tester,
+  ) async {
+    for (final (way, place, from) in const [
+      (RemoteEdgeWay.upright, 400.0, _from),
+      (RemoteEdgeWay.level, 244.0, _from),
+      (RemoteEdgeWay.corner, 405.0, Offset(410, 396)),
+    ]) {
+      for (final (steps, by) in const [(1, 40.0), (1, -60.0), (5, 80.0)]) {
+        final rig = _Rig(answer: (way, place));
+        rig.input.down(1, from, rig.now);
+        await tester.wait(rig, 300);
+        expect(rig.input.edge.mark.value, isNotNull, reason: '$way');
+        final to = way == RemoteEdgeWay.level
+            ? from.translate(0, by)
+            : from.translate(by, 0);
+        await tester.go(rig, 1, from, to, steps * 8);
+        expect(rig.log[2], '1 take', reason: '$way $steps $by');
+        rig.input.up(1, to, rig.now);
+        expect(
+          rig.log.last,
+          '1 up ${to.dx.round()},${to.dy.round()}',
+          reason: '$way $steps $by',
+        );
+        expect(rig.cues, isNot(contains(AndroidTouchCue.edgePass)));
       }
+    }
+    await tester.wait(_Rig(), 2000);
+  });
+
+  testWidgets('a finger that sets out before the line is lit', (tester) async {
+    // It asked at 40 ms and has its answer; the light would come at 200.
+    Future<_Rig> go(
+      (RemoteEdgeWay, double) there,
+      Offset by, {
+      int rest = 60,
+      int ms = 48,
+      Offset from = _from,
+    }) async {
+      final rig = _Rig(answer: there);
+      rig.input.down(1, from, rig.now);
+      await tester.wait(rig, rest);
+      await tester.go(rig, 1, from, from + by, ms);
       return rig;
     }
 
     bool took(_Rig rig) => rig.log.contains('1 take');
-    bool passed(_Rig rig) => rig.cues.contains(AndroidTouchCue.edgePass);
+    const upright = (RemoteEdgeWay.upright, 400.0);
 
-    // 40 mm a second, seven steps of it at once: no faster than the others.
-    var rig = await go([(100, .4), (8, .32), (8, .32), (56, 2.24)]);
-    expect((took(rig), passed(rig)), (true, false));
-    // The first step of all is such a one, or the start of a flick: nothing
-    // is decided and nothing said to the desktop before the next one.
-    rig = await go([(100, 2.5)]);
+    // Across an upright line: the finger has it, and nothing went before.
+    var rig = await go(upright, const Offset(40, 6));
+    expect(rig.log.sublist(0, 3), ['1 down 412,250', '1 ask', '1 take']);
+    expect(rig.log[3], startsWith('1 move '));
+    expect(rig.input.edge.mark.value!.held, isTrue);
+    expect(rig.cues, isNot(contains(AndroidTouchCue.edge)));
+    rig.input.up(1, _from.translate(40, 6), rig.now);
+    expect(rig.log.last, '1 up 452,256');
+    expect(rig.cues.last, AndroidTouchCue.edgeEnd);
+
+    // Up and down, and a little aslant: people scroll like that beside it.
+    for (final by in const [Offset(0, -40), Offset(20, -36), Offset(-18, 40)]) {
+      rig = await go(upright, by);
+      expect(took(rig), isFalse, reason: '$by');
+      expect(rig.log.last, startsWith('1 move '));
+      expect(rig.input.edge.mark.value, isNull);
+      rig.input.reset();
+    }
+
+    // A tap wanders less than 2 mm, and the desktop hears where it ended.
+    rig = await go(upright, const Offset(1.8 * _mm, 0));
     expect(rig.log, ['1 down 412,250', '1 ask']);
-    expect(rig.input.edge.mark.value!.held, isFalse);
-    rig = await go([(100, 2.5), (8, .32)]);
-    expect((took(rig), passed(rig)), (true, false));
-    rig = await go([(100, 2.5), (8, 2.5)]);
-    expect((took(rig), passed(rig)), (false, true));
-    expect(rig.log.last, startsWith('1 move '));
-    // It stands where it went, and only presses a little harder.
-    rig = await go([(100, 2.5), (20, 0)]);
-    expect((took(rig), passed(rig)), (true, false));
-    // Lifted before anything was decided: the desktop hears where it was.
-    rig = await go([(100, 2.5)]);
-    rig.input.up(1, _from.translate(2.5 * _mm, 0), rig.now);
+    rig.input.up(1, _from.translate(1.8 * _mm, 0), rig.now);
+    expect(rig.log.last, startsWith('1 up 423,'));
+
+    // A level line waits for its light.
+    rig = await go((RemoteEdgeWay.level, 244), const Offset(0, 40));
     expect(took(rig), isFalse);
-    expect(rig.log.last, startsWith('1 up 428,'));
-    // A screen that reports 60 times a second, 70 mm a second.
-    rig = await go([(100, 1.17), (17, 1.17)]);
-    expect((took(rig), passed(rig)), (true, false));
+    expect(rig.log.last, '1 move 412,290');
+    rig.input.reset();
+
+    // The corner of a window: aslant or across, but not up and down.
+    const corner = (RemoteEdgeWay.corner, 405.0), there = Offset(410, 396);
+    for (final (by, takes) in const [
+      (Offset(30, 24), true),
+      (Offset(24, 30), true),
+      (Offset(-30, 2), true),
+      (Offset(4, -40), false),
+    ]) {
+      rig = await go(corner, by, from: there);
+      expect(took(rig), takes, reason: '$by');
+      rig.input.reset();
+    }
+
+    // Before it has asked: a swipe that begins at once.
+    rig = await go(upright, const Offset(40, 0), rest: 0, ms: 32);
+    expect(rig.log.any((l) => l.contains('ask')), isFalse);
+    rig.input.reset();
+    await tester.wait(rig, 2000);
+  });
+
+  testWidgets('which way, where it began aslant', (tester) async {
+    // 45 degrees and a little to either side: 2 mm tell.
+    for (final (by, takes) in const [
+      (Offset(30, 27), true),
+      (Offset(27, 30), false),
+      (Offset(30, 18), true),
+      (Offset(18, 30), false),
+    ]) {
+      final rig = _Rig(answer: (RemoteEdgeWay.upright, 400));
+      rig.input.down(1, _from, rig.now);
+      await tester.wait(rig, 300);
+      final way = by / by.distance;
+      rig.input.move(1, _from + way * (1.5 * _mm), rig.now);
+      final clear = by.dy == 18 || by.dx == 18;
+      expect(rig.log.length == 2, !clear, reason: '$by after 1.5 mm');
+      rig.input.move(1, _from + way * (2.1 * _mm), rig.now);
+      expect(rig.log.contains('1 take'), takes, reason: '$by');
+      expect(rig.cues.contains(AndroidTouchCue.edgePass), !takes);
+      rig.input.reset();
+    }
+    await tester.wait(_Rig(), 2000);
+  });
+
+  testWidgets('the answer comes while the finger is on its way', (
+    tester,
+  ) async {
+    Future<_Rig> go(Offset by) async {
+      final rig = _Rig();
+      rig.input.down(1, _from, rig.now);
+      await tester.wait(rig, 60);
+      rig.input.move(1, _from + by, rig.now);
+      return rig;
+    }
+
+    RemoteEdgeLine line(RemoteEdgeWay way, double place) =>
+        _Rig.line(1, (way, place), const Offset(.412, .5));
+
+    // Less than 3 mm across: the desktop waits with it, then the line goes
+    // along at once, also when the finger stands still by then.
+    var rig = await go(const Offset(2.5 * _mm, 0));
+    expect(rig.log, ['1 down 412,250', '1 ask']);
+    rig.input.edge.line(line(RemoteEdgeWay.upright, 400));
+    expect(rig.log.sublist(2), ['1 take', '1 move 428,250']);
+    expect(rig.input.edge.mark.value!.held, isTrue);
+    rig.input.reset();
+
+    // Too little to say anything: the next step does.
+    rig = await go(const Offset(1.5 * _mm, 0));
+    rig.input.edge.line(line(RemoteEdgeWay.upright, 400));
+    expect(rig.log, ['1 down 412,250', '1 ask']);
+    rig.input.move(1, _from.translate(3 * _mm, 0), rig.now);
+    expect(rig.log.sublist(2), ['1 take', '1 move 431,250']);
+    rig.input.reset();
+
+    // A level line is none for it: what was kept is told.
+    rig = await go(const Offset(2.5 * _mm, 0));
+    rig.input.edge.line(line(RemoteEdgeWay.level, 244));
+    expect(rig.log.sublist(2), ['1 move 428,250']);
+    rig.input.reset();
+
+    // No answer: a swipe like any other after 3 mm, or up and down at once.
+    rig = await go(const Offset(3.1 * _mm, 0));
+    expect(rig.log.sublist(2), ['1 move 432,250']);
+    rig.input.edge.line(line(RemoteEdgeWay.upright, 400));
+    expect(rig.log, hasLength(3), reason: 'too late');
+    rig.input.reset();
+    rig = await go(const Offset(0, 1.3 * _mm));
+    expect(rig.log.sublist(2), ['1 move 412,258']);
+    rig.input.reset();
+
+    // And when none can come any more, at once.
+    rig = _Rig();
+    rig.input.down(1, _from, rig.now);
+    await tester.wait(rig, 450);
+    rig.input.move(1, _from.translate(1.3 * _mm, 0), rig.now);
+    expect(rig.log.sublist(2), ['1 move 420,250']);
+    rig.input.reset();
     await tester.wait(rig, 2000);
   });
 

@@ -1836,14 +1836,18 @@ lines taken, `fallback` places the mouse asked at, `stale` the longest and
 An Android client constructs `HttpBrokerApi(requestEdgeGrab: true)`.
 `RemoteSession.edgeGrab` is true when granted. In direct touch the app asks
 once a finger has rested for 40 ms (under 1 mm), for a line within 3 mm of an
-upright and 2 mm of a level one. It lights the line after 80 ms and 60 more for
-each millimetre between them (200 and 40 for a level one, along which people
-scroll). From then on the first 1.2 mm are held back: across the line (within
-35 degrees) and slower than 90 mm a second the finger takes it, any other way
-what was held back is sent as the touch it is. The light goes out after 1.2 s.
-Diagnostics rows may carry `edgeAsked`, `edgeLines`, `edgeLit`, `edgeTaken`,
-`edgePassed` (the finger went past a lit line) and `edgeMs` (the longest
-answer); never positions.
+upright and 2 mm of a level one. From then on the desktop hears nothing of the
+finger until it is clear what it does. The line lights up after 80 ms and 60
+more for each millimetre between them (200 and 40 for a level one: people
+scroll up and down), and goes out after 1.2 s. A lit line is the finger's once
+it has gone 1.2 mm across it (within 35 degrees; aslant, 2 mm tell which way it
+goes more), however fast, and the corner of a window any way. An upright line
+and a corner are taken before they light up, too, after 2 mm across. A finger
+that goes along the line, or up or down before a level one is lit, or 3 mm
+before the answer is there, is the touch it was, and its place is sent.
+Diagnostics rows may carry `edgeAsked`, `edgeLines`, `edgeLit`, `edgeTaken`
+(also before the light), `edgePassed` (the finger went along a lit line) and
+`edgeMs` (the longest answer); never positions.
 
 ## Caret follow (caret-v1)
 

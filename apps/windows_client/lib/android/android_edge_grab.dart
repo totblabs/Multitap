@@ -47,10 +47,12 @@ class AndroidEdgeMark {
 /// between two panes without hitting its few pixels.
 ///
 /// One finger that rests asks the desktop for a line near it. A line that is
-/// there lights up, the sooner the nearer it is; when the finger then moves
-/// across it, it goes along. Everything else stays what it was: a tap, a
-/// swipe that begins at once, a fast one, one along the line, two fingers and
-/// a long press reach Windows as touch.
+/// there lights up, the sooner the nearer it is, and from then on it goes
+/// along with every movement across it, slow or fast. A finger that sets out
+/// sooner takes an upright line and a corner all the same; across a level one
+/// that is a scroll. Everything else stays what it was: a tap, a swipe that
+/// begins at once, one along the line, two fingers and a long press reach
+/// Windows as touch.
 class AndroidEdgeGrab {
   AndroidEdgeGrab({required this.view, this.onCue});
 
@@ -70,20 +72,23 @@ class AndroidEdgeGrab {
   /// Less is a finger that rests; more is one that moves.
   static const still = millimetre, begun = 1.2 * millimetre;
 
-  /// Faster is a swipe, logical pixels a second (90 mm/s).
-  static const fastest = 90 * millimetre;
+  /// By then the way it goes is clear, also where it began aslant. A tap does
+  /// not wander that far, so a line that is not lit yet is not taken sooner.
+  static const clear = 2 * millimetre;
 
-  /// A step that long is one of a finger on its way, no tremble (0.3 mm).
-  static const _moving = 0.3 * millimetre;
+  /// A movement is kept from the desktop for no longer than this while its
+  /// answer is on the way.
+  static const kept = 3 * millimetre;
 
-  /// The angle to straight across a line that still is across it: 35 degrees.
-  static final _across = math.tan(35 * math.pi / 180);
+  /// Within 35 degrees of a direction a movement goes that way.
+  static final _slant = math.tan(35 * math.pi / 180);
 
   static const _step = Duration(milliseconds: 10);
 
-  /// Steps since the finger came down: when the desktop is asked, and when a
+  /// Steps since the finger came down: when the desktop is asked, until when
+  /// its answer is waited for (it looks for 0.3 s at the most), and when a
   /// finger that still has not moved is a long press and nothing else.
-  static const _askAfter = 4, _giveUp = 120;
+  static const _askAfter = 4, _answerBy = 40, _giveUp = 120;
 
   /// The steps after which a line that far away lights up. A level one takes
   /// its time.
@@ -103,25 +108,20 @@ class AndroidEdgeGrab {
   Offset _asked = Offset.zero, _lit = Offset.zero;
   RemoteEdgeLine? _line;
   int _lightAt = 0;
+
+  /// The finger has moved, and the desktop was not told.
   bool _owed = false;
-  final _trail = <(Duration, Offset)>[];
 
   /// The finger holds a line: its touch is the desktop's mouse now.
   bool get taken => _state == _Grab.taken;
   bool follows(int pointer) => _state != _Grab.off && pointer == _pointer;
 
   /// The only finger came down on the desktop.
-  void down(
-    int pointer,
-    Offset position,
-    Duration time,
-    AndroidEdgeContacts sink,
-  ) {
+  void down(int pointer, Offset position, AndroidEdgeContacts sink) {
     _stop();
     _sink = sink;
     _pointer = pointer;
     _start = _at = position;
-    _trail.add((time, position));
     _state = _Grab.waiting;
     _timer = Timer.periodic(_step, _tick);
   }
@@ -142,7 +142,8 @@ class AndroidEdgeGrab {
       );
     } else if (_state == _Grab.near && timer.tick >= _lightAt) {
       _state = _Grab.lit;
-      _lit = _at;
+      // One that has just set out goes on from where it rested.
+      _lit = (_at - _asked).distance < begun ? _at : _asked;
       _show();
       onCue?.call(AndroidTouchCue.edge, null);
     } else if (timer.tick >= _giveUp) {
@@ -161,73 +162,75 @@ class AndroidEdgeGrab {
       RemoteEdgeWay.corner => away.distance,
     });
     _state = _Grab.near;
+    if (!_owed) return;
+    // The finger has set out already, and the desktop has not heard of it.
+    final pointer = _pointer!, sink = _sink!;
+    if (_decided()) {
+      sink.contact(
+        pointer,
+        view().normalizeClamped(_at),
+        AndroidContactPhase.move,
+      );
+    }
   }
 
   /// The finger moved. True: that is not for the desktop (yet).
-  bool move(Offset position, Duration time) {
+  bool move(Offset position) {
     _at = position;
-    _trail.add((time, position));
-    if (_trail.length > 8) _trail.removeAt(0);
     switch (_state) {
       case _Grab.off:
         return false;
-      case _Grab.waiting || _Grab.asked || _Grab.near:
+      case _Grab.waiting:
         if ((position - _start).distance > begun) _stop();
         return false;
-      case _Grab.lit:
-        final moved = position - _lit;
-        if (moved.distance < begun) {
-          _owed = true;
-          return true;
-        }
-        final swipe = !_acrossLine(moved) ? true : _swipes();
-        if (swipe == null) {
-          _owed = true;
-          return true;
-        }
-        if (!swipe) {
-          _state = _Grab.taken;
-          _timer?.cancel();
-          _sink!.takeEdge(_pointer!);
-          _show();
-          onCue?.call(AndroidTouchCue.edgeTake, null);
-        } else {
-          _stop();
-          onCue?.call(AndroidTouchCue.edgePass, null);
-        }
-        return false;
+      // The Host looks, and names a line, for a finger that stays in its
+      // place: it hears nothing more of this one before it is clear what it
+      // does.
+      case _Grab.asked || _Grab.near || _Grab.lit:
+        _owed = true;
+        return !_decided();
       case _Grab.taken:
         _show();
         return false;
     }
   }
 
-  bool _acrossLine(Offset moved) => switch (_line!.way) {
-    RemoteEdgeWay.upright => moved.dy.abs() <= moved.dx.abs() * _across,
-    RemoteEdgeWay.level => moved.dx.abs() <= moved.dy.abs() * _across,
-    RemoteEdgeWay.corner => true,
-  };
-
-  /// Whether the last steps are a swipe; null: they do not say yet.
-  ///
-  /// A finger that rests says nothing, so a step after a pause may have been
-  /// as short as any other. And a phone that was busy for a moment hands over
-  /// several steps as one, which took all of that pause. A finger that was on
-  /// its way already is the latter; otherwise, where only the former would be
-  /// a swipe, the next step tells.
-  bool? _swipes() {
-    var least = 0, most = 0, distance = 0.0;
-    for (var i = _trail.length - 1; i > 0 && least < 6000; i--) {
-      final (at, place) = _trail[i];
-      final (before, from) = _trail[i - 1];
-      final took = math.max(0, (at - before).inMicroseconds);
-      final going = i > 1 && (from - _trail[i - 2].$2).distance >= _moving;
-      least += going ? took : math.min(took, 12000);
-      most += took;
-      distance += (place - from).distance;
+  /// Whether it is clear by now what the finger does; then that is done.
+  bool _decided() {
+    final takes = _takes();
+    if (takes == null) return false;
+    if (takes) {
+      _state = _Grab.taken;
+      _owed = false;
+      _timer?.cancel();
+      _sink!.takeEdge(_pointer!);
+      _show();
+      onCue?.call(AndroidTouchCue.edgeTake, null);
+    } else {
+      final lit = _state == _Grab.lit;
+      _stop();
+      if (lit) onCue?.call(AndroidTouchCue.edgePass, null);
     }
-    final fast = distance * 1000000 / fastest;
-    return fast <= least ? false : (most > 0 && fast > most ? true : null);
+    return true;
+  }
+
+  /// Whether the finger takes the line (true) or does something else (false).
+  /// Null: that is not clear yet.
+  bool? _takes() {
+    final lit = _state == _Grab.lit, way = _line?.way;
+    final moved = _at - (lit ? _lit : _asked), far = moved.distance;
+    if (far < begun) return null;
+    if (lit && way == RemoteEdgeWay.corner) return true;
+    // People scroll up and down: a level line is theirs only once it is lit.
+    if (!lit && way == RemoteEdgeWay.level) return false;
+    final x = moved.dx.abs(), y = moved.dy.abs();
+    final (across, along) = way == RemoteEdgeWay.level ? (y, x) : (x, y);
+    if (across <= along * _slant) return false;
+    if (way == null) {
+      return far < kept && _timer!.tick < _answerBy ? null : false;
+    }
+    if (far < clear && (!lit || along > across * _slant)) return null;
+    return way == RemoteEdgeWay.corner || across >= along;
   }
 
   void _show() {
@@ -243,9 +246,9 @@ class AndroidEdgeGrab {
   }
 
   /// Another finger came, or this one went: whether the desktop still has to
-  /// hear where the finger is (it was kept from it while the line was lit).
+  /// hear where the finger is.
   bool end() {
-    final held = taken, owed = _state == _Grab.lit && _owed;
+    final held = taken, owed = _owed;
     _stop();
     if (held) onCue?.call(AndroidTouchCue.edgeEnd, null);
     return owed;
@@ -259,7 +262,6 @@ class AndroidEdgeGrab {
     _sink = null;
     _line = null;
     _owed = false;
-    _trail.clear();
     mark.value = null;
   }
 

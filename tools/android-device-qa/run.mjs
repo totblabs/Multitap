@@ -257,7 +257,7 @@ async function hears(event, count, act) {
   catch (error) { throw Error(`${error.message}; heard ${((await state()).inputs[event] ?? 0) - before}; Android gave out: ${given()}`); }
   return (await state()).taps.filter(t => t.event === event).slice(-count);
 }
-const onlyMoved = /; heard 0; Android gave out: MOUSE HOVER_MOVE 0x0+(, MOUSE HOVER_MOVE 0x0+)*$/;
+const onlyMoved = /; heard 0; Android gave out: (MOUSE HOVER_MOVE|MOUSE_RELATIVE MOVE) 0x0+(, \1 0x0+)*$/;
 const near = (a, b) => Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01;
 // One click of this button, down and up again where the pointer is. A pen that is sent as a pen takes the pointer along (Windows' cursor
 // follows a pen in range: tools/windows-desktop-qa/pen.mjs), so the pointer is where the last move or the last pen frame was.
