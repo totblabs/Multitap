@@ -338,6 +338,15 @@ html:not([lang^="ko"]) .vm-table th.col-manage{width:96px}
 /* An offer, not a fault: no colour but the button's. */
 :where(.app,.app:not([hidden])~dialog) .inline-alert.pve-offer{border-color:var(--line-2);background:var(--surface)}
 .pve-disclosure.is-tab{border-top:0}
+/* The steps of "Proxmox 서버 추가", numbered like the first setup's. */
+#modal-fields .pve-add-step{display:grid;grid-template-columns:20px minmax(0,1fr);gap:0 10px;margin:0;padding:14px 0 16px;border-top:1px solid var(--line)}
+#modal-fields .pve-add-step>*{grid-column:2;margin-top:0;margin-bottom:0}
+#modal-fields .pve-add-step>.setup-step-number{grid-column:1;grid-row:1}
+.pve-add-step strong{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:13px;font-weight:700;line-height:20px}
+#modal-fields .pve-add-step>.field-hint{margin:1px 0 9px}
+#modal-fields .pve-add-step>strong+:not(.field-hint){margin-top:8px}
+.pve-add-step textarea{min-height:84px;font:12.5px/1.6 var(--mono)}
+.pve-add-optional{padding:0 7px;border:1px solid var(--line);border-radius:3px;background:var(--surface-2);color:var(--muted);font-size:11.5px;font-weight:600;line-height:18px}
 .pve-add-raw .disclosure-body{display:grid;gap:10px;padding:12px var(--pad)}
 .pve-add-raw textarea{min-height:72px;font:12.5px/1.6 var(--mono)}
 /* The desktops in the dialog: the name over its VM, what can be done on the right, why under both. */

@@ -8,7 +8,7 @@ import { deleteDesktops, desktopKind, vmOrder } from './desktops.js';
 import { proxmoxes, proxmoxOf, pvePath, scriptSha, nameOf, proxmoxFailure, failureText, proxmoxChecking } from './proxmoxes.js';
 import { ask, putProxmox, cleanInput, unlimitedExpiry } from './system.js';
 import { localPcOffer, findInProxmox, keepAsPc } from './vm-link.js';
-import { decodeConnectionBlock, enrollmentCommand } from '../proxmox-shell-setup.js';
+import { commandBox, decodeConnectionBlock, enrollmentCommand } from '../proxmox-shell-setup.js';
 import { t } from './i18n.js';
 
 const userOf = row => row?.userId || String(row?.tokenId ?? '').split('!')[0] || null;
@@ -124,11 +124,13 @@ function addProxmox(ctx) {
   let command;
   try { command = enrollmentCommand(globalThis.location.origin, { allowInsecureHttp: plainHttp, sha256: scriptSha(ctx.state.data) }); } catch (error) { ctx.notice(error.message, true); return; }
   const raw = (label, name, attrs = {}) => el('label', {}, label, el(name === 'ca' ? 'textarea' : 'input', { name, type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: 200, ...attrs }));
+  // The steps look as on the first setup's page (proxmox-shell-setup.js).
+  const step = (number, tag, title, hint, control) => ({ node: el(tag, { class: 'pve-add-step' }, el('span', { class: 'setup-step-number', 'aria-hidden': 'true' }, String(number)), el('strong', {}, title), hint ? el('small', { class: 'field-hint' }, hint) : null, control) });
   // The names start with "secret" or are private by their type: a sign-in that ends keeps none of it (app.js privateField).
   ctx.modal(t('proxmoxes.add'), [
-    { label: t('proxmoxes.step1'), value: command, command: true, hint: t('proxmoxes.step1Hint') },
-    { name: 'secretBlock', label: t('proxmoxes.step2'), multiline: true, required: false, max: 32768, placeholder: t('shell.10'), ...(plainHttp ? { hint: t('shell.39') } : {}) },
-    { ...nameField('name', t('proxmoxes.newName'), '', t('proxmoxes.newNameHint')), required: false },
+    step(1, 'div', t('proxmoxes.step1'), t('proxmoxes.step1Hint'), commandBox(el, button, command)),
+    step(2, 'label', t('proxmoxes.step2'), plainHttp ? t('shell.39') : null, el('textarea', { name: 'secretBlock', maxlength: 32768, autocomplete: 'off', spellcheck: 'false', placeholder: t('shell.10') })),
+    step(3, 'label', [t('proxmoxes.name'), el('span', { class: 'pve-add-optional' }, t('proxmoxes.optional'))], t('proxmoxes.newNameHint'), el('input', { name: 'name', type: 'text', maxlength: 40, autocomplete: 'off', placeholder: t('proxmoxes.namePlaceholder') })),
     { node: el('details', { class: 'disclosure pve-add-raw' }, el('summary', {}, t('system.134')), el('div', { class: 'disclosure-body' },
       raw(t('system.124'), 'secretEndpoint', { placeholder: 'https://pve.example.com:8006' }), raw(t('system.125'), 'secretTokenId', { placeholder: 'multitap@pve!broker' }),
       raw(t('system.126'), 'secretValue', { type: 'password', autocomplete: 'new-password', maxlength: 256 }), raw(t('system.130'), 'secretFingerprint', { maxlength: 95, placeholder: t('system.131') }),
