@@ -1188,6 +1188,10 @@
   "@doubleTapMoveWhileHolding": {},
   "dragSelectMoveWindows": "끌기 · 범위 선택 · 창 이동",
   "@dragSelectMoveWindows": {},
+  "holdNearEdge": "가장자리에 잠깐 대기",
+  "@holdNearEdge": {},
+  "lineLightsDragResize": "선이 켜지면 그대로 끌어서 크기 조절",
+  "@lineLightsDragResize": {},
   "twoFingersUpDown": "두 손가락으로 위아래",
   "@twoFingersUpDown": {},
   "scroll": "스크롤",
@@ -8611,6 +8615,18 @@
   "frameRateMonitor": "모니터 주사율",
   "frameRateAutoHint": "자동은 모니터 주사율 {top} Hz까지 올려요.",
   "@frameRateAutoHint": {
+    "placeholders": {
+      "top": {}
+    }
+  },
+  "upToFps": "최대 {top}",
+  "@upToFps": {
+    "placeholders": {
+      "top": {}
+    }
+  },
+  "frameRateScreenTop": "자동은 이 화면의 {top} Hz까지 올려요.",
+  "@frameRateScreenTop": {
     "placeholders": {
       "top": {}
     }

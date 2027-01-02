@@ -19,7 +19,7 @@ struct EncoderGpuTestAccess {
   static void retry(Encoder& encoder, Encoder::GpuReopen reopen, std::function<uint64_t()> clock) { encoder.gpuReopen_ = std::move(reopen); encoder.gpuRetryClock_ = std::move(clock); }
   static const EncoderGpuFailure& failure(const Encoder& encoder) { return encoder.gpuFailure_; }
 };
-namespace gpu { std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* shared); }
+namespace gpu { std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* shared, bool alone = false); }
 }
 namespace {
 using namespace host;
@@ -195,6 +195,42 @@ void otherValues() {
   script = {}; script.settles[AMF_VIDEO_ENCODER_FRAMESIZE] = amf::AMFVariant(AMFConstructSize(320, 192)); script.settles[AMF_VIDEO_ENCODER_TARGET_BITRATE] = amf::AMFVariant(amf_int64(3997696)); works("whole blocks, and a rate in steps", 0, 0);
   script = {}; script.refuseValue[{AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_BASELINE}] = AMF_INVALID_ARG; works("only constrained baseline is known", 0, 0);
 }
+// amf-rate-v1: alone in its PC the card is asked for as many a second as the picture's size allows. One that does not open at
+// a rate above 60 is asked for the next lower one, and nothing of that is learned against it.
+Opened alone(int fps, int width = W, int height = H) {
+  Opened result; seen = {};
+  try { result.encoder = gpu::createAmfEncoder(width, height, fps, Bitrate, card, nullptr, true); }
+  catch (const gpu::Failure& error) { result.code = error.code(); result.failure = error.gpuFailure(); result.error = error.what(); }
+  return result;
+}
+void rates() {
+  const auto before = std::exchange(group, "an AMD card alone"); gpu::amftesting::forget();
+  for (const int fps : {60, 75, 90, 120}) {
+    script = {}; auto fast = alone(fps); expect(fast.encoder != nullptr, std::to_string(fps) + " a second: " + told(fast)); if (!fast.encoder) continue;
+    const auto trouble = runs(*fast.encoder); expect(trouble.empty(), std::to_string(fps) + " a second: " + trouble);
+    expect(seen.pace.den && seen.pace.num == amf_uint32(fps) * seen.pace.den, std::to_string(fps) + " a second is not what the card was told: " + std::to_string(seen.pace.num) + "/" + std::to_string(seen.pace.den));
+  }
+  for (const int fps : {121, 144, 165, 240}) { const auto fast = alone(fps); expect(!fast.encoder && fast.code == encoderGpuCapabilityUnsupported && encoderGpuRateNotAsked(fast.failure) && !seen.opened, std::to_string(fps) + " a second was asked: " + told(fast)); }
+  // The size says how many: nothing is opened for a rate that two real cards would not hold at it.
+  for (const auto& [width, height, most] : {std::tuple{2560, 1440, 120}, {2960, 1848, 90}, {3840, 2160, 60}}) for (const int fps : {120, 90, 75, 61}) {
+    if (fps <= most) continue; const auto large = alone(fps, width, height); expect(!large.encoder && encoderGpuRateNotAsked(large.failure) && !seen.opened, std::to_string(width) + "x" + std::to_string(height) + " at " + std::to_string(fps)); }
+  // A driver that does not open above 60, and does not say why: 60 opens as if nothing else had been asked.
+  for (const int takes : {60, 75, 90}) {
+    script = {}; script.initializeAbove = takes; gpu::amftesting::forget(); int fps = 120; Opened last;
+    for (const int step : {120, 90, 75, 60}) { fps = step; last = alone(step); if (last.encoder) break; expect(last.code == encoderGpuCapabilityUnsupported && !encoderGpuRateNotAsked(last.failure) && last.failure.site == uint32_t(Site::amfInitialize) && !last.failure.remembered, std::to_string(step) + " a second: " + told(last)); }
+    expect(last.encoder && fps == takes && runs(*last.encoder).empty(), "a driver that takes " + std::to_string(takes) + " ended at " + std::to_string(fps) + ": " + told(last));
+    last.encoder.reset(); expect(alone(60).encoder != nullptr && alone(120).code == encoderGpuCapabilityUnsupported, "a rate that was refused was held against the card");
+  }
+  // What is no answer about the rate stays what it is.
+  script = {}; script.initialize[1] = AMF_NO_DEVICE; gpu::amftesting::forget(); { const auto gone = alone(120); expect(!gone.encoder && gone.code == encoderGpuDeviceLost, "a card that is gone: " + told(gone)); }
+  // A card that never opens is learned at 60, and then no stream asks it again at any rate.
+  script = {}; script.initialize[1] = script.initialize[2] = AMF_FAIL; gpu::amftesting::forget();
+  for (const int fps : {120, 90, 75}) expect(alone(fps).code == encoderGpuCapabilityUnsupported, "a card that never opens, at " + std::to_string(fps));
+  expect(alone(60).code == encoderGpuInitializationFailed && seen.opened == 3, "a card that never opens, at 60"); { const auto again = alone(120); expect(again.code == encoderGpuInitializationFailed && again.failure.remembered && !seen.opened, "the next stream asked it again: " + told(again)); }
+  const gpu::Adapter nvidia{9, 0x10de, 0x2484, "NVIDIA fixture"}; const std::vector<gpu::Adapter> only{card}, mixed{nvidia, card}, other{nvidia};
+  expect(gpu::amdAlone(only) && !gpu::amdAlone(mixed) && !gpu::amdAlone(other), "which PC has AMD cards only");
+  script = {}; gpu::amftesting::forget(); group = before;
+}
 void steps() {
   group = "the steps before and after the settings"; using namespace gpu::amf_detail;
   script = {}; script.context = AMF_FAIL; givenUp("context", encoderGpuInitializationFailed, Site::amfContext, 301);
@@ -218,13 +254,15 @@ void steps() {
     works(what, askBit(Ask::usage), askRecord(Ask::usage, AMF_FAIL)); auto opened = open();
     expect(opened.encoder && seen.opened == 3 && seen.live == 1 && runs(*opened.encoder).empty() && opened.encoder->setBitrate(2000000) && (opened.encoder->hardwareInfo().opening.facts & (factNeededOnly | factOtherUsage)) == (factNeededOnly | factOtherUsage), what + ": what is told");
   }
-  // Above 60 a second the card is not asked, whatever it takes: the next lower rate is tried, and nothing is learned of it.
+  // Above 60 a second the card is not asked beside one of another vendor, whatever it takes: the next lower rate is tried,
+  // and nothing is learned of it.
   script = {};
   for (const int fps : {61, 75, 120, 144, 240}) {
     const auto fast = open(W, H, fps); expect(!fast.encoder && fast.code == encoderGpuCapabilityUnsupported && encoderGpuRateNotAsked(fast.failure) && !fast.failure.lasting && !fast.failure.remembered && !seen.opened, std::to_string(fps) + " a second: " + told(fast));
     const auto next = openAgain(); expect(next.encoder && seen.opened == 1, "and 60 after it: " + told(next));
   }
-  script.initializeAbove = 30; { const auto slow = open(); expect(!slow.encoder && slow.code == encoderGpuInitializationFailed, "60 a second is no rate that is too high: " + told(slow)); }
+  rates();
+  script = {}; script.initializeAbove = 30; { const auto slow = open(); expect(!slow.encoder && slow.code == encoderGpuInitializationFailed, "60 a second is no rate that is too high: " + told(slow)); }
   script = {}; script.initialize[1] = AMF_NO_DEVICE; givenUp("the card is gone at Init", encoderGpuDeviceLost, Site::amfInitialize, AMF_NO_DEVICE); expect(seen.opened == 1, "a card that is gone is asked once");
 }
 std::optional<gpu::amf_detail::Sps> spsOf(const Frame& frame) { const auto place = gpu::amf_detail::findSps(frame.bytes); return place ? gpu::amf_detail::readSps(place->payload) : std::nullopt; }

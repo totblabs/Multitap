@@ -29,6 +29,7 @@ import 'background_video.dart';
 import 'gamepad.dart';
 import 'text_input.dart';
 import 'display_scale.dart';
+import 'edge_grab.dart';
 import 'pen_input.dart';
 import 'touch_input.dart';
 import 'caret_follow.dart';
@@ -757,6 +758,7 @@ class BrokerDesktop {
     this.displayScaleOutputs = false,
     this.touchInput = false,
     this.penInput = false,
+    this.edgeGrab = false,
     this.caret = false,
     this.drive = false,
     this.driveFs = false,
@@ -897,6 +899,10 @@ class BrokerDesktop {
   /// The host advertises pen-input-v1 (a Windows pen) through a broker that
   /// understands it; a released broker drops it.
   final bool penInput;
+
+  /// The host advertises edge-grab-v1 (the lines beside a finger) through a
+  /// broker that understands it; a released broker drops it.
+  final bool edgeGrab;
 
   /// The host advertises caret-v1 (text caret position reports) through a
   /// broker that understands it; a released broker drops it.
@@ -1155,6 +1161,10 @@ class BrokerDesktop {
         ((data['host'] as Map?)?['capabilities']
             as Map?)?['penInputProtocol'] ==
         penInputProtocol,
+    edgeGrab:
+        ((data['host'] as Map?)?['capabilities']
+            as Map?)?['edgeGrabProtocol'] ==
+        edgeGrabProtocol,
     caret:
         ((data['host'] as Map?)?['capabilities'] as Map?)?['caretProtocol'] ==
         caretProtocol,
@@ -1315,6 +1325,7 @@ class BrokerConnection {
     this.displayScaleOutputs = false,
     this.touchInput = false,
     this.penInput = false,
+    this.edgeGrab = false,
     this.caret = false,
     this.driveWebSocketUrl,
     this.driveFs = false,
@@ -1361,6 +1372,7 @@ class BrokerConnection {
     bool requestedDisplayScaleOutputs = false,
     bool requestedTouchInput = false,
     bool requestedPenInput = false,
+    bool requestedEdgeGrab = false,
     bool requestedCaret = false,
     bool requestedDrive = false,
     bool requestedDriveFs = false,
@@ -1508,6 +1520,11 @@ class BrokerConnection {
                 !requestedPenInput ||
                 mode != 'stream' ||
                 trackMedia)) ||
+        // edge-grab-v1: only on request, beside touch-input-v1.
+        (data['edgeGrabProtocol'] != null &&
+            (data['edgeGrabProtocol'] != edgeGrabProtocol ||
+                !requestedEdgeGrab ||
+                data['touchInputProtocol'] != touchInputProtocol)) ||
         // relative-mouse-v1: only on request, for a stream session; for
         // independent outputs (relative-mouse-tracks-v1) only with the
         // tracks cursor and its composition, the only cursor 게임 마우스 has there.
@@ -1794,6 +1811,7 @@ class BrokerConnection {
           data['displayScaleOutputsProtocol'] == displayScaleOutputsProtocol,
       touchInput: data['touchInputProtocol'] == touchInputProtocol,
       penInput: data['penInputProtocol'] == penInputProtocol,
+      edgeGrab: data['edgeGrabProtocol'] == edgeGrabProtocol,
       caret: data['caretProtocol'] == caretProtocol,
       driveWebSocketUrl: drive,
       driveFs: driveFs == true,
@@ -1891,6 +1909,10 @@ class BrokerConnection {
   /// The broker granted pen-input-v1: pen frames may be sent as
   /// `{"type":"input","event":"pen"}` (see pen_input.dart).
   final bool penInput;
+
+  /// The broker granted edge-grab-v1 (with touch-input-v1): the client may ask
+  /// for the line beside a resting finger and take it (see edge_grab.dart).
+  final bool edgeGrab;
 
   /// The broker granted caret-v1: "caret.watch" may be sent and "caret"
   /// reports arrive (see caret_follow.dart).
@@ -2433,6 +2455,7 @@ class HttpBrokerApi
     this.requestDisplayScaleControl = false,
     this.requestTouchInput = false,
     this.requestPenInput = false,
+    this.requestEdgeGrab = false,
     this.requestGamepad = true,
     this.requestCaret = false,
     this.requestDrives = false,
@@ -2572,6 +2595,10 @@ class HttpBrokerApi
   /// sends its pen as a pen, the Android app). Others never ask.
   final bool requestPenInput;
 
+  /// Ask for edge-grab-v1 where the inventory advertises it (with
+  /// [requestTouchInput], the Android app). Others never ask.
+  final bool requestEdgeGrab;
+
   /// Ask for gamepad-v1 where the inventory advertises it (both apps read
   /// the gamepads of their PC or phone).
   final bool requestGamepad;
@@ -2598,9 +2625,10 @@ class HttpBrokerApi
   ]) async {
     final ceiling = _inventoryToken == token ? _refreshCeilings[desktopId] ?? 60 : 60;
     // A ceiling of 60 the user chose needs no look at the display.
-    final displayHz = ceiling > 60 && preference != 30 && cap != 60
-        ? await viewRefreshRate(sources.length > 1)
-        : 60;
+    final looked = ceiling > 60 && preference != 30 && cap != 60;
+    viewRateFacts = const {};
+    final displayHz = looked ? await viewRefreshRate(sources.length > 1) : 60;
+    final screen = looked ? viewRateFacts : const <String, int>{};
     // show-rate-v1: with the frame rate left automatic, not faster than this
     // PC was measured to show on the decode path this connection takes.
     var learned = 0;
@@ -2610,7 +2638,10 @@ class HttpBrokerApi
       learned = ShowRateSettings.cap(hardwarePath: DecodeSettings.useHardware);
     }
     try {
-      return await admitDisplayRefresh(sources, preference, ceiling, displayHz, streamAdmission, cap: cap, learned: learned);
+      return await admitDisplayRefresh(
+        sources, preference, ceiling, displayHz, streamAdmission,
+        cap: cap, learned: learned, screen: screen,
+      );
     } on StreamCapacityException catch (error) {
       throw BrokerException("decoder_${error.reason}", 409);
     }
@@ -3025,6 +3056,10 @@ class HttpBrokerApi
   Set<String> _penInputDesktops = {};
   bool _penInputAdvertised(String token, String desktopId) =>
       _inventoryToken == token && _penInputDesktops.contains(desktopId);
+  // edge-grab-v1: the same rule (a released broker rejects the field).
+  Set<String> _edgeGrabDesktops = {};
+  bool _edgeGrabAdvertised(String token, String desktopId) =>
+      _inventoryToken == token && _edgeGrabDesktops.contains(desktopId);
   // caret-v1: the same rule (a released broker rejects the field).
   Set<String> _caretDesktops = {};
   bool _caretAdvertised(String token, String desktopId) =>
@@ -4643,6 +4678,10 @@ class HttpBrokerApi
         for (final desktop in desktops)
           if (desktop.penInput) desktop.id,
       };
+      _edgeGrabDesktops = {
+        for (final desktop in desktops)
+          if (desktop.edgeGrab) desktop.id,
+      };
       _caretDesktops = {
         for (final desktop in desktops)
           if (desktop.caret) desktop.id,
@@ -4822,6 +4861,7 @@ class HttpBrokerApi
       _displayScaleOutputsDesktops = {};
       _touchInputDesktops = {};
       _penInputDesktops = {};
+      _edgeGrabDesktops = {};
       _caretDesktops = {};
       _driveDesktops = {};
       _driveFsDesktops = {};
@@ -5001,6 +5041,9 @@ class HttpBrokerApi
         mode == 'stream' &&
         requestPenInput &&
         _penInputAdvertised(token, desktopId);
+    // edge-grab-v1 likewise, with the touch contacts it is about.
+    var edges =
+        touch && requestEdgeGrab && _edgeGrabAdvertised(token, desktopId);
     // caret-v1 likewise, only for a client that follows the text caret.
     var caret =
         mode == 'stream' &&
@@ -5065,6 +5108,7 @@ class HttpBrokerApi
       'displayScale': ?scale,
       if (touch) 'touchInputProtocol': touchInputProtocol,
       if (pen) 'penInputProtocol': penInputProtocol,
+      if (edges) 'edgeGrabProtocol': edgeGrabProtocol,
       if (caret) 'caretProtocol': caretProtocol,
       if (print) 'printProtocol': printProtocol,
       if (drive) 'driveProtocol': driveProtocol,
@@ -5116,6 +5160,7 @@ class HttpBrokerApi
           requestedDisplayScale: scale,
           requestedTouchInput: touch,
           requestedPenInput: pen,
+          requestedEdgeGrab: edges,
           requestedCaret: caret,
           requestedDrive: drive,
           requestedDriveFs: driveFs,
@@ -5170,6 +5215,7 @@ class HttpBrokerApi
           requestedDisplayScale: scale,
           requestedTouchInput: touch,
           requestedPenInput: pen,
+          requestedEdgeGrab: edges,
           requestedCaret: caret,
           requestedDrive: drive,
           requestedDriveFs: driveFs,
@@ -5224,6 +5270,7 @@ class HttpBrokerApi
       input.remove('displayScale');
       input.remove('touchInputProtocol');
       input.remove('penInputProtocol');
+      input.remove('edgeGrabProtocol');
       input.remove('relativeMouseProtocol');
       input.remove('cursorEchoProtocol');
       input.remove('cursorComposeProtocol');
@@ -5249,6 +5296,7 @@ class HttpBrokerApi
       scale = null;
       touch = false;
       pen = false;
+      edges = false;
       relativeMouse = false;
       cursorEcho = false;
       cursorCompose = false;
@@ -5380,6 +5428,7 @@ class HttpBrokerApi
     _displayScaleOutputsDesktops = {};
     _touchInputDesktops = {};
     _penInputDesktops = {};
+    _edgeGrabDesktops = {};
     _caretDesktops = {};
     _driveDesktops = {};
     _driveFsDesktops = {};

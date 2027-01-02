@@ -111,6 +111,9 @@ int main() {
       using host::gpu::amf_detail::largestPicture; constexpr uint64_t least = host::gpu::amf_detail::leastBitsPerMacroblock, most = 30000000;
       require(largestPicture(133333, 1920, 1080, most) == 533332 && largestPicture(1000, 1920, 1080, most) == 8160 * least && largestPicture(1000, 3840, 2160, most) == 32400 * least && largestPicture(1000, 320, 180, most) == std::max<uint64_t>(4000, 240 * least) && largestPicture(most, 320, 180, most) == most, "The largest picture");
     }
+    // amf-rate-v1: 120 a second up to 2560x1440, 90 on a whole Galaxy Tab, 60 above it.
+    for (const auto& [width, height, most] : {std::tuple{320, 192, 120}, {1264, 760, 120}, {1920, 1080, 120}, {2644, 1340, 120}, {2560, 1440, 120}, {2560, 1600, 90}, {2960, 1848, 90}, {3440, 1440, 90}, {3840, 2160, 60}, {5120, 1440, 60}, {7680, 4320, 60}})
+      require(host::gpu::amf_detail::askedRate(uint64_t(width), uint64_t(height)) == most, "An AMD card is asked for another rate than its size allows");
     // amf-open-v1: a card that does not say its highest level, or says one below the pictures a second, is asked all the same.
     {
       namespace amf = host::gpu::amf_detail;

@@ -236,6 +236,8 @@ class RemoteTouch {
   // Cancels and forgets every held contact (input.reset and every stop path).
   void release() { std::lock_guard lock(mutex_); releaseLocked(); }
   size_t held() { std::lock_guard lock(mutex_); return active(); }
+  // This contact is held, and no other.
+  bool only(uint32_t client) { std::lock_guard lock(mutex_); return active() == 1 && find(client) >= 0; }
   Stats stats() { std::lock_guard lock(mutex_); return stats_; }
 
  private:

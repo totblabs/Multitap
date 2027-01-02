@@ -34,6 +34,7 @@ import '../models/desktop_id.dart' show desktopNamed;
 import '../models/desktop_machine.dart';
 import '../models/desktop_organize.dart';
 import '../ui/desktop_organizer.dart';
+import '../data/stream_capacity.dart' show viewRefreshRate;
 import '../models/stream_options.dart';
 import '../ui/app_dialog.dart';
 import '../ui/app_form.dart';
@@ -428,6 +429,8 @@ HttpBrokerApi androidBrokerApi(
   requestTouchInput: true,
   // The S Pen as a pen where the Host takes one.
   requestPenInput: true,
+  // The lines beside a finger (edges by finger) where the Host looks for them.
+  requestEdgeGrab: true,
   requestCaret: true,
   // print-v1: documents printed in the VM go to Android's print dialog.
   requestPrint: true,
@@ -3829,6 +3832,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           // whether sound is actually available.
           options: _quality.options,
           maxBitrate: desktop.maxBitrate,
+          maxStreamFps: _machine(desktop).maxStreamFps,
           driveUnavailable: desktop.driveUnavailable,
           localPc: desktop.kind == 'pc',
           noConsole: _machine(desktop).withoutProxmox,
@@ -6045,20 +6049,27 @@ class AndroidStreamDialog extends StatefulWidget {
 }
 
 class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
-  late int _fps = widget.initial.fps, _bitrate = widget.initial.bitrate;
+  late AndroidStreamQuality _quality = widget.initial;
+  // How fast this screen goes; null until it answered (screen-rate-v1).
+  int? _viewHz;
+  int get _desktopFps =>
+      widget.desktop.streamSizeV2 ? widget.desktop.maxStreamFps : 60;
 
-  AndroidStreamQuality get _quality =>
-      AndroidStreamQuality(fps: _fps, bitrate: _bitrate);
+  @override
+  void initState() {
+    super.initState();
+    viewRefreshRate(false).then((hz) {
+      if (mounted) setState(() => _viewHz = hz);
+    });
+  }
+
   StreamPreset? get _preset =>
       StreamPreset.of(_quality.options, widget.desktop.maxBitrate);
 
   // A mode sets the frame rate and the bitrate; changing either of them
   // afterwards reads 사용자 설정.
-  void _choose(StreamPreset preset) {
-    final quality = AndroidStreamQuality.of(preset.options);
-    _fps = quality.fps;
-    _bitrate = quality.bitrate;
-  }
+  void _choose(StreamPreset preset) =>
+      _quality = AndroidStreamQuality.of(preset.options);
 
   Widget _label(AppPalette p, String text) => Padding(
     padding: const EdgeInsets.only(bottom: 8),
@@ -6075,6 +6086,7 @@ class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
     required ValueChanged<T> onSelected,
     required String keyPrefix,
     String? Function(T value)? tooltip,
+    bool Function(T value)? enabled,
   }) => Wrap(
     spacing: 8,
     runSpacing: 8,
@@ -6096,10 +6108,17 @@ class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
           labelStyle: uiText(
             size: 13.5,
             weight: FontWeight.w600,
-            color: value == selected ? p.amberInk : p.ink,
+            color: !(enabled?.call(value) ?? true)
+                ? p.faint
+                : value == selected
+                ? p.amberInk
+                : p.ink,
           ),
+          disabledColor: value == selected ? p.amberSoft : p.quiet,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          onSelected: (_) => setState(() => onSelected(value)),
+          onSelected: enabled?.call(value) ?? true
+              ? (_) => setState(() => onSelected(value))
+              : null,
         ),
     ],
   );
@@ -6175,7 +6194,7 @@ class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
         ),
         const SizedBox(height: 12),
         KeepAllText(
-          '${AndroidStreamQuality.frameRateLabel(_fps)} · ${_quality.bitrateText(widget.desktop.maxBitrate)}',
+          '${AndroidStreamQuality.frameRateLabel(_quality.rate)} · ${_quality.bitrateText(widget.desktop.maxBitrate)}',
           key: const Key('android-c-stream-summary'),
           style: uiText(size: 12.5, weight: FontWeight.w600, color: p.ink),
         ),
@@ -6187,16 +6206,34 @@ class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
           children: [
             Align(
               alignment: Alignment.centerLeft,
-              child: _label(p, l10n.targetFrameRate),
+              child: _label(p, l10n.targetFrameRateFps),
             ),
+            // As on Windows: 자동 is as fast as this screen and the desktop
+            // go, a number holds the stream there, and a number they do not
+            // reach cannot be pressed.
             Align(
               alignment: Alignment.centerLeft,
               child: _choice<int>(
                 p,
                 keyPrefix: 'fps',
-                options: [(30, '30 fps'), (60, l10n.auto)],
-                selected: _fps,
-                onSelected: (v) => _fps = v,
+                options: [
+                  for (final rate in AndroidStreamQuality.rates(_viewHz ?? 60))
+                    (rate, rate == 0 ? l10n.auto : '$rate'),
+                ],
+                selected: _quality.rate,
+                enabled: (rate) =>
+                    rate <= androidRateTop(_viewHz, _desktopFps),
+                onSelected: (rate) => _quality = _quality.withRate(rate),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: KeepAllText(
+                // A blank line until the screen has answered.
+                androidRateHint(_viewHz, _desktopFps) ?? ' ',
+                key: const Key('fps-hint'),
+                style: uiText(size: 12, height: 1.5, color: p.muted),
               ),
             ),
             const SizedBox(height: 16),
@@ -6214,8 +6251,8 @@ class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
                     (v, v == AndroidStreamQuality.automatic ? l10n.auto : '$v'),
                 ],
                 tooltip: AndroidStreamQuality.bitrateLabel,
-                selected: _bitrate,
-                onSelected: (v) => _bitrate = v,
+                selected: _quality.bitrate,
+                onSelected: (v) => _quality = _quality.withBitrate(v),
               ),
             ),
             const SizedBox(height: 12),

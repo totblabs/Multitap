@@ -27,6 +27,7 @@
 #include "text_input.hpp"
 #include "touch_input.hpp"
 #include "pen_input.hpp"
+#include "edge_grab.hpp"
 #include "caret_follow.hpp"
 #include "frame_pacer.hpp"
 #include "still_repaint.hpp"
@@ -233,7 +234,7 @@ class RemoteInput {
   explicit RemoteInput(Injector injector = [](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, bool automaticReleaseRetry = false,RemotePointerBounds bounds=remotePointerDesktopBounds,TouchInjectionBackend touch={},SigninEnterBatch signinEnter={},PenInjectionBackend pen={}) : inject_(std::move(injector)),signinEnter_(std::move(signinEnter)),bounds_(std::move(bounds)),touch_(std::move(touch),bounds_,automaticReleaseRetry),pen_(std::move(pen),bounds_,automaticReleaseRetry) {
     if (automaticReleaseRetry) releaseWorker_ = std::thread([this] { retryReleases(); });
   }
-  explicit RemoteInput(bool automaticReleaseRetry) : RemoteInput([](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, automaticReleaseRetry, remotePointerDesktopBounds, nativeTouchInjection(), {}, nativePenInjection()) { numLock_ = [] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; }; penButton_ = penButtonWay; }
+  explicit RemoteInput(bool automaticReleaseRetry) : RemoteInput([](INPUT& input) { return SendInput(1, &input, sizeof(input)); }, automaticReleaseRetry, remotePointerDesktopBounds, nativeTouchInjection(), {}, nativePenInjection()) { numLock_ = [] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; }; penButton_ = penButtonWay; injectAll_ = [](std::vector<INPUT>& inputs) { return SendInput(UINT(inputs.size()), inputs.data(), sizeof(INPUT)); }; }
   // How this desktop's NumLock is read. Without it the keypad is injected as it comes.
   void numLock(std::function<bool()> reader) { std::lock_guard lock(mutex_); numLock_ = std::move(reader); }
   // Where a pen's drag with the side button goes in as the left mouse button, and from how far on (pen_input.hpp). Without it a pen is always a pen.
@@ -245,7 +246,7 @@ class RemoteInput {
   }
   // Releases keys and buttons, cancels every held touch contact and takes the pen away.
   void reset() {
-    { std::lock_guard lock(mutex_); stroke_.reset(); resetLocked(); }
+    { std::lock_guard lock(mutex_); stroke_.reset(); endLookLocked(); endEdgeLocked(); resetLocked(); }
     touch_.release();
     pen_.release();
   }
@@ -255,7 +256,11 @@ class RemoteInput {
   bool buttonHeld() { std::lock_guard lock(mutex_); return !buttons_.empty(); }
   void area(RECT value) { area(value, value); }
   // picture: where the whole picture would be, when it shows that area with bars beside it (lock_stream.hpp around).
-  void area(RECT value, RECT picture) { std::lock_guard lock(mutex_); area_ = value; picture_ = picture; }
+  void area(RECT value, RECT picture) {
+    std::lock_guard lock(mutex_);
+    if (!EqualRect(&area_, &value)) { endLookLocked(); endEdgeLocked(); }  // both are places of the former one
+    area_ = value; picture_ = picture;
+  }
   // The desktop pixel of the last position the client named, whether or not Windows took the input there
   // (it drops a movement over a window above this process, and the pointer stays where it was).
   std::optional<POINT> aimed() { std::lock_guard lock(mutex_); return aimed_; }
@@ -277,7 +282,7 @@ class RemoteInput {
   // that was put down here cannot go on there, so it ends, and so does a pen.
   void injectedElsewhere(const Json& message) {
     const auto kind = message.get("event").string();
-    if (kind == "touch") { touch_.release(); return; }
+    if (kind == "touch") { { std::lock_guard lock(mutex_); endLookLocked(); endEdgeLocked(); } touch_.release(); return; }
     // Over a window this process may not reach Windows drops the release without a word: it goes where the drag began.
     if (kind == "pen") { (void)endStroke(true); pen_.release(); return; }
     const auto* down = std::get_if<bool>(&message.get("down").value);
@@ -370,6 +375,7 @@ class RemoteInput {
       return false;
     }
     if (kind == "move" || kind == "moveRelative" || kind == "button" || kind == "wheel") {
+      endLookLocked();
       auto planned=planRemotePointerInput(message,area_,bounds_);
       if(!planned){
         // A topology change must not strand a button we already pressed.
@@ -402,7 +408,7 @@ class RemoteInput {
   // touch-input-v1: one touch frame on the streamed source rectangle,
   // validated as a whole first (touch_input.hpp).
   bool touch(const Json& message) {
-    const auto frame = touchInputFrame(message);
+    auto frame = touchInputFrame(message);
     if (!frame) return false;
     RECT target{};
     {
@@ -411,9 +417,62 @@ class RemoteInput {
       if (releasePending_) return false;
       target = area_;
       if (const auto at = touchInputPoint(frame->front().x, frame->front().y, area_)) aimed_ = *at;
+      if (!edgeFingerLocked(*frame)) return true;
     }
     return touch_.apply(*frame, target, std::chrono::steady_clock::now());
   }
+  // edge-grab-v1 (edge_grab.hpp). A question about the one finger that is down, which rests there from now on for the look this
+  // returns: until it moves away, is lifted or anything else is done with the mouse. Nothing: no look.
+  std::optional<edge::Asked> edgeAsked(const Json& message) {
+    const auto asked = edge::question(message);
+    if (!asked) return {};
+    std::lock_guard lock(mutex_);
+    endLookLocked();
+    const auto finger = touchInputPoint(asked->x, asked->y, area_);
+    if (!finger || releasePending_ || edgeDrag_ || stroke_ || !buttons_.empty() || !touch_.only(asked->id)) return {};
+    // Never farther than a finger is wide, whatever is asked for.
+    const auto reach = [](double share, LONG from, LONG to) { return int(std::clamp<double>(std::lround(share * double(int64_t(to) - from - 1)), 1, 160)); };
+    edge::Asked look{++edgeToken_, asked->id, *finger, reach(asked->w, area_.left, area_.right), reach(asked->h, area_.top, area_.bottom), area_, {}};
+    resting_ = Resting{look.token, look.id, *finger, std::max(2, std::min(look.reachX, look.reachY) / 2)};
+    return look;
+  }
+  // The look's own thread: whether the finger still rests, the mouse for a moment beside it, and what was found.
+  bool edgeResting(uint64_t token) { std::lock_guard lock(mutex_); return resting_ && resting_->token == token; }
+  bool edgeHover(uint64_t token, const std::vector<POINT>& moves) {
+    std::lock_guard lock(mutex_);
+    if (!resting_ || resting_->token != token) return false;
+    if (!mouseWas_) { POINT was{}; mouseWas_ = GetCursorPos(&was) ? was : resting_->at; }
+    return injectMoves(moves);
+  }
+  void edgeBack(uint64_t token, const std::vector<POINT>& leave) {
+    std::lock_guard lock(mutex_);
+    if (!resting_ || resting_->token != token || !mouseWas_) return;  // who ended it brought the mouse back
+    if (!leave.empty()) (void)injectMoves(leave);
+    (void)injectMoves({*std::exchange(mouseWas_, std::nullopt)});
+  }
+  bool edgeFound(uint64_t token, const edge::Line& line) { std::lock_guard lock(mutex_); if (!resting_ || resting_->token != token) return false; edgeLine_ = line; return true; }
+  // The finger moves across the line this Host named: its touch is taken back, and the left button goes down on the line.
+  bool edgeTake(const Json& message) {
+    const auto id = edge::taken(message);
+    if (!id) return false;
+    std::lock_guard lock(mutex_);
+    if (releasePending_ || edgeDrag_ || !buttons_.empty() || !edgeLine_ || !resting_ || resting_->id != *id) return false;
+    edge::Drag drag{*id, *edgeLine_, resting_->at, edgeLine_->press, {}};
+    endLookLocked();
+    if (drag.line.aside && !touchAsideLocked(drag)) return false;
+    TouchContactInput gone; gone.id = *id; gone.phase = TouchPhase::cancel;
+    const auto now = std::chrono::steady_clock::now();
+    if (!touch_.apply({gone}, area_, now)) return false;
+    drag.listens = now + penMouseRest;
+    if (drag.line.wait) edge::native::rest(drag.line.wait);
+    std::vector<INPUT> press{edge::mouseTo(drag.mouse, bounds_()), edge::leftButton(true)};
+    // Chromium reads the press when the mouse is already elsewhere, and takes it for the mouse's.
+    if (drag.line.chromium) press.push_back(edge::mouseTo(edge::besideAlong(drag.mouse, drag.line.way, 2, area_), bounds_()));
+    const UINT done = injectAll(press);
+    if (done >= 2) { buttons_.insert("left"); edgeDrag_ = drag; }
+    return done >= 2;
+  }
+  bool edgeHeld() { std::lock_guard lock(mutex_); return edgeDrag_.has_value(); }
   size_t touchHeld() { return touch_.held(); }
   RemoteTouch::Stats touchStats() { return touch_.stats(); }
   // pen-input-v1: one pen frame on the streamed source rectangle, validated
@@ -439,6 +498,74 @@ class RemoteInput {
   void penTick() { pen_.tick(std::chrono::steady_clock::now()); }
   RemotePen::Stats penStats() { return pen_.stats(); }
  private:
+  // edge-grab-v1: a finger the client asked about, how far it may go before it no longer rests, and the line it was told of.
+  struct Resting { uint64_t token = 0; uint32_t id = 0; POINT at{}; int still = 0; };
+  std::optional<Resting> resting_; std::optional<POINT> mouseWas_; std::optional<edge::Line> edgeLine_; std::optional<edge::Drag> edgeDrag_; uint64_t edgeToken_ = 0;
+  std::function<UINT(std::vector<INPUT>&)> injectAll_;  // several in one call; without it one after the other
+  UINT injectAll(std::vector<INPUT>& inputs) {
+    if (injectAll_) return injectAll_(inputs);
+    UINT done = 0; for (auto& input : inputs) { if (inject_(input) != 1) break; ++done; }
+    return done;
+  }
+  bool injectMoves(const std::vector<POINT>& moves) {
+    const RECT desktop = bounds_(); std::vector<INPUT> inputs;
+    for (const POINT& at : moves) inputs.push_back(edge::mouseTo(at, desktop));
+    return injectAll(inputs) == inputs.size();
+  }
+  // The finger no longer rests: the mouse is back before whatever ended it is done.
+  void endLookLocked() {
+    resting_.reset(); edgeLine_.reset();
+    if (const auto was = std::exchange(mouseWas_, std::nullopt)) (void)injectMoves({*was});
+  }
+  // Over a browser the touch that is about to be taken back first goes where it is neither a tap nor a swipe (edge::aside). The
+  // button waits for it: a page that sees the finger lifted after the button went down could take it for the end of the drag.
+  bool touchAsideLocked(const edge::Drag& drag) {
+    const auto at = edge::aside(drag.line, drag.rest, area_);
+    const auto go = [&](POINT to) {
+      TouchContactInput contact; contact.id = drag.id; contact.phase = TouchPhase::move;
+      contact.x = double(to.x - area_.left) / double(int64_t(area_.right) - area_.left - 1); contact.y = double(to.y - area_.top) / double(int64_t(area_.bottom) - area_.top - 1);
+      return touch_.apply({contact}, area_, std::chrono::steady_clock::now());
+    };
+    if (!go(at[0])) return false;
+    edge::native::rest(edge::touchStill);
+    return go(at[1]);
+  }
+  // The drag is over: the button goes up there, or where the line is now.
+  void endEdgeLocked(std::optional<POINT> there = {}) {
+    const auto drag = std::exchange(edgeDrag_, std::nullopt);
+    if (!drag) return;
+    const POINT at = there.value_or(drag->mouse);
+    const RECT desktop = bounds_(); std::vector<INPUT> release;
+    // Chromium: the last movement, the button and a movement on in one call. However late it reads them, the mouse is then
+    // elsewhere, and it takes the first two for the mouse's (VS Code had let go where the line began, 3 of 8 fast drags).
+    if (drag->line.chromium) { (void)injectMoves(edge::movesTo(at, drag->line.way, edge::chromiumLast, area_)); release.push_back(edge::mouseTo(edge::besideAlong(at, drag->line.way, 1, area_), desktop)); }
+    if (drag->line.chromium || at.x != drag->mouse.x || at.y != drag->mouse.y) release.push_back(edge::mouseTo(at, desktop));
+    release.push_back(edge::leftButton(false)); const size_t needed = release.size();
+    if (drag->line.chromium) release.push_back(edge::mouseTo(edge::besideAlong(at, drag->line.way, 2, area_), desktop));
+    if (injectAll(release) >= needed) buttons_.erase("left"); else releaseFailed();
+  }
+  // A touch frame: the finger that holds a line moves it, and its part of the frame ends here. False: nothing else was in it.
+  bool edgeFingerLocked(std::vector<TouchContactInput>& frame) {
+    if (resting_) for (const auto& contact : frame) {
+      const auto at = touchInputPoint(contact.x, contact.y, area_);
+      if (contact.id == resting_->id && contact.phase == TouchPhase::move && at && std::abs(at->x - resting_->at.x) <= resting_->still && std::abs(at->y - resting_->at.y) <= resting_->still) continue;
+      endLookLocked(); break;
+    }
+    if (!edgeDrag_) return true;
+    const auto mine = std::find_if(frame.begin(), frame.end(), [this](const TouchContactInput& contact) { return contact.id == edgeDrag_->id; });
+    if (mine == frame.end()) return true;
+    const auto contact = *mine; frame.erase(mine);
+    if (contact.phase == TouchPhase::cancel) endEdgeLocked(edgeDrag_->line.press);
+    else if (const auto at = touchInputPoint(contact.x, contact.y, area_)) {
+      const POINT to = edge::dragged(edgeDrag_->line, edgeDrag_->rest, *at, area_);
+      if (contact.phase == TouchPhase::up) endEdgeLocked(to);
+      else if (to.x != edgeDrag_->mouse.x || to.y != edgeDrag_->mouse.y) {
+        edgeDrag_->mouse = to;
+        (void)injectMoves(edge::movesTo(to, edgeDrag_->line.way, edgeDrag_->line.chromium && std::chrono::steady_clock::now() < edgeDrag_->listens ? edge::chromiumMove : 1, area_));
+      }
+    }
+    return !frame.empty();
+  }
   // pen-button-drag-v1 (pen_input.hpp): a stroke that began with the side button. It
   // waits until it is a drag, which then is the left mouse button's from where the pen came down, or is lifted again, which is the pen's
   // tap with the button: a right click. Over Chromium a pen that touches nothing is the mouse, too: it passes over what the mouse does for
@@ -575,7 +702,7 @@ class Agent {
   // no capture: binds the session exactly as stream() does before capture.
   Agent(Status status,AgentBridge::Send local,RemoteInput::Injector injector,RemotePointerBounds bounds,TouchInjectionBackend touch={},PenInjectionBackend pen={})
       :status_(std::move(status)),local_(std::move(local)),input_(std::move(injector),true,std::move(bounds),std::move(touch),{},std::move(pen)){}
-  void inputLatencyTestStream(const Json& start,RECT area){stopStream();sessionId_=start.get("sessionId").string();inputLatency_.configure(start);configureCursor(start,area);configureCursorEcho(start);configureBackground(start);textInput_=textInputSessionRequested(start);touchInput_=touchInputSessionRequested(start);penInput_=penInputSessionRequested(start);relativeMouse_=relativeMouseSessionRequested(start);input_.area(area);streamStop_=false;active_=true;stopped_=false;}
+  void inputLatencyTestStream(const Json& start,RECT area){stopStream();sessionId_=start.get("sessionId").string();inputLatency_.configure(start);configureCursor(start,area);configureCursorEcho(start);configureBackground(start);textInput_=textInputSessionRequested(start);touchInput_=touchInputSessionRequested(start);edgeGrab_=edge::edgeGrabSessionRequested(start);penInput_=penInputSessionRequested(start);relativeMouse_=relativeMouseSessionRequested(start);input_.area(area);streamStop_=false;active_=true;stopped_=false;}
   // background-video-v1: whether the capture runs at the hidden pace, and whether the next picture is an IDR.
   bool backgroundTestHidden()const{return streamBackground_.load();}
   bool backgroundTestGranted()const{return backgroundGranted_.load();}
@@ -586,6 +713,8 @@ class Agent {
   bool textInputTestEnabled()const{return textInput_;}
   bool touchInputTestEnabled()const{return touchInput_;}
   bool penInputTestEnabled()const{return penInput_;}
+  bool edgeGrabTestEnabled()const{return edgeGrab_;}
+  bool edgeGrabTestHeld(){return input_.edgeHeld();}
   size_t touchTestHeld(){return input_.touchHeld();}
   RemotePen::Place penTestPlace(){return input_.penPlace();}
   InputLatencySession& inputLatencyTestState(){return inputLatency_;}
@@ -973,6 +1102,27 @@ class Agent {
   std::atomic<bool> touchInput_{false};
   // pen-input-v1: likewise for `pen` frames (pen_input.hpp).
   std::atomic<bool> penInput_{false};
+  // edge-grab-v1 (edge_grab.hpp): the client may ask for a line near a resting finger (edgeLook_, this Agent's last member).
+  std::atomic<bool> edgeGrab_{false};
+  edge::Env edgeEnv() {
+    edge::Env env = edge::native::env();
+    env.resting = [this](uint64_t token) { return input_.edgeResting(token); };
+    env.hover = [this](uint64_t token, const std::vector<POINT>& moves) { return input_.edgeHover(token, moves); };
+    env.back = [this](uint64_t token, const std::vector<POINT>& leave) { input_.edgeBack(token, leave); };
+    env.found = [this](uint64_t token, const edge::Line& line) { return input_.edgeFound(token, line); };
+    env.answer = [this](const edge::Asked& asked, const edge::Line& line) { text(edge::answer(asked.session, asked.id, line, asked.area)); };
+    return env;
+  }
+  uint32_t edgeTakes_ = 0;  // the dispatching thread
+  void edgeWord(const Json& message, bool taken) {
+    if (!edgeGrab_ || !touchInput_) return;
+    if (taken) { if (input_.edgeTake(message)) { ++edgeTakes_; wakeCapture(); } return; }
+    if (auto asked = input_.edgeAsked(message)) { asked->session = sessionId_; edgeLook_.ask(std::move(*asked)); }
+  }
+  // At the end of a stream whose client asked: what came of it, for the service's journal (edge::looksWord).
+  void edgeEnd() noexcept {
+    try { const auto counts = edgeLook_.takeCounts(); const auto takes = std::exchange(edgeTakes_, 0u); if (counts.asked && !sessionId_.empty()) text(edge::looksWord(sessionId_, counts, takes)); } catch (...) { }
+  }
   // relative-mouse-v1: likewise for `moveRelative` (remote_pointer.hpp).
   std::atomic<bool> relativeMouse_{false};
   // caret-v1 (caret_follow.hpp): granted for the session, the client's current
@@ -1656,7 +1806,7 @@ class Agent {
     // Not at a lock screen that this session has not been past yet.
     const bool speakerMute=local_&&speakerMuteSessionRequested(control)&&(show!=lockstream::Show::lockScreen||(lockBase_.session==sessionId_&&lockBase_.entered));
     // cursor-v1: only a session.start carrying the granted marker separates it.
-    configureCursor(control,source);textInput_=textInputSessionRequested(control);touchInput_=touchInputSessionRequested(control);penInput_=penInputSessionRequested(control);relativeMouse_=relativeMouseSessionRequested(control);configureCaret(control,source);configureCursorEcho(control);configureBackground(control);const bool cursorSeparated=cursorSeparated_,cursorEchoAllowed=cursorSeparated&&cursorEchoGranted_;
+    configureCursor(control,source);textInput_=textInputSessionRequested(control);touchInput_=touchInputSessionRequested(control);edgeGrab_=edge::edgeGrabSessionRequested(control);penInput_=penInputSessionRequested(control);relativeMouse_=relativeMouseSessionRequested(control);configureCaret(control,source);configureCursorEcho(control);configureBackground(control);const bool cursorSeparated=cursorSeparated_,cursorEchoAllowed=cursorSeparated&&cursorEchoGranted_;
     const bool lockMarked=local_&&!bridge_&&lockstream::requested(control),noConsole=lockMarked&&!lockstream::hasConsole(control);lockShown_=show==lockstream::Show::lockScreen;
     streamStop_ = false; active_ = true; if (local_) stopped_ = false;
     capture_ = std::thread([this, lockMarked, noConsole, show, maximumWidth, maximumHeight, fps, bitrate,source,sourceWidth,sourceHeight,device,audioRequested,audioOpusRequested,selectedCapture,epochFields,resized,session=sessionId_,rate,resumeBitrate,cursorSeparated,cursorEchoAllowed,viewportLimits,sizesV2,pixelBudget,sizeLimits,pixelCap,resizeStages,startBegan,speakerMute] {
@@ -2519,7 +2669,7 @@ class Agent {
     if(type=="input"||type=="input.reset"||type=="cursor.compose"||type=="cursor.echo"||type=="caret.watch"||type=="display.scale"||type=="stream.resize"||type=="session.stop"||type=="session.ended")if(auto input=directInput_.load())input->pause();
     if(type=="stream.tracks.ready"){if(auto input=trackInput_.load())input->acknowledge(message);return;}
     if (type == "input.reset") { if (bridge_) bridge_->control(message); else { input_.reset(); systemButtons_.clear(); } }
-    else if (type == "session.stop" || type == "session.ended") { caretEnd(); cursorEchoEnd(); backgroundEnd(); stopStream(); report(L"서버 연결됨 · 원격 접속 대기"); }
+    else if (type == "session.stop" || type == "session.ended") { caretEnd(); cursorEchoEnd(); backgroundEnd(); edgeEnd(); stopStream(); report(L"서버 연결됨 · 원격 접속 대기"); }
     else if (type == "input") {
       // input-latency-v1 adds nothing to the injected event: the same message is
       // applied in the same order. Service: a sampled input carries its receipt
@@ -2550,6 +2700,8 @@ class Agent {
         const auto* marker = std::get_if<bool>(&message.get(sysinput::workerMarker).value);
         const bool viaSystem = local_ && marker && *marker;
         systemInputNow_ = viaSystem;
+        // edge-grab-v1: words about a finger, no input of their own. Through the SYSTEM injector a finger stays what it is.
+        if (event == "edge" || event == "edgeTake") { if (!viaSystem) edgeWord(message, event == "edgeTake"); return; }
         if (viaSystem) {
           input_.injectedElsewhere(message);
           if (event == "button" && std::holds_alternative<bool>(message.get("down").value)) { const auto button = message.get("button").string(); if (message.get("down").boolean()) systemButtons_.insert(button); else systemButtons_.erase(button); }
@@ -2803,5 +2955,7 @@ class Agent {
   // Declared last: destroyed (joined) first, while the queue it writes to and
   // the bridge (released after this Agent) still exist.
   ThumbnailRunner thumbnails_;
+  // Likewise: its thread moves the mouse with input_ and answers through the queue.
+  edge::Look edgeLook_{edgeEnv()};
 };
 }

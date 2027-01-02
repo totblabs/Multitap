@@ -105,7 +105,7 @@ void main() {
       await _tap(tester, 'apply-stream-settings');
       expect(applied, isEmpty, reason: 'unchanged reconnect remains disabled');
 
-      await _tap(tester, 'stream-fps-60');
+      await _tap(tester, 'stream-fps-0');
       await _tap(tester, 'stream-bitrate-100');
       expect(
         applied,
@@ -162,7 +162,7 @@ void main() {
         applied: applied,
         cancel: () => cancelled++,
       );
-      await _tap(tester, 'stream-fps-60');
+      await _tap(tester, 'stream-fps-0');
       await _tap(tester, 'stream-bitrate-100');
       await _tap(tester, 'cancel-stream-settings');
       expect(cancelled, 1);
@@ -236,7 +236,7 @@ void main() {
       // The line changes no choice: 다시 연결 still needs one.
       await _tap(tester, 'apply-stream-settings');
       expect(applied, isEmpty);
-      await _tap(tester, 'stream-fps-60');
+      await _tap(tester, 'stream-fps-0');
       await _tap(tester, 'apply-stream-settings');
       expect(applied.single.fps, 60);
       expect(tester.takeException(), isNull);

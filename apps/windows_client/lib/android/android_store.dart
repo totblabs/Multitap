@@ -70,11 +70,38 @@ class AndroidUpdateNote {
 /// Sound is no choice: every connection asks for it (PC and Android
 /// alike).
 class AndroidStreamQuality {
-  const AndroidStreamQuality({this.fps = 60, this.bitrate = automatic});
-  final int fps, bitrate;
+  const AndroidStreamQuality({
+    this.fps = 60,
+    this.bitrate = automatic,
+    this.rateCap = 0,
+  }) : assert(rateCap == 0 || fps == 60);
 
-  /// A saved value of 60 selects the viewing display's frame rate when supported.
+  /// [fps] is 30, or 60: as fast as this screen and the desktop go, but not
+  /// above [rateCap] (0: no ceiling, 자동), as in [StreamOptions].
+  final int fps, bitrate, rateCap;
+
   static const recommended = AndroidStreamQuality();
+
+  /// The frame rate choice as the settings show it: 0 (자동), one of
+  /// [streamRateCaps], or 30.
+  int get rate => fps == 30 ? 30 : rateCap;
+  AndroidStreamQuality withRate(int rate) => AndroidStreamQuality(
+    fps: rate == 30 ? 30 : 60,
+    rateCap: rate == 30 ? 0 : rate,
+    bitrate: bitrate,
+  );
+  AndroidStreamQuality withBitrate(int bitrate) =>
+      AndroidStreamQuality(fps: fps, rateCap: rateCap, bitrate: bitrate);
+
+  /// The frame rates to choose from on a screen of [viewHz], as on Windows
+  /// (stream_settings_dialog.dart). Rates above 120 are only listed for a
+  /// screen that has them: few phones and tablets do.
+  static List<int> rates(int viewHz) => [
+    0,
+    for (final rate in streamRateCaps)
+      if (rate <= 120 || rate <= viewHz) rate,
+    30,
+  ];
 
   /// [bitrate] value for the automatic rate (bitrate-adaptive-v1 where the
   /// desktop supports it: the Host follows what the network carries; the
@@ -106,6 +133,7 @@ class AndroidStreamQuality {
       // Quality memory stores no geometry. Each route supplies its measured
       // workspace; negotiated decoder capacity belongs to the connection.
       fps: fps,
+      rateCap: rateCap,
       bitrate: bitrate == automatic ? 20000000 : bitrate * 1000000,
       monitor: '0',
       bitrateMode: bitrate == automatic
@@ -115,7 +143,7 @@ class AndroidStreamQuality {
   }
 
   /// The choices [options] make, within this device's choices (an unknown
-  /// rate reads as 자동, an unknown frame rate as 60 fps).
+  /// bitrate or frame rate reads as 자동).
   static AndroidStreamQuality of(StreamOptions options) {
     final rate = options.automaticBitrate
         ? options.bitrateCap
@@ -124,6 +152,9 @@ class AndroidStreamQuality {
     return AndroidStreamQuality(
       fps: options.fps == 30 ? 30 : 60,
       bitrate: bitrates.contains(mbps) ? mbps : automatic,
+      rateCap: streamRateCaps.contains(options.rateChoice)
+          ? options.rateChoice
+          : 0,
     );
   }
 
@@ -139,9 +170,11 @@ class AndroidStreamQuality {
         : bitrateLabel(bitrate);
   }
 
-  static String frameRateLabel(int fps) => fps == 60 ? '${l10n.targetFrameRate} ${l10n.auto}' : '$fps fps';
+  /// A frame rate choice ([rate]) in words.
+  static String frameRateLabel(int rate) =>
+      rate == 0 ? '${l10n.targetFrameRate} ${l10n.auto}' : '$rate fps';
 
-  String get label => '${frameRateLabel(fps)} · ${bitrateLabel(bitrate)}';
+  String get label => '${frameRateLabel(rate)} · ${bitrateLabel(bitrate)}';
 
   /// A saved choice; its `audio` (an earlier version's, possibly false) is
   /// read past and never applied.
@@ -152,9 +185,13 @@ class AndroidStreamQuality {
           [30, 60].contains(data['fps']) &&
           bitrates.contains(data['bitrate']) &&
           (data['audio'] == null || data['audio'] is bool)) {
+        final cap = data['rateCap'];
         return AndroidStreamQuality(
           fps: data['fps'] as int,
           bitrate: data['bitrate'] as int,
+          rateCap: data['fps'] == 60 && streamRateCaps.contains(cap)
+              ? cap as int
+              : 0,
         );
       }
     } on FormatException {
@@ -165,7 +202,38 @@ class AndroidStreamQuality {
 
   /// `audio` stays in the saved form, always true: an earlier version of the
   /// app reads a choice only with it.
-  String encode() => jsonEncode({'fps': fps, 'bitrate': bitrate, 'audio': true});
+  /// `rateCap` only where the user chose one: an earlier version reads past it
+  /// and takes the choice as 자동.
+  String encode() => jsonEncode({
+    'fps': fps,
+    'bitrate': bitrate,
+    'audio': true,
+    if (rateCap != 0) 'rateCap': rateCap,
+  });
+}
+
+/// The highest frame rate this screen ([viewHz], null while it is asked) and
+/// a desktop that sends [hostFps] reach together: what 자동 goes up to.
+int androidRateTop(int? viewHz, int hostFps) =>
+    streamRateTop(viewHz ?? hostFps, hostFps);
+
+/// What sets that top, the desktop or this screen, as the Windows settings say
+/// it. Null while only the screen could tell.
+String? androidRateHint(int? viewHz, int hostFps) {
+  final top = androidRateTop(viewHz, hostFps);
+  if (hostFps <= 60 || viewHz != null && hostFps < viewHz) {
+    return l10n.frameRateDesktopTop(top);
+  }
+  return viewHz == null ? null : l10n.frameRateScreenTop(top);
+}
+
+/// [androidRateHint] where it is the reason that some of the numbers cannot be
+/// pressed, null where all of them can.
+String? androidRateReason(int? viewHz, int hostFps) {
+  final top = androidRateTop(viewHz, hostFps);
+  return AndroidStreamQuality.rates(viewHz ?? 60).any((rate) => rate > top)
+      ? androidRateHint(viewHz, hostFps)
+      : null;
 }
 
 /// The screen edge the session's tool bubble rests on.

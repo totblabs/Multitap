@@ -257,9 +257,17 @@ inline constexpr uint32_t factTexture = 1u << 16,  // takes the capture's pictur
 inline constexpr uint32_t openingFacts(const Sps& sps, uint32_t flags) {
   return uint32_t(sps.level) | uint32_t(std::min<uint8_t>(sps.references, 15)) << 8 | uint32_t(sps.countType & 3) << 12 | flags;
 }
-// An AMD card is not asked for more in this release, whatever it takes: that it opens at a rate does not say that it keeps
-// up, and none was there to measure. The records of real ones (hostAction 200 stage 265) have to say so first.
-inline constexpr int highestRate = 60;
+// amf-rate-v1: the most pictures a second an AMD card is asked for. That it opens at a rate does not say that it keeps up, so
+// the records of real ones decided (hostAction 200 stage 265; two Radeon 780M, 25 encoders on 2027-01-01 and 02, all at 60 a
+// second): a picture took 2.2 to 2.5 ms at 1264x760, 2.9 to 3.7 at 1580x952, 3.4 to 4.1 at 1920x1080 and 6.9 to 7.2 at
+// 2960x1848. That is 1.3 ms and 1.05 more for each million pixels. A rate is asked for where this leaves a third of every
+// picture's time free, for a game beside it made them up to 1.4 times as long. Until Host 1.1.127 it was 60 at every size.
+// A card that does not keep up all the same is led down as every other one (the load of two windows, agent.hpp).
+inline constexpr int highestRate = 120;
+inline constexpr int askedRate(uint64_t width, uint64_t height) {
+  const uint64_t pixels = width * height;
+  return pixels <= 3700000 ? highestRate : pixels <= 5500000 ? 90 : 60;
+}
 // The most one picture may have (MAX_AU_SIZE), in bits: four shares of the target, and never less than an IDR of this size
 // takes at the highest QP, or the encoder is asked for what no stream of H.264 is. That is 8 bits for each macroblock,
 // from the syntax of an I slice in CAVLC (ITU-T H.264 7.3.5, tables 7-11 and 9-5): 3 or 5 for the type of an Intra 16x16

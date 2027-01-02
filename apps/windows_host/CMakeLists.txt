@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.127 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.128 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -435,6 +435,16 @@ add_executable(MultitapHostPenInputTest EXCLUDE_FROM_ALL src/pen_input_test.cpp)
 target_compile_definitions(MultitapHostPenInputTest PRIVATE MULTITAP_INPUT_LATENCY_TEST MULTITAP_AGENT_PUBLICATION_TEST)
 target_link_libraries(MultitapHostPenInputTest PRIVATE host_engine winhttp crypt32)
 target_compile_options(MultitapHostPenInputTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# edge-grab-v1 (edge_grab.hpp): the words, which cursors drag a line, lines in a picture, places of a window's border, the
+# look and the drag (substituted Windows and injectors; no OS input, no window).
+add_executable(MultitapHostEdgeGrabTest EXCLUDE_FROM_ALL src/edge_grab_test.cpp)
+target_compile_definitions(MultitapHostEdgeGrabTest PRIVATE MULTITAP_INPUT_LATENCY_TEST MULTITAP_AGENT_PUBLICATION_TEST)
+target_link_libraries(MultitapHostEdgeGrabTest PRIVATE host_engine winhttp crypt32)
+target_compile_options(MultitapHostEdgeGrabTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# ... and the same look and drag with a real finger and mouse, driven by text (tools/probes/edge; GitHub's machines only).
+add_executable(MultitapHostEdgeGrabProbe EXCLUDE_FROM_ALL src/edge_grab_probe.cpp)
+target_link_libraries(MultitapHostEdgeGrabProbe PRIVATE host_engine winhttp crypt32)
+target_compile_options(MultitapHostEdgeGrabProbe PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # relative-mouse-v1: the INPUT of a movement, refusals, worker Agent gating and
 # Session0 forwarding (substituted injector; no OS input).
 add_executable(MultitapHostRelativeMouseTest EXCLUDE_FROM_ALL src/relative_mouse_test.cpp)

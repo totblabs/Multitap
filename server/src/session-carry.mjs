@@ -34,7 +34,7 @@ const format = 1, maxAgeMs = 60000, lateMs = 2000, maxBytes = 4 * 1024 * 1024;
 const kept = ['id', 'desktopId', 'localPc', 'userId', 'tokenHash', 'createdAt', 'mode', 'observability', 'stopProtocol', 'options', 'maxStreamFps', 'epochMedia',
   'initialViewport', 'profileViewport', 'profileTracks', 'profilePreparing', 'profileDispatched', 'viewportEncoderLimits', 'clipboardEnabled', 'clipboardPolicy', 'clipboardProtocol', 'clipboardSync', 'clipboardWiden', 'clipboardLivePolicy',
   'bitrateAdaptive', 'cursorTracks', 'cursorEcho', 'cursorCompose', 'backgroundVideo', 'gamepad', 'pointerHold', 'lock', 'textInput', 'displayScaleControl', 'displayScale', 'displayScaleOutputs',
-  'touchInput', 'penInput', 'horizontalWheel', 'relativeMouse', 'caret', 'streamSize', 'streamSizeVersion', 'print', 'driveEnabled', 'driveFs', 'driveClosed', 'deviceReach', 'source', 'usb',
+  'touchInput', 'penInput', 'edgeGrab', 'horizontalWheel', 'relativeMouse', 'caret', 'streamSize', 'streamSizeVersion', 'print', 'driveEnabled', 'driveFs', 'driveClosed', 'deviceReach', 'source', 'usb',
   'udpMedia', 'udpDirect', 'udpTracks', 'udpGranted', 'udpKeyed', 'audioOpus', 'resume', 'epoch', 'nextEpoch', 'streamReady', 'awaitingKeyFrame', 'clientOrigin', 'hostDispatched', 'notices', 'channelResume',
   // 모니터링 (usage.mjs): the picture's size, which the Host says only when it changes.
   'usagePicture'];

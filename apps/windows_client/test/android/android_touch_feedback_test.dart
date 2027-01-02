@@ -35,6 +35,7 @@ Uint8List _video(int pts, {bool key = false}) {
 
 class _Rig {
   final sockets = <SessionSocket>[];
+  final stats = <Map<String, Object>>[];
 
   /// The haptics asked of the platform, in order: the HapticFeedbackType
   /// name, or 'vibrate' (Android's LONG_PRESS).
@@ -68,6 +69,7 @@ Future<_Rig> _open(
   WidgetTester tester,
   AndroidTouchMode mode, {
   AndroidTouchContacts? contacts,
+  bool edges = false,
 }) async {
   tester.view.physicalSize = const Size(1080, 2400);
   tester.view.devicePixelRatio = 3;
@@ -111,7 +113,10 @@ Future<_Rig> _open(
           webSocketUrl: Uri.parse(
             'wss://fixture.invalid/api/v1/sessions/android-session',
           ),
+          touchInput: edges,
+          edgeGrab: edges,
         ),
+        onStats: (row, _) => rig.stats.add(row),
         sessionFactory: (connection, media, statsSink) => RemoteSession(
           connection: connection,
           token: 'not-persisted',
@@ -198,6 +203,12 @@ Future<void> _zoom(WidgetTester tester) async {
 /// The picture point (0..1) of a button message.
 Offset _at(Map<String, dynamic> m) =>
     Offset((m['x'] as num).toDouble(), (m['y'] as num).toDouble());
+
+/// Everything a finger told the desktop, in order.
+List<Map<String, dynamic>> _fingers(_Rig rig) => [
+  for (final m in rig.sockets.last.sent)
+    if (const ['touch', 'edge', 'edgeTake'].contains(m['event'])) m,
+];
 
 void main() {
   setUp(() {
@@ -389,5 +400,89 @@ void main() {
     expect(_drawn(tester).circles, _near(cursor));
     await tester.pump(const Duration(seconds: 1));
     await _close(tester);
+  });
+
+  testWidgets('the line beside a finger: asked for, lit, taken and counted', (
+    tester,
+  ) async {
+    final rig = await _open(tester, AndroidTouchMode.direct, edges: true);
+    try {
+      // The first touch takes the session; what follows is real touch.
+      await tester.tapAt(const Offset(60, 320));
+      await tester.pump(const Duration(milliseconds: 500));
+      rig
+        ..sockets.last.sent.clear()
+        ..haptics.clear();
+      // The picture is 360 by 202.5 dp at 298.75; the line at 0.5 is 180.
+      final finger = await tester.startGesture(const Offset(188, 400));
+      await tester.pump(const Duration(milliseconds: 30));
+      await tester.pump(const Duration(milliseconds: 20));
+      var said = _fingers(rig);
+      expect([for (final m in said) m['event']], ['touch', 'edge']);
+      final id = (said[0]['contacts'] as List).single['id'];
+      expect(said[1]['id'], id);
+      expect(said[1]['x'], closeTo(188 / 360, 1e-6));
+      rig.sockets.last.incoming.add(
+        jsonEncode({
+          'type': 'edge.line',
+          'id': id,
+          'x': .5,
+          'y': .5,
+          'left': .5,
+          'top': 0,
+          'right': .5,
+          'bottom': 1,
+        }),
+      );
+      for (var n = 0; n < 15; n++) {
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(find.byKey(const Key('android-edge-light')), findsOneWidget);
+      expect(rig.haptics, ['selectionClick']);
+      for (var n = 1; n <= 30; n++) {
+        await finger.moveTo(
+          Offset(188 + n.toDouble(), 400),
+          timeStamp: Duration(milliseconds: 400 + 10 * n),
+        );
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(rig.haptics, ['selectionClick', 'lightImpact']);
+      await finger.up(timeStamp: const Duration(milliseconds: 720));
+      await tester.pump(const Duration(milliseconds: 20));
+      said = _fingers(rig);
+      expect(said.indexWhere((m) => m['event'] == 'edgeTake'), 2);
+      final after = said.sublist(3);
+      expect(after.every((m) => m['event'] == 'touch'), isTrue);
+      expect((after.last['contacts'] as List).single, {
+        'id': id,
+        'phase': 'up',
+        'x': closeTo(218 / 360, 1e-3),
+        'y': closeTo((400 - 298.75) / 202.5, 1e-3),
+      });
+      expect(rig.buttons, isEmpty, reason: 'the Host presses the button');
+      await tester.pumpAndSettle(const Duration(milliseconds: 50));
+      expect(find.byKey(const Key('android-edge-light')), findsNothing);
+      for (var n = 2; n <= 5; n++) {
+        rig.sockets.last.incoming.add(_video(16667 * n));
+        await tester.pump(const Duration(seconds: 1));
+      }
+    } finally {
+      await _close(tester);
+    }
+    final row = rig.stats.firstWhere((row) => row.containsKey('edgeAsked'));
+    expect(
+      [
+        for (final name in const [
+          'edgeAsked',
+          'edgeLines',
+          'edgeLit',
+          'edgeTaken',
+          'edgePassed',
+        ])
+          row[name],
+      ],
+      [1, 1, 1, 1, 0],
+    );
+    expect(row['edgeMs'], isA<int>());
   });
 }

@@ -10,6 +10,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.os.Process
 import android.system.Os
 import android.system.OsConstants
@@ -373,6 +374,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
 
     private fun call(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "screenRate" -> tellScreenRate(result)
             "startTracks" -> beginTracks(call, result)
             "start" -> {
                 beginStart(call, result)
@@ -1394,10 +1396,16 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
      */
     private fun preferStreamRefresh(fps: Int?) {
         if (!registerChannels) return
-        streamingRefreshFps = fps
+        // The stream's own request, or its end, is what counts from here, not a look's (tellScreenRate).
+        lookedFor = null; lookedBack = null; main.removeCallbacks(lookOver)
         // With the display request: the stream's Wi-Fi lock is held while it runs and is shown.
         wifi?.streaming(fps != null)
         thermal?.streaming(fps != null)
+        holdRefresh(fps)
+    }
+
+    private fun holdRefresh(fps: Int?) {
+        streamingRefreshFps = fps
         try {
             val window = activity.window
             val attributes = window.attributes
@@ -1445,7 +1453,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
             val wanted = androidStreamHoldMode(current, modes, fps)
             val surfaces = surfaceViews().map { System.identityHashCode(it.holder.surface) }.fold(0) { a, b -> a * 31 + b }
             if (androidRefreshNeedsReapply(appliedMode, appliedSurfaces, wanted, surfaces, activity.window.attributes.preferredDisplayModeId)) {
-                preferStreamRefresh(fps)
+                holdRefresh(fps)
             }
         } catch (_: Exception) {}
     }
@@ -1468,6 +1476,51 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
         val listener = displayListener ?: return
         displayListener = null
         try { (activity.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(listener) } catch (_: Exception) {}
+    }
+
+    // Main thread: the rate a look asked the screen for, and the running stream's own, which it goes back to.
+    private var lookedFor: Int? = null
+    private var lookedBack: Int? = null
+    private val lookOver = Runnable { endLook() }
+
+    private fun endLook() {
+        if (lookedFor == null) return
+        val back = lookedBack
+        lookedFor = null; lookedBack = null; main.removeCallbacks(lookOver)
+        holdRefresh(back)
+    }
+
+    private val screenRate = ScreenRate(object : ScreenRate.Port {
+        override fun now() = SystemClock.uptimeMillis()
+        override fun shows() = try { currentDisplay()?.refreshRate?.roundToInt() ?: 0 } catch (_: Exception) { 0 }
+        override fun fastest() = try {
+            currentDisplay()?.let { shown ->
+                val mode = shown.mode
+                shown.supportedModes.filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
+                    .maxOfOrNull { it.refreshRate }?.roundToInt()
+            } ?: 0
+        } catch (_: Exception) { 0 }
+        override fun ask(rate: Int) {
+            main.removeCallbacks(lookOver)
+            if (lookedFor == null) lookedBack = streamingRefreshFps
+            lookedFor = rate
+            holdRefresh(rate)
+        }
+        // A running stream gets its own rate back at once; before a connection the request waits for the stream that follows.
+        override fun done() { if (lookedBack != null) endLook() else if (lookedFor != null) main.postDelayed(lookOver, ScreenRate.HELD_MILLIS) }
+        override fun later(millis: Long, then: () -> Unit) { main.postDelayed(then, millis) }
+    })
+
+    /** screen-rate-v1, for a connection and the frame rate choices. A television is only read: another rate is another HDMI mode, which blanks it. */
+    private fun tellScreenRate(result: MethodChannel.Result) {
+        if (disposed || !registerChannels) { result.success(null); return }
+        if (AndroidTv.isTelevision(activity)) {
+            val hz = try { currentDisplay()?.refreshRate?.roundToInt() } catch (_: Exception) { null }
+            result.success(hz?.let { mapOf("hz" to it) }); return
+        }
+        screenRate.look { said ->
+            if (!disposed) result.success(mapOf("hz" to said.hz, "before" to said.before, "fastest" to said.fastest, "ms" to said.millis))
+        }
     }
 
     private fun surfaceViews(): List<SurfaceView> {
@@ -1494,7 +1547,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
                 if (rate != null && hookedSurfaces.put(view, true) == null) {
                     view.holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
-                            main.post { streamingRefreshFps?.let(::preferStreamRefresh) }
+                            main.post { streamingRefreshFps?.let(::holdRefresh) }
                         }
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
                         override fun surfaceDestroyed(holder: SurfaceHolder) {}

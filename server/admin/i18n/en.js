@@ -3325,6 +3325,8 @@ export default {
   "timeline.234": "A connection began, so the measurement stopped",
   "timeline.235": "Still telling {value} fps",
   "timeline.236": "Nothing is known, so 60 fps is told",
+  "timeline.372": "The graphics card made the pictures: up to {value} fps is told",
+  "timeline.373": "The processor made the pictures: up to {value} fps is told",
   "timeline.237": "Target {from} → {to} Mbps",
   "timeline.238": "Raised after a screen change showed room on the path: {count}",
   "timeline.239": "Bursts slowed to what the path carries: {count} (now {value} Mbps)",

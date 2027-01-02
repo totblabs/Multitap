@@ -19,6 +19,7 @@ import '../data/remote_session.dart';
 import '../data/session_failure.dart';
 import '../data/session_gamepads.dart';
 import '../data/stream_display_entry.dart' show restartPollInterval;
+import '../data/stream_capacity.dart' show viewRefreshRate;
 import '../data/stream_size.dart'
     show DecoderLimits, EncodeLimit, nativeDecoderLimits;
 import '../data/stream_stats_report.dart' show StreamStatsSink;
@@ -52,6 +53,7 @@ import '../ui/stream_observation_overlay.dart';
 import '../ui/stream_session_stats.dart' show appCpuLabel;
 import 'android_application.dart';
 import 'android_cursor.dart';
+import 'android_edge_grab.dart';
 import 'android_drive.dart';
 import 'android_folder_chooser.dart';
 import 'android_game_mouse.dart';
@@ -84,7 +86,7 @@ import '../l10n/l10n.dart';
 /// 터치 mode's real Windows touch contacts on a session that granted
 /// touch-input-v1 (each contact goes out as its own one-contact frame; the
 /// Host keeps the others where they were).
-class _SessionTouchContacts implements AndroidTouchContacts {
+class _SessionTouchContacts implements AndroidEdgeContacts {
   _SessionTouchContacts(
     this.session,
     this.counters, {
@@ -116,6 +118,28 @@ class _SessionTouchContacts implements AndroidTouchContacts {
       ),
     ]);
   }
+
+  @override
+  bool get edges => session.edgeGrab;
+  final _wait = Stopwatch();
+
+  @override
+  void askEdge(int id, Offset point, Size reach) {
+    if (!session.askEdge(id & touchInputMaxId, point, reach)) return;
+    counters.edgeAsked++;
+    _wait
+      ..reset()
+      ..start();
+  }
+
+  /// The desktop named a line.
+  void answered() {
+    counters.edgeLines++;
+    counters.edgeMs = math.max(counters.edgeMs, _wait.elapsedMilliseconds);
+  }
+
+  @override
+  void takeEdge(int id) => session.takeEdge(id & touchInputMaxId);
 }
 
 /// One more desktop of the list, as the session menu names it; [state] says
@@ -197,6 +221,7 @@ class AndroidRemoteView extends StatefulWidget {
     this.pictureBuilder,
     this.onOptions,
     this.maxBitrate,
+    this.maxStreamFps = 60,
     this.relativeMouseNative,
     this.usbGameMouseNative,
     this.heldMouseNative,
@@ -237,6 +262,9 @@ class AndroidRemoteView extends StatefulWidget {
   /// The desktop's bitrate-adaptive-v1 ceiling (null: released), for which
   /// 화질 모드 the choices read as.
   final int? maxBitrate;
+
+  /// The most frames a second the desktop sends, for the 목표 프레임 choices.
+  final int maxStreamFps;
 
   /// Connects with the measured [options] and, where the Host supports
   /// display-scale-v1, the Windows display scale to ask for (else null).
@@ -451,6 +479,17 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// What the next connection asks for ([AndroidRemoteView.options] until
   /// 설정 changes it).
   late StreamOptions _options = widget.options;
+
+  /// screen-rate-v1: a resting tablet's screen needs a moment to show its
+  /// fastest rate, so it is asked beside the other preparations. The
+  /// connection (HttpBrokerApi) then finds the answer there.
+  void _askScreenRate() {
+    final choice = _options.rateChoice;
+    if (widget.maxStreamFps > 60 && (choice == 0 || choice > 60)) {
+      unawaited(viewRefreshRate(false).then((_) {}, onError: (Object _) {}));
+    }
+  }
+
   bool _dualOutputs = false;
   String? _selectedTrackId;
   StreamTrack? get _selectedOutput {
@@ -502,7 +541,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
               : _sessionContacts = _SessionTouchContacts(
                   session,
                   _counters,
-                  beforeDown: () => _deliver(_holdKeys(press: true)),
+                  beforeDown: () {
+                    _media?.cursorState.touch();
+                    _deliver(_holdKeys(press: true));
+                  },
                 ));
     },
   );
@@ -689,6 +731,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     // Where Android's folder picker cannot open: this app's own folder list.
     _driveFiles.chooser = _chooseFolder;
     _readDensity();
+    _askScreenRate();
     _field.addListener(_typed);
     _penSignals = AndroidPenSignals.events.listen(
       (event) {
@@ -1164,6 +1207,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
               audio: viewportOptions.audio,
               bitrateMode: viewportOptions.bitrateMode,
               bitrateCap: viewportOptions.bitrateCap,
+              rateCap: viewportOptions.rateCap,
               monitor: 'all',
             );
       asked = true;
@@ -1238,6 +1282,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       // places or movement.
       session.onPointerStanding = (word) {
         if (mounted && identical(session, _session)) _heldMouse.word(word);
+      };
+      // edge-grab-v1: the line beside the finger that rests.
+      session.onEdgeLine = (line) {
+        if (!mounted || !identical(session, _session)) return;
+        _sessionContacts?.answered();
+        _touch.edge.line(line);
       };
       session.setAndroidForeground(_inFront);
       final actions = AndroidInputActions(
@@ -2288,6 +2338,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         mode: _touch.mode,
         textInput: session?.textInput == true,
         penInput: session?.penInput == true,
+        edgeGrab: session?.edgeGrab == true,
       ),
       // system-keys-v1: how this device lets the desktop have Alt+Tab and the
       // Windows key (AndroidSystemKeys.code).
@@ -2323,6 +2374,11 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         unawaited(HapticFeedback.lightImpact());
       case AndroidTouchCue.dragEnd:
         unawaited(HapticFeedback.selectionClick());
+      // The line lit up, and goes along with the finger from here on.
+      case AndroidTouchCue.edge || AndroidTouchCue.edgeEnd:
+        unawaited(HapticFeedback.selectionClick());
+      case AndroidTouchCue.edgeTake:
+        unawaited(HapticFeedback.lightImpact());
       case AndroidTouchCue.zoomLimit:
         unawaited(HapticFeedback.selectionClick());
       case AndroidTouchCue.keyboard:
@@ -4144,6 +4200,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
               key: const Key('android-recovery-quality-dialog'),
               options: _options,
               maxBitrate: widget.maxBitrate,
+              maxStreamFps: widget.maxStreamFps,
               onCancel: () => Navigator.of(dialog).pop(),
               onApply: (value) => Navigator.of(dialog).pop(value),
             ),
@@ -4713,6 +4770,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     mode: _touch.mode,
     // 터치 on a Host that granted touch-input-v1 is real Windows touch.
     realTouch: _session?.touchInput ?? false,
+    edges: _session?.edgeGrab ?? false,
     onClose: _foldBar,
     tips: _session == null
         ? const []
@@ -4725,6 +4783,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     key: const Key('android-settings-panel'),
     options: _options,
     maxBitrate: widget.maxBitrate,
+    maxStreamFps: widget.maxStreamFps,
     // The no-sound-device line only when the Host said so.
     audioDeviceMissing: session.remoteAudioMissing,
     onCancel: _closePanel,
@@ -5178,7 +5237,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             showPin: false,
             quality: true,
             qualitySummary:
-                '${preset?.label ?? l10n.custom} · ${_options.fps} fps',
+                // The rate this connection really has, not the choice: 자동
+                // is 120 on a 120 Hz screen.
+                '${preset?.label ?? l10n.custom} · '
+                '${session.connection.options.fps} fps',
             qualityKey: const Key('android-session-settings'),
             mouseLock: _gameMouseOffered && !session.pointerHold
                 ? _gameMouse
@@ -6572,6 +6634,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                                     cues: _cues,
                                     view: () => _view,
                                     longPress: _touch.longPress,
+                                  ),
+                                ),
+                                Positioned.fill(
+                                  child: AndroidEdgeLight(
+                                    mark: _touch.edge.mark,
+                                    view: () => _view,
                                   ),
                                 ),
                               ],

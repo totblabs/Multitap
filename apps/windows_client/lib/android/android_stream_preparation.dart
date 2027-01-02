@@ -67,6 +67,9 @@ StreamOptions androidViewportOptions(
     // and 절약's ceiling with it.
     bitrateMode: quality.bitrateMode,
     bitrateCap: quality.bitrateCap,
+    // The user's ceiling on the frame rate: it holds the connection where its
+    // rate is chosen (HttpBrokerApi), and is never sent.
+    rateCap: quality.rateCap,
   );
 }
 
@@ -606,6 +609,7 @@ class AndroidStreamPreparation {
         monitor: options.monitor,
         bitrateMode: options.bitrateMode,
         bitrateCap: options.bitrateCap,
+        rateCap: options.rateCap,
       );
     }
     if (displayScale != null &&

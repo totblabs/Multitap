@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../data/display_scale.dart';
 import '../models/session_guide.dart';
+import '../data/stream_capacity.dart' show viewRefreshRate;
 import '../models/stream_options.dart';
 import '../ui/korean_text.dart';
 import '../ui/session_menu.dart' show SessionChrome;
@@ -17,7 +18,8 @@ import 'android_sharp_picture.dart'
         androidSharpHint,
         androidSharpMiddleDetail,
         androidSharpMiddleHint;
-import 'android_store.dart' show AndroidStreamQuality;
+import 'android_store.dart'
+    show AndroidStreamQuality, androidRateReason, androidRateTop;
 import 'android_toolbar.dart';
 import 'android_touch.dart';
 import '../l10n/l10n.dart';
@@ -618,9 +620,14 @@ class AndroidStreamSettingsPanel extends StatefulWidget {
     required this.onApply,
     required this.onCancel,
     this.maxBitrate,
+    this.maxStreamFps = 60,
     this.audioDeviceMissing = false,
   });
   final StreamOptions options;
+
+  /// The most frames a second the desktop sends, as
+  /// [DesktopMachine.maxStreamFps] on Windows.
+  final int maxStreamFps;
 
   /// The desktop's bitrate-adaptive-v1 ceiling, for which 화질 모드 the
   /// choices read as.
@@ -643,22 +650,27 @@ class _AndroidStreamSettingsPanelState
     extends State<AndroidStreamSettingsPanel> {
   late final _initial = AndroidStreamQuality.of(widget.options);
   late var _choice = _initial;
+  // How fast this screen goes; null until it answered (screen-rate-v1).
+  int? _viewHz;
+
+  @override
+  void initState() {
+    super.initState();
+    viewRefreshRate(false).then((hz) {
+      if (mounted) setState(() => _viewHz = hz);
+    });
+  }
 
   bool get _changed =>
-      _choice.fps != _initial.fps || _choice.bitrate != _initial.bitrate;
-
-  void _set({int? fps, int? bitrate}) => setState(
-    () => _choice = AndroidStreamQuality(
-      fps: fps ?? _choice.fps,
-      bitrate: bitrate ?? _choice.bitrate,
-    ),
-  );
+      _choice.rate != _initial.rate || _choice.bitrate != _initial.bitrate;
 
   @override
   Widget build(BuildContext context) {
     final chrome = SessionChrome.of(context);
     const automatic = AndroidStreamQuality.automatic;
     final preset = StreamPreset.of(_choice.options, widget.maxBitrate);
+    final top = androidRateTop(_viewHz, widget.maxStreamFps);
+    final reason = androidRateReason(_viewHz, widget.maxStreamFps);
     return AndroidToolbarPanel(
       title: SessionTool.settings.androidLabel,
       // On its side: 화질 모드 and 목표 프레임 left, the rest right.
@@ -709,15 +721,23 @@ class _AndroidStreamSettingsPanelState
           ],
         ),
         AndroidPanelChoices(
-          label: l10n.targetFrameRate,
-          minWidth: 92,
+          key: const Key('stream-fps'),
+          label: l10n.targetFrameRateFps,
+          note: reason,
+          minWidth: 52,
           items: [
-            for (final fps in const [30, 60])
+            for (final rate in AndroidStreamQuality.rates(_viewHz ?? 60))
               AndroidPanelItem(
-                key: Key('stream-fps-$fps'),
-                label: fps == 60 ? l10n.auto : '$fps fps',
-                selected: _choice.fps == fps,
-                onPressed: () => _set(fps: fps),
+                key: Key('stream-fps-$rate'),
+                label: rate == 0 ? l10n.auto : '$rate',
+                detail: rate == 0 && _viewHz != null ? l10n.upToFps(top) : null,
+                selected: _choice.rate == rate,
+                // A rate this screen or the desktop does not reach cannot be
+                // pressed; touched, it says which of them it is.
+                tooltip: rate <= top ? null : reason,
+                onPressed: rate <= top
+                    ? () => setState(() => _choice = _choice.withRate(rate))
+                    : null,
               ),
           ],
         ),
@@ -733,7 +753,8 @@ class _AndroidStreamSettingsPanelState
                 tooltip: AndroidStreamQuality.bitrateLabel(value),
                 detail: value == automatic ? l10n.recommended2 : null,
                 selected: _choice.bitrate == value,
-                onPressed: () => _set(bitrate: value),
+                onPressed: () =>
+                    setState(() => _choice = _choice.withBitrate(value)),
               ),
           ],
         ),
@@ -1042,6 +1063,7 @@ class AndroidTouchHelp extends StatelessWidget {
     required this.mode,
     required this.onClose,
     this.realTouch = false,
+    this.edges = false,
     this.tips = const [],
   });
   final AndroidTouchMode mode;
@@ -1049,6 +1071,9 @@ class AndroidTouchHelp extends StatelessWidget {
 
   /// The session has real Windows touch (RemoteSession.touchInput).
   final bool realTouch;
+
+  /// A finger that rests near a line gets hold of it (RemoteSession.edgeGrab).
+  final bool edges;
 
   /// What this connection can use from the device (프린터, 복사·붙여넣기),
   /// as the Windows 사용안내 lists it, after the touch gestures.
@@ -1063,6 +1088,7 @@ class AndroidTouchHelp extends StatelessWidget {
       if (windowsTouch) ...[
         (Icons.touch_app_rounded, l10n.tapSwipe, l10n.sentAsWindowsTouchWorks),
         (Icons.pan_tool_alt_rounded, l10n.longPress, l10n.rightClick),
+        if (edges) (Icons.vertical_split_rounded, l10n.holdNearEdge, l10n.lineLightsDragResize),
         (Icons.zoom_in_rounded, l10n.twoFingers, l10n.zoomScrollInsideAppsWhen),
       ] else if (trackpad) ...[
         (Icons.open_with_rounded, l10n.slideOneFinger, l10n.moveCursor),

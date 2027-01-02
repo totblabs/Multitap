@@ -313,7 +313,7 @@ void outsideFailures() {
   }
 }
 
-// amf-open-v1: 60 on an AMD card in this release; every other card as before.
+// amf-rate-v1: what a Host with AMD cards alone tells is what a stream has shown; every other card as before.
 void amdCards() {
   const std::string amd = "1002:15bf:0a1b2c3d", two = amd + ";1002:744c:00000001", mixed = amd + ";" + card;
   require(RefreshCeiling::onlyAmd(amd) && RefreshCeiling::onlyAmd(two) && !RefreshCeiling::onlyAmd(mixed) && !RefreshCeiling::onlyAmd(card + ";" + amd) && !RefreshCeiling::onlyAmd(card) && !RefreshCeiling::onlyAmd("") && !RefreshCeiling::onlyAmd("10de:1002:00000001"), "Which cards are AMD's");
@@ -322,6 +322,29 @@ void amdCards() {
     require(c.maximum(automatic, desk, true, 0) == 60 && b.flights.size() == 1 && b.rows.empty(), "A rate saved for an AMD card was told");
     b.last().finish(60, amd); require(c.maximum(automatic, desk, true, 10) == 60 && b.file == Saved{1, amd, 60}, "The saved rate was not replaced");
   }
+  { // A stream whose pictures the card made: 120 from then on, kept in the file, and the cards are looked for once.
+    Bench b; b.adapters = amd; auto c = b.make();
+    require(c.maximum(automatic, desk, true, 0) == 60, "An AMD card was believed before it had coded a picture"); b.last().finish(60, amd); require(c.maximum(automatic, desk, false, 10) == 60, "60 was not told"); const auto rows = b.rows.size();
+    c.coded(automatic, true); require(c.maximum(automatic, desk, false, 20) == 120 && b.file == Saved{1, amd, 120} && b.rows.size() == rows + 1 && b.rows.back() == Row{5, true, 120, 60}, "What a stream showed was not told, kept and recorded");
+    b.adaptersThrow = true; c.coded(automatic, true); c.coded(automatic, true); require(b.rows.size() == rows + 1 && b.saves == 2, "A second stream asked for the cards again"); b.adaptersThrow = false;
+    // Other display sizes are measured without asking the card anything (supportedRate answers 60): what was shown stays.
+    require(c.maximum(automatic, wide, true, 100) == 120 && b.flights.size() == 2, "Other sizes were not looked at"); b.last().finish(60, amd); require(c.maximum(automatic, wide, true, 110) == 120 && b.file == Saved{1, amd, 120}, "A measurement that asks nothing took the rate back");
+    // Another card, or none of AMD's alone any more: shown of these is nothing.
+    require(c.maximum(automatic, desk, true, 200) == 120, "The rate was lost while a measurement ran"); b.last().finish(60, two); require(c.maximum(automatic, desk, true, 210) == 60, "What one card showed was told of two");
+  }
+  { // The processor made the pictures because the card did not: 60 again, and the file says so.
+    Bench b; b.adapters = amd; b.file = Saved{1, amd, 120}; auto c = b.make();
+    require(c.maximum(automatic, desk, true, 0) == 120 && b.rows == std::vector<Row>{{1, true, 120, 0}} && b.flights.empty(), "A rate that a stream had shown was not told after a service start");
+    require(c.maximum(automatic, desk, true, 60000) == 120 && b.flights.size() == 1, "It was not looked at later"); b.last().finish(60, amd); require(c.maximum(automatic, desk, true, 60010) == 120, "The look after a service start took it back");
+    c.coded(automatic, false); require(c.maximum(automatic, desk, false, 60020) == 60 && b.file == Saved{1, amd, 60} && b.rows.back() == Row{5, true, 60, 120}, "A card that gave no picture is still told at 120");
+    const auto rows = b.rows.size(); c.coded(automatic, false); require(b.rows.size() == rows, "The second stream of a card that gives none wrote again");
+    c.coded(automatic, true); require(c.maximum(automatic, desk, false, 60030) == 120 && b.file == Saved{1, amd, 120}, "A card that works again is not told again");
+  }
+  { // Before the first question of a service start, and a file that cannot be written.
+    Bench b; b.adapters = amd; b.saveThrows = true; auto c = b.make(); c.coded(automatic, true); require(c.maximum(automatic, desk, false, 0) == 120, "A stream before the first report taught nothing");
+    require(c.maximum(automatic, desk, true, 5) == 120, "It was lost"); b.last().finish(60, amd); require(c.maximum(automatic, desk, true, 10) == 120, "Without the file a measurement took it back"); }
+  for (const auto& cards : {mixed, card, std::string()}) { // With a card of another vendor the answer is that card's.
+    Bench b; b.adapters = cards; auto c = b.make(); c.coded(automatic, true); c.coded(automatic, false); require(c.maximum(automatic, desk, false, 0) == 60 && b.rows.empty() && !b.saves, "A stream answered for another vendor's card"); }
   { Bench b; b.adapters = mixed; b.file = Saved{1, mixed, 144}; auto c = b.make(); require(c.maximum(automatic, desk, true, 0) == 144, "A saved rate of a Host with another card beside it was lost"); }
   // The measurement: what the other cards' encoders were asked, in the same order, and what was told of them.
   for (const int takes : {240, 239, 165, 144, 113, 61, 60}) {

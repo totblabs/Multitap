@@ -29,8 +29,55 @@ Future<int> _viewRefreshRate(bool both) async {
       return 60;
     }
   }
+  if (Platform.isAndroid) {
+    final said = await _androidScreenRate();
+    if (said != null) return said;
+  }
   final rate = PlatformDispatcher.instance.implicitView?.display.refreshRate;
   return rate != null && rate.isFinite ? rate.round() : 60;
+}
+
+/// What the last look at an Android screen found (screen-rate-v1), for the
+/// record of the connection it was for: [connectRateFields]. Empty elsewhere.
+Map<String, int> viewRateFacts = const {};
+
+/// screen-rate-v1 (ScreenRate.kt): a tablet's screen stands at 60 Hz while
+/// nothing moves on it, whatever it can do, so the app asks it for its fastest
+/// rate and answers what it then shows. Null: the app cannot say.
+Future<int?> _androidScreenRate() async {
+  try {
+    final said = await const MethodChannel(
+      'multitap/remote',
+    ).invokeMethod<Object?>('screenRate');
+    final facts = screenRateFacts(said);
+    final hz = facts?.remove('hz');
+    if (facts == null || hz == null) return null;
+    viewRateFacts = facts;
+    return hz;
+  } on MissingPluginException {
+    return null;
+  } on PlatformException {
+    return null;
+  }
+}
+
+/// The app's answer in the record's names, with the rate itself as `hz`; null
+/// for anything that is no answer.
+Map<String, int>? screenRateFacts(Object? said) {
+  if (said is! Map) return null;
+  int? whole(String key, int most) => switch (said[key]) {
+    final int value when value > 0 && value <= most => value,
+    _ => null,
+  };
+  final hz = whole('hz', 1000);
+  return hz == null
+      ? null
+      : {
+          'hz': hz,
+          'rateBefore': ?whole('before', 1000),
+          'rateFastest': ?whole('fastest', 1000),
+          'rateLookMs': ?whole('ms', 60000),
+        };
 }
 
 /// The refresh rate of the fastest of this PC's monitors: the most a desktop
@@ -219,12 +266,14 @@ const _reasonAliases = {
 /// [cap]: the user's ceiling on the frame rate (StreamOptions.rateCap), 0 for none.
 /// [learned]: the rate this PC was measured to show (show-rate-v1), 0 for
 /// none; it holds a connection only where the user set no ceiling.
+/// [screen]: how [displayHz] was found, for the record only.
 /// The admission returned carries the connectRateFields (connect_timing.dart).
 Future<(int, DecoderAdmission)> admitDisplayRefresh(
   List<StreamSourceSize> sources, int preference, int maximum, int displayHz,
   StreamAdmissionQuery query, {
   int cap = 0,
   int learned = 0,
+  Map<String, int> screen = const {},
 }) async {
   final base = preference == 30 ? 30 : 60;
   final limit = cap > 0 ? cap : learned > 0 ? learned : 240;
@@ -234,6 +283,7 @@ Future<(int, DecoderAdmission)> admitDisplayRefresh(
     'rateCeiling': maximum,
     'rateCap': cap,
     'rateLearned': cap > 0 ? 0 : learned,
+    ...screen,
   };
   // The fastest refused rate is the one worth knowing: the next ones are
   // refused for less.

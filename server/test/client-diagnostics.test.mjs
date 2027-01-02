@@ -501,7 +501,7 @@ test('show-rate-v1: what the presenter did is kept on streamStats, and why a con
   for(const [key,value] of Object.entries(shown))assert.equal(values[key],value,key);
   assert.equal(values.showAdapter,undefined);assert.equal(values.takeIntervalMs,undefined);assert.equal(values.showBehindShare,undefined);assert.equal(values.decodeFps10,598);
   // The Windows result code of a refusal is an unsigned 32-bit number, kept whole.
-  const facts={rateDisplay:180,rateCeiling:240,rateCap:0,rateLearned:120,rateAsked:120,rateRefused:180,rateRefusedReason:11,rateRefusedHr:0xc00d36b4,rateRefusedStage:12,rateShrunk:1};
+  const facts={rateDisplay:180,rateCeiling:240,rateCap:0,rateLearned:120,rateAsked:120,rateRefused:180,rateRefusedReason:11,rateRefusedHr:0xc00d36b4,rateRefusedStage:12,rateShrunk:1,rateBefore:60,rateFastest:120,rateLookMs:96};
   const ready=report();ready.events=[{time:new Date().toISOString(),event:'streamReady',desktopId:'pve-149',mode:'stream',sessionId:operationId,values:{ok:true,width:1920,height:1080,...facts,rateRefusedText:'PRIVATE_SENTINEL',rateOther:5}}];
   const kept=safeClientDiagnosticReport(ready).events[0].values;
   assert.deepEqual(kept,{ok:true,width:1920,height:1080,...facts});

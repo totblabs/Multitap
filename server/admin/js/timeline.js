@@ -302,7 +302,7 @@ function cardGapDetail(v) {
 }
 // hostAction 279: `expected` is the rate told from then on (0: none is known and 60 is told); stage 1 a service start
 // took the saved answer, 2 a measurement finished (`stale`: the rate told before it), 3 one failed, 4 a stream's
-// start ended one.
+// start ended one, 5 a stream on a PC with an AMD card only showed who makes its pictures (more than 60: the card).
 const refreshCeilingDetail = v => {
   const rate = Number.isInteger(v.expected) && v.expected > 0 ? v.expected : 0;
   const still = rate ? t('timeline.235', { value: rate }) : t('timeline.236');
@@ -310,6 +310,7 @@ const refreshCeilingDetail = v => {
     : v.stage === 2 ? [rate ? t('timeline.231', { value: rate }) : null, Number.isInteger(v.stale) && v.stale > 0 && v.stale !== rate ? t('timeline.232', { value: v.stale }) : null]
     : v.stage === 3 ? [t('timeline.233'), still]
     : v.stage === 4 ? [t('timeline.234'), still]
+    : v.stage === 5 && rate ? [t(rate > 60 ? 'timeline.372' : 'timeline.373', { value: rate }), Number.isInteger(v.stale) && v.stale > 0 && v.stale !== rate ? t('timeline.232', { value: v.stale }) : null]
     : [t('timeline.20', { stage: v.stage })];
 };
 // display-watch-v1 (hostAction 200 stage 262, apps/windows_host/src/display_call_watch.hpp): a call of Windows' display part that took

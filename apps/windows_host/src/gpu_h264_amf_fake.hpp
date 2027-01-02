@@ -54,6 +54,7 @@ struct Script {
 struct Log {
   std::vector<Name> asked;          // settings in their order, before Init
   std::map<Name, amf_int64> held;   // what the last encoder held when it was let go or asked
+  AMFRate pace{};                   // and how many pictures a second it was told
   int opened = 0, live = 0, pictures = 0, textures = 0, keys = 0, submitted = 0;
   int early = 0;  // textures the Host let go while the encoder still had their picture
 };
@@ -308,7 +309,7 @@ class Component final : public Stored<amf::AMFComponent> {
     const bool odd = seen.pictures >= script.from;
     if (surface->texture() && script.submitTexture != AMF_OK) return script.submitTexture;
     if (odd && script.submit != AMF_OK) return script.submit;
-    for (const auto& [name, value] : values_) if (value.type == amf::AMF_VARIANT_INT64) seen.held[name] = value.int64Value;
+    for (const auto& [name, value] : values_) { if (value.type == amf::AMF_VARIANT_INT64) seen.held[name] = value.int64Value; if (value.type == amf::AMF_VARIANT_RATE && name == AMF_VIDEO_ENCODER_FRAMERATE) seen.pace = value.rateValue; }
     const bool key = surface->asked(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE) == AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR;
     if (key) { ++seen.keys; coder_->requestKeyFrame(); }
     if (surface->texture()) ++seen.textures;

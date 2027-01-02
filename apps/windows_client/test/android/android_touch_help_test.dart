@@ -13,6 +13,7 @@ Future<void> _show(
   WidgetTester tester,
   AndroidTouchMode mode, {
   required bool realTouch,
+  bool edges = false,
 }) async {
   tester.view.physicalSize = const Size(420, 2400);
   tester.view.devicePixelRatio = 1;
@@ -20,7 +21,7 @@ Future<void> _show(
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
-        body: AndroidTouchHelp(mode: mode, realTouch: realTouch, onClose: () {}),
+        body: AndroidTouchHelp(mode: mode, realTouch: realTouch, edges: edges, onClose: () {}),
       ),
     ),
   );
@@ -63,6 +64,23 @@ void main() {
       findsOneWidget,
     );
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('The lit edges are named where the connection has them', (
+    tester,
+  ) async {
+    for (final (mode, realTouch, edges, named) in const [
+      (AndroidTouchMode.direct, true, true, true),
+      (AndroidTouchMode.direct, true, false, false),
+      (AndroidTouchMode.direct, false, true, false),
+      (AndroidTouchMode.trackpad, true, true, false),
+    ]) {
+      await _show(tester, mode, realTouch: realTouch, edges: edges);
+      final found = named ? findsOneWidget : findsNothing;
+      expect(_said('가장자리에 잠깐 대기'), found, reason: '$mode $realTouch $edges');
+      expect(_said('선이 켜지면 그대로 끌어서 크기 조절'), found);
+      expect(tester.takeException(), isNull);
+    }
   });
 
   testWidgets('터치 without it is still the mouse at the finger', (

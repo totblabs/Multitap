@@ -74,8 +74,8 @@ inline void freezeEncoderGpuObservation(EncoderGpuFailure& value) noexcept {
   value.nvencObservation = value.nvencPending->snapshot();
   value.nvencPending.reset();
 }
-// An AMD card is asked for 60 pictures a second at most (createAmfEncoder, gpu_h264_amf.cpp). Above it the Host answers for
-// the card, which says nothing of a card that was asked before it.
+// An AMD card is asked for no more pictures a second than its size allows (createAmfEncoder, gpu_h264_amf.cpp), and for 60 at
+// most beside a card of another vendor. Above it the Host answers for the card, which says nothing of a card asked before it.
 inline constexpr uint32_t amfRateNotAsked = 4300;  // Ask::frameRate, and no AMF_RESULT
 inline constexpr bool encoderGpuRateNotAsked(const EncoderGpuFailure& value) {
   return value.site == uint32_t(EncoderGpuFailureSite::amfCapability) && value.nativeStatus == amfRateNotAsked;

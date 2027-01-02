@@ -46,7 +46,10 @@ const connectTimingFields = {
 /// was tried and refused: rateRefused (the fastest such rate),
 /// rateRefusedReason (capacityReasonCode), rateRefusedHr (the Windows result
 /// code, unsigned), rateRefusedStage (decoderStageCode) and rateShrunk (1:
-/// the rate was only admitted with smaller pictures).
+/// the rate was only admitted with smaller pictures). On Android also how
+/// rateDisplay was found (screen-rate-v1): rateBefore, what the screen showed
+/// when it was asked; rateFastest, the most it has; rateLookMs, how long the
+/// answer took.
 const connectRateFields = {
   'rateDisplay',
   'rateCeiling',
@@ -58,6 +61,9 @@ const connectRateFields = {
   'rateRefusedHr',
   'rateRefusedStage',
   'rateShrunk',
+  'rateBefore',
+  'rateFastest',
+  'rateLookMs',
 };
 
 int? connectStageMs(int microseconds) =>

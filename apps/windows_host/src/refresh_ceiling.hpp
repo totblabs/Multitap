@@ -25,6 +25,7 @@
 //   stage 3  a measurement failed (ok false); written once until one succeeds. Also when the encoder's cards are
 //            gone from a Host that had an answer: 60 is told from then on
 //   stage 4  a stream began while a measurement ran, which ended it
+//   stage 5  the pictures of a stream came from a Host's AMD card, or no longer do (coded, below); `stale` as in stage 2
 // Pure: the caller's clock, and the encoder, the file and the journal behind functions.
 #include <algorithm>
 #include <cstdint>
@@ -75,9 +76,11 @@ class RefreshCeiling {
 
   explicit RefreshCeiling(Hooks hooks) : hooks_(std::move(hooks)) {}
 
-  // amf-open-v1: an AMD card takes 60 in this release (highestRate, gpu_h264_amf_policy.hpp) and is asked nothing above it.
-  // So a Host with no other card is not measured at all: its service opens no encoder, and asks none again that fails. With
-  // a card of another vendor the answer is that card's, as it was before.
+  // amf-rate-v1: a Host whose only cards are AMD's is not measured: its service opens no encoder, and asks none again that
+  // fails (amf-open-v1). What such a card does, the first stream shows (coded): once its pictures come from the card, this is
+  // told, and kept across a service start as a measured rate is. A larger picture is opened at less (askedRate,
+  // gpu_h264_amf_policy.hpp). With a card of another vendor the answer is that card's, as it was before.
+  static constexpr int amdTop = 120;
   // `adapters`: the cards of a choice as the measurement names them. Whether there is none but AMD's.
   static bool onlyAmd(std::string_view adapters) {
     if (adapters.empty()) return false;
@@ -149,17 +152,32 @@ class RefreshCeiling {
   // A stream begins: the encoder is the stream's.
   void yieldToStream() { if (job_) job_->cancel(); }
 
+  // Who coded the pictures of a stream: an AMD card, or the processor because the card did not. Asks for the cards only when
+  // that changes the answer, so a stream like the one before it costs nothing.
+  void coded(const Key& key, bool card) {
+    if (card == (told(key) >= amdTop)) return;
+    if (!card && shown_.empty()) return;
+    std::string present;
+    try { if (hooks_.adapters) present = hooks_.adapters(key); } catch (...) { return; }
+    if (!onlyAmd(present)) return;
+    const int previous = told(key), rate = card ? amdTop : floor;
+    known_ = rate; knownKey_ = key; shown_ = card ? present : std::string();
+    record(5, true, rate, previous);
+    keep({key.mode, present, rate});
+  }
+
   bool measuring() const { return job_ != nullptr; }
 
  private:
   void restore(const Key& key, int64_t nowMs) {
     std::optional<Saved> saved;
     try { if (hooks_.load) saved = hooks_.load(); } catch (...) { return; }
-    if (!saved || saved->mode != key.mode || saved->adapters.empty() || saved->rate <= floor || saved->rate > top || onlyAmd(saved->adapters)) return;
+    if (!saved || saved->mode != key.mode || saved->adapters.empty() || saved->rate <= floor || saved->rate > (onlyAmd(saved->adapters) ? amdTop : top)) return;
     std::string present;
     try { if (hooks_.adapters) present = hooks_.adapters(key); } catch (...) { return; }
     if (present != saved->adapters) return;
     known_ = saved->rate; knownKey_ = key; saved_ = saved; notBeforeMs_ = nowMs + confirmDelayMs;
+    if (onlyAmd(present)) shown_ = present;
     record(1, true, saved->rate, 0);
   }
 
@@ -179,14 +197,18 @@ class RefreshCeiling {
       failed(nowMs, had);
       return;
     }
-    const int rate = std::clamp(answer.rate, floor, top), previous = told(triedKey_);
+    const int previous = told(triedKey_);
+    // Cards that are all AMD's were asked nothing: what a stream has shown of the same ones stays.
+    const int rate = !shown_.empty() && shown_ == answer.adapters ? amdTop : std::clamp(answer.rate, floor, top);
     known_ = rate; knownKey_ = triedKey_; failures_ = 0;
     if (!measured_ || failing_ || rate != previous) record(2, true, rate, previous);
     measured_ = true; failing_ = false;
-    const Saved next{triedKey_.mode, answer.adapters, rate};
-    if (hooks_.save && !next.adapters.empty() && !(saved_ && *saved_ == next)) {
-      try { hooks_.save(next); saved_ = next; } catch (...) { }
-    }
+    keep({triedKey_.mode, answer.adapters, rate});
+  }
+
+  void keep(const Saved& next) {
+    if (!hooks_.save || next.adapters.empty() || (saved_ && *saved_ == next)) return;
+    try { hooks_.save(next); saved_ = next; } catch (...) { }
   }
 
   // No answer this time: when to ask again, and the row (once until an answer comes).
@@ -204,6 +226,7 @@ class RefreshCeiling {
   Hooks hooks_;
   std::optional<int> known_; Key knownKey_;
   std::optional<Saved> saved_;
+  std::string shown_;  // the cards, all AMD's, that a stream has shown to code its pictures; empty: none
   // The measurement in flight is of triedKey_ at triedShapes_: none starts while one runs.
   std::unique_ptr<Job> job_;
   bool restored_ = false, tried_ = false, retry_ = false, measured_ = false, failing_ = false;

@@ -38,6 +38,14 @@ class StreamRefreshProbe {
     ceiling_.yieldToStream();
   }
 
+  // amf-rate-v1: who coded the pictures of a stream (RefreshCeiling::coded).
+  void coded(bool card) {
+    const auto selection = gpu::configuredSelection();
+    if (!selection.valid || selection.mode == gpu::Mode::disabled) return;
+    std::lock_guard lock(mutex_);
+    ceiling_.coded({int(selection.mode), selection.adapterLuid}, card);
+  }
+
   // The cards the choice resolves to: vendor, device and a hash of the adapter's name, which on a virtual GPU
   // carries its profile. Empty when there is none or the inventory cannot be read.
   static std::string adapterSignature(const gpu::Selection& selection) noexcept {

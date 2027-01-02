@@ -2115,7 +2115,7 @@ class AndroidPanelChoices extends StatelessWidget {
         width,
         math.max(
               measure(item.label, 14, FontWeight.w600),
-              measure(item.detail, 11, FontWeight.w500),
+              measure(item.detail, 12, FontWeight.w500),
             ) +
             (item.icon == null ? 0 : 25) +
             16,

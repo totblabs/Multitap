@@ -25,6 +25,9 @@ let rest = '', waits = []; line.on('data', d => { const parts = (rest + d).split
 const ask = text => new Promise(done => { waits.push(done); line.write(text + '\n'); });
 let frequency = 1e7; const ms = ticks => ticks / (frequency / 1e3);
 const take = async () => { const v = await ask('take'); return { pause: { at: ms(v.pause[0]), ms: +ms(v.pause[1]).toFixed(1) }, starve: { at: ms(v.starve[0]), ms: +ms(v.starve[1]).toFixed(1) }, trace: v.trace.map(([at, x, y]) => ({ at: ms(at), x, y })), events: v.events.map(([at, what, x, y, data]) => ({ at: ms(at), what, x, y, data })), moves: v.moves.map(([at, x, y]) => ({ at: ms(at), x, y })), mice: v.mice, own: Object.entries(v.mice).filter(([name]) => name.toUpperCase().includes(mouse)).reduce((sum, [, m]) => { for (const k in m) sum[k] = (sum[k] ?? 0) + m[k]; return sum; }, { reports: 0, x: 0, y: 0, wheel: 0, down: 0, up: 0 }) }; };
+// Two of them, one behind the other, as one.
+const both = (a, b) => { const sum = (p = {}, q = {}) => Object.fromEntries([...new Set([...Object.keys(p), ...Object.keys(q)])].map(k => [k, (p[k] ?? 0) + (q[k] ?? 0)])), longer = (p, q) => p.ms >= q.ms ? p : q;
+  return { pause: longer(a.pause, b.pause), starve: longer(a.starve, b.starve), trace: [...a.trace, ...b.trace], events: [...a.events, ...b.events], moves: [...a.moves, ...b.moves], own: sum(a.own, b.own), mice: Object.fromEntries([...new Set([...Object.keys(a.mice), ...Object.keys(b.mice)])].map(k => [k, sum(a.mice[k], b.mice[k])])) }; };
 const middle = all => { const s = [...all].sort((a, b) => a - b); const at = share => +(s[Math.min(s.length - 1, Math.floor(s.length * share))] ?? NaN).toFixed(2); return { middle: at(0.5), p95: at(0.95), most: at(1) }; };
 // Every run draws the same places.
 let seed = 20261228; const draw = n => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 2147483648 * n); };
@@ -110,8 +113,14 @@ if (await step('connect', async () => {
   await step('wheel', async () => {
     const wrong = [], all = []; await sleep(100); await take();
     for (const horizontal of [false, true]) for (const delta of [120, -240, 40, -30, 7]) {
-      const x = draw(W), y = draw(H); input({ event: 'wheel', delta, ...(horizontal ? { horizontal } : {}), ...place(x, y) }); await sleep(80);
-      const { events, own, mice } = await take(), byUsb = plugged && delta % 120 === 0, sum = events.reduce((all, e) => all + e.data, 0); all.push([horizontal ? 'sideways' : 'wheel', delta, sum]);
+      const x = draw(W), y = draw(H), sent = now(); input({ event: 'wheel', delta, ...(horizontal ? { horizontal } : {}), ...place(x, y) }); await sleep(80); let got = await take();
+      // Not there yet: it is waited for, and the result says who stood still. Twice the turns behind the first one came 0.4 to 0.9 s late, all at once, and nothing said whose doing
+      // that was (52707339871, 53277341249). A thread of its own looks at the pointer: 'pointer' is when the Host had brought the turn in, 'window' when this program got it.
+      if (!got.events.length) {
+        for (const end = now() + 3000; !got.events.length && now() < end;) { await sleep(15); got = both(got, await take()); } const since = v => v && Math.round(v.at - sent);
+        wrong.push({ horizontal, delta, late: { pointer: since(got.trace.find(v => v.x === x && v.y === y)), window: since(got.events[0]), windowsPause: got.pause.ms, processor: got.starve.ms } });
+      }
+      const { events, own, mice } = got, byUsb = plugged && delta % 120 === 0, sum = events.reduce((all, e) => all + e.data, 0); all.push([horizontal ? 'sideways' : 'wheel', delta, sum]);
       if (!events.length || sum !== delta || !events.every(e => e.what === (horizontal ? 'sideways' : 'wheel') && Math.max(Math.abs(e.x - x), Math.abs(e.y - y)) <= (plugged ? 1 : 0)) || !!mice.injected === byUsb || (plugged && !own.reports)) wrong.push({ horizontal, delta, wanted: [x, y], events, own, injected: mice.injected });
     }
     return good({ all, ...(wrong.length ? { wrong: wrong.slice(0, 3) } : {}) }, !wrong.length);

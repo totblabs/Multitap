@@ -39,6 +39,8 @@ import { SecondDesktop } from './second-desktop.mjs';
 
 const [publicOrigin, machineUuid, controlPort = '8181', withLine] = process.argv.slice(2);
 const say = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
+// Every input goes through this thread: when it stood for more than 0.1 s, and how long (a wheel that came late twice, 52707339871 and 53277341249).
+{ let turn = performance.now(); setInterval(() => { const now = performance.now(), late = now - turn - 20; turn = now; if (late > 100) say('broker stood', Math.round(late), 'ms'); }, 20).unref(); }
 setTimeout(() => { say('time is up'); process.exit(3); }, 7 * 60 * 60_000).unref();
 
 const localPc = process.env.PROBE_PC === '1'; let desk = 'pve-60000';

@@ -262,7 +262,7 @@ void main() {
       await tester.tap(find.text('고급 설정'));
       await tester.pumpAndSettle();
       expect(
-        tester.widget<ChoiceChip>(find.byKey(const Key('fps-60'))).selected,
+        tester.widget<ChoiceChip>(find.byKey(const Key('fps-0'))).selected,
         isTrue,
       );
       await tester.ensureVisible(find.byKey(const Key('fps-30')));

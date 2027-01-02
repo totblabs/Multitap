@@ -72,6 +72,10 @@ Flutter의 Windows 엔진은 새 그림마다 창 전체를 네 배 표본의 �
 
 연결 통계에는 보여 주려고 온 그림 수(`shownPictures`), 보이지 못한 그림 수를 이유별로(`presentLostDepth` 줄이 가득 참, `presentLostBacklog` 서 있는 줄을 건너뜀(못 따라감 또는 0.25초 동안 서 있음, 그 가운데 0.25초 동안 서 있어서 건너뛴 것은 `presentLostStood`), `presentLostStale` 0.1초 넘게 기다림), 같은 그림을 다시 보낸 것과 그것이 바꿔 넣은 수(`republishedFrames`, `presentReplaced`), 줄의 깊이(`presentDepth`), 그림을 남기고 가져간 횟수(`backlogTakes`), 그 바로 다음에 가져간 횟수와 평균 간격(`takeIntervals`, `takeIntervalUs`), 규칙이 판정한 횟수와 못 따라간 횟수(`showReadings`, `showBehind`), Flutter가 그린 프레임 수와 한 프레임을 그리는 데 걸린 시간(`rasterFrames`, `rasterUs`, `rasterMaxUs`, `frameSpanUs`, `frameSpanMaxUs`)을 숫자로만 보낸다. 연결의 첫 준비 기록에는 그 장수를 요청한 이유를 남긴다: 모니터 주사율(`rateDisplay`), 데스크톱 한도(`rateCeiling`), 사용자가 정한 값(`rateCap`), PC가 그린 장수로 정한 값(`rateLearned`), 요청한 값(`rateAsked`), 더 빠른 값이 거절됐으면 그 값과 이유(`rateRefused`, `rateRefusedReason`, `rateRefusedHr`, `rateRefusedStage`, `rateShrunk`).
 
+## 태블릿 화면의 진짜 주사율 (screen-rate-v1)
+
+안드로이드 기기의 적응형 화면은 아무것도 움직이지 않으면 스스로 60 Hz로 내려간다. 앱이 연결할 때 읽은 값이 바로 그 순간의 값이라, 120 Hz 태블릿이 60으로 요청하는 일이 있었다(2026-12-25부터의 기록에서 60보다 많이 받는 데스크톱에 연결한 146번 가운데 46번). 그래서 연결하기 전에 스트림이 하는 것과 똑같이 화면에 가장 빠른 방식을 부탁하고(`ScreenRate.kt`), 0.5초 안에 화면이 실제로 보인 값을 쓴다. 배터리 절약 등으로 60에 묶인 화면은 60으로 남는다. 연결의 첫 준비 기록에는 부탁하기 전의 값(`rateBefore`), 기기가 말한 가장 빠른 값(`rateFastest`), 기다린 시간(`rateLookMs`)을 `rateDisplay` 옆에 남긴다.
+
 ## 하지 않는 것
 
 - HEVC, AV1, 4:4:4나 10비트 영상, 전체 화면의 무손실 인코딩은 지원하지 않는다.

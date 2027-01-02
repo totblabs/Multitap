@@ -49,6 +49,7 @@ import 'audio_stats.dart';
 import 'stream_observability.dart';
 import 'client_build_version.dart';
 import 'stream_telemetry.dart';
+import 'edge_grab.dart';
 import 'pen_input.dart';
 import 'touch_input.dart';
 import 'text_input.dart';
@@ -1953,6 +1954,11 @@ class RemoteSession extends ChangeNotifier {
   /// (independent outputs never; the broker does not grant it for them).
   bool get touchInput => connection.touchInput && _tracks == null;
 
+  /// edge-grab-v1 was granted: [askEdge] and [takeEdge] may be used, and the
+  /// Host's lines come to [onEdgeLine].
+  bool get edgeGrab => connection.edgeGrab && touchInput;
+  void Function(RemoteEdgeLine line)? onEdgeLine;
+
   /// pen-input-v1 was granted (independent outputs never): a pen frame
   /// (pen_input.dart) given to [input] is sent. Elsewhere the pen is a mouse.
   bool get penInput => connection.penInput && _tracks == null;
@@ -2226,6 +2232,30 @@ class RemoteSession extends ChangeNotifier {
     if (!SessionHumanSource.inputAllowed) return false;
     final message = touchInput ? touchInputMessage(contacts) : null;
     if (message == null ||
+        _clipboardTransferBlocked ||
+        !captured ||
+        _closed ||
+        resizing ||
+        !_inputReady ||
+        _socket == null) {
+      return false;
+    }
+    _inputGate.add(message);
+    return true;
+  }
+
+  /// The contact [id] rests at [point]: is a line that can be dragged within
+  /// [reach] (shares of the picture, edge_grab.dart)? In order with the touch
+  /// frames, and only where [sendTouch] would send one. False: not asked.
+  bool askEdge(int id, Offset point, Size reach) =>
+      _sendEdge(edgeAskMessage(id, point, reach));
+
+  /// That contact drags the line the Host named for it from now on.
+  bool takeEdge(int id) => _sendEdge(edgeTakeMessage(id));
+  bool _sendEdge(Map<String, dynamic>? message) {
+    if (!SessionHumanSource.inputAllowed ||
+        message == null ||
+        !edgeGrab ||
         _clipboardTransferBlocked ||
         !captured ||
         _closed ||
@@ -3950,6 +3980,12 @@ class RemoteSession extends ChangeNotifier {
         final standing = PointerStanding.parse(event);
         if (standing == null) throw const FormatException();
         if (_pointerHolding) onPointerStanding?.call(standing);
+      // edge-grab-v1 (only relayed for a granted connection).
+      case 'edge.line':
+        if (!edgeGrab) return;
+        final line = RemoteEdgeLine.parse(event);
+        if (line == null) throw const FormatException();
+        onEdgeLine?.call(line);
       // lock-stream-v1 (only relayed for a granted connection). May come before
       // the stream's first metadata.
       case 'stream.lock':
@@ -5251,6 +5287,16 @@ class RemoteSession extends ChangeNotifier {
     if (event['event'] == 'pen' &&
         (!penInput ||
             !validPenInputMessage(event) ||
+            !captured ||
+            _closed ||
+            resizing ||
+            !_inputReady)) {
+      return;
+    }
+    // The lines beside a finger: the same rule.
+    if ((event['event'] == 'edge' || event['event'] == 'edgeTake') &&
+        (!edgeGrab ||
+            !validEdgeInputMessage(event) ||
             !captured ||
             _closed ||
             resizing ||

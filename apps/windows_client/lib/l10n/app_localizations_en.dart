@@ -1617,6 +1617,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get dragSelectMoveWindows => 'Drag · select · move windows';
 
   @override
+  String get holdNearEdge => 'Hold near an edge';
+
+  @override
+  String get lineLightsDragResize => 'When a line lights up, drag it to resize';
+
+  @override
   String get twoFingersUpDown => 'Two fingers up or down';
 
   @override
@@ -12593,6 +12599,16 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String frameRateAutoHint(Object top) {
     return 'Auto goes up to your monitor\'s $top Hz.';
+  }
+
+  @override
+  String upToFps(Object top) {
+    return 'Up to $top';
+  }
+
+  @override
+  String frameRateScreenTop(Object top) {
+    return 'Auto goes up to this screen\'s $top Hz.';
   }
 
   @override

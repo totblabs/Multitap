@@ -473,6 +473,11 @@ test('trusted constructor-only dormant direct input retains validation and holds
   const forwarded=f.host.messages.find(v=>v.type==='input.direct');assert.equal(forwarded.sessionId,id);assert.equal(forwarded.sequence,1);assert.equal(forwarded.input.vk,65);
   assert.deepEqual(client.messages.filter(v=>v.type==='input.ack'),[ack]);
   f.host.send(JSON.stringify(ack));await delay(20);assert.equal(client.messages.filter(v=>v.type==='input.ack').length,1);assert.equal(f.relay.hosts.size,1);
+  // edge-grab-v1: while the direct path is on, its two words come in the same wrapper as the touches they belong to.
+  const edge={type:'input',event:'edge',id:3,x:0.5,y:0.25,w:0.01,h:0.016},take={type:'input',event:'edgeTake',id:3};f.relay.sessions.get(id).edgeGrab=true;
+  for(const [n,input] of [edge,take].entries())client.send(JSON.stringify({type:'input.direct',protocol:'udp-direct-v1',sequence:n+6,epoch:0,input}));
+  await until(()=>f.host.messages.some(v=>v.type==='input.direct'&&v.sequence===7));
+  assert.deepEqual(f.host.messages.filter(v=>v.type==='input.direct'&&v.sequence>=6).map(v=>[v.sequence,v.sessionId,v.input]),[[6,id,edge],[7,id,take]]);
   const fence=sequence=>({type:'input.direct',protocol:'udp-direct-v1',sequence,epoch:0,input:{type:'input.fence'}});
   client.send(JSON.stringify(fence(2)));await until(()=>f.host.messages.some(v=>v.type==='input.direct'&&v.sequence===2));
   f.relay.sessions.get(id).streamReady=false;client.send(JSON.stringify(fence(3)));

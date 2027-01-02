@@ -75,7 +75,7 @@ Selection configuredSelection() {
 #ifdef MULTITAP_NVENC
 std::unique_ptr<EncoderImplementation> createNvencEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* sharedDevice);
 #endif
-std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* sharedDevice);
+std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* sharedDevice, bool alone);
 std::unique_ptr<EncoderImplementation> createQsvMftEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* sharedDevice);
 std::unique_ptr<EncoderImplementation> createFromAdapters(std::span<const Adapter> adapters, const Selection& selection,
     const std::function<std::unique_ptr<EncoderImplementation>(const Adapter&)>& open) {
@@ -251,10 +251,13 @@ std::unique_ptr<EncoderImplementation> createEncoder(int width, int height, int 
   // The capture device is referenced by the opener: a later candidate can
   // open after the capture that supplied it was rebuilt.
   const Com<ID3D11Device> shared(captureAdapter ? captureDevice : nullptr);
+  // amf-rate-v1: beside a card of another vendor the rates above 60 are that card's, as they always were.
+  const auto candidates = orderedCandidates(adapters, selection, preferences);
+  const bool alone = amdAlone(candidates);
   // Capture dimensions are copied: the first real encode can happen after this
   // factory returns, so no references to the factory stack may be retained.
   return createVerifiedFromAdapters(adapters, selection, preferences, [=](const Adapter& adapter) -> std::unique_ptr<EncoderImplementation> {
-    if (adapter.vendorId == 0x1002) return createAmfEncoder(width, height, fps, bitrate, adapter, captureAdapter == adapter.luid ? shared.Get() : nullptr);
+    if (adapter.vendorId == 0x1002) return createAmfEncoder(width, height, fps, bitrate, adapter, captureAdapter == adapter.luid ? shared.Get() : nullptr, alone);
     if (adapter.vendorId == 0x8086) return createQsvMftEncoder(width, height, fps, bitrate, adapter, captureAdapter == adapter.luid ? shared.Get() : nullptr);
 #ifdef MULTITAP_NVENC
     return createNvencEncoder(width, height, fps, bitrate, adapter, captureAdapter == adapter.luid ? shared.Get() : nullptr);

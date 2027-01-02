@@ -387,6 +387,7 @@ request and the grant. Sections below give the details.
 | `text-input-v1` | `textInputProtocol` | `textInputProtocol` | [committed Unicode text](#text-input-text-input-v1) |
 | `touch-input-v1` | `touchInputProtocol` | `touchInputProtocol` | [Windows touch contacts](#touch-input-touch-input-v1) |
 | `pen-input-v1` | `penInputProtocol` | `penInputProtocol` | [a Windows pen](#pen-input-pen-input-v1) |
+| `edge-grab-v1` | `edgeGrabProtocol` | `edgeGrabProtocol` | [edges by finger](#edges-by-finger-edge-grab-v1): the line between two panes and the border of a window, with touch-input-v1 |
 | `caret-v1` | `caretProtocol` | `caretProtocol` | [text caret position](#caret-follow-caret-v1) |
 | `start-primary-v1` | `startPrimaryProtocol` | - (broker admission only) | a physical PC's [initial viewport](#initial-viewport-epoch-v1) with `'0'` not primary at rest |
 | `lock-stream-v1` | `lockStreamProtocol` (broker shows it, with `windowsLocked` while locked) | `lockStreamProtocol` | [Windows' lock screen in the stream](#lock-screen-in-the-stream-lock-stream-v1) |
@@ -1738,6 +1739,105 @@ per 8 ms; frames of a stroke are all sent. Without the grant the app sends the
 pen as a mouse, as before. Diagnostics rows may carry `penInput`, `penFrames`,
 `penStrokes`, `penButtonStrokes` (strokes that began with the side button) and
 `penButtonLate` (the button was pressed in later); never positions.
+
+## Edges by finger (edge-grab-v1)
+
+For single-output streams with [touch-input-v1](#touch-input-touch-input-v1).
+Windows takes a finger for the one pixel in its middle, and the line between
+two panes is four or five pixels wide, the border of a window seven. So while
+a finger rests, the client asks whether a line that can be dragged is near;
+the Host looks and names it; the client shows it; and when the finger then
+moves across the line, the Host goes on with it as the left mouse button on
+the line. A finger that does anything else stays the Windows touch it is.
+
+**Negotiation.** Host capability and connect field
+`edgeGrabProtocol:'edge-grab-v1'` (stream; malformed: 400
+`invalid_edge_grab_protocol`). The capability is shown and granted only beside
+touch-input-v1. Without the grant nothing is asked and touches are as before.
+
+**Wire.** The client's two words travel in order with its touch frames, also
+inside `input.direct`, and always by WSS:
+
+```json
+{"type":"input","event":"edge","id":3,"x":0.5,"y":0.25,"w":0.01,"h":0.016}
+{"type":"edge.line","sessionId":"…","id":3,"x":0.505,"y":0.25,"left":0.505,"top":0.1,"right":0.505,"bottom":0.9}
+{"type":"input","event":"edgeTake","id":3}
+```
+
+`edge`: this contact rests at `x`/`y`; `w`/`h` say how far from it a line may
+be (shares of the source rectangle, > 0). `edge.line` (Host to client, handed
+on without `sessionId`): the line near it. `x`/`y` is the place on the line,
+`left`/`right` and `top`/`bottom` how far it goes: an upright line has
+`left = right`, a level one `top = bottom`, the corner of a window neither; its
+two edges meet in `x`/`y`. When there is none the Host says nothing.
+`edgeTake`: the contact drags that line from now on. Its touch is cancelled at
+Windows (see below for browsers), the left button goes down on the line, and the contact's ordinary
+touch frames move the line by as much as the finger moves, across the line
+only. `up` lets go there; `cancel` first takes the line back to where it was;
+`input.reset`, another size of the picture and the end of the session let go
+where it is. The other contacts of a frame stay touches. A malformed word, or
+one in an ungranted session, ends the session with `invalid_input`; a
+malformed line, or one that was not asked for, the Host's channel.
+
+**Host** (`edge_grab.hpp`). One question at a time, on a thread of its own; it
+ends when the finger leaves its place, is lifted, a second one comes, or the
+mouse is used. Nothing is looked for while a menu is open, something has the
+mouse captured or confined, or the cursor is hidden by a program.
+
+1. Borders of windows are asked of the window (`WM_NCHITTEST`, 3 pixels
+   outside of what shows, then at its last pixel and inside), never from its
+   title bar; all questions together take 200 ms at most. Near a corner the
+   corner comes first, then the nearer side. A border within 4 pixels (at
+   100 %) is the answer.
+2. Any other line must be seen: a straight edge near the finger in the picture
+   around it, 80 pixels long or, with nothing beside it, 14.
+3. The mouse asks there, for 45 to 120 ms in a browser and 25 to 60 elsewhere
+   at each of at most eight places, and at no new one after 300 ms: a program that lets a line be dragged shows a cursor
+   with two arrow heads (Windows' own by handle, any other by its picture).
+   That cursor also says which way the line stands. Then the mouse goes back.
+   A cursor that still stands from before is no answer: the mouse then first
+   goes to a place with no line, until another cursor is seen.
+
+Chromium passes over mouse messages for 500 ms after a finger's last word when
+they name the place where the cursor is at that moment. So there the mouse goes
+to and fro by one pixel along the line, 60 times in a call, and again every
+20 ms until the page answers; in a drag four times to a movement. A button goes
+down and up with a movement in the same call, and the last movement comes with
+the release. Chromium and Firefox take a touch that Windows took back for one
+that was lifted, and click below the finger. So over a browser the contact
+first goes 40 pixels (at 100 %) aside, where it is no tap any more, stands there
+for 45 ms, so that it throws no page either, and is cancelled then; the button
+waits for it, and 60 ms more: where a program leaves touches to Windows, Windows
+puts the mouse at the touch's last place some ms after its end, and a slow page
+hears of the button before the end of the touch. Chromium puts its cursor away
+while a finger is down, and with the first movement the one from before stands
+there again until the page answers (55 ms): a line's cursor counts only after
+another one was seen in the same look. The mouse goes back at once and is not
+held beside the line: VS Code would open a bubble there, over the line.
+`tools/probes/edge` shows what real programs make of it: Explorer, regedit,
+WinForms, Edge, Whale and VS Code let their lines be taken, and the borders of
+their windows, Firefox's too. Firefox's pages are left out (beside a list they
+see no mouse while a finger is down), and WPF gives no cursor then: there a
+finger is what it was.
+
+Journal: hostAction 315 at the end of a stream whose client asked.
+`expected` questions, `items` borders of windows and `width` other lines
+named, `missing` no line there, `dropped` the finger went first, `height`
+lines taken, `fallback` places the mouse asked at, `stale` the longest and
+`format` the usual look (ms). On the secure desktop there are no edges.
+
+**Client** (`lib/data/edge_grab.dart`, `lib/android/android_edge_grab.dart`).
+An Android client constructs `HttpBrokerApi(requestEdgeGrab: true)`.
+`RemoteSession.edgeGrab` is true when granted. In direct touch the app asks
+once a finger has rested for 40 ms (under 1 mm), for a line within 3 mm of an
+upright and 2 mm of a level one. It lights the line after 80 ms and 60 more for
+each millimetre between them (200 and 40 for a level one, along which people
+scroll). From then on the first 1.2 mm are held back: across the line (within
+35 degrees) and slower than 90 mm a second the finger takes it, any other way
+what was held back is sent as the touch it is. The light goes out after 1.2 s.
+Diagnostics rows may carry `edgeAsked`, `edgeLines`, `edgeLit`, `edgeTaken`,
+`edgePassed` (the finger went past a lit line) and `edgeMs` (the longest
+answer); never positions.
 
 ## Caret follow (caret-v1)
 

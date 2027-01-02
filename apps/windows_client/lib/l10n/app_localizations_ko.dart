@@ -1545,6 +1545,12 @@ class AppLocalizationsKo extends AppLocalizations {
   String get dragSelectMoveWindows => '끌기 · 범위 선택 · 창 이동';
 
   @override
+  String get holdNearEdge => '가장자리에 잠깐 대기';
+
+  @override
+  String get lineLightsDragResize => '선이 켜지면 그대로 끌어서 크기 조절';
+
+  @override
   String get twoFingersUpDown => '두 손가락으로 위아래';
 
   @override
@@ -11717,6 +11723,16 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String frameRateAutoHint(Object top) {
     return '자동은 모니터 주사율 $top Hz까지 올려요.';
+  }
+
+  @override
+  String upToFps(Object top) {
+    return '최대 $top';
+  }
+
+  @override
+  String frameRateScreenTop(Object top) {
+    return '자동은 이 화면의 $top Hz까지 올려요.';
   }
 
   @override

@@ -642,10 +642,11 @@ bool lasts(const Failure& error) {
     why.site == uint32_t(Site::amfInitialize) || why.site == uint32_t(Site::amfHeld);
 }
 }
-std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* shared) {
-  // Asked nothing: with a card of another vendor beside it, that one's rate is found as if this one were not there
-  // (StreamRefreshProbe, and the Encoder's next lower rate in media.cpp).
-  if (fps > amf_detail::highestRate) throw Failure(encoderGpuCapabilityUnsupported, "An AMD card is not asked for more than 60 pictures a second", failureDetail(Site::amfCapability, amfRateNotAsked));
+std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, int fps, int bitrate, const Adapter& adapter, ID3D11Device* shared, bool alone) {
+  // Asked nothing: with a card of another vendor beside it (not `alone`), that one's rate is found as if this one were not
+  // there (StreamRefreshProbe, and the Encoder's next lower rate in media.cpp).
+  if (fps > (alone ? amf_detail::askedRate(uint64_t(std::max(width, 0)), uint64_t(std::max(height, 0))) : 60))
+    throw Failure(encoderGpuCapabilityUnsupported, "An AMD card is not asked for this many pictures a second", failureDetail(Site::amfCapability, amfRateNotAsked));
   // A card that is known not to open costs three questions on each of two devices, and nothing more after that: the later
   // stream is told the same reason, and writes it (CardMemory).
   std::optional<amf_detail::CardMemory::Why> known;
@@ -655,6 +656,9 @@ std::unique_ptr<EncoderImplementation> createAmfEncoder(int width, int height, i
   catch (const Failure& error) {
     const auto& why = error.gpuFailure();
     if (!lasts(error)) throw;
+    // amf-rate-v1: whatever the driver says against an encoder above 60 a second, it may be the rate. The next lower one is
+    // asked (media.cpp), and nothing is learned of the card before 60: that rate it took until now.
+    if (fps > 60) throw Failure(encoderGpuCapabilityUnsupported, "The AMD H264 encoder did not open at this rate", why);
     // Init refused above the rate the card states (initialize): said of pictures as large as this one, not of the card.
     const bool rate = error.code() == encoderGpuCapabilityUnsupported && why.site == uint32_t(Site::amfInitialize);
     std::lock_guard lock(learnedMutex); learned.failed(adapter.luid, uint32_t(width), uint32_t(height), {error.code(), why.site, why.nativeStatus}, rate);

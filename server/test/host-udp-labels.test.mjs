@@ -294,11 +294,12 @@ test('The label of the network card during a pause reads what the Host records',
 
 // refresh-ceiling-v1 (apps/windows_host/src/refresh_ceiling.hpp): the highest frame rate the Host says its encoder takes.
 test('The encoder\'s highest frame rate is named with what the Host tells from then on', () => {
-  const [saved, first, changed, same, failed, lost, cut, cutEmpty, unknown] = entries([
+  const [saved, first, changed, same, failed, lost, cut, cutEmpty, card, processor, unknown] = entries([
     { action: 279, stage: 1, ok: true, expected: 113 }, { action: 279, stage: 2, ok: true, expected: 113, stale: 0 },
     { action: 279, stage: 2, ok: true, expected: 90, stale: 113 }, { action: 279, stage: 2, ok: true, expected: 113, stale: 113 },
     { action: 279, stage: 3, ok: false, expected: 113 }, { action: 279, stage: 3, ok: false, expected: 0 },
-    { action: 279, stage: 4, ok: true, expected: 113 }, { action: 279, stage: 4, ok: true, expected: 0 }, { action: 279, stage: 9, ok: true, expected: 113 }]);
+    { action: 279, stage: 4, ok: true, expected: 113 }, { action: 279, stage: 4, ok: true, expected: 0 },
+    { action: 279, stage: 5, ok: true, expected: 120, stale: 60 }, { action: 279, stage: 5, ok: true, expected: 60, stale: 120 }, { action: 279, stage: 9, ok: true, expected: 113 }]);
   assert.equal(saved.title, 'Host 작업 · 인코더 최고 프레임률');
   assert.deepEqual(saved.detail, ['저장해 둔 값으로 시작: 113fps']);
   assert.deepEqual(first.detail, ['측정함: 113fps']);
@@ -310,6 +311,8 @@ test('The encoder\'s highest frame rate is named with what the Host tells from t
   assert.deepEqual(cut.detail, ['연결이 시작되어 측정을 멈춤', '알리는 값은 113fps 그대로']);
   assert.notEqual(cut.failure, true, 'a stream that began is no failure');
   assert.deepEqual(cutEmpty.detail, ['연결이 시작되어 측정을 멈춤', '아는 값이 없어 60fps로 알림']);
+  assert.deepEqual(card.detail, ['그래픽 카드가 화면을 만들었음: 120fps까지 알림', '그 전에 알리던 값 60fps']);
+  assert.deepEqual(processor.detail, ['프로세서가 화면을 만들었음: 60fps까지 알림', '그 전에 알리던 값 120fps']);
   assert.equal(unknown.detail.length, 1, 'an unknown stage stays visible as its number');
 });
 
@@ -320,7 +323,8 @@ test('The label of the encoder\'s highest frame rate reads what the Host records
   assert.match(rule, /record\(2, true, rate, previous\);/);
   assert.match(rule, /record\(3, false, told\(triedKey_\), 0\);/);
   assert.match(rule, /record\(4, true, told\(triedKey_\), 0\);/);
-  assert.match(service, /if\(stage==2\)recordHostEvent\("hostAction",\{\{"action",refreshCeilingAction\},\{"stage",stage\},\{"ok",ok\},\{"expected",rate\},\{"stale",previous\}\}\);/);
+  assert.match(rule, /record\(5, true, rate, previous\);/);
+  assert.match(service, /if\(stage==2\|\|stage==5\)recordHostEvent\("hostAction",\{\{"action",refreshCeilingAction\},\{"stage",stage\},\{"ok",ok\},\{"expected",rate\},\{"stale",previous\}\}\);/);
   assert.match(service, /else recordHostEvent\("hostAction",\{\{"action",refreshCeilingAction\},\{"stage",stage\},\{"ok",ok\},\{"expected",rate\}\}\);/);
   assert.ok(hostActions[279]);
 });

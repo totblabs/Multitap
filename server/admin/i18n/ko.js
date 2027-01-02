@@ -3326,6 +3326,8 @@ export default {
   "timeline.234": "연결이 시작되어 측정을 멈춤",
   "timeline.235": "알리는 값은 {value}fps 그대로",
   "timeline.236": "아는 값이 없어 60fps로 알림",
+  "timeline.372": "그래픽 카드가 화면을 만들었음: {value}fps까지 알림",
+  "timeline.373": "프로세서가 화면을 만들었음: {value}fps까지 알림",
   "timeline.237": "목표 {from} → {to}Mbps",
   "timeline.238": "화면이 바뀔 때 회선 여유를 확인해 올림 {count}번",
   "timeline.239": "한꺼번에 보내는 속도를 회선에 맞춰 낮춤 {count}번 (지금 {value}Mbps)",

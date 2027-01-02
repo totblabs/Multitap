@@ -154,6 +154,9 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   // How an Android device's touchpad says its movement while the app has the pointer: 1 as the person goes, 2 to 4 turned by a quarter, a
   // half and three quarters and turned back by the app (pad-frame-v1). Never where a finger went.
   'padTurn',
+  // Edges by finger (edge-grab-v1): how often a resting finger was asked about, the lines named, those shown, those dragged, those the
+  // finger went past, and the longest answer (ms). Counts only, never where.
+  'edgeAsked', 'edgeLines', 'edgeLit', 'edgeTaken', 'edgePassed', 'edgeMs',
   // stream-size-v1 sessions: the encoded picture's scale of the source (per
   // mille), why it is below 1000 (0 none, 1 decoder size, 2 decoder rate,
   // 3 measured client decode load, 4 measured Host encoder load, 5
@@ -242,7 +245,9 @@ export const connectTimingNumeric = ['windowMs', 'loadMs', 'retireMs', 'refreshM
 // asked for its rate. The monitor's rate, the desktop's ceiling, the user's (0 automatic), what the PC was measured
 // to show (0 none) and the rate asked for; for the fastest rate that was tried and refused: the rate, the reason and
 // decoder check step as fixed codes, the Windows result code (unsigned), and 1 when it was admitted only smaller.
-export const connectRateNumeric = ['rateDisplay', 'rateCeiling', 'rateCap', 'rateLearned', 'rateAsked', 'rateRefused', 'rateRefusedReason', 'rateRefusedHr', 'rateRefusedStage', 'rateShrunk'];
+// On Android also how the screen's rate was found (screen-rate-v1, ScreenRate.kt): what it showed when it was asked,
+// the most it has, and the ms until it answered.
+export const connectRateNumeric = ['rateDisplay', 'rateCeiling', 'rateCap', 'rateLearned', 'rateAsked', 'rateRefused', 'rateRefusedReason', 'rateRefusedHr', 'rateRefusedStage', 'rateShrunk', 'rateBefore', 'rateFastest', 'rateLookMs'];
 const numeric = new Set(['action', 'stage', 'monitors', 'width', 'height', 'error', 'elapsedMs', 'shares', 'mapped', 'requests', 'failedRequests', 'remembered', 'restored', ...streamStatsNumeric, ...streamStallNumeric, ...viewportStageNumeric, ...connectTimingNumeric, ...connectRateNumeric]);
 // gpuHardware: the client renders on a hardware GPU (false: WARP / basic render
 // driver); remoteSession: the client itself runs inside a Remote Desktop session.

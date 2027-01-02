@@ -130,12 +130,25 @@ class AndroidCursorState extends ChangeNotifier {
   /// true: Host wants it visible (the shape/image may still be unavailable).
   bool? get reportedVisible => _hasState ? _visible : null;
   Offset? get position => _position;
+
+  /// A finger of this device touches the desktop: Windows shows no cursor
+  /// then, and the mouse it moves for a moment to look for a line
+  /// (edge-grab-v1) is not this device's. Until this device moves the pointer.
+  bool get touched => _touched;
+  bool _touched = false;
+  void touch() {
+    if (_touched) return;
+    _touched = true;
+    if (visible) _notify();
+  }
+
   AndroidCursorShape? get shape => visible ? _shapes[_shown] : null;
   ui.Image? get image => visible ? _images[_shown] : null;
 
   /// This device moved the remote pointer to [normalized].
   void pointer(Offset normalized) {
-    if (_position == normalized) return;
+    if (_position == normalized && !_touched) return;
+    _touched = false;
     _position = normalized;
     if (visible) _notify();
   }
@@ -267,7 +280,11 @@ class _CursorPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final image = cursor.image, shape = cursor.shape, at = cursor.position;
-    if (image == null || shape == null || at == null || sourceWidth <= 0) {
+    if (cursor.touched ||
+        image == null ||
+        shape == null ||
+        at == null ||
+        sourceWidth <= 0) {
       return;
     }
     final scale = androidCursorScale(

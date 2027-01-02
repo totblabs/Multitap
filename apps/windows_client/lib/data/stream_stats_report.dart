@@ -302,6 +302,16 @@ const streamStatsFields = <String>{
   'penStrokes',
   'penButtonStrokes',
   'penButtonLate',
+  // The lines beside a finger (edge-grab-v1), only in a window in which a
+  // finger asked: questions, lines the desktop named, those that lit up, were
+  // taken, or were moved away from otherwise, and the longest wait for an
+  // answer (ms).
+  'edgeAsked',
+  'edgeLines',
+  'edgeLit',
+  'edgeTaken',
+  'edgePassed',
+  'edgeMs',
   // Who lets an Android device's desktop have the keys Android acts on itself
   // (Alt+Tab, the Windows key): 0 nobody, 1 Android (API 36.1 on), 2 Samsung
   // (the Windows key alone), 3 both.

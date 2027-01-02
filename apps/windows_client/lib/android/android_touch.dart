@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import '../l10n/l10n.dart';
+import 'android_edge_grab.dart';
 
 /// How a finger drives the remote mouse (see [AndroidTouchInput]).
 ///
@@ -522,6 +523,13 @@ enum AndroidTouchCue {
   /// A real touch contact began (touch-input-v1); Windows interprets it.
   contact,
 
+  /// The line beside the resting finger lit up (edge-grab-v1), the finger
+  /// took hold of it, moved otherwise, or let go of it.
+  edge,
+  edgeTake,
+  edgePass,
+  edgeEnd,
+
   /// A drag started by holding still after a tap (felt as such; counted as
   /// a drag start).
   hold,
@@ -709,6 +717,9 @@ class AndroidTouchInput {
   Timer? _fling;
   final _native = <int>{};
 
+  /// The lines beside a finger (edge-grab-v1), where the session has them.
+  late final edge = AndroidEdgeGrab(view: view, onCue: onCue);
+
   bool get active => _phase != _Phase.idle;
 
   /// The left button is held by a drag.
@@ -787,7 +798,10 @@ class AndroidTouchInput {
     _phase = _Phase.idle;
   }
 
-  void dispose() => reset();
+  void dispose() {
+    reset();
+    edge.dispose();
+  }
 
   // --- helpers ----------------------------------------------------------------
 
@@ -985,6 +999,7 @@ class AndroidTouchInput {
   }
 
   void _cancelNative() {
+    edge.end();
     final sink = contacts?.call();
     for (final id in _native) {
       sink?.contact(id, _pointers[id] == null
@@ -1013,6 +1028,12 @@ class AndroidTouchInput {
           flushPendingClick();
           _phase = _Phase.native;
           _contact(pointer, position, AndroidContactPhase.down);
+          final sink = contacts?.call();
+          if (sink is AndroidEdgeContacts &&
+              sink.edges &&
+              _native.contains(pointer)) {
+            edge.down(pointer, position, time, sink);
+          }
           return;
         }
         _press = view().normalize(position);
@@ -1055,6 +1076,12 @@ class AndroidTouchInput {
         }
       case 2:
         if (_phase == _Phase.native) {
+          // A finger that holds a line goes on alone.
+          if (edge.taken) return;
+          final first = _first;
+          if (edge.end() && first != null && _pointers[first] != null) {
+            _contact(first, _pointers[first]!, AndroidContactPhase.move);
+          }
           _contact(pointer, position, AndroidContactPhase.down);
           return;
         }
@@ -1155,6 +1182,7 @@ class AndroidTouchInput {
     final moved = (position - _start).distance > slop;
     switch (_phase) {
       case _Phase.native:
+        if (edge.follows(pointer) && edge.move(position, time)) return;
         _contact(pointer, position, AndroidContactPhase.move);
       case _Phase.pending:
         if (!moved) return;
@@ -1256,6 +1284,7 @@ class AndroidTouchInput {
           position,
           cancelled ? AndroidContactPhase.cancel : AndroidContactPhase.up,
         );
+        if (edge.follows(pointer)) edge.end();
       case _Phase.pending when count == 1:
         _cancelHold();
         if (!cancelled &&
@@ -1370,6 +1399,12 @@ class AndroidInputCounters {
   /// begun to scroll by then).
   int penButtonStrokes = 0, penButtonLate = 0;
 
+  /// The lines beside a finger (edge-grab-v1): how often the desktop was
+  /// asked, lines it named, those that lit up, those taken and those the
+  /// finger moved away from otherwise; and the longest wait for an answer.
+  int edgeAsked = 0, edgeLines = 0, edgeLit = 0, edgeTaken = 0, edgePassed = 0;
+  int edgeMs = 0;
+
   /// A real keyboard's keys (keys-first-v1), which the engine counts since the
   /// app started (so what was counted before is kept as long): what the
   /// desktop got, and what stayed with Android and the app while a desktop was
@@ -1403,6 +1438,12 @@ class AndroidInputCounters {
         wheelSteps++;
       case AndroidTouchCue.pinch:
         pinches++;
+      case AndroidTouchCue.edge:
+        edgeLit++;
+      case AndroidTouchCue.edgeTake:
+        edgeTaken++;
+      case AndroidTouchCue.edgePass:
+        edgePassed++;
       default:
         break;
     }
@@ -1413,6 +1454,7 @@ class AndroidInputCounters {
     required AndroidTouchMode mode,
     required bool textInput,
     bool penInput = false,
+    bool edgeGrab = false,
   }) {
     final values = <String, Object>{
       'touchMode': mode == AndroidTouchMode.trackpad ? 1 : 0,
@@ -1438,8 +1480,18 @@ class AndroidInputCounters {
         'penButtonStrokes': penButtonStrokes < 0 ? 0 : penButtonStrokes,
         'penButtonLate': penButtonLate,
       },
+      // Only where the session looks for lines, and a finger asked for one.
+      if (edgeGrab && edgeAsked > 0) ...{
+        'edgeAsked': edgeAsked,
+        'edgeLines': edgeLines,
+        'edgeLit': edgeLit,
+        'edgeTaken': edgeTaken,
+        'edgePassed': edgePassed,
+        'edgeMs': edgeMs,
+      },
     };
     penFrames = penStrokes = penButtonStrokes = penButtonLate = 0;
+    edgeAsked = edgeLines = edgeLit = edgeTaken = edgePassed = edgeMs = 0;
     taps = touches = rightClicks = dragStarts = wheelSteps = 0;
     pinches = keyboardOpens = keyPresses = mouseButtons = 0;
     textCommits = textUnits = textKeyChars = textDropped = 0;

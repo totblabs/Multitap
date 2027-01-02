@@ -536,7 +536,7 @@ void main() {
         expect(find.text('화질 모드 · 작업'), findsOneWidget);
         expect(chip(tester, 'preset-work'), isTrue);
         expect(chip(tester, 'preset-saver'), isFalse);
-        expect(chip(tester, 'fps-60'), isTrue);
+        expect(chip(tester, 'fps-0'), isTrue);
         expect(chip(tester, 'bitrate-0'), isTrue, reason: '자동');
         await tapChip(tester, 'preset-saver');
         expect(find.text('화질 모드 · 절약'), findsOneWidget);
@@ -593,7 +593,7 @@ void main() {
       await tapChip(tester, 'bitrate-8');
       expect(find.text('화질 모드 · 절약'), findsOneWidget);
       await tapChip(tester, 'preset-work');
-      expect(chip(tester, 'fps-60'), isTrue);
+      expect(chip(tester, 'fps-0'), isTrue);
       expect(chip(tester, 'bitrate-0'), isTrue);
     });
   });

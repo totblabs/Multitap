@@ -2748,6 +2748,18 @@ abstract class AppLocalizations {
   /// **'끌기 · 범위 선택 · 창 이동'**
   String get dragSelectMoveWindows;
 
+  /// No description provided for @holdNearEdge.
+  ///
+  /// In ko, this message translates to:
+  /// **'가장자리에 잠깐 대기'**
+  String get holdNearEdge;
+
+  /// No description provided for @lineLightsDragResize.
+  ///
+  /// In ko, this message translates to:
+  /// **'선이 켜지면 그대로 끌어서 크기 조절'**
+  String get lineLightsDragResize;
+
   /// No description provided for @twoFingersUpDown.
   ///
   /// In ko, this message translates to:
@@ -20246,6 +20258,18 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'자동은 모니터 주사율 {top} Hz까지 올려요.'**
   String frameRateAutoHint(Object top);
+
+  /// No description provided for @upToFps.
+  ///
+  /// In ko, this message translates to:
+  /// **'최대 {top}'**
+  String upToFps(Object top);
+
+  /// No description provided for @frameRateScreenTop.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동은 이 화면의 {top} Hz까지 올려요.'**
+  String frameRateScreenTop(Object top);
 
   /// No description provided for @frameRateDesktopTop.
   ///

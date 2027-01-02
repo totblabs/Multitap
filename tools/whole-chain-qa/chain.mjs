@@ -2,7 +2,7 @@
 // in Android's emulator, this repository's server, the released Host at a real Windows desktop, and there two games of other makers and Edge.
 // The verdicts are the games' own words: Doom's demo file (what it understood, 35 times a second), a mod in Luanti that writes down keys, place and
 // look, and the page in Edge.
-//   node chain.mjs <origin> <control> <out folder> <app.apk> <games.json> <key-eater.apk>
+//   node chain.mjs <origin> <control> <out folder> <app.apk> <games.json> <key-eater.apk>      CHAIN_STEPS=lines,doom,luanti,pen: only these of its steps
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -113,8 +113,48 @@ async function sent(run) {
 const begun = async () => (await state()).sessions.map(s => s.id).join();
 const middle = async () => { await mouse.send(...Array(4).fill([2, 0, 2]), 300, [1, B.left, 1], 80, [1, B.left, 0], 300); };
 
+const only = (process.env.CHAIN_STEPS ?? '').split(',').filter(Boolean), asked = name => !only.length || only.includes(name);
 if (ready) {
-  await step('Doom', async () => {
+  // A finger beside a line (edge-grab-v1): the line between two panes and the border of the window of a plain program, and a divider in a page of Edge, which
+  // passes over the mouse for half a second after a finger's last word. How far each line went is their own word.
+  if (asked('lines')) await step('a finger at the lines', async () => {
+    const file = resolve(out, 'panes.json'), seen = {}, wrong = [], here = dirname(fileURLToPath(import.meta.url)); rmSync(file, { force: true });
+    const program = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(here, 'panes.ps1'), '-Out', file], { stdio: ['ignore', 'ignore', 'inherit'] });
+    const panes = () => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }; let page = null, heard = 0, server, browser;
+    try {
+      await until('the window with two panes', 60_000, () => panes()?.line); await press(/^Now pointer|^Pointer$/); await see(/^Now touch|^Touch$/); await sleep(800);
+      const [gw, gh] = sh('wm', 'size').match(/(\d+)x(\d+)/).slice(1).map(Number), glass = await plug('Multitap glass', [325, 330], { props: [1], abs: { 47: [9], 48: [255], 49: [255], 53: [Math.max(gw, gh) - 1], 54: [Math.min(gw, gh) - 1], 57: [65535], 58: [255] } });
+      let id = 0; const on = ([x, y]) => [3, 47, 0, 3, 57, ++id, 3, 48, 40, 3, 49, 40, 3, 58, 60, 3, 53, Math.round(x), 3, 54, Math.round(y), 1, 330, 1, 1, 325, 1], go = ([x, y], n) => [3, 47, 0, 3, 58, 60 + (n & 1), 3, 53, Math.round(x), 3, 54, Math.round(y)], off = [3, 47, 0, 3, 57, -1, 1, 330, 0, 1, 325, 0];
+      // Where a place on the glass is there: from two taps, which have to come as a finger's.
+      const places = async (name, tapped) => { const g = [[gw * 0.5, gh * 0.4], [gw * 0.66, gh * 0.62]], c = [await tapped(g[0]), await tapped(g[1])]; seen[name] = { g, c }; const sx = (g[1][0] - g[0][0]) / (c[1][0] - c[0][0]), sy = (g[1][1] - g[0][1]) / (c[1][1] - c[0][1]); return (x, y) => [g[0][0] + (x - c[0][0]) * sx, g[0][1] + (y - c[0][1]) * sy]; };
+      const tap = at => glass.send(on(at), 60, off, 500);
+      // The finger comes down there, rests, goes that far across (4 pixels in 10 ms: 25 cm a second on a tablet would be a swipe, this is a third of it) and is lifted.
+      const drag = (to, x, y, dx, dy = 0) => { const n = Math.ceil(Math.hypot(dx, dy) / 4); return glass.send(on(to(x, y)), 700, ...Array.from({ length: n }, (_, i) => go(to(x + dx * (i + 1) / n, y + dy * (i + 1) / n), i)), 150, off, 900); };
+      const check = (name, went, wanted) => { (seen[name] ??= []).push(went); if (Math.abs(went - wanted) > 2) wrong.push(`${name}: ${went} of ${wanted}`); };
+      const onPanes = await places('panes', async at => { const n = panes().presses; await tap(at); return (await until('the finger at the window', 15_000, () => { const p = panes(); return p && p.presses > n && p; })).value.pressed; });
+      if (!seen.panes.c.every(([, , finger]) => finger)) wrong.push('a tap is not a finger');
+      let p = panes(); const y = (p.top + p.bottom) >> 1; { const held = glass.send(on(onPanes(p.line + 10, y)), 1000, off, 800); await sleep(450); phoneShot('lines-lit'); await held; } if (panes().line !== p.line) wrong.push('the line moved under a finger that rested');
+      for (const [beside, by] of [[8, 60], [-6, -60], [1, 80], [0, -80]]) { p = panes(); await drag(onPanes, p.line + 2 + beside, y, by); check('the line between the panes', panes().line - p.line, by); }
+      for (const [beside, by] of [[-7, -50], [6, 50]]) { p = panes(); await drag(onPanes, p.window[2] + beside, y, by); check("the window's right border", panes().window[2] - p.window[2], by); }
+      // Beside the line but along it: a finger that scrolls, as ever.
+      p = panes(); await drag(onPanes, p.line - 9, y + 60, 2, -90); if (panes().line !== p.line) wrong.push('a swipe along the line moved it'); phoneShot('lines-panes'); program.kill();
+
+      const html = `<!doctype html><meta charset="utf-8"><title>lines</title><body style="margin:0;height:100vh;overflow:hidden;font:16px sans-serif;background:#fff"><div id="left" style="position:absolute;left:0;top:0;bottom:0;width:300px;background:#eee">left</div><div id="bar" style="position:absolute;left:300px;top:0;bottom:0;width:5px;background:#999;cursor:col-resize;touch-action:none"></div><script>
+const bar = document.getElementById('bar'), left = document.getElementById('left'); let at = 300, hold = null, presses = 0, pressed = null, seen = [];
+for (const n of ['pointerdown', 'pointerup', 'pointercancel', 'pointermove']) addEventListener(n, e => { if (n !== 'pointermove' || seen.at(-1) !== n + ' ' + e.pointerType) seen.push(n + ' ' + e.pointerType); }, true);
+addEventListener('pointerdown', e => { presses++; pressed = [e.clientX, e.clientY, e.pointerType === 'touch' ? 1 : 0]; if (e.target === bar) { hold = e.clientX - at; bar.setPointerCapture(e.pointerId); } });
+addEventListener('pointermove', e => { if (hold === null) return; at = Math.max(40, Math.round(e.clientX - hold)); bar.style.left = left.style.width = at + 'px'; }); for (const n of ['pointerup', 'pointercancel']) addEventListener(n, () => { hold = null; });
+setInterval(() => fetch('/state', { method: 'POST', body: JSON.stringify({ at, holds: hold !== null, presses, pressed, inner: [innerWidth, innerHeight], seen: seen.slice(-12) }) }).catch(() => {}), 50);</script></body>`;
+      server = createServer((q, r) => { if (q.method === 'POST') { let t = ''; q.on('data', d => { t += d; }); q.on('end', () => { try { page = JSON.parse(t); heard++; } catch { /* cut off */ } r.end(); }); return; } r.setHeader('content-type', 'text/html'); r.end(html); }).listen(8187, '127.0.0.1');
+      browser = spawn(`${process.env['ProgramFiles(x86)']}\\Microsoft\\Edge\\Application\\msedge.exe`, ['--no-first-run', '--no-default-browser-check', '--user-data-dir=' + join(out, '..', 'edge-lines'), '--window-position=20,10', '--window-size=900,420', '--app=http://127.0.0.1:8187/'], { stdio: 'ignore' });
+      const now = async () => { const n = heard; await until('the page', 20_000, () => heard > n + 1); return page; }; await until('the page', 60_000, () => page); await sleep(3000);
+      const onPage = await places('page', async at => { const n = (await now()).presses; await tap(at); return (await until('the finger at the page', 15_000, async () => { const v = await now(); return v.presses > n && v; })).value.pressed; });
+      for (let n = 0; n < 8; n++) { const v = await now(), by = n & 1 ? -70 : 70, h = Math.round(v.inner[1] * 0.45); await drag(onPage, v.at + 2 + [9, -7, 0, 2][n & 3], h, by); const then = await now(); check('the divider in the page', then.at - v.at, by); if (then.holds) wrong.push('the page still holds the divider'); seen.page.last = then.seen; }
+      phoneShot('lines-page'); await press(/^Now touch|^Touch$/); await see(/^Now pointer|^Pointer$/); if (wrong.length) throw Error(JSON.stringify({ wrong, ...seen })); return seen;
+    } finally { program.kill(); server?.close(); if (browser) { try { execFileSync('taskkill', ['/IM', 'msedge.exe', '/T', '/F'], { stdio: 'ignore' }); } catch { /* it had ended */ } browser.unref(); } }
+  });
+
+  if (asked('doom')) await step('Doom', async () => {
     const at = {}, folder = dirname(games.doom), demo = join(folder, 'qa.lmp'); rmSync(demo, { force: true });
     const game = spawn(games.doom, ['-iwad', games.wad, '-config', games.doomConfig, '-extraconfig', games.doomMore, '-warp', '1', '1', '-skill', '1', '-nomonsters', '-nosound', '-longtics', '-record', 'qa'], { cwd: folder, stdio: 'ignore' }); let over = null; game.on('exit', c => { over = c ?? 'killed'; });
     try {
@@ -139,7 +179,7 @@ if (ready) {
     return good({ tics: tics.length, told, turned, held: at.keys.held, did: at.keys.did, late: [at.keys, at.fire, at.ctrl, at.play, at.end].map(v => v.late) }, { 'every key and button came to Windows in its order': [at.keys, at.right, at.left, at.fire, at.ctrl, at.end].every(v => v.late && !v.still.length), 'every count of the mouse came to Windows': [at.start, at.right, at.left, at.play].every(v => v.x === v.moved), ...Object.fromEntries(wanted.map(([what, long], n) => [`${n + 1}. ${what} for ${long} ms`, after[n]?.what === what && near(ms(n), long)])), 'turned as far as the mouse went (400 - 1400 + 540)': turned === at.start.x + at.right.x + at.left.x + at.play.x, 'fired four times (the click that gave the game the mouse, the button, Ctrl, the button while running)': fires === 4, 'forward and fire at once': after.some(r => r.what === 'forward 25, fire'), 'the fist': after.some(r => /weapon 1/.test(r.what)) });
   });
 
-  await step('Luanti', async () => {
+  if (asked('luanti')) await step('Luanti', async () => {
     const watch = join(games.world, 'watch.jsonl'); rmSync(watch, { force: true });
     const game = spawn(games.luanti, ['--config', games.luantiConfig, '--world', games.world, '--go', '--name', 'tester', '--logfile', join(out, 'luanti.txt')], { cwd: dirname(games.luanti), stdio: 'ignore' }); let over = null; game.on('exit', c => { over = c ?? 'killed'; });
     const at = {}, rows = () => readFileSync(watch, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)), sum = {};
@@ -163,7 +203,7 @@ if (ready) {
       'digs': v.dig[0] === 1 && near(v.dig[1], at.dig.held[0]?.[1]), 'places': v.place[0] === 1, 'nothing turns while its window is open': Math.abs(v.yaw.menu) < 1, 'looks around again after it': Math.abs(v.yaw.again - v.yaw.right) < 2, 'runs, jumps and turns at once': v.all.w[0] === 1 && v.all.jump[0] === 1 && v.all.yaw < -10 && v.all.way > 3 });
   });
 
-  await step('the pen in Edge', async () => {
+  if (asked('pen')) await step('the pen in Edge', async () => {
     const link = 230, html = `<!doctype html><meta charset="utf-8"><title>page</title><body style="margin:0;font:22px sans-serif;white-space:nowrap;padding-top:${link}px">${Array.from({ length: 200 }, (_, n) => `<p>line ${n} the quick brown fox jumps over the lazy dog and runs away over the hills and far away again and again</p>`).join('')}<script>
 const seen = []; let last = null; for (const n of ['pointerdown', 'pointerup', 'pointercancel', 'contextmenu', 'keydown']) addEventListener(n, e => seen.push(n + ' ' + (e.pointerType ?? e.code ?? '') + ' ' + (e.button ?? e.key)), true); addEventListener('pointermove', e => { last = [e.clientX, e.clientY, e.pointerType]; }, true);
 setInterval(() => fetch('/state', { method: 'POST', body: JSON.stringify({ selected: String(getSelection()).length, y: Math.round(scrollY), inner: [innerWidth, innerHeight], ratio: devicePixelRatio, focus: document.hasFocus(), last, seen: seen.slice(-14), events: seen.length }) }).catch(() => {}), 60);</script></body>`;

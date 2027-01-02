@@ -1,5 +1,6 @@
 #pragma once
 #include "media.hpp"
+#include <algorithm>
 #include "gpu_h264_policy.hpp"
 
 namespace host::gpu {
@@ -28,6 +29,8 @@ Selection configuredSelection();
 std::unique_ptr<EncoderImplementation> createFromAdapters(std::span<const Adapter> adapters, const Selection& selection,
   const std::function<std::unique_ptr<EncoderImplementation>(const Adapter&)>& open);
 std::vector<Adapter> orderedCandidates(std::span<const Adapter> adapters, const Selection& selection, Preferences preferences = {});
+// amf-rate-v1: no card of another vendor among them (createAmfEncoder).
+inline bool amdAlone(std::span<const Adapter> candidates) { return std::all_of(candidates.begin(), candidates.end(), [](const Adapter& adapter) { return adapter.vendorId == 0x1002; }); }
 // Initialization alone is not selection success. The bounded candidates are
 // tried using the first real input, before any candidate bytes are published.
 std::unique_ptr<EncoderImplementation> createVerifiedFromAdapters(std::span<const Adapter> adapters, const Selection& selection,

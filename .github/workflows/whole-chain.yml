@@ -7,6 +7,7 @@ on:
       release: { description: 'Release whose app and Host are tested (vX.Y.Z)', type: string, default: 'v1.2.133' }
       draft: { description: 'Tag of a draft whose Host (and Android app, if it has one) is tested instead, before it is published', type: string, default: '' }
       api: { description: Android's API level, type: string, default: '34' }
+      steps: { description: 'Only these of its steps: lines,doom,luanti,pen (empty: all)', type: string, default: '' }
   push:
     branches: ['whole-chain-*']
 permissions:
@@ -71,6 +72,7 @@ jobs:
         shell: powershell
         env:
           MULTITAP_THROWAWAY_MACHINE: 'yes'
+          CHAIN_STEPS: ${{ inputs.steps }}
         run: |
           & tools\windows-desktop-qa\run.ps1 -Installer (Get-Item release\Multitap-Host-*.exe).FullName -Out desktop -Phone (Get-Item release\*.apk).FullName -PhoneGames $env:RUNNER_TEMP\games\games.json -PhoneApi "${{ inputs.api || '34' }}" -PhoneGpu ${{ matrix.gpu }} -KeyEater eater\key-eater.apk
           exit $LASTEXITCODE
