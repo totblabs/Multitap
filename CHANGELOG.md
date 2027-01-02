@@ -9,6 +9,7 @@ What changed for the people who install and use Multitap. A release is numbered 
 Server 1.3.4 and Android app 1.1.88. The Windows app stays at 1.1.119 and the Host at 1.1.127.
 
 - **The trackpad of a Galaxy Tab keyboard goes the way your finger does (Android app 1.1.88)** With Android app 1.1.87, the trackpad of Samsung's keyboard covers moved the pointer up and down when your finger went left and right. This trackpad says directions as if the tablet stood upright, and the app did not know that. Now it turns them back by as much as the screen is turned. Scrolling with two fingers is the same
+- **Scrolling across on a touchpad goes with your fingers (Android app 1.1.88)** On Android 17, app 1.1.87 moved the page the other way when two fingers went sideways, on any touchpad. Now the page goes the way your fingers do, as it does up and down
 
 ## [1.3.3](https://github.com/totblabs/Multitap/releases/tag/v1.3.3)
 

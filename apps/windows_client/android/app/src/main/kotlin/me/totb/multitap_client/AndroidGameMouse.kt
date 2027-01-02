@@ -535,7 +535,7 @@ class AndroidGameMouse internal constructor(
                 for (i in 0 until event.historySize) { x += event.getHistoricalX(i); y += event.getHistoricalY(i) }
                 dx = turn.x(x, y); dy = turn.y(x, y)
             }
-            MotionEvent.ACTION_SCROLL -> wheel = turn.y(event.getAxisValue(MotionEvent.AXIS_HSCROLL), event.getAxisValue(MotionEvent.AXIS_VSCROLL))
+            MotionEvent.ACTION_SCROLL -> wheel = turn.wheel(event.getAxisValue(MotionEvent.AXIS_HSCROLL), event.getAxisValue(MotionEvent.AXIS_VSCROLL))
         }
         held.input(mice.all or padButtons, dx, dy, wheel, nowUs())
         schedule()
@@ -591,7 +591,7 @@ class AndroidGameMouse internal constructor(
             }
             MotionEvent.ACTION_SCROLL -> {
                 val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL); val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                wheel = turn.y(h, v); pan = turn.x(h, v)
+                wheel = turn.wheel(h, v); pan = if (isPad(event.deviceId)) turn.across(h, v) else h
             }
         }
         capture.input(mice.all, dx, dy, wheel, pan, nowUs())

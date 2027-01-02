@@ -34,6 +34,19 @@ class PadFrameTest {
         }
     }
 
+    @Test fun thePageGoesWithTheFingersUpAndDownAndAcross() {
+        // Android hands on how far the fingers went, as the pad lies: what it says for right and for down, with the screen turned by each.
+        val says = mapOf(0 to ((1f to 0f) to (0f to 1f)), 1 to ((0f to 1f) to (-1f to 0f)), 2 to ((-1f to 0f) to (0f to -1f)), 3 to ((0f to -1f) to (1f to 0f)))
+        for ((rotation, ways) in says) {
+            val turn = PadTurn.of(rotation); val (right, down) = ways
+            // A wheel turned to the right shows more of the page's right side, so the page goes to the left; one turned down shows what is below.
+            assertEquals("the page to the right, $rotation", -1f, turn.across(right.first, right.second), 0f)
+            assertEquals("the page to the right only, $rotation", 0f, turn.wheel(right.first, right.second), 0f)
+            assertEquals("the page down, $rotation", 1f, turn.wheel(down.first, down.second), 0f)
+            assertEquals("the page down only, $rotation", 0f, turn.across(down.first, down.second), 0f)
+        }
+    }
+
     @Test fun whichTouchpadsLieAsThePanelDoes() {
         assertTrue(PadTurn.lies("samsung", false, "sec_touchpad_pogo"))
         assertTrue("the cover's own name", PadTurn.lies("Samsung", false, "Samsung Book Cover Touchpad"))

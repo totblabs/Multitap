@@ -363,6 +363,12 @@ const steps = {
         const after = await state(), turned = after.wheel.y - before.wheel.y; seen[way] = +(turned / 120).toFixed(2);
         if (Math.sign(turned) !== Math.sign(y) || after.inputs.button !== before.inputs.button) throw Error(`two fingers ${way}: ${JSON.stringify({ turned, buttons: after.inputs.button - before.inputs.button })}`);
       }
+      // Across as well: to the left is a wheel turned to the right. (App 1.1.87 went the other way on Android 17, 53278516108.)
+      if (since('1.1.88') || only) for (const [way, x] of [['left', -9], ['right', 9]]) {
+        const before = await state(); await pad.send(down(2, [-x, 0]), 120, ...slide(2, [-x, 0], [x, 0], 300), 150, up(2), 600);
+        const after = await state(), turned = after.wheel.x - before.wheel.x; seen[way] = +(turned / 120).toFixed(2);
+        if (Math.sign(turned) === Math.sign(x) || after.inputs.button !== before.inputs.button) throw Error(`two fingers ${way}: ${JSON.stringify({ turned, buttons: after.inputs.button - before.inputs.button })}`);
+      }
       const [held] = await hears('button', 1, () => pad.send(down(1, [0, 5]), 150, [1, 272, 1], ...tremble(1, [0, 5], 200))), [left] = await hears('button', 1, () => pad.send(...slide(1, [0, 5], [0, -5], 300), 100, [1, 272, 0], 200, up(1), 300));
       // A drag ends somewhere else than it began: by more than a few pixels. A hundredth of the picture (near) is too much to ask: for this
       // stroke Android 14 and 16 move the pointer 0.9 to 3 hundredths, as the machine's timing has it (the runs of 12-30 and 12-31).
@@ -1026,10 +1032,10 @@ const steps = {
     const turns = async (pad, raw) => { const found = {}; for (const [way, v, axis, other] of [['up', WAYS.up, 'y', 'x'], ['right', WAYS.right, 'x', 'y']]) for (let again = 0; ; again++) {
       const at = raw(v).map(n => n * 9), was = (await state()).wheel; await pad.send(down(2, flip(at)), 120, ...slide(2, flip(at), at, 400), 150, up(2), 600); await until('the wheel', 3000, async () => (await state()).wheel[axis] !== was[axis]).catch(() => null);
       const now = (await state()).wheel, by = +((now[axis] - was[axis]) / 120).toFixed(2), beside = Math.abs(now[other] - was[other]) / 120; found[way] = by;
-      if (Math.abs(by) >= 0.3 && beside <= Math.abs(by) / 3) break; if (again < 2 && beside <= Math.max(Math.abs(by) / 3, 0.1)) { seen.short = (seen.short ?? 0) + 1; continue; }
+      // The page goes with the fingers: both ways are a wheel that is turned to less.
+      if (by <= -0.3 && beside <= -by / 3) break; if (again < 2 && by <= 0 && beside <= Math.max(-by / 3, 0.1)) { seen.short = (seen.short ?? 0) + 1; continue; }
       throw fail(`two fingers that go ${way} turned the wheel by ${by}, and the other way by ${beside.toFixed(2)}`, { found });
     } return found; };
-    const same = (a, b) => Math.sign(a.up) === Math.sign(b.up) && Math.sign(a.right) === Math.sign(b.right);
     const stands = async turn => { sh('settings', 'put', 'system', 'user_rotation', String(turn)); await until('the picture the other way', 15_000, () => { const p = picture(); return p && (p.screen[0] > p.screen[1]) === (turn % 2 === 1) ? p : null; }); await sleep(1500); };
     const warm = pad => hears('move', 1, () => pad.send(...stroke([-9, 0], [9, 0], 180), ...stroke([0, -9], [0, 9], 180), ...stroke([9, 0], [-9, 0], 180), 300));
     // What a pad that lies as the panel does says for a way of the person's, with the screen turned by so many quarters.
@@ -1040,8 +1046,7 @@ const steps = {
       sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running()); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); await sleep(1500);
       for (const [who, name, turnsOf] of [['own', 'Multitap touchpad', [0, 1]], ['samsung', 'sec_touchpad_pogo', [1, 3, 0]]]) {
         pad = await plug(name, ...PAD); const of = seen[who] = {};
-        for (const turn of turnsOf) { await stands(turn); await warm(pad); const raw = who === 'own' ? v => v : LIES[turn]; of[turn * 90] = { goes: await goes(pad, raw), turns: await turns(pad, raw) }; await taken(`${name}, turned by ${turn * 90}`);
-          if (!same(of[turn * 90].turns, seen.own[0].turns)) throw fail(`${name}, turned by ${turn * 90}: two fingers turn the page the other way than on an ordinary touchpad`); }
+        for (const turn of turnsOf) { await stands(turn); await warm(pad); const raw = who === 'own' ? v => v : LIES[turn]; of[turn * 90] = { goes: await goes(pad, raw), turns: await turns(pad, raw) }; await taken(`${name}, turned by ${turn * 90}`); }
         writeFileSync(join(out, `pad-${who}.png`), adb('exec-out', 'screencap', '-p')); await pad.unplug(); pad = null; await sleep(1000);
       }
     } finally { await pad?.unplug(); sh('settings', 'put', 'system', 'user_rotation', '0'); await act('nopointer'); }

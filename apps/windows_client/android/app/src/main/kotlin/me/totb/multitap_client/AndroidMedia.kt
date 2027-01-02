@@ -121,7 +121,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     var onCapture: ((Boolean) -> Unit)? = null
     /** Any thread. AndroidSystemKeys.code, for the diagnostics. */
     @Volatile var systemKeys: (() -> Int)? = null
-    /** PadFrame.code of the touchpad that the app's own pointer followed last, null before one did, for the diagnostics. */
+    /** How the touchpad lies that the app had the pointer of last: 1 and PadTurn's place, null before one came, for the diagnostics. */
     @Volatile var padTurn: Int? = null
     /** A real keyboard's keys with a desktop open, since the app started (keys-first-v1). */
     private val keyCount = AndroidKeyCount()

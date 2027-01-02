@@ -20,6 +20,14 @@ internal enum class PadTurn(private val a: Int, private val b: Int, private val 
     fun x(x: Float, y: Float) = a * x + b * y
     fun y(x: Float, y: Float) = c * x + d * y
 
+    /**
+     * What two fingers on the pad turn the wheel by, of Android's AXIS_HSCROLL ([h]) and AXIS_VSCROLL ([v]). Of a captured touchpad it says
+     * there how far the fingers went, to the right and down as more. A wheel's turn is more up the page and to its right. So the page goes
+     * with the fingers up and down as Android says it, and across only the other way round: app 1.1.87 went against them there.
+     */
+    fun wheel(h: Float, v: Float) = y(h, v)
+    fun across(h: Float, v: Float) = -x(h, v)
+
     companion object {
         /** For a pad that lies as the panel does: what the screen is turned by (Surface.ROTATION_*), turned back. */
         fun of(rotation: Int) = when (rotation) { 1 -> LEFT; 2 -> HALF; 3 -> RIGHT; else -> NONE }

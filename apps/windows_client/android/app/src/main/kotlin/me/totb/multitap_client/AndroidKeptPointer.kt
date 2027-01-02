@@ -114,11 +114,11 @@ internal class AndroidKeptPointer(
                 if (buttons and KeptPointer.MAIN != 0) for (step in pointer.input(0f, 0f, buttons)) give(step, event.eventTime, event.metaState)
             MotionEvent.ACTION_CANCEL -> pointer.interrupt()?.let { give(it, event.eventTime, event.metaState) }
             MotionEvent.ACTION_SCROLL -> {
-                // Notch for notch, as on the PC: a game changes its weapon with each. Android would make up to four of one that is turned fast.
                 val saidV = event.getAxisValue(MotionEvent.AXIS_VSCROLL); val saidH = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                val v = turn.y(saidH, saidV); val h = turn.x(saidH, saidV)
-                if (!pad) { give(pointer.wheel(v, h), event.eventTime, event.metaState); return look() }
-                // Two fingers on a touchpad: the page goes as far as it does with Android's own pointer, and one way at a time.
+                // Notch for notch, as on the PC: a game changes its weapon with each. Android would make up to four of one that is turned fast.
+                if (!pad) { give(pointer.wheel(saidV, saidH), event.eventTime, event.metaState); return look() }
+                // Two fingers on a touchpad: the page goes with them, as far as it does with Android's own pointer, and one way at a time.
+                val v = turn.wheel(saidH, saidV); val h = turn.across(saidH, saidV)
                 val ratio = PadSpeed.wheel(padTurned.at(h * PadSpeed.UNITS_PER_NOTCH, v * PadSpeed.UNITS_PER_NOTCH, event.eventTime), activity.resources.displayMetrics.density)
                 val across = padAxis.across(v, h, event.eventTime)
                 give(pointer.wheel(if (across) 0f else v * ratio, if (across) h * ratio else 0f), event.eventTime, event.metaState)
