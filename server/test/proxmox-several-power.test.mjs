@@ -124,7 +124,8 @@ test('a Proxmox that falls silent holds one look for a moment, and is there agai
   assert.ok(held < f.settings.answerMs + 700, `all looks together were held for ${held} ms`); assert.ok(looks >= 2);
   // Now only the cheap question goes there, and not more often than that.
   b.forget(); const began = performance.now(); let slowest = 0;
-  for (let look = 0; look < 15; look++) { slowest = Math.max(slowest, (await timed(() => f.power.refreshSoon({ maxAgeMs: 0 }))).ms); await delay(60); }
+  // The question that was under way when the count began holds the next one back for as long as it waits (patienceMs), longer than fifteen looks.
+  for (let look = 0; look < 15 || (!b.requests.length && look < 100); look++) { slowest = Math.max(slowest, (await timed(() => f.power.refreshSoon({ maxAgeMs: 0 }))).ms); await delay(60); }
   assert.ok(slowest < 500, `a look took ${slowest} ms`);
   assert.deepEqual([...new Set(b.requests.map(seen => seen.what))], ['version']);
   assert.ok(b.requests.length <= Math.ceil((performance.now() - began) / f.settings.askMs) + 1, b.requests.length + ' questions');
