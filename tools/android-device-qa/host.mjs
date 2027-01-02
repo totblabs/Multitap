@@ -99,6 +99,8 @@ say('broker', VERSION, 'ready on', publicOrigin);
 const capabilities = { service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true, virtualMonitorControl: true,
   dynamicResolution: true, viewportProvisioning: true, resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', viewportEncoderLimitsProtocol: 'separate-v1',
   streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
+  // Without this word the app sends no turn across: two fingers that went to the right came as nothing (53276696212).
+  horizontalWheelProtocol: 'horizontal-wheel-v1',
   keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1', ...(drives ? { driveProtocol: 'drive-v1', driveFs: true } : {}), ...(process.env.PROBE_POINTER === 'yes' ? pointerCapabilities : {}),
   // The desktop takes a pen as a pen (pen-input-v1); PROBE_PEN=no is a Host that cannot, where the app's pen is a mouse.
   ...(process.env.PROBE_PEN === 'no' ? {} : { penInputProtocol: 'pen-input-v1' }),
