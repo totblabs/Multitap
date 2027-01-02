@@ -196,6 +196,8 @@ struct Desk {
   bool away = false;
   // ... and it sets none that it believes to stand already: there nothing shows at all.
   bool quiet = false, showing = false; edge::Way believed = edge::Way::none; double scale = 1;
+  // The cursor from before comes back a moment after the mouse moved: until then none stands there.
+  bool slips = false;
   edge::Way shown = edge::Way::none, former = edge::Way::none; POINT mouse{50, 50}; int waited = 0;
   bool resting = true, closed = false; int endsAfter = -1, backs = 0; std::vector<std::vector<POINT>> hovers; std::vector<bool> early; std::vector<edge::Line> windows; Canvas canvas{{1000, 500}, 400, 400, 0xffffff}; int pictures = 0; int otherWindowFrom = 1 << 30, borderAt = -1;
   edge::Env env() {
@@ -203,7 +205,7 @@ struct Desk {
     env.scale = [this](POINT) { return scale; }; env.closed = [this](POINT) { return closed; }; env.borders = [this](const edge::Asked&, double) { return windows; }; env.border = [this](const edge::Under&, POINT at) { return at.x == borderAt; };
     env.picture = [this](const RECT&) { ++pictures; return std::optional{canvas.picture}; };
     env.under = [this](POINT at) { edge::Under under; under.window = under.root = at.x >= otherWindowFrom ? HWND(2) : HWND(1); under.chromium = chromium; under.browser = browser; return under; };
-    env.cursor = [this] { look(); return quiet && !showing ? edge::Way::none : shown; }; env.last = [this] { look(); return away && hovers.empty() ? edge::Way::none : shown; }; env.shows = [this] { return !hovers.empty() && (!quiet || showing); };
+    env.cursor = [this]() -> std::optional<edge::Way> { if (std::exchange(slips, false)) return {}; look(); if (hovers.empty() || (quiet && !showing)) return {}; return shown; }; env.last = [this] { look(); return away && hovers.empty() ? edge::Way::none : shown; };
     env.resting = [this](uint64_t token) { return resting && token == 5; };
     env.hover = [this](uint64_t token, const std::vector<POINT>& moves, bool before) { if (!resting || token != 5) return false; hovers.push_back(moves); early.push_back(before); mouse = moves.back(); waited = 0; if (endsAfter >= 0 && int(hovers.size()) > endsAfter) resting = false; return true; };
     env.back = [this](uint64_t) { ++backs; };
@@ -253,7 +255,7 @@ void looks() {
   { Desk desk; thin(desk); desk.former = Way::upright; desk.stuck = true; edge::Look look(desk.env()); require(!look.look(ask({1207, 700})) && desk.hovers.size() == 1, "the same cursor everywhere"); }
   // Chromium puts the cursor away while a finger is down; with the first movement the one from before stands there again, until the page has
   // answered. Where there is no line it must not be taken for one (a level edge 4 pixels below the finger, the line far away) ...
-  for (const int after : {2, 5, 9}) { Desk desk; desk.canvas.fill(1000, 704, 1400, 705, 0xcccccc); desk.chromium = desk.browser = desk.away = true; desk.former = Way::upright; desk.from = 1300; desk.to = 1302; desk.after = after; edge::Look look(desk.env());
+  for (const int after : {2, 5, 9}) for (const bool slips : {false, true}) { Desk desk; desk.canvas.fill(1000, 704, 1400, 705, 0xcccccc); desk.chromium = desk.browser = desk.away = true; desk.former = Way::upright; desk.from = 1300; desk.to = 1302; desk.after = after; desk.slips = slips; edge::Look look(desk.env());
     require(!look.look(ask({1207, 700})) && desk.hovers.size() >= 3 && desk.hovers[0].back().y == desk.hovers[2].back().y && std::abs(desk.hovers[1].back().y - 704) >= 6, "the cursor of the line before is no answer of a page"); }
   // That place is asked about again no longer than the page has just taken to answer, when there are others: they need the time.
   { Desk desk; desk.canvas.fill(1000, 704, 1400, 705, 0xcccccc); desk.canvas.fill(1214, 500, 1215, 900, 0xcccccc); desk.chromium = desk.browser = desk.away = true; desk.former = Way::upright; desk.from = 1300; desk.to = 1302; edge::Look look(desk.env());

@@ -340,9 +340,9 @@ struct Env {
   std::function<bool(const Under&, POINT)> border;  // that place is a border of the window there
   std::function<std::optional<Picture>(const RECT&)> picture;
   std::function<Under(POINT)> under;
-  std::function<Way()> cursor;  // what the cursor on the screen says
+  // What the cursor on the screen says, and nothing where none stands there. One look for both: between two the cursor from before can come back.
+  std::function<std::optional<Way>()> cursor;
   std::function<Way()> last;    // the same of one that is put away while a finger is down: it stands there again when the mouse moves
-  std::function<bool()> shows;  // some cursor stands on the screen, whatever it says
   // The injector. False: the finger no longer rests there, and nothing was done.
   std::function<bool(uint64_t token)> resting;
   std::function<bool(uint64_t token, const std::vector<POINT>&, bool chromium)> hover;
@@ -427,8 +427,8 @@ class Look {
       if (!env_.hover(asked.token, {at}, under.chromium)) return false;
       hovered = true; { std::lock_guard lock(mutex_); ++counts_.hovers; }
       for (auto from = std::chrono::steady_clock::now(), sent = from;;) {
-        const Way now_ = env_.cursor();
-        if (now_ == Way::none && env_.shows()) answered = true;
+        const auto stands = env_.cursor(); const Way now_ = stands.value_or(Way::none);
+        if (stands && now_ == Way::none) answered = true;
         if (until(now_)) return true;
         const auto now = std::chrono::steady_clock::now();
         if (now - from >= std::chrono::milliseconds(patience) || !env_.resting(asked.token)) return false;
@@ -458,7 +458,7 @@ class Look {
       const auto here = [&](int longest) { return ask(place.at, place.shown->way, place.under, longest, [&](Way now) { said = now; return now != Way::none; }); };
       const bool lastPlace = n + 1 == places.size() && !best;
       if (!here(lastPlace ? patience.last : n ? patience.next : patience.first)) {
-        if (!env_.shows()) { if (place.under.chromium && !unseen && !again) unseen = place; }
+        if (!env_.cursor()) { if (place.under.chromium && !unseen && !again) unseen = place; }
         else if (unseen) { places.insert(places.begin() + ptrdiff_t(n) + 1, *unseen); unseen.reset(); again = true; }
         continue;
       }
@@ -606,22 +606,21 @@ inline std::optional<Picture> picture(const RECT& part) {
   return copied ? std::optional{std::move(result)} : std::nullopt;
 }
 // While a finger is down Windows shows none; the mouse brings it back.
-inline Way cursorOf(bool shownOnly) {
+inline std::optional<Way> cursorOf(bool shownOnly) {
   CURSORINFO info{sizeof(CURSORINFO)};
-  if (!GetCursorInfo(&info) || !info.hCursor || (shownOnly && !(info.flags & CURSOR_SHOWING) && (info.flags || GetSystemMetrics(SM_MOUSEPRESENT)))) return Way::none;
+  if (!GetCursorInfo(&info) || !info.hCursor || (shownOnly && !(info.flags & CURSOR_SHOWING) && (info.flags || GetSystemMetrics(SM_MOUSEPRESENT)))) return {};
   // The last one is kept: a wait asks for it every millisecond.
   thread_local HCURSOR last = nullptr; thread_local Way way = Way::none; thread_local ULONGLONG at = 0;
   if (const ULONGLONG now = GetTickCount64(); info.hCursor != last || now - at > 1000) { last = info.hCursor; way = cursorWay(last); at = now; }
   return way;
 }
-inline bool shows() { CURSORINFO info{sizeof(CURSORINFO)}; return GetCursorInfo(&info) && info.hCursor && ((info.flags & CURSOR_SHOWING) || (!info.flags && !GetSystemMetrics(SM_MOUSEPRESENT))); }
 inline void rest(int ms) {
   thread_local const struct Timer { HANDLE value = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS); ~Timer() { if (value) CloseHandle(value); } } timer;
   LARGE_INTEGER due{}; due.QuadPart = -10000LL * ms;
   if (!timer.value || !SetWaitableTimer(timer.value, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(timer.value, 100) != WAIT_OBJECT_0) Sleep(DWORD(ms));
 }
 // Env's half of Windows.
-inline Env env() { Env env; env.scale = scale; env.closed = closed; env.borders = borders; env.border = border; env.picture = picture; env.under = under; env.cursor = [] { return cursorOf(true); }; env.last = [] { return cursorOf(false); }; env.shows = shows; env.pause = rest; return env; }
+inline Env env() { Env env; env.scale = scale; env.closed = closed; env.borders = borders; env.border = border; env.picture = picture; env.under = under; env.cursor = [] { return cursorOf(true); }; env.last = [] { return cursorOf(false).value_or(Way::none); }; env.pause = rest; return env; }
 }  // namespace native
 
 // ---- The drag ----------------------------------------------------------------------------------------------------------
